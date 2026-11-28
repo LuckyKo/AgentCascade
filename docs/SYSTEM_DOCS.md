@@ -1961,6 +1961,27 @@ Active Execution ──→ Phases 1-5 repeat until completion
 | Agent Base Classes | `agent_cascade/agent.py`, `agent_cascade/agent_instance.py`, `agent_cascade/agents/fncall_agent.py`, `agent_cascade/agents/assistant.py` |
 | Tools | `tools/*.py` |
 
+### Tool-Argument Dispatch Gate (BUG_0411)
+
+Before any generic tool executes, `ToolDispatcher._validate_tool_args` (the single
+dispatch gate) parses and schema-validates the call's arguments via
+`tool_obj.validate_args()` — running the same `pre_validate_args` alias normalizers
+(read_file `offset`→`start_line`, edit_file `old/new_string`, write_file content
+aliases, delete_file list→`paths`, shell_cmd `async_mode`→`execution_mode`) the tool's
+own `call()` will see — so a malformed call is rejected **before any side effect** with
+a self-diagnosing `ToolArgumentValidationError` (`reason` ∈ {truncated_json,
+invalid_json, missing_required, unknown_parameter, type_mismatch, schema}) instead of
+running with silently-wrong defaults. The engine renders it as `ERROR: …` with
+`tool_success=False` and carries `reason` in telemetry.
+
+Per-tool opt-out is `arg_gate` ('skip' = never gate, 'lenient' = log a rejection but
+don't block for advisory-only schemas); the gate is never disabled per-tool otherwise.
+Kill-switches (env, default ON): `AGENT_CASCADE_TOOL_ARG_VALIDATION=0` disables the
+whole gate (pass-through); `AGENT_CASCADE_TOOL_ARG_VALIDATION_MCP=0` skips MCP tools.
+A tool whose *schema* is broken (`jsonschema.SchemaError`) is logged and skipped — the
+tool's bug, not the caller's. Tests: `tests/test_tool_arg_dispatch_gate.py`,
+`tests/test_tool_pre_validate_args.py`, `tests/test_tool_registry_gate_coverage.py`.
+
 ### Testing & CI
 
 Test selection, capability markers (`requires_docker`, `heavy_concurrency`, `windows_only`, `skip_if_no_local`), pytest plugins, and the CI job matrix are documented in **`docs/ci_testing.md`** — see it rather than duplicating the policy here.

@@ -17,6 +17,7 @@ import os
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Union
 
+from agent_cascade.exceptions import ToolArgumentValidationError
 from agent_cascade.llm.schema import ContentItem
 from agent_cascade.settings import DEFAULT_WORKSPACE
 from agent_cascade.utils.utils import (has_chinese_chars, is_http_url, json_loads, logger, print_traceback,
@@ -155,6 +156,14 @@ class BaseTool(ABC):
     name: str = ''
     description: str = ''
     parameters: Union[List[dict], dict] = []
+    # BUG_0411 S1: per-tool dispatch-gate behavior. 'enforce' (default) = the single
+    # dispatch gate (ToolDispatcher._validate_tool_args) validates arguments before any
+    # side effect; 'lenient' = the gate logs a rejection but does not block, for tools
+    # whose runtime guard/normalizer is the authority and may legitimately diverge from
+    # the schema (advisory-only schemas: parse_tool_params tools); 'skip' = not validated
+    # by the gate at all. Per-tool opt-out only — the gate itself is never disabled
+    # per-tool except through these declared values (the global kill-switch is the flag).
+    arg_gate: str = 'enforce'
 
     def __init__(self, cfg: Optional[dict] = None):
         self.cfg = cfg or {}
@@ -207,6 +216,28 @@ class BaseTool(ABC):
         return (kwargs.get('agent_instance_name') or kwargs.get('agent_name') or getattr(self, 'agent_name', None) or
                 'unknown')
 
+    def _get_validator(self):
+        """Compile-and-cache a jsonschema validator for ``self.parameters``, once per instance.
+
+        BUG_0411 polish: the dispatch gate (``validate_args``) and each self-validating
+        tool's ``call()`` now run validation twice per dispatch. ``jsonschema.validate``
+        recompiles the schema on every call, so without caching that is two full
+        compilations per dispatch. This builds one validator lazily and reuses it across
+        both passes (two cheap ``.validate`` calls, not two recompiles).
+
+        Draft selection mirrors ``jsonschema.validate`` via ``validator_for`` (honours a
+        schema's ``$schema``), and the one-time ``check_schema`` mirrors what ``validate()``
+        does on first use — so a broken schema still raises ``jsonschema.SchemaError`` here,
+        exactly as it did from ``validate()``, preserving the gate's logged-and-skip path.
+        """
+        validator = getattr(self, '_validator', None)
+        if validator is None:
+            import jsonschema
+            validator_cls = jsonschema.validators.validator_for(self.parameters)
+            validator_cls.check_schema(self.parameters)
+            validator = self._validator = validator_cls(self.parameters)
+        return validator
+
     def _verify_json_format_args(self, params: Union[str, dict], strict_json: bool = False) -> dict:
         """Verify the parameters of the function call.
 
@@ -226,10 +257,11 @@ class BaseTool(ABC):
             stripped = params.strip()
             if stripped.startswith('{') and stripped.count('{') > stripped.count('}'):
                 required = self.parameters.get('required', []) if isinstance(self.parameters, dict) else []
-                raise ValueError(
+                raise ToolArgumentValidationError(
                     f"Parameters JSON appears truncated (unbalanced braces) for tool '{self.name}'. "
                     f"The argument string is missing its closing '}}'. "
-                    f"Required keys: {required}. Re-issue the call with the complete JSON object."
+                    f"Required keys: {required}. Re-issue the call with the complete JSON object.",
+                    tool_name=self.name, reason='truncated_json', received=params,
                 )
             try:
                 if strict_json:
@@ -238,9 +270,9 @@ class BaseTool(ABC):
                     params_json = json_loads(params)
                 # Verify result is a dict (json_loads raises ValueError on parse failure, but could return non-dict JSON)
                 if not isinstance(params_json, dict):
-                    raise ValueError('Parameters must be formatted as a valid JSON! Got non-dict result')
+                    raise ToolArgumentValidationError('Parameters must be formatted as a valid JSON! Got non-dict result', tool_name=self.name, reason='invalid_json', received=params_json)
             except (json.decoder.JSONDecodeError, ValueError):
-                raise ValueError('Parameters must be formatted as a valid JSON!')
+                raise ToolArgumentValidationError('Parameters must be formatted as a valid JSON!', tool_name=self.name, reason='invalid_json', received=params)
         else:
             params_json: dict = params
 
@@ -248,11 +280,11 @@ class BaseTool(ABC):
             for param in self.parameters:
                 if 'required' in param and param['required']:
                     if param['name'] not in params_json:
-                        raise ValueError('Parameters %s is required!' % param['name'])
+                        raise ToolArgumentValidationError('Parameters %s is required!' % param['name'], tool_name=self.name, reason='missing_required', received=params_json)
         elif isinstance(self.parameters, dict):
             import jsonschema
             try:
-                jsonschema.validate(instance=params_json, schema=self.parameters)
+                self._get_validator().validate(params_json)
             except jsonschema.ValidationError as e:
                 # BUG_0024 (and BUG_0022's sibling class): schemas without
                 # additionalProperties:false silently accept unknown keys and the tool then
@@ -261,9 +293,10 @@ class BaseTool(ABC):
                 if e.validator == 'additionalProperties':
                     bad = [p for p in params_json if p not in self.parameters.get('properties', {})]
                     valid = sorted(self.parameters.get('properties', {}))
-                    raise ValueError(
+                    raise ToolArgumentValidationError(
                         f"unknown parameter(s) for tool '{self.name}': {sorted(bad)}. "
-                        f"Valid parameters: {valid}"
+                        f"Valid parameters: {valid}",
+                        tool_name=self.name, reason='unknown_parameter', received=bad,
                     ) from e
                 # BUG_0022/BUG_0024: required-missing (e.g. an empty {} after a failed JSON
                 # parse, or a dropped 'path'/'command') used to escape as a raw
@@ -280,8 +313,9 @@ class BaseTool(ABC):
                         # pre-Increment-B schema (there `missing` is always non-empty), so
                         # existing tools are unaffected. Surface jsonschema's own message,
                         # which already names the failing branch field.
-                        raise ValueError(
-                            f"invalid parameters for tool '{self.name}': {e.message}"
+                        raise ToolArgumentValidationError(
+                            f"invalid parameters for tool '{self.name}': {e.message}",
+                            tool_name=self.name, reason='missing_required', received=missing,
                         ) from e
                     # BUG_0077: make the error self-diagnosing. A model-side tool call
                     # that omits or renames a required key used to fail with only the
@@ -304,11 +338,34 @@ class BaseTool(ABC):
                     elif missing:
                         msg += (f"  | If you meant to send the value under another name, "
                                 f"re-issue with the exact keys {sorted(missing)}.")
-                    raise ValueError(msg) from e
+                    raise ToolArgumentValidationError(msg, tool_name=self.name, reason='missing_required', received=received) from e
                 raise
         else:
-            raise ValueError(f"Invalid parameters schema for tool '{self.name}': must be list or dict")
+            raise ToolArgumentValidationError(f"Invalid parameters schema for tool '{self.name}': must be list or dict", tool_name=self.name, reason='schema')
         return params_json
+
+    def pre_validate_args(self, params):
+        """Hook: normalize aliases / coerce params BEFORE schema validation.
+
+        Identity by default. Tools with lenient aliases or key renames
+        (read_file offset->start_line, edit_file old_string->old_content,
+        write_file content aliases, shell_cmd async_mode->execution_mode,
+        delete_file path->paths) override this so the alias coercion happens
+        before validation and the gate validates the SAME shape the tool's own
+        ``call()`` will see. Must raise :class:`ToolArgumentValidationError` (or
+        plain ``ValueError``) on a bad alias value, exactly as ``call()`` did.
+        """
+        return params
+
+    def validate_args(self, params):
+        """Validate-only wrapper: ``pre_validate_args`` then ``_verify_json_format_args``.
+
+        No side effects — runs the same parse/validate pipeline the tools use, but
+        returns the normalized dict instead of executing the tool. Used by the single
+        dispatch gate (``ToolDispatcher._validate_tool_args``) and ``Agent._call_tool``
+        so a malformed call is rejected before any effect happens.
+        """
+        return self._verify_json_format_args(self.pre_validate_args(params))
 
     @property
     def function(self) -> dict:  # Bad naming. It should be `function_info`.

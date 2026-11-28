@@ -14,6 +14,7 @@ from agent_cascade.settings import (ASYNC_SHELL_DEFAULT_TIMEOUT, AUTO_ASYNC_TIME
                                     WAIT_CMD_POLL_INTERVAL)
 from agent_cascade.tool_utils import truncate_with_spillover
 from agent_cascade.tools.base import BaseTool, register_tool
+from agent_cascade.exceptions import ToolArgumentValidationError
 from agent_cascade.tools.schema_common import tool_params
 from agent_cascade import settings as _ac_settings
 
@@ -345,15 +346,14 @@ class ShellCmd(BaseTool):
         """
         return float(MAX_SHELL_TIMEOUT)
 
-    def call(self, params: Union[str, dict], **kwargs) -> str:
-        from agent_cascade.utils.utils import json_loads
-
+    def pre_validate_args(self, params):
         # Normalize to a dict up front so the alias coercion below works on BOTH input
         # shapes. The production path hands us a fresh dict (ToolDispatcher deep-copies
         # args), but direct callers may pass a JSON string or their own dict — never mutate
         # a caller's dict in place. Unparseable/non-dict input becomes {} so that
         # _verify_json_format_args reports the missing 'command' as a normal tool error.
         if isinstance(params, str):
+            from agent_cascade.utils.utils import json_loads
             try:
                 params = json_loads(params)
             except Exception:
@@ -364,21 +364,27 @@ class ShellCmd(BaseTool):
         # BUG_0024 (defence in depth): the schema rejects unknown keys (e.g. the legacy
         # 'async_mode' after the execution_mode rename). The common case is coerced with a
         # nudge so the caller succeeds on the first retry; anything else unknown errors loudly
-        # instead of silently running sync. Returned as an ERROR string so the model sees it
-        # as a normal tool result rather than a crash line.
+        # instead of silently running sync. Returned as an ERROR string (via call()'s except
+        # clause) so the model sees it as a normal tool result rather than a crash line.
+        if 'async_mode' in params and 'execution_mode' not in params:
+            v = params['async_mode']
+            # The legacy async_mode was a boolean flag; reject non-bool values loudly
+            # instead of silently coercing "false" -> True via bool().
+            if not isinstance(v, bool):
+                raise ToolArgumentValidationError(
+                    f"'async_mode' must be a boolean (true/false), got: {v!r}",
+                    tool_name=self.name, reason='type_mismatch',
+                )
+            params = dict(params)
+            del params['async_mode']
+            params['execution_mode'] = 'async' if v else 'sync'
+            logger.info("shell_cmd: coerced legacy alias 'async_mode' -> 'execution_mode'=%s",
+                        params['execution_mode'])
+        return params
+
+    def call(self, params: Union[str, dict], **kwargs) -> str:
         try:
-            if 'async_mode' in params and 'execution_mode' not in params:
-                v = params['async_mode']
-                # The legacy async_mode was a boolean flag; reject non-bool values loudly
-                # instead of silently coercing "false" → True via bool().
-                if not isinstance(v, bool):
-                    return f"ERROR: 'async_mode' must be a boolean (true/false), got: {v!r}"
-                params = dict(params)
-                del params['async_mode']
-                params['execution_mode'] = 'async' if v else 'sync'
-                logger.info("shell_cmd: coerced legacy alias 'async_mode' -> 'execution_mode'=%s",
-                            params['execution_mode'])
-            params = self._verify_json_format_args(params)
+            params = self.validate_args(params)
         except ValueError as e:
             return f"ERROR: {e}"
         command = params['command']

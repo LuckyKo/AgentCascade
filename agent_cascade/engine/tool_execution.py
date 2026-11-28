@@ -17,7 +17,7 @@ from typing import List, Optional
 
 from agent_cascade.agent_instance import AgentInstance
 from agent_cascade.error_reporting import TB_DEDUP, format_crash
-from agent_cascade.exceptions import AgentTerminatedError
+from agent_cascade.exceptions import AgentTerminatedError, ToolArgumentValidationError
 from agent_cascade.llm.schema import FUNCTION, Message
 from agent_cascade.agents.message_sanitize import ORPHAN_TOOL_CALL_ID
 from agent_cascade.log import logger
@@ -413,6 +413,15 @@ class ToolExecMixin:
                         _tool_success = False
                         _tool_error = 'terminated'
                         raise
+                    except ToolArgumentValidationError as e:
+                        # BUG_0411 S1: argument-gate rejection (raised by the dispatcher arg-gate or
+                        # a tool's own validate_args). Render the self-diagnosing message verbatim
+                        # as an ERROR result, mark the call failed, and carry the machine-readable
+                        # reason in telemetry. Kept ahead of `except Exception` so the gate's compact
+                        # message is not replaced by the dispatcher-crash formatting below.
+                        tool_result = f'ERROR: {e}'
+                        _tool_success = False
+                        _tool_error = e.reason
                     except Exception as e:
                         # R3: present dispatcher/plumbing crashes with the SAME shape as a tool crash
                         # (agent.py:_call_tool) — one compact root-cause line at ERROR, full traceback

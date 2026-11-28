@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from agent_cascade.agent_instance import AgentInstance
 
 from agent_cascade.agent_instance import ACTIVE_STATES
-from agent_cascade.exceptions import AgentTerminatedError
+from agent_cascade.exceptions import AgentTerminatedError, ToolArgumentValidationError
 from agent_cascade.log import logger
 from agent_cascade.slot_yield_utils import yield_caller_slot
 
@@ -151,6 +151,46 @@ class ToolDispatcher:
             return int(default), False
         return t, t >= 1
 
+    def _validate_tool_args(self, tool_obj, tool_name: str, args) -> None:
+        """BUG_0411 S1 tool-argument dispatch gate.
+
+        Validates ``args`` against ``tool_obj``'s schema BEFORE execution. Gated by the
+        ``TOOL_ARG_VALIDATION_ENFORCED`` kill-switch; MCP tools additionally honor
+        ``TOOL_ARG_VALIDATION_MCP``. A tool may opt out via ``arg_gate`` ('skip' = never gate,
+        'lenient' = log a rejection but don't raise). A schema-invalid tool (jsonschema.SchemaError)
+        is logged and skipped (the tool is broken, not the caller). On an enforce rejection we raise
+        ``ToolArgumentValidationError`` (D2: log + telemetry only, no result-text note).
+        """
+        from agent_cascade import settings
+        from agent_cascade.tools.mcp_manager import MCPManager
+        import jsonschema
+
+        if not settings.TOOL_ARG_VALIDATION_ENFORCED or tool_obj is None:
+            return
+        gate = getattr(tool_obj, 'arg_gate', 'enforce')
+        if gate == 'skip':
+            return
+        if settings.TOOL_ARG_VALIDATION_MCP is False and MCPManager.is_mcp_tool(tool_name):
+            return
+        params = getattr(tool_obj, 'parameters', None)
+        if not isinstance(params, (dict, list)) or not params:
+            return
+        try:
+            tool_obj.validate_args(args)
+            return
+        except jsonschema.SchemaError as e:
+            logger.warning('[arg-gate] %s schema invalid, skipping gate: %s', tool_name, e)
+            return
+        except jsonschema.ValidationError as e:
+            err = ToolArgumentValidationError(f"invalid parameters for tool '{tool_name}': {e.message}", tool_name=tool_name, reason='type_mismatch', received=args)
+        except ToolArgumentValidationError as e:
+            err = e
+        if gate == 'lenient':
+            logger.warning('[arg-gate] %s lenient arg rejection (logged only): %s', tool_name, err)
+            return
+        logger.info('[arg-gate] %s rejected: reason=%s', tool_name, err.reason)  # D2 log+telemetry
+        raise err
+
     def _resolve_dms_bound(self, tool_obj, tool_name: str, resolved, instance) -> float:
         """Resolve a sync tool's DMS bound at the dispatch boundary (t292).
 
@@ -261,8 +301,6 @@ class ToolDispatcher:
                 raise ValueError(f"No template for agent class {instance.agent_class}")
 
             resolved = self.engine._resolve_placeholders(tool_args, instance.instance_name, tool_name)
-            if resolved is None:
-                return f"Error: Invalid JSON arguments for tool '{tool_name}'."
 
             # ── Lazy MCP on-use connect (BUG_0310 follow-up): connect a parked server BEFORE its
             # tool is invoked. _call_tool re-reads function_map, so replacing the stub with the
@@ -273,6 +311,21 @@ class ToolDispatcher:
             # returns the graceful 'disconnected' error (no wedge, no turn kill).
             self._maybe_lazy_connect_mcp(instance, tool_name)
 
+            # tool_obj resolved UP FRONT so the arg-gate can run on it even when the
+            # placeholder pass failed to parse (resolved is None → gate the RAW string).
+            tool_obj = getattr(template, 'function_map', {}).get(tool_name)
+
+            # ── BUG_0411 S1: tool-argument dispatch gate ──
+            # Validate arguments BEFORE execution. On a successful parse we gate the resolved dict;
+            # on a failed parse (resolved is None) we gate the RAW tool_args string, which restores
+            # the truncation/brace-balance precheck and its self-diagnosing message. A gate
+            # rejection raises ToolArgumentValidationError, caught by tool_execution's dedicated
+            # except-clause → 'ERROR: ...' + tool_success=False. Only if the gate somehow PASSES
+            # on the raw string do we fall through to today's generic JSON error below.
+            self._validate_tool_args(tool_obj, tool_name, tool_args if resolved is None else resolved)
+            if resolved is None:
+                return f"Error: Invalid JSON arguments for tool '{tool_name}'."
+
             # ── Holder-DMS bounded-tool exclusion (t292): SINGLE WRITER at the dispatch boundary ──
             # Every generic sync tool flows through this one branch. Mark the holder as mid a
             # legitimately-bounded sync tool so the holder-side DMS excludes it while
@@ -282,7 +335,6 @@ class ToolDispatcher:
             # this replaces the scattered per-tool marker sites (shell/media/image) that were
             # AttributeError-prone. The marker exists ONLY while actually inside _call_tool, so it
             # never fires between LLM attempts (the retry-loop wedge stays terminated).
-            tool_obj = getattr(template, 'function_map', {}).get(tool_name)
             bound = self._resolve_dms_bound(tool_obj, tool_name, resolved, instance)
             instance._in_blocking_tool = (tool_name, time.monotonic(), bound)
             try:

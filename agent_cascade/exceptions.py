@@ -97,3 +97,22 @@ class LogFileNotFoundError(Exception):
     def __init__(self, log_file):
         super().__init__(f'Log file not found: {log_file}')
         self.log_file = log_file
+
+
+class ToolArgumentValidationError(ValueError):
+    """A tool call's arguments failed schema validation at the BUG_0411 dispatch gate.
+
+    Subclasses :class:`ValueError` so every existing ``except ValueError`` in tool
+    ``call()`` bodies keeps catching validation failures unchanged (message text is
+    byte-identical to the prior ``ValueError``) while the single dispatch gate and the
+    engine's dedicated except-clause can distinguish a *routine* argument rejection
+    (reason + tool_name for telemetry) from a genuine tool crash. ``reason`` carries
+    the machine-readable failure class: ``truncated_json`` | ``invalid_json`` |
+    ``missing_required`` | ``unknown_parameter`` | ``type_mismatch`` | ``schema``.
+    """
+
+    def __init__(self, message: str, *, tool_name: str, reason: str, received=None):
+        super().__init__(message)
+        self.tool_name = tool_name
+        self.reason = reason
+        self.received = received

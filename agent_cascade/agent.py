@@ -19,7 +19,10 @@ import traceback
 from abc import ABC, abstractmethod
 from typing import Dict, Iterator, List, Optional, Tuple, Union
 
+import jsonschema
+
 from agent_cascade.error_reporting import TB_DEDUP, format_crash
+from agent_cascade.exceptions import ToolArgumentValidationError
 from agent_cascade.llm import get_chat_model
 from agent_cascade.llm.base import BaseChatModel
 from agent_cascade.llm.schema import CONTENT, DEFAULT_SYSTEM_MESSAGE, ROLE, SYSTEM, ContentItem, Message
@@ -266,6 +269,20 @@ class Agent(ABC):
             return f'Tool {tool_name} does not exists.'
 
         tool = self.function_map[tool_name]
+        # BUG_0411 S3: validate a dict-shaped arg set before execution. The dispatcher gate covers
+        # the str/JSON path; this catches direct Agent._call_tool callers. Only runs for dict input
+        # — a str arg is parsed/validated inside tool.call(), so we must not re-parse it here.
+        if isinstance(tool_args, dict):
+            try:
+                tool.validate_args(tool_args)
+            except jsonschema.SchemaError:
+                pass  # tool schema is broken, not the caller — defer to tool.call()
+            except (ToolArgumentValidationError, jsonschema.ValidationError) as ex:
+                if isinstance(ex, jsonschema.ValidationError):
+                    ex = ToolArgumentValidationError(
+                        f"invalid parameters for tool '{tool_name}': {ex.message}",
+                        tool_name=tool_name, reason='type_mismatch', received=tool_args)
+                return f'ERROR: {ex}'
         try:
             # Pass the agent itself as agent_obj so tools (like compress_context)
             # can sync back to its base system_message for persistence across turns.

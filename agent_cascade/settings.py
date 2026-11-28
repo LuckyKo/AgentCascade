@@ -1135,6 +1135,10 @@ CI_MIN_EXECUTION_TIMEOUT: int = 1  # Minimum per-call execution timeout (seconds
 CI_MIN_WATCHDOG_TIMEOUT: int = 30  # Minimum watchdog timeout (seconds)
 CI_MIN_STALE_CONTAINER_TTL: int = 30  # Minimum stale container TTL (seconds)
 
+# BUG_0411: tool-argument dispatch gate (D1 default ON; kill-switch restores old path)
+TOOL_ARG_VALIDATION_ENFORCED: bool = os.getenv('AGENT_CASCADE_TOOL_ARG_VALIDATION', '1') != '0'
+TOOL_ARG_VALIDATION_MCP: bool = os.getenv('AGENT_CASCADE_TOOL_ARG_VALIDATION_MCP', '1') != '0'
+
 # ── External CLI coding-agent (call_cli_agent) settings ──
 CLI_AGENT_TIMEOUT: int = int(os.getenv('M6_CLI_AGENT_TIMEOUT', '1800'))  # Hard wall-clock cap per one-shot run (seconds)
 CLI_AGENT_MIN_TIMEOUT: int = 1  # Minimum one-shot wall-clock cap (seconds)

@@ -30,6 +30,7 @@ from agent_cascade.settings import (DEFAULT_READ_FILE_MAX_CHARS, DEFAULT_READ_FI
 from agent_cascade import settings as _ac_settings
 from agent_cascade.tool_utils import set_truncation_hints
 from agent_cascade.tools.base import BaseTool, register_tool
+from agent_cascade.exceptions import ToolArgumentValidationError
 from agent_cascade.utils.media_utils import (MediaStorageError, is_under_media_root, save_image_to_media,
                                               save_media_to_media)
 from agent_cascade.utils.utils import (_HTTP_FETCH_HEADERS, _HTTP_FETCH_TIMEOUT, MAX_DATA_URL_SIZE,
@@ -462,7 +463,7 @@ class ReadFile(BaseTool, PathResolutionMixin):
     # ------------------------------------------------------------------ #
     #  Main call()                                                        #
     # ------------------------------------------------------------------ #
-    def call(self, params: Union[str, dict], **kwargs: Any) -> str:
+    def pre_validate_args(self, params):
         # BUG_0022 Layer 2 (defence in depth): models habitually send the line offset as
         # 'offset'. The schema above rejects unknown keys loudly; this narrow alias makes
         # the common case succeed on the first retry. It must run BEFORE validation, which
@@ -483,14 +484,19 @@ class ReadFile(BaseTool, PathResolutionMixin):
             try:
                 coerced = int(params['offset'])
             except (TypeError, ValueError):
-                return f"ERROR: 'offset' must be an integer, got: {params['offset']!r}"
+                raise ToolArgumentValidationError(
+                    f"'offset' must be an integer, got: {params['offset']!r}",
+                    tool_name=self.name, reason='type_mismatch',
+                )
             params = dict(params)
             del params['offset']
             params['start_line'] = coerced
             logger.info("read_file: coerced alias 'offset' -> 'start_line'=%s", coerced)
+        return params
 
+    def call(self, params: Union[str, dict], **kwargs: Any) -> str:
         try:
-            params = self._verify_json_format_args(params)
+            params = self.validate_args(params)
         except ValueError as e:
             # BUG_0022 Layer 2: the schema rejects unknown keys (additionalProperties:false);
             # convert to a returned ERROR string so the model sees it as a normal tool result
@@ -1507,23 +1513,18 @@ class WriteFile(BaseTool, PathResolutionMixin):
         self.agent_pool = kwargs.get('agent_pool')
         self.agent_name = kwargs.get('agent_name')
 
-    def _verify_json_format_args(self, params, strict_json=False):
-        """Override to protect content from future sanitization regressions.
-
-        Defensive safeguard: if per-value thinking block stripping is ever added back
-        to the base class, this ensures write_file's content parameter stays untouched.
-        Content starting with tag-like text (e.g., "<thinking>code here") would be
-        corrupted by naive stripping.
+    def pre_validate_args(self, params):
+        """Normalize sibling-tool payload aliases BEFORE schema validation.
 
         BUG_0077 (renamed-key variant): the model's habit is to send the payload under a
         sibling tool's key (edit_file's 'new_content', or 'text'/'replacement'/'body').
         write_file declares no additionalProperties:false, so that key would be silently
-        dropped and the call would fail on a missing 'content'. Mirror the in-repo
-        precedents — ReadFile's `offset`→`start_line` coercion and `EditFile.call`'s
-        `old_string`/`new_string` scan. Coerce only when 'content' is absent/empty and EXACTLY
-        one *string* alias is present and non-empty, then log the notice.
+        dropped and the call would fail on a missing 'content'. Coerce only when 'content'
+        is absent/empty and EXACTLY one *string* alias is present and non-empty, then log
+        the notice. Runs before validation so the dispatch gate validates the same shape
+        call() sees. Content is passed through untouched (the base class does not sanitize
+        per-value text, so no override of _verify_json_format_args is needed).
         """
-        # --- Alias coercion (before schema validation so 'content' is seen) ---
         if isinstance(params, str):
             try:
                 parsed = json_loads(params)
@@ -1541,16 +1542,8 @@ class WriteFile(BaseTool, PathResolutionMixin):
                 parsed = dict(parsed)
                 parsed['content'] = parsed.pop(alias)
                 logger.info("write_file: coerced alias %r -> 'content'", alias)
-                params = parsed  # pass the coerced dict straight through (no re-parse)
-
-        params_json = super()._verify_json_format_args(params, strict_json)
-
-        # Ensure content is preserved exactly as-is from parsed JSON.
-        # This is a no-op now but protects against future base class changes.
-        if 'content' in params_json:
-            pass  # content already untouched since base doesn't sanitize values
-
-        return params_json
+                return parsed  # pass the coerced dict straight through (no re-parse)
+        return params
 
     def call(self, params: str, **kwargs) -> str:
         import re
@@ -1572,7 +1565,7 @@ class WriteFile(BaseTool, PathResolutionMixin):
 
         # --- Standard JSON Path ---
         try:
-            params_json = self._verify_json_format_args(params)
+            params_json = self.validate_args(params)
         except ValueError as e:
             return f"ERROR: {e}"
         path = params_json.get('path')
@@ -1672,34 +1665,37 @@ class EditFile(BaseTool, PathResolutionMixin):
         self.agent_pool = kwargs.get('agent_pool')
         self.agent_name = kwargs.get('agent_name')
 
-    def call(self, params: str, **kwargs) -> str:
-        # Normalize legacy parameter names to current schema
-        try:
-            if isinstance(params, str):
+    def pre_validate_args(self, params):
+        # Normalize legacy parameter names to current schema BEFORE validation so the
+        # dispatch gate validates the same shape call() will see. Operates on a copy —
+        # direct callers may pass their own dict and must never be mutated. Unparseable
+        # input is returned unchanged so _verify_json_format_args reports a clean parse
+        # error.
+        if isinstance(params, str):
+            try:
                 p = json_loads(params)
-                if 'old_string' in p:
-                    if 'old_content' not in p:
-                        p['old_content'] = p['old_string']
-                    del p['old_string']
-                if 'new_string' in p:
-                    if 'new_content' not in p:
-                        p['new_content'] = p['new_string']
-                    del p['new_string']
-                params = json.dumps(p)
-            elif isinstance(params, dict):
-                if 'old_string' in params:
-                    if 'old_content' not in params:
-                        params['old_content'] = params['old_string']
-                    del params['old_string']
-                if 'new_string' in params:
-                    if 'new_content' not in params:
-                        params['new_content'] = params['new_string']
-                    del params['new_string']
-        except (json.JSONDecodeError, TypeError, KeyError, ValueError):
-            pass
+            except (json.JSONDecodeError, ValueError, TypeError):
+                return params
+            if not isinstance(p, dict):
+                return params
+        else:
+            p = params
+        if not isinstance(p, dict):
+            return params
+        p = dict(p)
+        if 'old_string' in p:
+            if 'old_content' not in p:
+                p['old_content'] = p['old_string']
+            del p['old_string']
+        if 'new_string' in p:
+            if 'new_content' not in p:
+                p['new_content'] = p['new_string']
+            del p['new_string']
+        return p
 
+    def call(self, params: str, **kwargs) -> str:
         try:
-            params_json = self._verify_json_format_args(params)
+            params_json = self.validate_args(params)
         except ValueError as e:
             return f"ERROR: {e}"
         path = params_json.get('path')
@@ -1709,12 +1705,6 @@ class EditFile(BaseTool, PathResolutionMixin):
         range_param = params_json.get('range')
         occurrence = params_json.get('occurrence')
         justification = params_json.get('justification', '')
-
-        # Handle cases where model uses XML tags with old names
-        if not old_content and params_json.get('old_string'):
-            old_content = params_json.get('old_string')
-        if not new_content and params_json.get('new_string'):
-            new_content = params_json.get('new_string')
 
         # new_content is used exactly as delivered (raw parsed value). A leading ``` fence
         # is legitimate content and must be preserved.
@@ -2213,6 +2203,23 @@ class DeleteFile(BaseTool):
                 "path=[\"a.md\", \"b.md\"]. If the comma is part of a single file name, pass "
                 "it as a one-element list: path=[\"a,b.md\"].")
         return params, None
+
+    def pre_validate_args(self, params):
+        # BUG_0411: gate-only mirror of call()'s _normalize_path so the dispatch gate
+        # validates the SAME shape call() sees — a list 'path' becomes the hidden
+        # 'paths' kwarg, which is NOT a schema property and would otherwise trip the
+        # strict oneOf. _normalize_path is the single source of truth (it returns a
+        # (params, error) tuple and preserves the comma-joined-path rejection). call()
+        # keeps its own call to capture the hidden 'paths' for the delete below.
+        params, err = self._normalize_path(params)
+        if err:
+            raise ToolArgumentValidationError(
+                err.removeprefix('ERROR: '),
+                tool_name=self.name, reason='type_mismatch',
+            )
+        if isinstance(params, dict):
+            params.pop('paths', None)
+        return params
 
     def call(self, params: str, **kwargs) -> str:
         # Normalize input BEFORE schema validation (see _normalize_path). After
