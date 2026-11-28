@@ -596,6 +596,28 @@ class AgentInstanceLogger:
         if needs_rewrite:
             self.rewrite_log_with_history(old_history, caller='update_history')
 
+    def sync_tracked_history(self, messages: List[Any], caller: str = 'sync') -> None:
+        """Set ``data['history']`` to the formatted form of *messages* WITHOUT touching the file.
+
+        The on-disk log is already authoritative here (it holds the full history), so only the
+        in-memory tracked count must be reconciled with the rebuilt conversation. FINAL_SYNC
+        (run_loop.py) compares ``len(data['history'])`` against ``len(instance.conversation)``
+        and re-logs ``conv[already_logged_count:]`` whenever tracked history is short. A fresh
+        logger installed during a restart/reattach starts with empty tracked history, so without
+        this call FINAL_SYNC re-logs the entire (possibly 12K-message) conversation on every
+        turn — a huge per-turn I/O op that also compounds the JSONL unboundedly. The
+        reattach path materialises the log on disk (copy + provenance event) and rebuilds the
+        conversation, so the in-memory view must be told to match.
+
+        ``load_session_from_log`` does NOT use this — it already syncs tracked history via
+        ``rewrite_log_with_history()`` (which sets both ``data['history']`` and the file).
+        """
+        with self._write_lock:
+            self.data['history'] = [self._format_message(m) for m in messages]
+            # Mark synced so a later update_history() does not reload the file over our
+            # authoritative in-memory copy (the file already contains these messages).
+            self._file_history_synced = True
+
     # ── History reset / rewrite ────────────────────────────────────────────────────
 
     def rewrite_log_with_history(self,

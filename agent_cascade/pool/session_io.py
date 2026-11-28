@@ -989,6 +989,13 @@ class SessionIOMixin:
                 self._logger._loggers[key] = AgentInstanceLogger(
                     agent_class, instance.instance_name, log_dir,
                     base_metadata=metadata if metadata else None, log_path=new_path)
+                # The fresh logger starts with empty tracked history, but the conversation was
+                # just rebuilt from the full (materialised) log. Reconcile them so FINAL_SYNC's
+                # already_logged_count == len(conversation) and it stops re-logging the entire
+                # conversation every turn (huge I/O op + unbounded JSONL growth). Warn-only so a
+                # restore is never aborted by this.
+                self._logger._loggers[key].sync_tracked_history(
+                    msg_objects, caller='reattach_instance_log')
             except Exception as e:
                 logger.warning(f'[FLEET_RESTORE] logger re-attach failed for {instance.instance_name}: {e}')
 
