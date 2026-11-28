@@ -682,8 +682,13 @@ class SessionIOMixin:
             self.instance_summaries[instance_name] = marker_summary
 
         # --- 6. Convert dicts -> Message objects (skip bad entries gracefully) -
+        # Build from ``cleaned`` (the RAW log, original order). The stacked
+        # [SYS][U0][markers][tail] working set is LLM-transient — slice_history_for_llm
+        # derives it on the fly. Persisting it into the conversation makes the log (raw)
+        # and the in-memory history (stacked) diverge, so the logger's resume-reconcile
+        # re-emits the tail markers as new ones on every restart (compounding duplicates).
         msg_objects = []
-        for msg_dict in working_set:
+        for msg_dict in cleaned:
             try:
                 msg = Message(**msg_dict)
             except Exception as e:
@@ -949,10 +954,14 @@ class SessionIOMixin:
             if isinstance(msg, dict) and 'event' not in msg
                and ROLE in msg and CONTENT in msg
         ]
-        working_set, _marker_summary = _build_working_set(cleaned)
-
+        # Rebuild the in-memory conversation from the RAW log (``cleaned``), NOT the
+        # stacked [SYS][U0][markers][tail] working set. The stacked form is LLM-transient
+        # (derived on the fly by slice_history_for_llm) and must never reach the
+        # conversation/log: feeding it here made the log (raw, scattered markers) and the
+        # conversation (stacked) diverge, so the logger's resume-reconcile re-emitted the
+        # tail-region markers as new ones on every restore — compounding duplicates.
         msg_objects = []
-        for msg_dict in working_set:
+        for msg_dict in cleaned:
             try:
                 msg = Message(**msg_dict)
             except Exception as e:

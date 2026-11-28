@@ -130,6 +130,28 @@ class ConversationMixin:
         active_set = conv[active_start_idx:]
         return active_start_idx, active_set, latest_marker
 
+    def _dedupe_marker_messages(self, msgs: List[Message]) -> List[Message]:
+        """Return a fresh list with duplicate compression markers dropped (first kept).
+
+        Safety net for the slice chokepoint: the stacked working set is built here from
+        the markers in ``history``, so a duplicate marker that ever reached the raw log
+        would otherwise be stacked twice and reach the LLM. Keeping the first occurrence
+        preserves chronology; non-marker messages pass through untouched. Always returns a
+        new list (never the caller's) so the caller may mutate it safely, and is a no-op
+        in content when no duplicate marker exists — the slice stays byte-identical for
+        marker-free and clean logs (KV-cache invariant).
+        """
+        seen: set = set()
+        out: List[Message] = []
+        for msg in msgs:
+            content = self._msg_field(msg, 'content')
+            if isinstance(content, str) and content.startswith(COMPRESSION_MARKER):
+                if content in seen:
+                    continue
+                seen.add(content)
+            out.append(msg)
+        return out
+
     def slice_history_for_llm(self, history: List[Message],
                               spine_toc: str | None = None) -> List[Message]:
         """Extract the working set from a conversation.
@@ -174,8 +196,9 @@ class ConversationMixin:
                 markers_stacked = False
 
         if markers_stacked:
-            # Already culled at load time — return a copy
-            return self._maybe_insert_spine_toc(list(history), spine_toc)
+            # Already culled at load time — return a copy (defensive: drop any duplicate
+            # marker that may have leaked into the raw log).
+            return self._maybe_insert_spine_toc(self._dedupe_marker_messages(history), spine_toc)
 
         # Unculled data still present — apply culling now per design §5.2: [SYS][U0][COMP...][tail]
         tail = list(history[last_marker_idx + 1:])
@@ -199,7 +222,8 @@ class ConversationMixin:
         result.extend(marker_msgs)
         result.extend(tail)
 
-        return self._maybe_insert_spine_toc(result, spine_toc)
+        # Defensive: drop any duplicate marker before handing the working set to the LLM.
+        return self._maybe_insert_spine_toc(self._dedupe_marker_messages(result), spine_toc)
 
     _SPINE_TOC_MAX = 20
 
