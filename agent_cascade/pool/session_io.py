@@ -981,9 +981,14 @@ class SessionIOMixin:
                 except Exception as e:
                     logger.debug(f'[FLEET_RESTORE] closing stale logger for {instance.instance_name}: {e}')
             try:
+                # Hydrate the reopened logger's metadata from the origin log's line-1 metadata
+                # so the l2_spine manifest (and caption/display_name) survive the restart.
+                # base_metadata=None (the old behavior) dropped them, blanking the spine ToC
+                # after every restore (BUG_0441). __init__ re-asserts current_log_path to the
+                # new copy and carries the old path to original_log_path.
                 self._logger._loggers[key] = AgentInstanceLogger(
                     agent_class, instance.instance_name, log_dir,
-                    base_metadata=None, log_path=new_path)
+                    base_metadata=metadata if metadata else None, log_path=new_path)
             except Exception as e:
                 logger.warning(f'[FLEET_RESTORE] logger re-attach failed for {instance.instance_name}: {e}')
 
