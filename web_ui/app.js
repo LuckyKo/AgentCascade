@@ -6683,6 +6683,7 @@ resetBtn.addEventListener('click', () => {
 });
 
 // New Session modal handlers
+const isModalOpen = () => ($('#new-session-modal')?.style.display === 'block');
 $('#new-session-cancel')?.addEventListener('click', () => {
   $('#new-session-modal').style.display = 'none';
 });
@@ -6696,12 +6697,19 @@ $('#new-session-create')?.addEventListener('click', () => {
   state.sessionBusy = true;
   send({ type: 'stacks_new', name });
 });
-// Allow Enter key in the New Session name input
+// Allow Enter key in the New Session name input — only while the modal is open (BUG_0436)
 $('#new-session-name')?.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
-    $('#new-session-create')?.click();
+    if (isModalOpen()) $('#new-session-create')?.click();
   }
+});
+// Close the New Session modal on Escape or a backdrop click, without emitting a create (BUG_0436)
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && isModalOpen()) $('#new-session-modal').style.display = 'none';
+});
+$('#new-session-modal')?.addEventListener('click', (e) => {
+  if (e.target === $('#new-session-modal')) $('#new-session-modal').style.display = 'none';
 });
 
 agentSelect.addEventListener('change', () => {
