@@ -248,6 +248,48 @@ def test_encrypt_payload_nonce_is_12_bytes_and_b64():
     base64.b64decode(payload_b64)  # must be valid b64
 
 
+def test_default_client_injects_empty_target_for_root_resolution():
+    """Regression: with no explicit target, the ACClient default is empty (not a
+    hardcoded agent name), so inject_message sends an EMPTY `target`. The AC API then
+    resolves it to the root orchestrator:
+    `target = payload.get('target') or session.get('session_name', DEFAULT_SESSION_NAME)`
+    (api_server.py /api/message). A non-matching hardcoded name used to enqueue to a
+    non-existent agent; an empty string is what lets root resolution happen."""
+    mock = _MockACServer()
+    transport = httpx.MockTransport(mock.handle)
+    client = ACClient(base_url='http://127.0.0.1:12345', transport=transport)  # default target_agent=''
+    assert client.target_agent == ''
+
+    async def go():
+        await client.open()
+        resp = await client.inject_message('hello root')  # no target arg -> default ''
+        await client.close()
+        return resp
+
+    resp = _run(go())
+    assert resp['status'] == 'success' and resp['queued'] is True
+    # The server received an EMPTY target — the root-resolution path.
+    assert mock.injected == [{'target': '', 'text': 'hello root'}]
+
+
+def test_inject_message_explicit_target_still_overrides():
+    """An explicit/overridden target (TG_TARGET_AGENT path) still reaches the server
+    verbatim — proves the empty default does not strip legitimate overrides."""
+    mock = _MockACServer()
+    transport = httpx.MockTransport(mock.handle)
+    client = ACClient(base_url='http://127.0.0.1:12345', target_agent='worker7',
+                      transport=transport)
+    assert client.target_agent == 'worker7'
+
+    async def go():
+        await client.open()
+        await client.inject_message('go')  # no per-call target -> client default 'worker7'
+        await client.close()
+
+    _run(go())
+    assert mock.injected == [{'target': 'worker7', 'text': 'go'}]
+
+
 # ---------------------------------------------------------------------------
 # 2. Waiter: poll status until generating==false, then read last assistant msg
 # ---------------------------------------------------------------------------
@@ -1073,6 +1115,27 @@ def test_run_bridge_apply_env_respects_explicit_empty_string(monkeypatch):
     assert _os.environ['AC_BASE_URL'] == ''
     # Explicitly-set (even empty) TG_BRIDGE_ENABLED must not be force-enabled.
     assert _os.environ['TG_BRIDGE_ENABLED'] == ''
+
+
+def test_load_config_target_agent_defaults_to_empty_for_root(monkeypatch):
+    """Regression: TG_TARGET_AGENT default is empty so the bridge relies on the AC
+    API's root-resolution fallback (`payload.get('target') or session['session_name']`)
+    instead of a hardcoded — and often wrong — agent name. The dataclass default must
+    match load_config so a hand-built BridgeConfig also targets root."""
+    import agent_cascade.telegram_bridge.config as cfg_mod
+    from agent_cascade.telegram_bridge.config import BridgeConfig
+    monkeypatch.delenv('TG_TARGET_AGENT', raising=False)
+    cfg = cfg_mod.load_config()
+    assert cfg.target_agent == ''
+    assert BridgeConfig().target_agent == ''
+
+
+def test_load_config_target_agent_env_override(monkeypatch):
+    """TG_TARGET_AGENT remains an opt-in override to a specific agent name."""
+    import agent_cascade.telegram_bridge.config as cfg_mod
+    monkeypatch.setenv('TG_TARGET_AGENT', 'worker7')
+    cfg = cfg_mod.load_config()
+    assert cfg.target_agent == 'worker7'
 
 
 def test_run_bridge_parser_defaults_and_flags():

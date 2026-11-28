@@ -37,7 +37,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument('--allowed-users', dest='allowed_users', default=None,
                    help='Comma-separated Telegram user IDs (sets ALLOWED_USERS). Required to start.')
     p.add_argument('--target-agent', dest='target_agent', default=None,
-                   help='AC target agent for injected messages (sets TG_TARGET_AGENT). Default: Maine')
+                   help='AC target agent for injected messages (sets TG_TARGET_AGENT). Default: empty (root orchestrator)')
     p.add_argument('--poll-interval-sec', dest='poll_interval_sec', default=None,
                    help='/api/status poll cadence in seconds (sets TG_POLL_INTERVAL_SEC). Default: 2.5')
     p.add_argument('--task-timeout-sec', dest='task_timeout_sec', default=None,

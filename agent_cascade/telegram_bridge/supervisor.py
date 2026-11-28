@@ -93,7 +93,7 @@ class TelegramBridgeSupervisor:
                  project_root: Optional[Path] = None,
                  workspace_dir: Optional[str] = None,
                  allowed_users: str = '',
-                 target_agent: str = 'Maine',
+                 target_agent: str = '',
                  backoff_base: float = DEFAULT_BACKOFF_BASE,
                  backoff_cap: float = DEFAULT_BACKOFF_CAP,
                  max_restart_attempts: int = DEFAULT_MAX_RESTART_ATTEMPTS,
@@ -110,7 +110,7 @@ class TelegramBridgeSupervisor:
         ws = Path(workspace_dir) if workspace_dir else self.project_root / 'AgentWorkspace'
         self._log_dir = ws / 'logs'
         self.allowed_users = allowed_users or ''
-        self.target_agent = target_agent or 'Maine'
+        self.target_agent = target_agent or ''
 
         # Bounded-restart knobs (exposed so tests can shrink them).
         self.backoff_base = float(backoff_base)

@@ -53,7 +53,7 @@ def encrypt_payload(text: str, target: str, shared_secret: bytes) -> Tuple[str, 
 class ACClient:
     """Cached, async client for the AgentCascade REST API."""
 
-    def __init__(self, base_url: str, target_agent: str = 'Maine',
+    def __init__(self, base_url: str, target_agent: str = '',
                  transport: Optional[httpx.AsyncBaseTransport] = None):
         self.base_url = (base_url or '').rstrip('/')
         self.target_agent = target_agent

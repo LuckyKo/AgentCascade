@@ -16,7 +16,7 @@ the normal AC UI/console). See the plan's V1 SCOPE ADDENDUM for what's deferred.
 📱 You (private chat)  --PTB long-poll getUpdates-->  [bridge daemon thread in AC]
      auth gate (ALLOWED_USERS)
      X25519 + AES-GCM handshake vs AC (cached; re-handshake on 401)
-     POST /api/message  -> inject {target: 'Maine', text: <your message>}
+     POST /api/message  -> inject {target: '', text: <your message>}   (empty target → root orchestrator)
      reply "🏃 Started"
      waiter polls GET /api/status?token=… until generating == false
      then GET /api/state (open) -> send the LAST assistant message as the reply
@@ -48,7 +48,7 @@ All other settings are plain environment variables (or `.env`):
 | `TG_BRIDGE_ENABLED` | `false` | Master switch. Bridge exits immediately unless true. |
 | `ALLOWED_USERS` | — (required) | Comma-separated Telegram user IDs. Single id in v1. |
 | `AC_BASE_URL` | `http://127.0.0.1:12345` | AC REST base URL. **Port must match how AC is actually launched.** |
-| `TG_TARGET_AGENT` | `Maine` | `target` for `/api/message` (the root/orchestrator). |
+| `TG_TARGET_AGENT` | `` (empty) | `target` for `/api/message`. Empty/unset = **root orchestrator** (resolved by AC); set a specific agent name to override. |
 | `TG_POLL_INTERVAL_SEC` | `2.5` | `/api/status` poll cadence while waiting for completion. |
 | `TG_TASK_TIMEOUT_SEC` | `28800` | Per-task wait window; on expiry a "⏳ Still working" notice is sent and the waiter keeps polling (one notice per interval) until completion or the ceiling below; 8h since AC runs can be long. |
 | `AGENT_CASCADE_TG_TASK_WAIT_CEILING_SEC` | `86400` | Outer hard ceiling on **total** wait time (measured from task start, not from the first "still working" notice); when reached the waiter stops and sends a final "gave up" message (24h). |

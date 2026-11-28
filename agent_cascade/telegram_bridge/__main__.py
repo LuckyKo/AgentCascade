@@ -10,7 +10,7 @@ Required config (see config.py):
     telegram_bot_token  (config/secrets.json) or TELEGRAM_BOT_TOKEN env
     ALLOWED_USERS=<telegram user id>
 Optional:
-    AC_BASE_URL=http://127.0.0.1:12345   TG_TARGET_AGENT=Maine
+    AC_BASE_URL=http://127.0.0.1:12345   TG_TARGET_AGENT=<agent name>   # empty/unset = root orchestrator
     TG_POLL_INTERVAL_SEC=2.5             TG_TASK_TIMEOUT_SEC=28800
 """
 
