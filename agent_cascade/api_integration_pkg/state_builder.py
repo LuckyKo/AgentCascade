@@ -1265,8 +1265,11 @@ def _serialize_instance(
     during streaming) is appended to the result dict along with token stats
     and max_tokens — matching the legacy API server path.
 
-    All messages are always sent — no tail optimization applied. The client merges
-    partials correctly so there is no risk of losing early context during streaming.
+    The CULLED LLM working set is sent (not the full raw log). The raw pre-marker log can be
+    huge (slow to serialize to the browser) and is intentionally NOT shipped; it stays in
+    memory for persistence and is recoverable from the L2 spine archive. No tail optimization
+    is applied to the culled set — the client merges partials correctly so there is no risk of
+    losing early context during streaming.
 
     Streaming UI Content Update Fix (Step 3): When streaming_responses is provided,
     append partial LLM content after persisted messages with fingerprint-based dedup.
@@ -1307,8 +1310,12 @@ def _serialize_instance(
         return result
 
     # ── Serialise messages ───────────────────────────────────────────────
+    # Ship the culled LLM working set, not the raw log (raw log can be huge — slow UI load).
+    # Downstream delta/tail/fingerprint/prefix-cache all operate on this culled set: its tail
+    # IS the active region, and the cache key (original_history_count = culled length) stays
+    # stable within a turn. Slicing without spine_toc matches _calc_token_stats.
     with inst._compression_lock:
-        full_msgs_snapshot = list(inst.conversation)
+        full_msgs_snapshot = pool.slice_history_for_llm(list(inst.conversation))
         # Read streaming_responses under compression lock for thread safety
         # Use passed parameter if provided, otherwise read from instance (fallback for callers not passing it)
         stream_responses = list(inst._streaming_responses) if streaming and streaming_responses is None and len(
@@ -1747,10 +1754,12 @@ def get_agent_state_from_pool(
     if instance is None:
         return None
 
-    # Read conversation under lock for thread safety (single snapshot)
+    # Ship the culled LLM working set, not the full raw log (raw log can be huge — slow UI).
+    # Read under lock for thread safety (single snapshot).
     with instance._compression_lock:
-        msg_list = [serialize_message(m) for m in instance.conversation]
-        msg_count = len(instance.conversation)
+        culled = pool.slice_history_for_llm(instance.conversation)
+        msg_list = [serialize_message(m) for m in culled]
+        msg_count = len(msg_list)  # matches what we actually ship, not len(conversation)
 
     return {
         'instance_name': instance.instance_name,
