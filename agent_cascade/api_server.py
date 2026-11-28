@@ -215,6 +215,20 @@ from agent_cascade.session_caption import (
 )
 
 
+def _parse_session_stem(stem: str) -> tuple[str, str, str]:
+    """Return (agent_class, instance_name, timestamp) parsed from a session log stem.
+
+    Pure function of the filename stem: a session log is
+    <agent_class>_<instance...>_<ts1>_<ts2>.jsonl, so agent_class is the first
+    underscore-separated field, timestamp the last two joined, and instance_name the
+    remainder. Stems with fewer than 3 fields fall back to ('Unknown', stem, 'Unknown').
+    """
+    parts = stem.split('_')
+    if len(parts) >= 3:
+        return parts[0], '_'.join(parts[1:-2]), parts[-2] + '_' + parts[-1]
+    return 'Unknown', stem, 'Unknown'
+
+
 def _scan_sessions_sync(log_dir: Path) -> list[dict]:
     """Synchronous session scan (runs in a worker thread via asyncio.to_thread).
 
@@ -235,15 +249,7 @@ def _scan_sessions_sync(log_dir: Path) -> list[dict]:
             continue
         try:
             p = Path(entry.path)
-            parts = p.stem.split('_')
-            if len(parts) >= 3:
-                agent_class = parts[0]
-                timestamp = parts[-2] + '_' + parts[-1]
-                instance_name = '_'.join(parts[1:-2])
-            else:
-                agent_class = 'Unknown'
-                instance_name = p.stem
-                timestamp = 'Unknown'
+            agent_class, instance_name, timestamp = _parse_session_stem(p.stem)
 
             st = entry.stat(follow_symlinks=False)
             loadable = False
@@ -283,10 +289,10 @@ def _scan_sessions_sync(log_dir: Path) -> list[dict]:
 
 # ── AFK idle auto-reply (server-side; replaces the browser's checkAfkAutoReply) ──
 
-AFK_NUDGE_COOLDOWN = 5 * 60  # seconds — matches the browser's 5*60*1000 (app.js:2752)
+AFK_NUDGE_COOLDOWN = 5 * 60  # seconds — server is now the single source of truth for the AFK nudge cooldown
 AFK_NUDGE_TICK_SECS = 5.0    # background re-check cadence for the idle AFK nudge loop (BUG_0172)
 AFK_DEFAULT_MESSAGE = ('User is AFK, continue working on given task or polish/verify '
-                       'your work if there are things to improve...')  # verbatim from app.js:2774
+                       'your work if there are things to improve...')  # server-side default AFK nudge message
 
 
 def afk_idle_nudge_text(om: OperationManager) -> str:
@@ -2760,6 +2766,26 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             return JSONResponse(status_code=500, content={'message': str(e)})
 
 
+    def _endpoints_router_or_fail():
+        """Return (api_router, None), or (None, JSONResponse 500) if no router is configured.
+
+        Dedups the verbatim "No API router" guard repeated across the endpoint mutators.
+        Closes over the create_app-locals agent_pool and JSONResponse (must stay nested).
+        """
+        if agent_pool is not None and hasattr(agent_pool, 'api_router'):
+            return agent_pool.api_router, None
+        return None, JSONResponse(status_code=500, content={'message': 'No API router'})
+
+    async def _endpoint_op_result(ok: bool):
+        """Shared ok→broadcast→{'status':'ok'} / else 404 tail for endpoint update & delete.
+
+        Closes over the create_app-locals _broadcast_state and JSONResponse (must stay nested).
+        """
+        if ok:
+            await _broadcast_state()
+            return {'status': 'ok'}
+        return JSONResponse(status_code=404, content={'message': 'Endpoint not found'})
+
     @app.get('/api/endpoints')
     async def api_list_endpoints():
         """List all configured API endpoints and agent priorities (raw config).
@@ -2775,8 +2801,9 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     @app.post('/api/endpoints')
     async def api_add_endpoint(data: dict):
         """Add a new API endpoint."""
-        if not agent_pool or not hasattr(agent_pool, 'api_router'):
-            return JSONResponse(status_code=500, content={'message': 'No API router'})
+        router, err = _endpoints_router_or_fail()
+        if err is not None:
+            return err
 
         from agent_cascade.api_router import APIEndpoint
         try:
@@ -2789,7 +2816,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 enabled=data.get('enabled', True),
                 max_retries=data.get('max_retries', 2),
             )
-            ep_id = agent_pool.api_router.add_endpoint(ep)
+            ep_id = router.add_endpoint(ep)
             await _broadcast_state()
             return {'status': 'ok', 'endpoint_id': ep_id}
         except Exception as e:
@@ -2798,26 +2825,22 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     @app.put('/api/endpoints/{endpoint_id}')
     async def api_update_endpoint(endpoint_id: str, data: dict):
         """Update an existing API endpoint."""
-        if not agent_pool or not hasattr(agent_pool, 'api_router'):
-            return JSONResponse(status_code=500, content={'message': 'No API router'})
+        router, err = _endpoints_router_or_fail()
+        if err is not None:
+            return err
 
-        ok = agent_pool.api_router.update_endpoint(endpoint_id, data)
-        if ok:
-            await _broadcast_state()
-            return {'status': 'ok'}
-        return JSONResponse(status_code=404, content={'message': 'Endpoint not found'})
+        ok = router.update_endpoint(endpoint_id, data)
+        return await _endpoint_op_result(ok)
 
     @app.delete('/api/endpoints/{endpoint_id}')
     async def api_delete_endpoint(endpoint_id: str):
         """Delete an API endpoint."""
-        if not agent_pool or not hasattr(agent_pool, 'api_router'):
-            return JSONResponse(status_code=500, content={'message': 'No API router'})
+        router, err = _endpoints_router_or_fail()
+        if err is not None:
+            return err
 
-        ok = agent_pool.api_router.remove_endpoint(endpoint_id)
-        if ok:
-            await _broadcast_state()
-            return {'status': 'ok'}
-        return JSONResponse(status_code=404, content={'message': 'Endpoint not found'})
+        ok = router.remove_endpoint(endpoint_id)
+        return await _endpoint_op_result(ok)
 
     @app.post('/api/endpoints/priorities')
     async def api_set_priorities(data: dict):
@@ -2825,12 +2848,13 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
         Body: { "agent_priorities": { "orchestrator": ["id1", "id2"], ... } }
         """
-        if not agent_pool or not hasattr(agent_pool, 'api_router'):
-            return JSONResponse(status_code=500, content={'message': 'No API router'})
+        router, err = _endpoints_router_or_fail()
+        if err is not None:
+            return err
 
         priorities = data.get('agent_priorities', {})
         for agent_type, endpoint_ids in priorities.items():
-            agent_pool.api_router.set_agent_priorities(agent_type, endpoint_ids)
+            router.set_agent_priorities(agent_type, endpoint_ids)
         await _broadcast_state()
         return {'status': 'ok'}
 
@@ -2842,13 +2866,14 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         An optional ``base_revision`` (endpoints-list revision) is a stale-tab guard: a
         mismatch is logged but the bulk write still applies (last-write wins).
         """
-        if not agent_pool or not hasattr(agent_pool, 'api_router'):
-            return JSONResponse(status_code=500, content={'message': 'No API router'})
+        router, err = _endpoints_router_or_fail()
+        if err is not None:
+            return err
 
         from agent_cascade.settings_delta import log_stale_revision
         base_revision = data.get('base_revision')
         log_stale_revision(base_revision, _runtime_state.endpoints_revision, 'endpoints/bulk')
-        agent_pool.api_router.from_dict(data)
+        router.from_dict(data)
         await _broadcast_state()
         return {'status': 'ok', 'endpoints_revision': _runtime_state.endpoints_revision}
 
