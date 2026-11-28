@@ -2153,7 +2153,8 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         """Returns the current state of the agents."""
         # Local imports keep module import graph light and avoid any circular risk.
         from agent_cascade.agent_instance import ACTIVE_STATES, AgentState
-        from agent_cascade.settings import DEFAULT_MAX_TURNS
+        from agent_cascade.settings import (DEFAULT_MAX_TURNS, EFFORT_LEVEL_DEFAULT,
+                                            effective_turn_cap, normalize_effort_level)
         from agent_cascade.utils.utils import get_history_stats
 
         if not token or token not in api_sessions:
@@ -2175,6 +2176,15 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             except RuntimeError:
                 snapshot = []                                   # dict resized mid-copy; harmless empty pass
 
+            # Displayed turn cap mirrors the enforcement clamp (run_loop._effort_max_turns ->
+            # effective_turn_cap): at low/med/high effort the notch caps the shown number so the
+            # UI/Telegram does not read "N/250" when the run will actually stop at the notch.
+            # 'ultra' (and a non-str/unset pool setting) passes the raw value through unchanged.
+            _pool_settings = getattr(agent_pool, 'settings', None)
+            _effort_level = normalize_effort_level(
+                getattr(_pool_settings, 'effort_level', EFFORT_LEVEL_DEFAULT)
+                if _pool_settings else EFFORT_LEVEL_DEFAULT)
+
             for name, inst in snapshot:
                 if getattr(inst, 'state', None) not in ACTIVE_STATES:
                     continue
@@ -2185,7 +2195,10 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     conv = list(inst.conversation)              # snapshot list under the lock
 
                 try:
-                    stats = get_history_stats(conv)             # cached; O(active msgs) once warm
+                    # Count over the LLM working set (slice_history_for_llm), not the raw
+                    # conversation superset (BUG_0442): the user-facing counter must match the
+                    # context the model actually sees. Slice runs on the lock-held snapshot copy.
+                    stats = get_history_stats(agent_pool.slice_history_for_llm(conv))
                 except Exception:
                     stats = {'tokens': 0, 'words': 0}
 
@@ -2203,7 +2216,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     'agent_class': agent_class,
                     'state': (getattr(inst, 'state', None) or AgentState.IDLE).name,  # "RUNNING" etc.
                     'turn': current_turn,
-                    'max_turns': effective_max,
+                    'max_turns': effective_turn_cap(effective_max, _effort_level),
                     'tokens': int(stats.get('tokens', 0)) + int(schema_tokens),
                     'words': int(stats.get('words', 0)),
                 })

@@ -23,7 +23,8 @@ from fastapi.testclient import TestClient
 
 from agent_cascade.agent_instance import ACTIVE_STATES, AgentInstance, AgentState
 from agent_cascade.llm.schema import Message, USER
-from agent_cascade.settings import DEFAULT_MAX_TURNS
+from agent_cascade.settings import DEFAULT_MAX_TURNS, EFFORT_TURN_CAPS
+from agent_cascade.utils.utils import get_history_stats
 
 
 def _make_inst(name, state, agent_class='coder', conv=None, max_turns=None, turn=0):
@@ -45,7 +46,7 @@ def _make_inst(name, state, agent_class='coder', conv=None, max_turns=None, turn
     return inst
 
 
-def _fake_pool(instances):
+def _fake_pool(instances, working_set=None, effort_level=None):
     """Duck-typed pool exposing only what /api/status touches."""
     pool = MagicMock()
     pool.instances = instances  # real dict of name -> AgentInstance
@@ -58,6 +59,16 @@ def _fake_pool(instances):
     # (auto-returns a truthy MagicMock for any name) would corrupt session['session_name']
     # with a MagicMock, making active_agent non-str. Return the real instance or None instead.
     pool.get_instance.side_effect = lambda name: instances.get(name)
+    # slice_history_for_llm is now on the /status token path (B1). Default is an identity
+    # slice (no culling) so existing token tests are unaffected; working-set tests pass a
+    # strict-subset side_effect via `working_set`.
+    pool.slice_history_for_llm.side_effect = (working_set if working_set is not None
+                                              else lambda history, spine_toc=None: list(history))
+    if effort_level is not None:
+        # Set explicitly to a real str. A default MagicMock.settings.effort_level is a child
+        # mock (NOT a str), which normalizes to EFFORT_LEVEL_DEFAULT, not the intended value
+        # (see lesson magicmock-pool-setting-truthy-default).
+        pool.settings.effort_level = effort_level
     return pool
 
 
@@ -66,8 +77,9 @@ def client():
     """TestClient bound to a fresh app per test (isolation between cases)."""
     from agent_cascade.api_server import create_app
 
-    def _build(instances):
-        app = create_app(agents=[], agent_pool=_fake_pool(instances), config={'session_name': 'T'})
+    def _build(instances, **pool_kwargs):
+        app = create_app(agents=[], agent_pool=_fake_pool(instances, **pool_kwargs),
+                         config={'session_name': 'T'})
         return TestClient(app, raise_server_exceptions=False)
 
     return _build
@@ -161,3 +173,52 @@ class TestActiveInstances:
         assert isinstance(data['active_stack'], list)
         assert isinstance(data['instance_halted'], bool)
         assert isinstance(data['pending_approvals'], list)
+
+
+class TestWorkingSetAndEffortDisplay:
+    """Regression tests for BUG_0442 token basis (B1) and effort notch display (C-display)."""
+
+    def _schema(self, monkeypatch):
+        # Pin the tool-schema token term to 0 so /status 'tokens' == the message-token count,
+        # making the working-set-vs-raw assertion exact.
+        monkeypatch.setattr(
+            'agent_cascade.engine.helpers.estimate_instance_tool_schema_tokens',
+            lambda inst, pool: 0)
+
+    def test_b1_tokens_count_working_set_not_raw_superset(self, client, monkeypatch):
+        """Telegram /status must report the working-set token count, not the raw log (B1).
+
+        instance.conversation is the full raw superset; the model only sees
+        slice_history_for_llm. Raw=200 msgs, working set=last 20 -> discriminating: a
+        raw-basis counter reports the 200-msg total, a working-set counter reports 20's.
+        """
+        self._schema(monkeypatch)
+        long = 'x' * 200
+        conv = [Message(role=USER, content=f'msg {i} {long}') for i in range(200)]
+        inst = _make_inst('coder', AgentState.RUNNING, conv=conv)
+
+        def _slice(h, spine_toc=None):
+            return list(h)[-20:]
+
+        data = _get_status(client({'coder': inst}, working_set=_slice))
+        row = data['active_instances'][0]
+        working_tokens = get_history_stats(conv[-20:])['tokens']
+        raw_tokens = get_history_stats(conv)['tokens']
+        assert working_tokens < raw_tokens            # sanity: the slice really reduces the count
+        assert row['tokens'] == working_tokens        # counts the working set ...
+        assert row['tokens'] != raw_tokens            # ... not the raw superset
+
+    def test_c_display_max_turns_clamped_to_effort_notch(self, client):
+        """The displayed turn cap must match the enforced notch (C-display)."""
+        inst_low = _make_inst('low', AgentState.RUNNING, max_turns=250)
+        data = _get_status(client({'low': inst_low}, effort_level='low'))
+        assert data['active_instances'][0]['max_turns'] == EFFORT_TURN_CAPS['low']  # 30, not 250
+
+        inst_ultra = _make_inst('ultra', AgentState.RUNNING, max_turns=250)
+        data = _get_status(client({'ultra': inst_ultra}, effort_level='ultra'))
+        assert data['active_instances'][0]['max_turns'] == 250  # ultra: no clamp
+
+        inst_below = _make_inst('below', AgentState.RUNNING, max_turns=10)
+        data = _get_status(client({'below': inst_below}, effort_level='low'))
+        # The notch is a CEILING, not a floor: a request below it is honored unchanged.
+        assert data['active_instances'][0]['max_turns'] == 10

@@ -8,7 +8,8 @@ from pathlib import Path
 
 from agent_cascade import __version__ as AC_VERSION
 from agent_cascade.prompts.dna import TOOL_METADATA
-from agent_cascade.settings import DEFAULT_MAX_TURNS, DEFAULT_WORKSPACE
+from agent_cascade.settings import (DEFAULT_MAX_TURNS, DEFAULT_WORKSPACE, EFFORT_LEVEL_DEFAULT,
+                                    effective_turn_cap, normalize_effort_level)
 from agent_cascade.tools.base import BaseTool, register_tool
 from agent_cascade.tools.schema_common import tool_params
 from agent_cascade.utils.utils import get_history_stats
@@ -572,6 +573,21 @@ class SystemInfo(BaseTool):
 
         return '\n'.join(lines)
 
+    def _display_turn_cap(self, raw_max) -> int:
+        """Notch-clamp a turn cap for display so it matches what enforcement will stop at.
+
+        Reads the live effort notch from ``self.agent_pool.settings.effort_level`` exactly as
+        ``run_loop`` does (via the same ``effective_turn_cap``), so the UI/system_info never
+        shows a raw ``instance.max_turns`` that exceeds the active notch. Non-str/unset
+        pool settings normalize to ``EFFORT_LEVEL_DEFAULT`` ('ultra' -> pass-through).
+        """
+        pool = getattr(self, 'agent_pool', None)
+        settings = getattr(pool, 'settings', None)
+        effort = normalize_effort_level(
+            getattr(settings, 'effort_level', EFFORT_LEVEL_DEFAULT) if settings
+            else EFFORT_LEVEL_DEFAULT)
+        return effective_turn_cap(raw_max, effort)
+
     def _render_active_instances(self) -> str:
         """Render live per-instance sessions appended to the agent-class list.
 
@@ -604,9 +620,12 @@ class SystemInfo(BaseTool):
                 agent_class = getattr(inst, 'agent_class', '') or 'unknown'
                 state = (getattr(inst, 'state', None) or AgentState.IDLE).name
                 turn = int(getattr(inst, '_current_turn', 0) or 0)
-                max_turns = getattr(inst, 'max_turns', None) or DEFAULT_MAX_TURNS
+                max_turns = self._display_turn_cap(getattr(inst, 'max_turns', None) or DEFAULT_MAX_TURNS)
                 try:
-                    stats = get_history_stats(list(getattr(inst, 'conversation', []) or []))
+                    # Count over the LLM working set (slice_history_for_llm), not the raw
+                    # conversation superset (BUG_0442): slice the fresh list copy (pure fn).
+                    stats = get_history_stats(pool.slice_history_for_llm(
+                        list(getattr(inst, 'conversation', []) or [])))
                 except Exception:
                     stats = {'tokens': 0}
                 try:
@@ -966,7 +985,7 @@ class SystemInfo(BaseTool):
 
             # Turn info — show current turn / max turns from instance state
             if inst is not None:
-                effective_max = getattr(inst, 'max_turns', None) or DEFAULT_MAX_TURNS
+                effective_max = self._display_turn_cap(getattr(inst, 'max_turns', None) or DEFAULT_MAX_TURNS)
                 stats_str += f"\nCurrent Turn: {inst._current_turn} / {effective_max}"
                 # Slice 4: self-scoped budget/cost — present only when configured.
                 budget_block = self._render_budget_block(inst)
