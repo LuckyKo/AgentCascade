@@ -153,11 +153,11 @@ class CompressContext(BaseTool):
                 return result.summary_text
 
             from agent_cascade.compression.handler import (CompressionHandler, _authoritative_usage)
-            # Authoritative post-compression readout (same math as the min-usage guard and the
-            # engine's forced-path warning). The pool was mutated by compress_context() above, so
-            # get_conversation() returns the post-mutation conversation. Wrapped in try/except:
-            # this tool must return a string — a readout failure degrades to the old fallback,
-            # never raises.
+            # Authoritative post-compression readout over the LLM working set (the wrapper culls
+            # before measuring; same effective-limit math as the engine's forced-path warning). The
+            # pool was mutated by compress_context() above, so get_conversation() returns the
+            # post-mutation conversation. Wrapped in try/except: this tool must return a string —
+            # a readout failure degrades to the old fallback, never raises.
             target_inst = self.agent_pool.get_instance(agent_name)
             if target_inst is not None:
                 try:

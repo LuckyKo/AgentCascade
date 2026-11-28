@@ -7,7 +7,9 @@ per-call cache of the PREVIOUS request's budget). After the fix all four route
 through ``compression.core.measure_context_usage`` — the same math as the
 min-usage guard and the engine's forced-path warning:
 
-  numerator   = sum(get_message_stats(m)['tokens'] for m in full conv)
+  numerator   = sum(get_message_stats(m)['tokens'] for m in the LLM working set
+                    — slice_history_for_llm(conv), NOT the raw superset; the wrapper culls
+                    before measuring so numerator and denominator share one basis)
                 + estimate_functions_tokens(active functions)
   denominator = _resolve_max_tokens - compression_context_reserve_tokens
                 (floored to max when that would go <= 0)
@@ -27,7 +29,9 @@ from agent_cascade.compression.core import _estimate_usage_pct, measure_context_
 from agent_cascade.compression.handler import CompressionHandler
 from agent_cascade.compression.result import CompressResult
 from agent_cascade.llm.schema import SYSTEM, USER, Message
-from agent_cascade.utils.utils import get_message_stats
+from agent_cascade.pool.conversation import ConversationMixin
+from agent_cascade.prompts.dna import COMPRESSION_MARKER
+from agent_cascade.utils.utils import get_message_stats, msg_field
 from tests.conftest import MockAgentPool
 
 NAME = 'TestAgent'
@@ -43,6 +47,16 @@ def _make_msg(role, content):
     return Message(role=role, content=content)
 
 
+class _SliceHost(ConversationMixin):
+    """Runs the REAL ``slice_history_for_llm`` on these fixtures. ConversationMixin needs
+    only ``_msg_field``; using the production cull (instead of an identity mock) is what
+    makes the numerator assertions discriminate the LLM working set from the raw superset."""
+    _msg_field = staticmethod(msg_field)
+
+
+_SLICE_HOST = _SliceHost()
+
+
 class _SettingsStub:
     """Minimal settings object (MockAgentPool has no settings)."""
 
@@ -52,12 +66,22 @@ class _SettingsStub:
 
 
 def _build_history() -> List[Message]:
-    """SYSTEM + a pre-existing <context_summary> marker block (before the active
-    slice) + an active tail — so the full conversation is strictly larger than
-    the working set the old numerators were based on."""
+    """SYSTEM + raw history BEFORE a compression marker (superset-only: present in the log,
+    culled from the LLM working set) + a COMPRESSION_MARKER in a scattered, non-stacked
+    position + an active tail AFTER the marker.
+
+    The full conversation is strictly larger than the working set ``slice_history_for_llm``
+    returns (it drops the raw pre-marker block), so the numerator assertions compare the
+    working set against the superset instead of being vacuously equal."""
     history = [_make_msg(SYSTEM, 'You are a test agent')]
-    # Pre-marker block: summary of an earlier compression.
-    history.append(_make_msg(USER, '<context_summary> Earlier conversation summarized here. ' * 4))
+    # Raw history before the marker — kept in the log, absent from the LLM working set.
+    for i in range(8):
+        body = f"Ancient raw history {i} that never reaches the LLM " * 3
+        history.append(_make_msg(USER, body))
+    # Compression marker from an earlier compression, mid-log (not stacked near the start),
+    # so slice_history_for_llm takes its cull branch rather than the stacked/dedupe branch.
+    history.append(_make_msg(USER, COMPRESSION_MARKER + ' Earlier conversation summarized here. ' * 4))
+    # Active tail after the marker — kept in the working set.
     for i in range(3):
         body = f"User question number {i} about the weather and planning " * 3
         history.append(_make_msg(USER, body))
@@ -79,7 +103,7 @@ def _make_pool(reserve_tokens: int = RESERVE) -> MockAgentPool:
     inst._force_compress_count = 0                 # S3 log line
     # Extra surface beyond test_min_usage_guard's needs:
     pool.get_instance = lambda name: pool.instances.get(name)       # S1 tool path
-    pool.slice_history_for_llm = lambda conv: list(conv)            # S2 rebuild path
+    pool.slice_history_for_llm = lambda conv: _SLICE_HOST.slice_history_for_llm(conv)  # real cull; S2 rebuild path
     pool.halt_all_instances = lambda except_instances=None: None    # S3 forced path
     pool.resume_all_instances = lambda *a, **k: None                # S3 finally block
     pool.get_template = lambda name: object()                       # tool-schema resolution in measure_context_usage
@@ -97,13 +121,15 @@ class _EngineStubForT2:
 
 
 def _true_pair(pool) -> tuple:
-    """Authoritative pair over the pool's CURRENT conversation (re-counted each call).
+    """Authoritative pair over the LLM working set — slice_history_for_llm of the pool's
+    CURRENT conversation (re-counted each call).
 
     The handler paths append a notification to instance.conversation after computing the
     readout, so callers must invoke this BEFORE running the path under test.
     """
     conv = pool.get_conversation(NAME)
-    return sum(get_message_stats(m)['tokens'] for m in conv) + TOOLS, EFFECTIVE_LIMIT
+    working_set = pool.slice_history_for_llm(conv)
+    return sum(get_message_stats(m)['tokens'] for m in working_set) + TOOLS, EFFECTIVE_LIMIT
 
 
 def _stub_engine():

@@ -56,13 +56,22 @@ def _invalidate_token_cache(instance):
 def _authoritative_usage(pool, instance, conv, fallback_tokens, fallback_max) -> tuple[int, int]:
     """(numerator, denominator) for a post-compression readout, fail-soft.
 
-    Delegates to compression.core.measure_context_usage, which is the same math the
-    min-usage guard and the engine's forced-path warning use. Never raises: on failure
-    returns the caller's pre-compression estimate so the feedback still renders.
+    Numerator and denominator must share ONE basis. measure_context_usage divides its
+    message-token sum by the working-set window (max input minus the compression
+    reserve), so the message sum must be taken over the culled LLM working set
+    (slice_history_for_llm), not the raw persisted superset instance.conversation. The
+    superset retains pre-marker history that never reaches the LLM; counting it against
+    the working-set window lets the readout exceed 100%. The trigger and the real prompt
+    are both measured on that same working set, so this is the basis the displayed
+    percentage must agree with.
+
+    Never raises: on failure returns the caller's pre-compression estimate so the
+    feedback still renders.
     """
     from agent_cascade.compression.core import measure_context_usage
     try:
-        pair = measure_context_usage(pool, instance.instance_name, conv)
+        working_set = pool.slice_history_for_llm(conv)
+        pair = measure_context_usage(pool, instance.instance_name, working_set)
     except Exception as e:
         logger.debug(f"authoritative post-compression usage unavailable for "
                      f"'{instance.instance_name}': {e}")
@@ -1001,8 +1010,9 @@ class CompressionHandler:
                                                         result.summary_text)
                     self._sync_logger_after_compression(inst_name, instance.agent_class, 'forced compression', instance)
 
-                    # Authoritative post-compression readout: count AFTER the logger sync and BEFORE
-                    # the notification is appended, so the number excludes the notification itself.
+                    # Authoritative post-compression readout, taken over the LLM working set
+                    # (the wrapper culls conv before measuring): count AFTER the logger sync and
+                    # BEFORE the notification is appended, so it excludes the notification itself.
                     # `conv` was re-fetched above (post-mutation snapshot); reuse it.
                     tokens_after, max_tokens = _authoritative_usage(
                         self.pool, instance, conv, result.tokens_after, instance._allocated_max_input_tokens or 0)
@@ -1250,9 +1260,10 @@ class CompressionHandler:
                 # Force immediate stream update via existing periodic push mechanism (avoids duplicate broadcasts)
                 self.engine.stream_publisher.push_periodic_update(instance.parent_instance or instance.instance_name)
 
-            # Authoritative post-compression readout (same math as the min-usage guard and
-            # the forced-path warning). `conv` is bound above when non-empty; fall back to a
-            # fresh fetch only in the empty case, where the pair degrades to the fallback.
+            # Authoritative post-compression readout over the LLM working set (the wrapper culls
+            # conv before measuring; same effective-limit math as the engine's forced-path
+            # warning). `conv` is bound above when non-empty; fall back to a fresh fetch only in
+            # the empty case, where the pair degrades to the fallback.
             conv_for_count = conv if 'conv' in locals() and conv else self.pool.get_conversation(target_agent_name)
             tokens_after, max_tokens = _authoritative_usage(
                 self.pool, instance, conv_for_count, result.tokens_after, instance._allocated_max_input_tokens or 0)
@@ -1432,10 +1443,10 @@ class CompressionHandler:
             _invalidate_token_cache(instance)
 
             # Unified feedback notification.
-            # Authoritative readout (real tokenizer over the full post-mutation conversation)
-            # replaces the old char-4 heuristic — so /compress now reports a LARGER, accurate
-            # number than before (the correction, not a regression). Re-fetch at the point of
-            # use: _recover_or_halt above may have replaced the pool contents. Count is taken
+            # Authoritative readout (real tokenizer over the culled LLM working set; the wrapper
+            # culls before measuring) replaces the old char-4 heuristic, so /compress now reports
+            # an accurate working-set figure rather than the raw-log count. Re-fetch at the point
+            # of use: _recover_or_halt above may have replaced the pool contents. Count is taken
             # BEFORE the notification is appended, so it excludes the notification itself.
             conv_for_count = self.pool.get_conversation(inst_name)
             tokens_after, max_tokens = _authoritative_usage(
