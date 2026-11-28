@@ -158,11 +158,11 @@ class BaseTool(ABC):
     parameters: Union[List[dict], dict] = []
     # BUG_0411 S1: per-tool dispatch-gate behavior. 'enforce' (default) = the single
     # dispatch gate (ToolDispatcher._validate_tool_args) validates arguments before any
-    # side effect; 'lenient' = the gate logs a rejection but does not block, for tools
-    # whose runtime guard/normalizer is the authority and may legitimately diverge from
-    # the schema (advisory-only schemas: parse_tool_params tools); 'skip' = not validated
-    # by the gate at all. Per-tool opt-out only — the gate itself is never disabled
-    # per-tool except through these declared values (the global kill-switch is the flag).
+    # side effect; 'lenient' = the gate logs a rejection but does not block — an extension
+    # point for advisory-schema tools whose runtime guard/normalizer is the authority and
+    # may legitimately diverge from the schema (no tool declares it today); 'skip' = not
+    # validated by the gate at all. Per-tool opt-out only — the gate itself is never
+    # disabled per-tool except through these declared values (the global kill-switch is the flag).
     arg_gate: str = 'enforce'
 
     def __init__(self, cfg: Optional[dict] = None):

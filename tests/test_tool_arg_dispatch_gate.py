@@ -5,11 +5,13 @@ call's arguments against the tool's schema BEFORE any side effect happens, so a
 malformed call is rejected with a self-diagnosing ``ToolArgumentValidationError``
 instead of running with silently-wrong defaults or crashing mid-execution.
 
-These tests exercise the gate directly on a spy tool (and a couple of real tools)
+Most tests exercise the gate directly on a spy tool (and a couple of real tools)
 rather than driving the whole ``execute_tool`` path — the gate is the unit under test
 and is side-effect-free by construction (it only calls ``validate_args``, never
 ``call()``), so a spy whose ``call()`` flips a flag proves "no side effect before
-the gate decides."
+the gate decides." One integration test (``test_execute_tool_gates_raw_string_when_resolution_fails``)
+drives the real ``execute_tool`` to pin the raw-string-vs-resolved selection and the
+gate-before-generic-error ordering.
 """
 import jsonschema
 import pytest
