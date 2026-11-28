@@ -62,6 +62,10 @@ class _FakePool:
     def stop_session(self, release_slots=True):
         self.stop_session_calls += 1
 
+    def has_active_agent(self) -> bool:
+        """Mirror AgentPool.has_active_agent (pool/core.py:464) — a real bool, not a mock."""
+        return any(inst.state in ACTIVE_STATES for inst in self.instances.values())
+
 
 def _session():
     return {'stop_requested': False, 'generating': True, 'generation_id': 5}
@@ -135,3 +139,44 @@ def test_ws_stop_with_none_telemetry_is_noop(tmp_path):
     assert session['stop_requested'] is True
     assert session['generating'] is False
     assert pool.instances['Maine'].state == AgentState.IDLE
+
+
+def test_do_stop_idle_is_noop_leaves_instances_alive():
+    """BUG_0438: Stop on an idle session must NOT tear down idle sub-agents.
+
+    With ``generating=False`` and an idle-only pool (``has_active_agent()`` False), there is
+    no generation in flight to stop, so ``do_stop`` must return before ``stop_session()`` —
+    whose Step 6 (clear_sub_agents -> dismiss_instance) terminates IDLE instances.
+
+    The fake's ``stop_session`` is wired to model that real cascade (terminate idle
+    sub-agents), so the survival assertions below are load-bearing: without the
+    generation gate, ``stop_session`` would run and terminate idle1/idle2.
+    """
+    pool = _FakePool(instances={
+        'idle1': _FakeInstance(AgentState.IDLE),
+        'idle2': _FakeInstance(AgentState.IDLE),
+    }, telemetry=None)
+    session = {'stop_requested': False, 'generating': False, 'generation_id': 7}
+    assert pool.has_active_agent() is False  # precondition: genuinely idle (a real bool)
+
+    # Model the real Step 6 cascade: if stop_session runs, idle sub-agents terminate.
+    def _stop_session(release_slots=True):
+        pool.stop_session_calls += 1
+        for name, inst in pool.instances.items():
+            if inst.state is AgentState.IDLE:
+                inst.state = AgentState.TERMINATED
+                pool.terminated_instances.add(name)
+    pool.stop_session = _stop_session
+
+    WsMessageHandler.do_stop(session, threading.Lock(), pool)
+
+    # No generation in flight -> stop_session must not have been called at all.
+    assert pool.stop_session_calls == 0
+    # Session state untouched: no flag flip, no generation bump.
+    assert session['stop_requested'] is False
+    assert session['generating'] is False
+    assert session['generation_id'] == 7
+    # Idle instances survive: still present, still IDLE, none terminated.
+    assert set(pool.instances) == {'idle1', 'idle2'}
+    assert all(inst.state is AgentState.IDLE for inst in pool.instances.values())
+    assert pool.terminated_instances == set()

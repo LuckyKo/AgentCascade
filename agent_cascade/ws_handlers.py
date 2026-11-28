@@ -385,6 +385,21 @@ class WsMessageHandler:
         """
         from agent_cascade.log import logger
 
+        # Generation-gate: Stop must only act when a generation is actually in flight.
+        # A truly idle session (generating flag clear AND no active instance) is a no-op —
+        # do NOT fall through to stop_session(), whose Step 6 (clear_sub_agents ->
+        # dismiss_instance) terminates idle sub-agents. Read the flag here, before the
+        # block below clears it. has_active_agent mirrors the UI's generating invariant
+        # (generating <=> any ACTIVE_STATES instance).
+        with session_lock:
+            was_generating = bool(session.get('generating', False))
+        # getattr default keeps a pool double lacking has_active_agent from breaking the
+        # gate (a pool that cannot report activity is treated as not active = idle).
+        has_active = bool(getattr(agent_pool, 'has_active_agent', lambda: False)())
+        if not was_generating and not has_active:
+            logger.debug('Stop ignored: session idle (no generation to stop)')
+            return
+
         with session_lock:
             session['stop_requested'] = True
             session['generating'] = False

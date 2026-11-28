@@ -1271,6 +1271,11 @@ class _FakePool:
     def stop_session(self, release_slots=True):
         self.stop_session_calls += 1
 
+    def has_active_agent(self) -> bool:
+        """Mirror AgentPool.has_active_agent (pool/core.py:464) — a real bool, not a mock."""
+        from agent_cascade.agent_instance import ACTIVE_STATES
+        return any(inst.state in ACTIVE_STATES for inst in self.instances.values())
+
     def _save_pool_settings(self):
         self.save_pool_settings_calls += 1
 
