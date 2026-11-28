@@ -44,6 +44,21 @@ def _compression_failure(error: str, mode: str) -> CompressResult:
     )
 
 
+def _count_message_tokens(messages, *, add_upload_info: bool = True) -> int:
+    """Sum Qwen tokens over a list of messages (dicts or Message objects).
+
+    Wraps raw dicts into Message, extracts text, and counts — the single body shared by
+    the three token-counting loops in ``compress_context`` (the optimality guard, the
+    overfeeding check, and the post-compression telemetry). Pure and advisory: no pool
+    access and no try/except here, so each caller keeps its own fail-open wrapper.
+    """
+    total = 0
+    for msg in messages:
+        wrapped = Message(**msg) if isinstance(msg, dict) else msg
+        total += qwen_count(extract_text_from_message(wrapped, add_upload_info=add_upload_info))
+    return total
+
+
 def truncate_context_for_fallback(
     agent_pool,
     target_agent_name: str,
@@ -765,15 +780,7 @@ def compress_context(
 
     # ── 2. Guard: Already optimally compressed (<3 messages AND <200 tokens) ──
     try:
-        total_tokens = 0
-        for msg in active_set:
-            if isinstance(msg, dict):
-                wrapped = Message(**msg)
-            else:
-                wrapped = msg
-            content = extract_text_from_message(wrapped, add_upload_info=True)
-            tokens = qwen_count(content)
-            total_tokens += tokens
+        total_tokens = _count_message_tokens(active_set)
     except Exception:
         # Token counting is advisory — if it fails, skip the token guard
         total_tokens = 0
@@ -940,15 +947,7 @@ def compress_context(
     # This is the TRUE overfeeding detection — counts real tokens instead of using rough estimates.
     if available_for_messages is not None:
         try:
-            target_token_count = 0
-            for msg in target_messages:
-                if isinstance(msg, dict):
-                    wrapped = Message(**msg)
-                else:
-                    wrapped = msg
-                content = extract_text_from_message(wrapped, add_upload_info=False)
-                tokens = qwen_count(content)
-                target_token_count += tokens
+            target_token_count = _count_message_tokens(target_messages, add_upload_info=False)
 
             # Estimate system message overhead from compressor agent config using CHARS_PER_TOKEN_ESTIMATE.
             comp_agent = agent_pool.get_agent('Compressor')
@@ -1241,14 +1240,7 @@ def compress_context(
         # plus the remaining tail messages (total_tokens - discarded_tokens + summary_tokens)
         try:
             # Count tokens in discarded messages
-            discarded_tokens = 0
-            for msg in active_set[:target_discard_count]:
-                if isinstance(msg, dict):
-                    wrapped = Message(**msg)
-                else:
-                    wrapped = msg
-                content = extract_text_from_message(wrapped, add_upload_info=True)
-                discarded_tokens += qwen_count(content)
+            discarded_tokens = _count_message_tokens(active_set[:target_discard_count])
             # Count tokens in the marker/summary message that replaces them
             summary_content = extract_text_from_message(marker_message, add_upload_info=True) if marker_message else ''
             summary_tokens = qwen_count(summary_content) if summary_content else 0
