@@ -73,7 +73,10 @@ class CompressionExecMixin:
 
         Args:
             instance: Current agent instance
-            messages, llm_messages: Working message sets
+            messages: Raw conversation (passed through to _force_compression for the
+                raw-log rebuild).
+            llm_messages: The LLM working set — measured against the window to decide
+                whether compression is needed.
             response: Optional list to append notifications for yielding (fixes compress feedback bug)
             assigned_max_tokens: Optional — the TRUE max_input_tokens of the endpoint this
                 call is about to hit (post-cursor-rotation chain head). When provided and > 0,
@@ -115,16 +118,23 @@ class CompressionExecMixin:
             delta_start = instance._last_token_count_conversation_length
             delta_tokens = 0
 
-            if delta_start >= 0 and len(messages) > delta_start:
+            # Measure the LLM working set (llm_messages), not the raw conversation log
+            # (messages): the in-memory conversation keeps the full persisted structure
+            # (every compression marker at its original position) while the LLM only sees
+            # the culled/sliced working set. Counting the raw log against the window would
+            # wildly overcount on long sessions and force a compression on every turn.
+            # instance._last_actual_token_count is already the LLM ground-truth prompt
+            # count over that same working set, so the base stays aligned with the slice.
+            if delta_start >= 0 and len(llm_messages) > delta_start:
                 # Use a fresh dummy object to avoid corrupting the instance's
                 # token count cache (_count_history_tokens updates
-                # _last_token_count_conversation_length to len(messages))
+                # _last_token_count_conversation_length to len(llm_messages))
                 dummy = SimpleNamespace(
                     _last_token_count_conversation_length=-1,
                     _cached_token_count=0
                 )
                 with instance._compression_lock:
-                    delta_tokens = self._count_history_tokens(messages[delta_start:], dummy)
+                    delta_tokens = self._count_history_tokens(llm_messages[delta_start:], dummy)
             elif delta_start < 0 and actual_tokens > allocated_max * COMPRESSION_RECOUNT_THRESHOLD:
                 # Cache was invalidated by appends (compression, rollback), so delta is
                 # unavailable. If already near threshold, force a full recount instead
@@ -134,15 +144,15 @@ class CompressionExecMixin:
                     f"(delta_start={delta_start}, actual={actual_tokens}/{allocated_max}), forcing recount"
                 )
                 with instance._compression_lock:
-                    actual_tokens = self._count_history_tokens(messages, instance, functions=active_functions)
+                    actual_tokens = self._count_history_tokens(llm_messages, instance, functions=active_functions)
                 delta_tokens = 0
 
             current_tokens = actual_tokens + delta_tokens
             max_tokens_for_check = max_tokens_fresh
         else:
-            # Fallback: first turn or no cached data yet
+            # Fallback: first turn or no cached data yet — count the LLM working set.
             with instance._compression_lock:
-                current_tokens = self._count_history_tokens(messages, instance, functions=active_functions)
+                current_tokens = self._count_history_tokens(llm_messages, instance, functions=active_functions)
             max_tokens_for_check = max_tokens_fresh
 
         # Reserve tokens for LLM call overhead (system prompt, function schemas, reasoning)
@@ -227,9 +237,9 @@ class CompressionExecMixin:
 
         Args:
             instance: Agent instance to check
-            messages: Current message list (used for token counting)
-            llm_messages: LLM working set (passed through to _force_compression for
-                warning injection and working-set rebuild after compression)
+            messages: Raw conversation list (passed through to _force_compression).
+            llm_messages: LLM working set — measured for token usage and passed through
+                to _force_compression for warning injection and working-set rebuild.
             response: Optional response list for streaming notifications
             check_label: Label for log messages ("post-tool", "async-drain", etc.)
         """
@@ -246,8 +256,10 @@ class CompressionExecMixin:
                 effective_limit = max_tokens
 
             active_functions = self._get_active_functions_for_counting(instance)
+            # Count the LLM working set, not the raw log — the proactive trigger must
+            # measure what the LLM receives, not the full persisted conversation.
             with instance._compression_lock:
-                current_tokens = self._count_history_tokens(messages, instance, functions=active_functions)
+                current_tokens = self._count_history_tokens(llm_messages, instance, functions=active_functions)
 
             usage_pct = (current_tokens / effective_limit * 100) if effective_limit > 0 else 0
 
