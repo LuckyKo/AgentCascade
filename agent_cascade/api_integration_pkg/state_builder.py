@@ -1315,13 +1315,13 @@ def _serialize_instance(
     # IS the active region, and the cache key (original_history_count = culled length) stays
     # stable within a turn. Slicing without spine_toc matches _calc_token_stats.
     with inst._compression_lock:
-        full_msgs_snapshot = pool.slice_history_for_llm(list(inst.conversation))
+        culled_snapshot = pool.slice_history_for_llm(list(inst.conversation))
         # Read streaming_responses under compression lock for thread safety
         # Use passed parameter if provided, otherwise read from instance (fallback for callers not passing it)
         stream_responses = list(inst._streaming_responses) if streaming and streaming_responses is None and len(
             inst._streaming_responses) > 0 else streaming_responses
 
-    msgs = full_msgs_snapshot
+    msgs = culled_snapshot
     original_history_count = len(msgs)
 
     # Delta streaming (AGENT_CASCADE_STREAM_DELTA=1): on partial frames send only a
@@ -1489,17 +1489,18 @@ def _serialize_instance(
                  stream_resp_len)
 
     # Thread-safe check and read of the cached HISTORY-ONLY stats via CacheManager.
-    # We cache get_history_stats(full_msgs_snapshot) — the stable committed history — NOT
+    # We cache get_history_stats(culled_snapshot) — the stable committed working set — NOT
     # the combined history+partial, so the value is identical across all ticks of a turn.
+    # culled_snapshot is already the output of slice_history_for_llm, so re-slicing it would be
+    # a wasted O(n) idempotent pass; pass it straight through.
     with _cache_mgr._lock:
         if cache_key not in _cache_mgr.token_stats:
-            active_msgs = pool.slice_history_for_llm(full_msgs_snapshot) if full_msgs_snapshot else full_msgs_snapshot
             try:
                 from agent_cascade.utils.utils import get_history_stats
-                h_stats = get_history_stats(active_msgs)
+                h_stats = get_history_stats(culled_snapshot)
             except Exception as e:
                 logger.debug(f"Token stats calculation failed for {inst.instance_name} (using estimate): {e}")
-                h_stats = {'tokens': len(full_msgs_snapshot) * 4, 'words': 0}
+                h_stats = {'tokens': len(culled_snapshot) * 4, 'words': 0}
             # BUG31 Fix #1: Evict oldest entry if cache is full (increased from 100 to 5000)
             if len(_cache_mgr.token_stats) >= _TOKEN_STATS_CACHE_MAXSIZE:
                 oldest_key = next(iter(_cache_mgr.token_stats))

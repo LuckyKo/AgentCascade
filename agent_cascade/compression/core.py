@@ -787,7 +787,12 @@ def compress_context(
     #                           blocked by the usage guard, so dry-run is always allowed.
     if trigger == 'agent' and not force and not dry_run:
         _min_pct = getattr(agent_pool.settings, 'compression_min_usage_pct', COMPRESSION_MIN_USAGE_PCT)
-        _usage_pct = _estimate_usage_pct(agent_pool, target_agent_name, history)
+        # Measure the LLM working set (what the LLM actually sees) — the same basis as the
+        # compression trigger and the post-compression readout — NOT the raw persisted
+        # superset `history`, which retains pre-marker history that never reaches the LLM and
+        # would inflate the ratio, letting this guard under-refuse wasteful agent-triggered
+        # compressions on long sessions.
+        _usage_pct = _estimate_usage_pct(agent_pool, target_agent_name, agent_pool.slice_history_for_llm(history))
         if _usage_pct is None:
             logger.warning('min-usage guard: context usage could not be computed — failing open')
         elif _usage_pct < _min_pct:

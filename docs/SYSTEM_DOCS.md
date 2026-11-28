@@ -676,8 +676,8 @@ Step 4: Insert Marker
   In JSONL:  [SYS][U0][U1][A1][COMP1][U2][A2]  ← marker at original position
 
 Step 5: Trim Working Set
-  Discarded messages removed from in-memory conversation
-  Only first user message + stacked compressed summaries + recent tail remain visible to LLM
+  Discarded messages stay in the raw conversation + JSONL log (superset) — nothing is deleted
+  The LLM working set is derived on the fly by slice_history_for_llm: first user message + stacked compressed summaries + recent tail
 
 Step 6: Release Lock
   Agent continues with reduced working set
@@ -732,7 +732,7 @@ Safety Net (handler.py, default 100 compressions):
   - Configurable via env var: AGENT_CASCADE_DEFAULT_COMPRESSION_MAX_ATTEMPTS (default 100)
 ```
 
-**On Session Reload (crash recovery):** The system performs a single forward pass through the JSONL file, finds all compression markers, stacks them in order, and takes the tail after the last marker. This produces the same working set that would exist in memory — no backward scanning or complex reconstruction needed.
+**On Session Reload (crash recovery):** The system performs a single forward pass through the JSONL file and rebuilds the in-memory `conversation` from the FULL raw log — it does not stack markers or cull at load time. The LLM working set is then derived on the fly from that raw conversation by `slice_history_for_llm` (stack the markers in order, keep the first user message, and take the tail after the last marker), exactly as it is during a live session. No backward scanning or complex reconstruction is needed, and no separate stacked "working set" copy exists in memory.
 
 #### 5.2a Hierarchical Consolidation (L2)
 

@@ -1090,6 +1090,64 @@ class MockAgentPool:
                 return i
         return -1
 
+    def slice_history_for_llm(self, history):
+        """Derive the [SYS][U0][markers][tail] working set from a conversation.
+
+        Mirrors production ConversationMixin.slice_history_for_llm (minus the spine-ToC
+        message, which the guard never passes). The min-usage guard measures this culled
+        working set, so the mock must reproduce the superset→working-set reduction or the
+        guard basis cannot be exercised against the mock.
+        """
+        if not history:
+            return []
+
+        marker_indices = [
+            i for i in range(len(history))
+            if isinstance(self._msg_field(history[i], 'content'), str)
+            and self._msg_field(history[i], 'content').startswith(COMPRESSION_MARKER)
+        ]
+        if not marker_indices:
+            return list(history)  # No markers — nothing to slice
+
+        first_role = self._msg_field(history[0], 'role')
+        has_system = (first_role == SYSTEM)
+        expected_start = 1 if has_system else 0
+
+        first_marker_pos = marker_indices[0]
+        last_marker_idx = marker_indices[-1]
+        markers_stacked = (first_marker_pos <= expected_start + 1 and
+                           last_marker_idx == first_marker_pos + len(marker_indices) - 1)
+
+        if markers_stacked and first_marker_pos == expected_start + 1:
+            intervening = history[expected_start]
+            int_role = self._msg_field(intervening, 'role')
+            int_content = self._msg_field(intervening, 'content')
+            if int_role != 'user' or (isinstance(int_content, str) and int_content.startswith(COMPRESSION_MARKER)):
+                markers_stacked = False
+
+        if markers_stacked:
+            return list(history)  # Already culled — return a copy
+
+        tail = list(history[last_marker_idx + 1:])
+        marker_msgs = [history[i] for i in marker_indices]
+
+        u0 = None
+        for msg in history[:last_marker_idx]:
+            msg_role = self._msg_field(msg, 'role')
+            msg_content = self._msg_field(msg, 'content')
+            if msg_role == 'user' and not (isinstance(msg_content, str) and msg_content.startswith(COMPRESSION_MARKER)):
+                u0 = msg
+                break
+
+        result = []
+        if has_system:
+            result.append(history[0])
+        if u0:
+            result.append(u0)
+        result.extend(marker_msgs)
+        result.extend(tail)
+        return result
+
     def get_agent(self, name: str):
         """Return None — tests mock invoke_compression_agent directly.
 

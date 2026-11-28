@@ -631,10 +631,10 @@ class AgentInstanceLogger:
         Used when the caller already has the definitive history (session load,
         edit, delete, retry-trim operations).
 
-        SHRINK GUARD: By default this method REFUSES to replace the tracked working-set
-        history with a list smaller than _SHRINK_GUARD_RATIO of it (silent data loss
-        from writing a shrunken in-memory state over a larger tracked set). Callers that
-        intentionally shrink (e.g. user delete) must pass allow_shrink=True.
+        SHRINK GUARD: By default this method REFUSES to replace the tracked history with a
+        list smaller than _SHRINK_GUARD_RATIO of it (silent data loss from writing a
+        shrunken in-memory state over a larger tracked set). Callers that intentionally
+        shrink (e.g. user delete) must pass allow_shrink=True.
 
         Thread-safety: Uses self._write_lock for the read-modify-write of the file,
         consistent with _consolidate_markers_in_jsonl().
@@ -655,20 +655,21 @@ class AgentInstanceLogger:
                 self._file_handle.close()
             self._file_handle = None
 
-            # Fix 2: Shrink guard — abort if this would drastically reduce the TRACKED
-            # working-set history (the count-based delta-sync cursor). Baseline is
-            # len(self.data["history"]) — NOT the retained-file line count, because by
-            # design (design doc §5.2) the JSONL file retains FULL history while
-            # data["history"] holds the trimmed pool working set. Comparing against the
-            # file count would wrongly reject legitimate edits/rewrites that pass the
-            # trimmed working set after compression. A real data-loss signal is when the
-            # incoming history is far smaller than what we last tracked in memory.
+            # Shrink guard — abort if this would drastically reduce the TRACKED history
+            # (the count-based delta-sync cursor). Baseline is len(self.data["history"]),
+            # which — after the session-load/reattach reconcile (sync_tracked_history) and
+            # FINAL_SYNC — tracks the FULL RAW LOG, the same superset the JSONL file
+            # retains, not a trimmed working set. The incoming new_history shares that
+            # raw-log basis, so the comparison is like-for-like: a legitimate session-load
+            # rewrite passes the full raw log and is accepted, while a real data-loss signal
+            # (incoming far smaller than what we last tracked) is caught. Comparing against
+            # the retained-file line count would wrongly reject legitimate rewrites.
             prev_tracked = len(self.data['history'])
             new_count = len(new_history)
             if (not allow_shrink and prev_tracked > 0 and new_count < prev_tracked * _SHRINK_GUARD_RATIO):
                 logger.critical(f"SHRINK GUARD: rewrite_log_with_history REFUSED for {self.log_path} "
                                 f"(caller={caller}). Incoming history has {new_count} messages but the "
-                                f"tracked working set holds {prev_tracked}. Writing would discard "
+                                f"tracked history holds {prev_tracked}. Writing would discard "
                                 f"{prev_tracked - new_count} tracked messages. Pass allow_shrink=True "
                                 f"to override.")
                 return False
