@@ -628,7 +628,7 @@ def _build_resources_block(pool, template, instance=None) -> str:
     Returns:
         A string containing the full resources block, or empty string if no template.
     """
-    if not template or not hasattr(template, 'function_map'):
+    if not template or not hasattr(template, 'function_map') or template.function_map is None:
         return ''
 
     content_parts = []
