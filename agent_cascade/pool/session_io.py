@@ -1,5 +1,5 @@
 """
-SessionIOMixin — session loading from logs and instance state save/restore. Moved verbatim from agent_pool.py (Phase 2).
+SessionIOMixin — session loading from logs and instance state save/restore.
 """
 
 from __future__ import annotations
@@ -265,10 +265,10 @@ class SessionIOMixin:
           3. Release concurrency slots for all active instances (NEW — prevents stuck API slots)
           4. Clear cached message sets / message queues / async results
           5. Clear pending approvals (unblocks any threads waiting for user approval)
-          6. Dismiss sub-agent instances (BUG_0045 fix — prevents stale context across sessions)
+          6. Dismiss sub-agent instances (prevents stale context across sessions)
 
         Does:
-          - Dismiss sub-agent instances (BUG_0045 fix — prevents stale context across sessions)
+          - Dismiss sub-agent instances (prevents stale context across sessions)
 
         Does NOT:
           - Clear conversations of root orchestrator (user expects to Resume from the same point)
@@ -404,7 +404,7 @@ class SessionIOMixin:
             except Exception as e:
                 logger.warning(f"clear_pending failed during stop_session (threads may hang): {e}")
 
-        # ── Step 6: Dismiss sub-agent instances (BUG_0045 fix) ─────────────────────
+        # ── Step 6: Dismiss sub-agent instances ───────────────────────────────────
         # Stop session should clean up delegated workers (Security, coder, researcher, etc.)
         # so they don't carry stale conversation context into the next generation.
         # Root orchestrator(s) are preserved for potential resume.
@@ -615,7 +615,7 @@ class SessionIOMixin:
 
         messages, metadata = self._parse_json_input(log_input)
         if not messages:
-            # BUG_0207: a missing path is not "no messages" — surface a distinct, path-inclusive
+            # A missing path is not "no messages" — surface a distinct, path-inclusive
             # error. Only reached when parsing yielded nothing, so a JSON/JSONL string that
             # parses (even with a '/' inside its content, e.g. a URL in a message body) is
             # consumed by _parse_json_input and never misrouted here. Reuse the same
@@ -639,7 +639,7 @@ class SessionIOMixin:
                         strip_birth_stamp(requested).lower() == strip_birth_stamp(persisted_identity).lower():
                     # Legacy-only branch: a display-name target for a stamped log must
                     # resolve back to the persisted stamp — never mint a new one on
-                    # restore. Clean identities (post-BUG_0362) never reach here because
+                    # restore. Clean identities never reach here because
                     # requested == persisted_identity.
                     resolved_identity = persisted_identity if is_birth_stamped(persisted_identity) else requested
                 else:
@@ -744,7 +744,7 @@ class SessionIOMixin:
                     new_inst.kv_birth_ts = _carried
             except Exception as e:  # KV-identity plumbing must never abort a load
                 logger.debug(f'[KV_LABEL] carry kv_birth_ts from snapshot failed for {instance_name}: {e}')
-            # Tier 1.5 fix (BUG_0052 sibling): a session-restored instance must carry _pool_ref,
+            # A session-restored instance must carry _pool_ref,
             # or release_slot_permit's router recovery (_get_router_from_holder) returns None and
             # the single _last_released_endpoint write is skipped — leaving the global marker stale
             # so Tier 1.5 hands the next endpointless agent a foreign model. Mirrors create_instance()
@@ -770,7 +770,7 @@ class SessionIOMixin:
                 new_inst._unloaded_mcp_tools = []
             self._instances_version += 1
 
-            # FIX (todo.md:155): On RESTART the root agent is restored here, NOT via
+            # On RESTART the root agent is restored here, NOT via
             # create_main_agent_instance — so the fresh-creation metadata injection never runs.
             # Inject the Session Metadata block into the restored system message and sync it back
             # into the DICT list `cleaned` (the rewrite_log_with_history call later in this function
@@ -792,13 +792,13 @@ class SessionIOMixin:
             except Exception as e:
                 logger.warning(f"[METADATA] Session metadata injection on restore failed for {instance_name}: {e}")
 
-            # BUG_0372: freeze the system prompt AFTER metadata self-heal so the
+            # Freeze the system prompt AFTER metadata self-heal so the
             # KV cache prefix is preserved. The prompt was already persisted in the
             # log; regenerating it (timestamps, log paths, resources) would change
             # the KV cache prefix and force a full re-prefill of the restored context.
             # Must come after the injection block above because _inject_metadata_into_message
             # early-returns when _system_prompt_frozen is True, which would skip the
-            # todo.md:155 restart self-heal.
+            # restart self-heal.
             new_inst._system_prompt_frozen = True
 
         # --- 8. Set up logger pointing to the log file ---------------------
@@ -984,7 +984,7 @@ class SessionIOMixin:
                 # Hydrate the reopened logger's metadata from the origin log's line-1 metadata
                 # so the l2_spine manifest (and caption/display_name) survive the restart.
                 # base_metadata=None (the old behavior) dropped them, blanking the spine ToC
-                # after every restore (BUG_0441). __init__ re-asserts current_log_path to the
+                # after every restore. __init__ re-asserts current_log_path to the
                 # new copy and carries the old path to original_log_path.
                 self._logger._loggers[key] = AgentInstanceLogger(
                     agent_class, instance.instance_name, log_dir,
