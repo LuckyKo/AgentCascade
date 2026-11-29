@@ -838,6 +838,13 @@ class CompressionHandler:
 
     # ── Forced Compression Methods (extracted from _force_compression) ────────
 
+    def _measure_and_format(self, instance: AgentInstance, conv, label: str,
+                            messages_discarded: int, fallback_tokens: int = 0) -> str:
+        """Measure post-compression token usage and format the feedback string."""
+        tokens_after, max_tokens = _authoritative_usage(
+            self.pool, instance, conv, fallback_tokens, instance._allocated_max_input_tokens or 0)
+        return self._format_compression_feedback(label, messages_discarded, tokens_after, max_tokens)
+
     def _inject_usage_warning(self, instance: AgentInstance, llm_messages: List[Message],
                               usage_pct: float) -> None:
         """Count the LLM working set and inject a compression warning with matching A/B ratio."""
@@ -1017,10 +1024,8 @@ class CompressionHandler:
                     # (the wrapper culls conv before measuring): count AFTER the logger sync and
                     # BEFORE the notification is appended, so it excludes the notification itself.
                     # `conv` was re-fetched above (post-mutation snapshot); reuse it.
-                    tokens_after, max_tokens = _authoritative_usage(
-                        self.pool, instance, conv, result.tokens_after, instance._allocated_max_input_tokens or 0)
-                    notification_text = self._format_compression_feedback('forced', result.messages_discarded,
-                                                                          tokens_after, max_tokens)
+                    notification_text = self._measure_and_format(
+                        instance, conv, 'forced', result.messages_discarded, result.tokens_after)
 
                     # Validate BEFORE appending notification to avoid false recovery from notif role alternation
                     conv = self.pool.get_conversation(inst_name)
@@ -1268,14 +1273,12 @@ class CompressionHandler:
             # warning). `conv` is bound above when non-empty; fall back to a fresh fetch only in
             # the empty case, where the pair degrades to the fallback.
             conv_for_count = conv if 'conv' in locals() and conv else self.pool.get_conversation(target_agent_name)
-            tokens_after, max_tokens = _authoritative_usage(
-                self.pool, instance, conv_for_count, result.tokens_after, instance._allocated_max_input_tokens or 0)
             # BUG_0116: label the result with the mode that actually ran. `mode` is authoritative
             # here — a manual call without a summary is rejected earlier in core.py and never reaches
             # this success path, so the label always matches what executed.
             comp_type = 'manual' if mode == 'manual' else 'auto'
-            return self._format_compression_feedback(comp_type, result.messages_discarded, tokens_after,
-                                                     max_tokens)
+            return self._measure_and_format(instance, conv_for_count, comp_type, result.messages_discarded,
+                                            result.tokens_after)
         else:
             return f"Compression failed: {result.error}"
 
@@ -1452,9 +1455,7 @@ class CompressionHandler:
             # of use: _recover_or_halt above may have replaced the pool contents. Count is taken
             # BEFORE the notification is appended, so it excludes the notification itself.
             conv_for_count = self.pool.get_conversation(inst_name)
-            tokens_after, max_tokens = _authoritative_usage(
-                self.pool, instance, conv_for_count, 0, instance._allocated_max_input_tokens or 0)
-            notification_text = self._format_compression_feedback('manual', 0, tokens_after, max_tokens)
+            notification_text = self._measure_and_format(instance, conv_for_count, 'manual', 0)
             notif_msg = Message(role=USER, content=notification_text)
             self.engine._append_and_log(instance, notif_msg)
             if response is not None:
