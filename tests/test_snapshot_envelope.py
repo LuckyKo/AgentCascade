@@ -548,16 +548,20 @@ class TestExecutionGraph:
 class TestClockProjection:
     def test_created_at_and_last_activity_projected_to_wall_clock(self, pool, tmp_path, monkeypatch):
         _make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
-        now_mono = time.monotonic()
-        pool.instances['Maine_20261115_143022'].created_at = now_mono - 60.0
-        pool.instances['Maine_20261115_143022'].last_activity = now_mono - 5.0
+        # Freeze the clock so capture_fleet_snapshot's internal time.time()/
+        # time.monotonic() calls return the same values the test uses — makes
+        # the projection deterministic regardless of capture duration.
+        import agent_cascade.snapshot as snap_mod
+        FIXED_WALL, FIXED_MONO = 1_700_000_000.0, 500_000.0
+        monkeypatch.setattr(snap_mod.time, 'time', lambda: FIXED_WALL)
+        monkeypatch.setattr(snap_mod.time, 'monotonic', lambda: FIXED_MONO)
+        pool.instances['Maine_20261115_143022'].created_at = FIXED_MONO - 60.0
+        pool.instances['Maine_20261115_143022'].last_activity = FIXED_MONO - 5.0
         env = capture_fleet_snapshot(pool)
         clocks = env.to_dict()['instances']['Maine_20261115_143022']['clocks']
-        # Projected within 3s of "60s ago" / "5s ago" in wall-clock terms.
-        # 3.0s threshold: capture_fleet_snapshot takes variable time under
-        # xdist parallel load (observed 1.66s drift); 1.0s was flaky.
-        assert abs(clocks['created_at'] - (time.time() - 60.0)) < 3.0
-        assert abs(clocks['last_activity'] - (time.time() - 5.0)) < 3.0
+        # With a frozen clock the projection is exact (wall = mono - now_mono + now_wall).
+        assert abs(clocks['created_at'] - (FIXED_WALL - 60.0)) < 0.01
+        assert abs(clocks['last_activity'] - (FIXED_WALL - 5.0)) < 0.01
 
     def test_monotonic_to_wall_roundtrip(self):
         mono = time.monotonic()
