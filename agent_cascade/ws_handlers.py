@@ -86,6 +86,11 @@ class MsgType(str, Enum):
     SETTINGS_CHANGED = 'settings_changed'
     INFO = 'info'
     WARNING = 'warning'
+    # Ephemeral in-thread bubble: rendered into browser memory only, never enters
+    # instance.conversation, so it is never persisted to the JSONL or restored on
+    # refresh. See handle_message / _ui_command_reply and .agent_lessons/
+    # conversation-single-source-broadcast-and-persistence.md (BUG_0437).
+    GHOST_MESSAGE = 'ghost_message'
     CLI_AGENT_OAUTH_FAILED = 'cli_agent_oauth_failed'
     CLI_AGENT_OAUTH_STATUS = 'cli_agent_oauth_status'
 
@@ -185,6 +190,18 @@ class WsMessageHandler:
         MsgType.TERMINATE_TOOLS, MsgType.RESET, MsgType.REFRESH_AGENTS, MsgType.REFRESH_SOULS,
         MsgType.INJECT, MsgType.STACKS_SWAP, MsgType.STACKS_NEW, MsgType.STACKS_DELETE,
     }
+
+    # ── UI-only ephemeral chat commands ────────────────────────────────────
+    # Commands handled entirely inside the WS handler: their reply is emitted as a
+    # ``ghost_message`` frame and the command text never reaches ``conversation``,
+    # so it is never persisted and the LLM never sees it. Registry-driven: adding a
+    # command = one tuple here + one ``_ui_cmd_*`` builder. Each entry is
+    # ``(command, one-line description, builder-method-name)``; ``_ui_cmd_help``
+    # renders the descriptions, so the list and the help text can never drift.
+    _UI_COMMANDS: ClassVar[list] = [
+        ('/help', 'Show this list of WebUI chat commands.', '_ui_cmd_help'),
+        ('/models', 'List configured model endpoints.', '_ui_cmd_models'),
+    ]
 
     # ── Dispatch table ────────────────────────────────────────────────────
     @property
@@ -715,6 +732,21 @@ class WsMessageHandler:
         if not text:
             return
 
+        # UI-only ephemeral commands (e.g. /help, /models): build a reply and ship it
+        # as a ``ghost_message`` frame, then return. This early return is the load-
+        # bearing invariant — placed BEFORE the _is_generating() enqueue and any
+        # enqueue_message/_start_gen_thread — so the command never enters
+        # instance.conversation: it is never persisted to the JSONL, never restored
+        # on refresh, and never reaches the LLM. See _ui_command_reply / _UI_COMMANDS.
+        ghost_reply = self._ui_command_reply(text)
+        if ghost_reply is not None:
+            await self.broadcast_fn({
+                WsEnvelope.TYPE: MsgType.GHOST_MESSAGE,
+                WsEnvelope.INSTANCE_NAME: self._resolve_instance_name(data),
+                WsEnvelope.MESSAGE: ghost_reply,
+            })
+            return
+
         if self._is_generating():
             if self.agent_pool:
                 from agent_cascade.api_server import _parse_multimodal_content
@@ -759,6 +791,48 @@ class WsMessageHandler:
 
         self._start_gen_thread(instance_name=instance_name)
         await self._broadcast(generating=True)
+
+    # ── UI-only ephemeral command builders ────────────────────────────────
+    def _ui_command_reply(self, text: str) -> Optional[str]:
+        """Return the reply text for a registered UI-only command, else ``None``.
+
+        Only the leading token is matched (case-insensitive) so trailing args don't
+        change routing. Pure: makes no network/IO calls and touches no agent state, so
+        it is safe to call before any enqueue and easy to unit-test. The caller must
+        emit the result as a ``ghost_message`` frame — this method never persists.
+        """
+        token = text.split(maxsplit=1)[0].lower()
+        for command, _desc, builder_name in self._UI_COMMANDS:
+            if token == command.lower():
+                return getattr(self, builder_name)()
+        return None
+
+    def _ui_cmd_help(self) -> str:
+        """Build the `/help` reply — the command list itself is the registry."""
+        lines = ['WebUI chat commands:']
+        lines.extend(f'  {cmd} — {desc}' for cmd, desc, _ in self._UI_COMMANDS)
+        return '\n'.join(lines)
+
+    def _ui_cmd_models(self) -> str:
+        """Build the `/models` reply — configured endpoint name + model per line.
+
+        Function-level import matches this file's idiom for state_builder helpers;
+        ``_safe_get_api_router_state`` tolerates a missing/None pool and never raises,
+        returning ``{'endpoints': []}`` when there is nothing configured.
+        """
+        from agent_cascade.api_integration_pkg.state_builder import _safe_get_api_router_state
+        endpoints = _safe_get_api_router_state(self.agent_pool).get('endpoints') or []
+        if not endpoints:
+            return 'No models configured.'
+        lines = ['Configured model endpoints:']
+        for ep in endpoints:
+            name = ep.get('name') or 'Unnamed Endpoint'
+            model = ep.get('model') or '(no model set)'
+            state = 'enabled' if ep.get('enabled', True) else 'disabled'
+            base = ep.get('api_base') or ''
+            suffix = f' @ {base}' if base else ''
+            lines.append(f'  {name}: {model} ({state}){suffix}')
+        return '\n'.join(lines)
 
     async def handle_continue(self, data: dict) -> None:
         """Handle 'continue' — send current stack as-is to the LLM."""

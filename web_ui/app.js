@@ -97,6 +97,13 @@ const state = {
   // Root agent messages stored in subAgents under session name (e.g., 'Maine')
   // — same structure as all other agents, no special treatment.
   subAgents: {},
+  // Ephemeral "ghost" replies to UI commands (/help, /models). MUST stay separate
+  // from subAgents[name].messages — state/done frames do `state.subAgents[name] = sa`
+  // (wholesale replace) which would wipe ghosts if they lived there. Held only in
+  // browser memory, so a page refresh re-initializes this to {} and ghosts vanish.
+  // Keyed by instance name -> array of {content, ts}. See case 'ghost_message' and
+  // paintGhostMessages. (BUG_0437)
+  ghostMessages: {},
   activeStack: [],
   approvals: [],
   generating: false,
@@ -3110,6 +3117,22 @@ function handleServerMessage(data) {
       break;
     }
 
+    case 'ghost_message': {
+      // Ephemeral reply to a UI command (/help, /models). Pushed into the browser-only
+      // state.ghostMessages store (never state.subAgents, which state/done frames replace
+      // wholesale), so it survives normal streaming and vanishes on page reload. Painted
+      // as a faded bubble by paintGhostMessages via renderSubAgents -> renderSubAgentPanel.
+      const name = data.instance_name || state.rootInstanceName;
+      if (name && typeof data.message === 'string') {
+        (state.ghostMessages[name] || (state.ghostMessages[name] = [])).push({
+          content: data.message,
+          ts: Date.now() / 1000,
+        });
+        renderSubAgents();
+      }
+      break;
+    }
+
     case 'warning': {
       if (typeof data.message === 'string' && data.message.includes('stack swap disabled')) {
         state.stackSwapEnabled = false;
@@ -5250,6 +5273,73 @@ function renderSubAgents() {
   }
 }
 
+/** Pending ephemeral ghost-bubble count for *name* — a cheap change signature.
+ *  Ghosts are append-only within a session (they only vanish on page reload), so
+ *  the array length is a valid monotonic version used to force a re-paint past
+ *  renderSubAgentPanel's content-key fast-path. */
+function ghostVersion(name) {
+  const g = state.ghostMessages[name];
+  return g ? g.length : 0;
+}
+
+/** Return the last child of *container* that is NOT a ghost-layer. The ghost layer
+ *  is appended AFTER the persisted bubbles, so renderSubAgentPanel's finalize path
+ *  must locate the last *message* element with this instead of lastElementChild —
+ *  otherwise, once a ghost is on screen, lastElementChild is the layer and
+ *  updateBubbleContent would write message content into it. (BUG_0437) */
+function lastMessageChild(container) {
+  for (let i = container.children.length - 1; i >= 0; i--) {
+    const c = container.children[i];
+    if (!c.classList.contains('ghost-layer')) return c;
+  }
+  return null;
+}
+
+/** (Re)paint the ephemeral ghost layer at the end of *scrollContainer*, from
+ *  state.ghostMessages[name*. Idempotent: clears the existing .ghost-layer and
+ *  rebuilds it, so repeated re-renders never duplicate. Ghosts render as plain
+ *  text via textContent (XSS-safe; multi-line replies preserved by white-space:
+ *  pre-wrap in CSS) with no edit/delete actions, matching their non-persisted
+ *  nature. Called only from renderSubAgentPanel so the layer always sits after the
+ *  persisted bubbles. See case 'ghost_message'. (BUG_0437) */
+function paintGhostMessages(scrollContainer, name) {
+  const ghosts = state.ghostMessages[name];
+  let layer = scrollContainer.querySelector('.ghost-layer');
+  if (!ghosts || ghosts.length === 0) {
+    if (layer) layer.remove();
+    return;
+  }
+  if (!layer) {
+    layer = document.createElement('div');
+    layer.className = 'ghost-layer';
+  }
+  // Always (re)append so the ghost sits at the newest position and the DOM invariant
+  // [msgs…, ghost] holds every render — keeping renderSubAgentPanel's lastMessageChild
+  // and ghost-excluded child count trivially correct. Appending an existing node moves
+  // it to the end (DOM move semantics). (BUG_0437)
+  scrollContainer.appendChild(layer);
+  layer.innerHTML = '';
+  for (const g of ghosts) {
+    const el = document.createElement('div');
+    el.className = 'message ghost-message msg-assistant';
+    const header = document.createElement('div');
+    header.className = headerClass();
+    const nameGroup = document.createElement('span');
+    nameGroup.className = 'msg-name-group';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = nameLabelClass();
+    nameSpan.textContent = 'System';
+    nameGroup.appendChild(nameSpan);
+    header.appendChild(nameGroup);
+    el.appendChild(header);
+    const content = document.createElement('div');
+    content.className = contentClass();
+    content.textContent = g.content;
+    el.appendChild(content);
+    layer.appendChild(el);
+  }
+}
+
 function renderSubAgentPanel(panel, agentData, name) {
   const isVisible = state.activeSubTab === 'sub-' + name;
   const msgs = (agentData && agentData.messages) ? agentData.messages : [];
@@ -5331,13 +5421,17 @@ function renderSubAgentPanel(panel, agentData, name) {
   const contentKey = displayMsgs.length + ':' + lastMsgTextLen + ':' + reasoningLen + ':' + funcCallLen + ':' + activeFlag + ':' + (state.generating ? '1' : '0') + ':' + tokPart + ':' + toolSig;
 
   const contentUnchanged = panel.dataset.contentKey === contentKey && state.editingIndex === null && parseInt(panel.dataset.lastRenderedCount || '0') === displayMsgs.length;
+  // Ghosts must paint even when no persisted message changed: a /help with no new turn
+  // hits this content-key fast-path, so the early return is gated on the ghost version
+  // too — a newly-arrived ghost makes content LOOK unchanged but must still repaint.
+  const ghostPending = panel.dataset.ghostVersion !== String(ghostVersion(name));
   if (contentUnchanged) {
     // Nothing changed — skip scrollHeight read and all DOM updates.
     // BUT during active streaming, force at least one render per throttle cycle to catch
     // incremental append drift (raw text appended via updateBubbleContent may diverge from
     // markdown-structured state). The incrementCount resets every 8 ticks, so we use that
     // as a freshness signal — if generating and no new messages, still validate once.
-    if (!state.generating) {
+    if (!state.generating && !ghostPending) {
       return;
     }
     // During streaming: always update the bubble content to ensure incremental appends are flushed.
@@ -5376,7 +5470,14 @@ function renderSubAgentPanel(panel, agentData, name) {
     // CRITICAL: Verify DOM actually contains lastCount child elements before appending.
     // If the container was cleared by another path (tab switch, retry, etc.) but
     // lastRenderedCount wasn't reset in time, appending would create duplicates.
-    const actualChildCount = scrollContainer.children.length;
+    // BUG_0437: the ghost layer is a non-message child appended after the bubbles,
+    // so it must be excluded here — otherwise a visible ghost keeps children.length
+    // one above lastRenderedCount and this guard would force a full innerHTML=''
+    // rebuild on every streaming frame (killing the incremental-append fast path).
+    let actualChildCount = 0;
+    for (let i = 0; i < scrollContainer.children.length; i++) {
+      if (!scrollContainer.children[i].classList.contains('ghost-layer')) actualChildCount++;
+    }
     if (actualChildCount !== lastCount) {
       // DOM is out of sync — do a full re-render instead of append
       scrollContainer.innerHTML = '';
@@ -5411,12 +5512,13 @@ function renderSubAgentPanel(panel, agentData, name) {
 
       // Feature Plan #021: Before adding new messages, ensure the PREVIOUS last message
       // gets one final full render to ensure it's fully formatted (e.g. reasoning block finished).
-      if (currentCount > lastCount && scrollContainer.lastElementChild) {
+      const prevMsgEl = lastMessageChild(scrollContainer);
+      if (currentCount > lastCount && prevMsgEl) {
         const subConfig = getAgentConfig(name);
         // The previous message is by definition not the "actively generating" one anymore
         // if a new message has arrived.
         subConfig.isGenerating = false;
-        updateBubbleContent(scrollContainer.lastElementChild, displayMsgs[lastCount - 1], subConfig);
+        updateBubbleContent(prevMsgEl, displayMsgs[lastCount - 1], subConfig);
       }
 
       const newMsgs = [];
@@ -5450,14 +5552,24 @@ function renderSubAgentPanel(panel, agentData, name) {
       }
     }
 
-    // Use unified bubble content update with isGenerating passed via config
-    if (scrollContainer.lastElementChild) {
+    // Use unified bubble content update with isGenerating passed via config.
+    // lastMessageChild (not lastElementChild): the ghost layer may be the trailing
+    // child, and this runs after appends where a new message sits after the prev ghost.
+    const curMsgEl = lastMessageChild(scrollContainer);
+    if (curMsgEl) {
       const subConfig = getAgentConfig(name);
       subConfig.isGenerating = isActive;
-      updateBubbleContent(scrollContainer.lastElementChild, displayMsgs[currentCount - 1], subConfig);
+      updateBubbleContent(curMsgEl, displayMsgs[currentCount - 1], subConfig);
     }
   }
   panel.dataset.lastRenderedCount = currentCount;
+
+  // Paint the ephemeral ghost layer AFTER the persisted bubbles (idempotent). Doing it
+  // here means every non-early-return path refreshes it — including full rebuilds that
+  // cleared scrollContainer.innerHTML. Recording the version tells the content-key
+  // fast-path the layer is already current, so it skips redundant re-painting. (BUG_0437)
+  paintGhostMessages(scrollContainer, name);
+  panel.dataset.ghostVersion = String(ghostVersion(name));
 
   // Step 8: Auto-scroll using unified helper
   // requestAnimationFrame fires before all streaming content is rendered (stale scrollHeight),

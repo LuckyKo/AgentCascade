@@ -1521,6 +1521,23 @@ body {
   overflow-wrap: break-word;
 }
 
+/* Ephemeral "ghost" reply to a UI command (/help, /models) — faded + italic so it is
+   visibly distinct from persisted bubbles. Never persisted and gone on refresh. See
+   state.ghostMessages / paintGhostMessages (app.js) and MsgType.GHOST_MESSAGE (ws_handlers.py). */
+.ghost-message {
+  opacity: .55;
+  font-style: italic;
+}
+.ghost-message:hover {
+  background: none;  /* ghost bubbles aren't editable — no hover affordance */
+}
+.ghost-message .msg-actions {
+  display: none !important;  /* belt-and-suspenders: paintGhostMessages never creates actions */
+}
+.ghost-message .msg-content {
+  white-space: pre-wrap;  /* preserve the multi-line /help, /models reply layout */
+}
+
 /* Inline header meta (char count + timestamp) — sits right after the agent name, only present when the toggle is ON */
 .msg-meta {
   font-size: 11px;
