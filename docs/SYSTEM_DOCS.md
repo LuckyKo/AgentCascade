@@ -554,7 +554,7 @@ a single save), `ensure_registry_loaded` (rebuild from disk), `quarantine_snapsh
 restart) stay best-effort over every instance whose endpoint is `state_save_enabled` and resolves.
 The **automatic turn-end save** (`only_streaming=True`) is narrower: only instances that are
 *actively streaming* right now — a live LLM stream (`utils.streaming.instance_llm_in_flight`) —
-plus the finishing instance named in `just_finished`. A resolvable endpoint alone is not enough:
+plus the finishing instance named in `retain_cell`. A resolvable endpoint alone is not enough:
 every instance keeps a cached/effective endpoint, so idle siblings and callers blocked on a
 `call_agent` child would also qualify, and their sessions are no longer retained by the engine —
 saving them is refused (400/409) after a multi-GB attempt, and can race the live stream on a shared

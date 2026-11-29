@@ -386,11 +386,11 @@ class TestKvCoverage:
         parked._llm_call_active = True                      # same endpoint, now streaming
         assert snapshot._is_streaming(pool, parked, CAPABLE_CFG) is True
 
-    def test_capture_saves_only_streaming_and_just_finished(self, pool, tmp_path, monkeypatch):
+    def test_capture_saves_only_streaming_and_retain_cell(self, pool, tmp_path, monkeypatch):
         """Task end saves the finishing root + live streams, never the idle fleet.
 
         The finishing root's stream has already ended (its slot was released), so it
-        is selected by ``just_finished``; a sibling that is idle at capture time is
+        is selected by ``retain_cell``; a sibling that is idle at capture time is
         not saved even though its endpoint resolves.
         """
         saved = {}
@@ -410,7 +410,7 @@ class TestKvCoverage:
         pool.instances['coder_parked']._llm_call_active = False
 
         env = capture_fleet_snapshot(pool, trigger='task_end', kv_saver=saver,
-                                     just_finished={root_name}, only_streaming=True)
+                                     retain_cell={root_name}, only_streaming=True)
         raw = env.to_dict()
 
         assert saved == {'coder_worker1': True, root_name: True}

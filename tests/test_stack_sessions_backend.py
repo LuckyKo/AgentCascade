@@ -313,7 +313,7 @@ def test_task_end_autosave_saves_while_sibling_runs(tmp_path, monkeypatch):
     assert calls[0].get('trigger') == 'task_end'
     # The finishing root is named explicitly: its stream has ended by the time the
     # snapshot runs, so it is not "in flight" and would otherwise lose its KV block.
-    assert calls[0].get('just_finished') == {ROOT}
+    assert calls[0].get('retain_cell') == {ROOT}
     # And the automatic save is restricted to streaming instances + that root.
     assert calls[0].get('only_streaming') is True
 

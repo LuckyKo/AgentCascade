@@ -619,13 +619,13 @@ class _NullContext:
 
 
 def _is_streaming(pool, instance, endpoint_cfg: Dict[str, Any], *,
-                  just_finished: bool = False) -> bool:
+                  retain_cell: bool = False) -> bool:
     """True when ``instance`` is in the actively-streaming set (decision 1).
 
     A KV save can only capture a session the engine still retains, so the instance
     must either be mid-stream right now (its stream owns the retained catalog cell)
-    or be the instance whose stream just ended (:attr:`just_finished` — its cell is
-    the freshest one and is exactly what the snapshot wants to resume from).
+    or be an instance whose cell the engine still retains (:attr:`retain_cell` — its
+    cell is the freshest one and is exactly what the snapshot wants to resume from).
 
     ``state_save_enabled`` plus a resolvable endpoint is NOT sufficient: the endpoint
     resolver returns the instance's cached/effective endpoint whether or not it is
@@ -640,7 +640,7 @@ def _is_streaming(pool, instance, endpoint_cfg: Dict[str, Any], *,
 
     if not is_state_save_capable(endpoint_cfg):
         return False
-    if just_finished:
+    if retain_cell:
         # Its stream ended on this endpoint (the permit is already released, so the
         # slot resolver need not answer); the engine still retains its session cell.
         return True
@@ -659,7 +659,7 @@ def _loaded_kv_names(active_stack, instances, root_name) -> set:
     - Non-empty ``active_stack``  -> the active leaf/leaves (deepest nest_depth).
     - Empty / root-only           -> the root (the whole fleet is idle).
 
-    The returned set is fed to :func:`_is_streaming` as its ``just_finished``
+    The returned set is fed to :func:`_is_streaming` as its ``retain_cell``
     argument on the explicit path, i.e. "its stream ended; the engine still
     retains its cell". Agents outside this set are cold-started (``kv=None``)
     by design, never issued a stale/racy save. The engine holds at most one
@@ -753,7 +753,7 @@ def capture_fleet_snapshot(
     *,
     stack_id: Optional[str] = None,
     kv_saver=None,
-    just_finished: Optional[Iterable[str]] = None,
+    retain_cell: Optional[Iterable[str]] = None,
     only_streaming: bool = False,
 ) -> Optional[SnapshotEnvelope]:
     """Build a versioned fleet-snapshot envelope from the live pool.
@@ -771,13 +771,13 @@ def capture_fleet_snapshot(
         kv_saver: Injectable override for the per-instance KV save (defaults to
             :func:`_save_streaming_kv`). Exists so tests exercise the streaming
             path without a real autoloader; production never passes one.
-        just_finished: Instance names whose LLM stream ended immediately before this
-            capture (the task-end autosave passes the finishing root). They no longer
-            have a stream in flight, but their KV is the freshest retained session, so
+        retain_cell: Instance names whose KV cell the engine still retains (the
+            task-end autosave passes the finishing root). They no longer have a
+            stream in flight, but their KV is the freshest retained session, so
             they are saved alongside instances that are still streaming. Only read when
             ``only_streaming`` is true.
         only_streaming: Restrict KV saves to instances that are streaming right now
-            (plus ``just_finished``). The automatic task-end save sets this. Explicit
+            (plus ``retain_cell``). The automatic task-end save sets this. Explicit
             captures (park / Save now / shutdown / restart) leave it false but are still
             narrow: they save only the loaded set — the active leaf, or the root when the
             fleet is idle — i.e. the agents whose KV the engine actually retains. Sweeping
@@ -825,12 +825,12 @@ def capture_fleet_snapshot(
     from agent_cascade import agent_identity
 
     # ── Phase 2: I/O (log refs) and KV saves — NO pool lock held ────────────
-    finished = frozenset(just_finished or ())
+    finished = frozenset(retain_cell or ())
     # The engine retains the KV of only the loaded agent(s). For the explicit path
     # (only_streaming=False) this is the active leaf (or the root when the fleet is
     # idle), computed from the frozen active_stack — NOT resolve_held_endpoint, which
     # resolves for blocked callers and idle siblings and so swept stale saves fleet-wide.
-    # Fed as _is_streaming's just_finished so the capable guard is preserved.
+    # Fed as _is_streaming's retain_cell so the capable guard is preserved.
     root_name = _root_instance_name(instances)
     loaded = _loaded_kv_names(active_stack, instances, root_name)
     log_refs: Dict[str, Dict[str, Any]] = {}
@@ -839,9 +839,9 @@ def capture_fleet_snapshot(
         log_refs[name] = _capture_log_reference(_resolve_instance_log_path(pool, name))
         endpoint_cfg = kv_configs[name]['endpoint_cfg']
         if only_streaming:
-            save_kv = _is_streaming(pool, inst, endpoint_cfg, just_finished=name in finished)
+            save_kv = _is_streaming(pool, inst, endpoint_cfg, retain_cell=name in finished)
         else:
-            save_kv = _is_streaming(pool, inst, endpoint_cfg, just_finished=name in loaded)
+            save_kv = _is_streaming(pool, inst, endpoint_cfg, retain_cell=name in loaded)
         if save_kv:
             kv_blocks[name] = kv_saver(inst, kv_configs[name]) if kv_saver else _save_streaming_kv(inst, kv_configs[name])
         else:
@@ -2250,7 +2250,7 @@ def list_stacks(pool, *, registry: Optional[StackRegistry] = None) -> Dict[str, 
 def snapshot_stack(pool, stack_id: Optional[str] = None, *,
                    registry: Optional[StackRegistry] = None,
                    trigger: str = 'user', kv_saver=None,
-                   just_finished: Optional[Iterable[str]] = None,
+                   retain_cell: Optional[Iterable[str]] = None,
                    only_streaming: bool = False) -> Optional[Dict[str, Any]]:
     """Capture a non-destructive fleet snapshot and register it under ``stack_id``.
 
@@ -2261,7 +2261,7 @@ def snapshot_stack(pool, stack_id: Optional[str] = None, *,
     applies retention (pruning). Returns ``{'stack_id', 'snapshot_id'}``, or
     ``None`` when the capture yielded nothing (empty/gated pool)."""
     env = capture_fleet_snapshot(pool, trigger=trigger, stack_id=stack_id,
-                                 kv_saver=kv_saver, just_finished=just_finished,
+                                 kv_saver=kv_saver, retain_cell=retain_cell,
                                  only_streaming=only_streaming)
     if env is None:
         logger.debug('[STACK_OPS] snapshot requested but capture returned None (empty/gated pool)')
@@ -2361,7 +2361,7 @@ def maybe_autosave_on_task_end(pool, instance_name: str) -> None:
         return                       # a save is already in flight
     try:
         started = time.perf_counter()
-        snapshot_stack(pool, trigger='task_end', just_finished={instance_name},
+        snapshot_stack(pool, trigger='task_end', retain_cell={instance_name},
                        only_streaming=True)
         logger.info('[STACK_SWAP] task-end autosave took %.0fms',
                     (time.perf_counter() - started) * 1000)
