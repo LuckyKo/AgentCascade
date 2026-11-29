@@ -1315,6 +1315,44 @@ class TelemetryCollector:
             except Exception as e:
                 _logger.debug('Cache classification from usage failed for %s: %s', instance_name, e)
 
+    @staticmethod
+    def _estimate_output_tokens(completion_tokens: int, output_tokens_est: int, last_output) -> int:
+        """Three-tier output-token resolution.
+
+        (1) Ground-truth from streaming layer (completion_tokens)
+        (2) Caller-provided estimate if > 0
+        (3) Char-count estimate of last_output as final fallback
+        """
+        actual_output = completion_tokens or output_tokens_est
+        if actual_output == 0 and last_output:
+            total_chars = 0
+            for m in last_output:
+                c = getattr(m, 'content', '') or ''
+                rc = getattr(m, 'reasoning_content', '') or ''
+                fc = getattr(m, 'function_call', None)
+
+                if isinstance(c, list):
+                    c = ' '.join(str(x) for x in c if isinstance(x, str))
+                elif c:
+                    c = str(c)
+
+                if isinstance(rc, list):
+                    rc = ' '.join(str(x) for x in rc if isinstance(x, str))
+                elif rc:
+                    rc = str(rc)
+
+                fc_str = ''
+                if fc:
+                    if isinstance(fc, dict):
+                        fc_str = str(fc.get('name', '')) + str(fc.get('arguments', ''))
+                    elif hasattr(fc, 'name'):
+                        fc_str = str(getattr(fc, 'name', '')) + str(getattr(fc, 'arguments', ''))
+
+                total_chars += len(c) + len(rc) + len(fc_str)
+
+            actual_output = max(total_chars // 4, 1) if total_chars > 0 else 0
+        return actual_output
+
     def record_llm_call_end(self, instance_name: str, output_tokens_est: int = 0, last_output=None):
         """Mark the end of an LLM API call."""
         with _telemetry_lock:
@@ -1322,42 +1360,8 @@ class TelemetryCollector:
             if not call:
                 return
 
-            # Three-tier priority for output tokens:
-            # (1) Ground-truth from streaming layer callback via record_token_usage()
-            # (2) Caller-provided value if > 0 (backward compat during transition)
-            # (3) Char-count estimate of last_output as final fallback
-            actual_output = call.get('completion_tokens', 0) or output_tokens_est
-
-            # Final fallback: char-count estimate if nothing else available and we have output messages
-            if actual_output == 0 and last_output:
-                total_chars = 0
-                for m in last_output:
-                    c = getattr(m, 'content', '') or ''
-                    rc = getattr(m, 'reasoning_content', '') or ''
-                    fc = getattr(m, 'function_call', None)
-
-                    # Normalize content fields to strings
-                    if isinstance(c, list):
-                        c = ' '.join(str(x) for x in c if isinstance(x, str))
-                    elif c:
-                        c = str(c)
-
-                    if isinstance(rc, list):
-                        rc = ' '.join(str(x) for x in rc if isinstance(x, str))
-                    elif rc:
-                        rc = str(rc)
-
-                    # Handle function_call (dict or object with name/arguments)
-                    fc_str = ''
-                    if fc:
-                        if isinstance(fc, dict):
-                            fc_str = str(fc.get('name', '')) + str(fc.get('arguments', ''))
-                        elif hasattr(fc, 'name'):
-                            fc_str = str(getattr(fc, 'name', '')) + str(getattr(fc, 'arguments', ''))
-
-                    total_chars += len(c) + len(rc) + len(fc_str)
-
-                actual_output = max(total_chars // 4, 1) if total_chars > 0 else 0
+            actual_output = self._estimate_output_tokens(
+                call.get('completion_tokens', 0), output_tokens_est, last_output)
 
             end_time = time.perf_counter()
             latency_ms = (end_time - call['start_time']) * 1000
