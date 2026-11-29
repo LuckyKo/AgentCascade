@@ -999,8 +999,12 @@ class TestStressTest:
 
         conv_dups_final = check_duplicates(final_conv)
         assert not conv_dups_final, f"Final pool duplicates: {conv_dups_final}"
-        assert len(final_conv) < initial_count, \
-            f"Pool not reduced after 5 compressions: {len(final_conv)} vs {initial_count}"
+        working_set = current_pool.slice_history_for_llm(final_conv)
+        # §5.2 contract: the in-memory `conversation` is the RAW log (source of truth) and is
+        # deliberately NOT culled after compression; compactness is measured on the derived
+        # working set (slice_history_for_llm), not the raw pool.
+        assert len(working_set) < initial_count, \
+            f"Working set not reduced after 5 compressions: {len(working_set)} vs {initial_count}"
 
     def test_timestamp_consistency(self, tmp_path):
         """Verify timestamps don't overlap between non-consecutive messages."""
