@@ -992,6 +992,28 @@ def _build_session_metadata(pool, instance) -> str:
     # Line order for non-stable classes matches the pre-V2 layout exactly:
     #   ## Session Metadata → Supervisor → System → Working Dir → Extra Paths → Your log Path → trailer
 
+    # Shared preamble (all classes): System line + om-based workspace read + emit.
+    # The stable/non-stable split below only adds the volatile Supervisor block,
+    # logger fallback, and 'Your log Path' line for non-stable classes.
+    ts = getattr(instance, 'system_started_at', None)
+    if not isinstance(ts, str) or not ts:
+        ts = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
+    meta_lines.append(f"- System: AgentCascade v{AC_VERSION} — {ts}")
+
+    working_dir = 'Unknown'
+    extra_ro: list[str] = []
+    extra_rw: list[str] = []
+    try:
+        om = getattr(pool, 'operation_manager', None)
+        if om is not None:
+            working_dir = str(getattr(om, 'base_dir', 'Unknown'))
+            # Sort paths for deterministic output (KV cache prefix across retries)
+            extra_ro = sorted([str(p) for p in getattr(om, 'extra_work_folders_ro', [])])
+            extra_rw = sorted([str(p) for p in getattr(om, 'extra_work_folders_rw', [])])
+    except Exception as e:
+        logger.debug('Session metadata build failed: %s', e)
+        working_dir = os.getcwd() if hasattr(os, 'getcwd') else 'Unknown'
+
     if not stable:
         # Root agent only knows its supervisor is the user; sub-agents get their caller as supervisor.
         if instance.parent_instance is None:
@@ -1007,83 +1029,29 @@ def _build_session_metadata(pool, instance) -> str:
             else:
                 meta_lines.append(f"- Supervisor: {supervisor}")
 
-        # System line: product + version + per-instance startup time (stable across turns).
-        ts = getattr(instance, 'system_started_at', None)
-        if not isinstance(ts, str) or not ts:
-            ts = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
-        meta_lines.append(f"- System: AgentCascade v{AC_VERSION} — {ts}")
-
-        # Get workspace config from operation_manager (live source of truth), falling back to
-        # logger metadata. The get_logger() lookup that only feeds log_path is INSIDE this guard —
-        # for a stable class it would be pure dead work whose result is discarded.
-        working_dir = 'Unknown'
-        extra_ro: list[str] = []
-        extra_rw: list[str] = []
-        # Pre-initialised so the log-path line below degrades to 'N/A' (rather than raising
-        # NameError) if pool.get_logger() fails before assigning it.
+        # Logger fallback: if operation_manager was unavailable, read from logger metadata.
+        # Also fetch log_path for the per-run identity line (non-stable only).
+        # Pre-initialised so the log-path line degrades to 'N/A' if pool.get_logger() fails.
         log_path = 'N/A'
-
         try:
-            om = getattr(pool, 'operation_manager', None)
-            if om is not None:
-                working_dir = str(getattr(om, 'base_dir', 'Unknown'))
-                # Sort paths for deterministic output (KV cache prefix across retries)
-                extra_ro = sorted([str(p) for p in getattr(om, 'extra_work_folders_ro', [])])
-                extra_rw = sorted([str(p) for p in getattr(om, 'extra_work_folders_rw', [])])
+            log_inst = pool.get_logger(inst_name, instance.agent_class)
+            log_path = getattr(log_inst, 'log_path', 'Unknown')
+            if om is None:
+                working_dir = log_inst.data['metadata'].get('working_dir', 'Unknown')
+                extra_ro = sorted(log_inst.data['metadata'].get('extra_paths_ro', []))
+                extra_rw = sorted(log_inst.data['metadata'].get('extra_paths_rw', []))
+        except (AttributeError, KeyError) as e:
+            logger.debug('Logger metadata access failed for %s: %s', inst_name, e)
 
-            # Get logger instance (needed for log_path; also used as fallback for workspace config
-            # when operation_manager is unavailable).
-            try:
-                log_inst = pool.get_logger(inst_name, instance.agent_class)
-                log_path = getattr(log_inst, 'log_path', 'Unknown')
-
-                # Fallback: if operation_manager unavailable, read from logger metadata (may be stale)
-                if om is None:
-                    working_dir = log_inst.data['metadata'].get('working_dir', 'Unknown')
-                    extra_ro = sorted(log_inst.data['metadata'].get('extra_paths_ro', []))
-                    extra_rw = sorted(log_inst.data['metadata'].get('extra_paths_rw', []))
-
-            except (AttributeError, KeyError) as e:
-                logger.debug('Logger metadata access failed for %s: %s', inst_name, e)
-
-        except Exception as e:
-            logger.debug('Session metadata build failed: %s', e)
-            working_dir = os.getcwd() if hasattr(os, 'getcwd') else 'Unknown'
-
-        meta_lines.append(f"- Working Dir: {working_dir}")
-        if extra_ro:
-            meta_lines.append(f"- Extra Paths (Read-Only): {', '.join(extra_ro)}")
-        if extra_rw:
-            meta_lines.append(f"- Extra Paths (Read-Write): {', '.join(extra_rw)}")
         # The per-run identity line must stay out of conversation[0] for stable classes.
         meta_lines.append(f"- Your log Path: {log_path}")
 
-    else:
-        # Stable class: no Supervisor / own-log-path lines, but System + Working Dir + Extra Paths
-        # still emit (from the live operation_manager). No logger lookup — dead work for a stable class.
-        ts = getattr(instance, 'system_started_at', None)
-        if not isinstance(ts, str) or not ts:
-            ts = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
-        meta_lines.append(f"- System: AgentCascade v{AC_VERSION} — {ts}")
-
-        working_dir = 'Unknown'
-        extra_ro: list[str] = []
-        extra_rw: list[str] = []
-        try:
-            om = getattr(pool, 'operation_manager', None)
-            if om is not None:
-                working_dir = str(getattr(om, 'base_dir', 'Unknown'))
-                extra_ro = sorted([str(p) for p in getattr(om, 'extra_work_folders_ro', [])])
-                extra_rw = sorted([str(p) for p in getattr(om, 'extra_work_folders_rw', [])])
-        except Exception as e:
-            logger.debug('Session metadata build failed (stable): %s', e)
-            working_dir = os.getcwd() if hasattr(os, 'getcwd') else 'Unknown'
-
-        meta_lines.append(f"- Working Dir: {working_dir}")
-        if extra_ro:
-            meta_lines.append(f"- Extra Paths (Read-Only): {', '.join(extra_ro)}")
-        if extra_rw:
-            meta_lines.append(f"- Extra Paths (Read-Write): {', '.join(extra_rw)}")
+    # Shared emit (all classes): Working Dir + Extra Paths.
+    meta_lines.append(f"- Working Dir: {working_dir}")
+    if extra_ro:
+        meta_lines.append(f"- Extra Paths (Read-Only): {', '.join(extra_ro)}")
+    if extra_rw:
+        meta_lines.append(f"- Extra Paths (Read-Write): {', '.join(extra_rw)}")
 
     meta_lines.append('Use your logs to recall details from turns that were compressed.')
 
