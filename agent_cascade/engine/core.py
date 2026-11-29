@@ -1,7 +1,7 @@
-"""ExecutionEngine — the composed engine class (Phase 1 module-split).
+"""ExecutionEngine — the composed engine class.
 
 ``ExecutionEngine`` is defined here as the composition of mixins that hold
-the method clusters moved out of the original monolithic ``execution_engine.py``:
+the method clusters:
 
 - :class:`~agent_cascade.engine.llm_call.LLMCallMixin`         — LLM-call cluster
 - :class:`~agent_cascade.engine.auto_skill.AutoSkillMixin` — in-loop auto-skill trigger
@@ -15,8 +15,7 @@ the method clusters moved out of the original monolithic ``execution_engine.py``
 - :class:`~agent_cascade.engine.system_agent.SystemAgentMixin` — system-agent lifecycle
 
 ``__init__``, ``initialize`` and the core orchestration / state / streaming
-methods remain in this class. All method bodies are moved VERBATIM from the
-original file; only the mixin composition, module constants, and imports were added.
+methods remain in this class.
 """
 
 from __future__ import annotations
@@ -35,14 +34,6 @@ from agent_cascade.tool_dispatcher import ToolDispatcher
 from agent_cascade.utils.utils import msg_field, msg_set
 
 # ── Constants (core) ───────────────────────────────────────────────────────────
-
-# REACQUIRE_TIMEOUT relocated to settings.py (plan §3.4.1) so router.py's sticky-slot sync can
-# share the same bound without a circular import. Imported below with the other settings.
-
-
-# MAX_TEXT_LENGTH_FOR_REGEX now lives in helpers.py (its true home — used by the
-# helper functions there).
-# SAMPLING_AND_LIMIT_KEYS lives in llm_call.py (used by _build_merged_cfg).
 
 from agent_cascade.engine.auto_skill import AutoSkillMixin
 from agent_cascade.engine.compression_exec import CompressionExecMixin
@@ -80,9 +71,6 @@ class ExecutionEngine(LLMCallMixin, CompressionExecMixin, ToolExecMixin, MemoryH
     - State machine transitions
     - Delegation to LifecycleManager, CompressionHandler, ToolDispatcher, StreamPublisher
 
-    The class is still large and is being decomposed incrementally; see
-    ``plans/engine_core_audit_2026-10-23.md`` for the current audit and split plan.
-
     Uses two-phase initialization:
     1. __init__() creates handlers with pool only (no engine reference)
     2. initialize() sets cross-references after all objects constructed
@@ -102,21 +90,17 @@ class ExecutionEngine(LLMCallMixin, CompressionExecMixin, ToolExecMixin, MemoryH
             pool: The AgentPool instance that manages all agent state.
         """
         self.pool = pool
-        # BUG_0359: default to a normal (non-advisor) run. `advisor_runner` sets this to True
-        # so the pool-level run-generation supersede gate (run_loop._is_terminal_stop /
-        # _finalize_state_transition) does NOT self-abort a transient, read-only background
-        # advisor when an unrelated real run bumps pool._run_generation. Sub-agents spawned
-        # under an advisor engine (child_runner reuses the same engine object) inherit the
-        # flag — intentional: the whole background advisor tree is transient, and the gate
-        # still honors global stop + instance termination, so this never affects normal runs.
+        # Default to a normal (non-advisor) run. `advisor_runner` sets this to True
+        # so the pool-level run-generation supersede gate does NOT self-abort a transient,
+        # read-only background advisor when an unrelated real run bumps pool._run_generation.
+        # Sub-agents spawned under an advisor engine inherit the flag — intentional: the whole
+        # background advisor tree is transient, and the gate still honors global stop +
+        # instance termination, so this never affects normal runs.
         self._is_advisor_run = False
-        # Phase 4.1: Initialize lifecycle manager with lazy engine reference
+        # Initialize handlers with lazy engine reference (two-phase init pattern)
         self.lifecycle = AgentLifecycleManager(pool)
-        # Phase 4.2: Initialize compression handler with lazy engine reference
         self.compression_handler = CompressionHandler(pool)
-        # Phase 4.3: Initialize tool dispatcher with lazy engine reference
         self.tool_dispatcher = ToolDispatcher(pool)
-        # Phase 4.4: Initialize stream publisher with lazy engine reference
         self.stream_publisher = StreamPublisher(pool)
 
         # Second phase of two-phase init: wire engine refs now that all handlers exist.
@@ -150,7 +134,7 @@ class ExecutionEngine(LLMCallMixin, CompressionExecMixin, ToolExecMixin, MemoryH
                     tel.record_user_turn(instance.instance_name)
                 except Exception:
                     pass  # telemetry must never break the agent loop
-            # Durable activity clock (research §15): advance the persisted cumulative
+            # Durable activity clock: advance the persisted cumulative
             # user-turn counter once per turn. Same guard as telemetry → fires exactly once
             # per run(). Best-effort — a skill-manager failure must never break the loop.
             sm = getattr(self.pool, 'skill_manager', None) if hasattr(self, 'pool') else None
