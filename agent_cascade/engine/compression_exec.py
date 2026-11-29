@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
 from agent_cascade.agent_instance import AgentInstance
-from agent_cascade.compression.helpers import compute_discard_count
+from agent_cascade.compression.helpers import compute_discard_count, rebuild_working_set
 from agent_cascade.engine.helpers import _invalidate_token_cache
 from agent_cascade.exceptions import ContextWindowExceeded
 from agent_cascade.llm.schema import USER, Message
@@ -359,8 +359,7 @@ class CompressionExecMixin:
         inst = self.pool.get_instance(inst_name)
 
         # Rebuild messages (full conversation) using shared helper
-        from agent_cascade.compression.helpers import rebuild_working_set as _rws
-        _rws(messages, self.pool, inst_name)
+        rebuild_working_set(messages, self.pool, inst_name)
 
         # Rebuild llm_messages (sliced working set) — apply
         # slice_history_for_llm
