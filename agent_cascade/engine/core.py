@@ -285,13 +285,11 @@ class ExecutionEngine(LLMCallMixin, CompressionExecMixin, ToolExecMixin, MemoryH
         if drain_fn is None and items is None:
             drain_fn = self.pool.drain_queue
 
-        # Get data from either mode
+        # Get data from either mode (after L285-286, drain_fn is guaranteed non-None when items is None)
         if items is not None:
             raw_data = items
-        elif drain_fn is not None:
-            raw_data = drain_fn(inst_name)
         else:
-            return False
+            raw_data = drain_fn(inst_name)
 
         if not raw_data:
             return False
