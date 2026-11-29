@@ -428,11 +428,10 @@ def _normalize_thinking_blocks(text):
     Returns:
         Cleaned text with leading thinking blocks removed
     """
-    # Early return for very long texts to avoid expensive regex operations
-    # (Issue
-    if isinstance(text, str) and len(text) > MAX_TEXT_LENGTH_FOR_REGEX:
-        return text
+    # Early return for non-strings and very long texts to avoid expensive regex operations
     if not isinstance(text, str):
+        return text
+    if len(text) > MAX_TEXT_LENGTH_FOR_REGEX:
         return text
     # Remove standard think blocks at start only (anchored with ^)
     cleaned = re.sub(r'^\s*<thinking>.*?</thinking>', '', text, flags=re.DOTALL | re.IGNORECASE)
