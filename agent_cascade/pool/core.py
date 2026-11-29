@@ -561,32 +561,10 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
 
         if value:
             self._stopped_event.set()
-            # Shut down background services when pool stops
-            try:
-                self._idle.stop()
-            except Exception as e:
-                logger.debug(f"Idle manager shutdown failed (non-critical): {e}")
-            try:
-                self._candidate_eval_stop.set()  # stop the candidate decision-gate timer
-            except Exception as e:
-                logger.debug(f"Candidate eval timer shutdown failed (non-critical): {e}")
-            try:
-                self._skill_cache_idle_stop.set()  # stop the skill-cache idle safety tick
-            except Exception as e:
-                logger.debug(f"Skill-cache idle tick shutdown failed (non-critical): {e}")
-            try:
-                # Stop the memory-hint worker (started in __init__ when enabled). Without
-                # this it keeps running after the pool stops — a stray daemon thread that
-                # accumulates across pools (and, under xdist, across the many tests one
-                # worker runs), eventually contributing to the intermittent worker crash.
-                if self.memory_hint_manager is not None:
-                    self.memory_hint_manager.stop()
-            except Exception as e:
-                logger.debug(f"Memory-hint manager shutdown failed (non-critical): {e}")
-            try:
-                self._async_registry.shutdown(wait=False)  # Quick stop — don't block waiting for tasks
-            except Exception as e:
-                logger.debug(f"Async registry shutdown failed (non-critical): {e}")
+            # Signal-only teardown of background services (resume-capable: stops the
+            # timers/managers without joining their threads; the bounded thread joins
+            # are performed by the blocking shutdown() via the same shared helper).
+            self._perform_teardown(join_threads=False)
             # Final metrics flush: ratings bypass batching, but load counters are
             # still batched and would be lost without a flush on pool stop.
             try:
@@ -625,6 +603,106 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                 logger.debug(f"Memory-hint manager restart (non-critical): {e}")
             logger.debug('Stopped flag cleared — ready for new execution')
 
+    def _perform_teardown(self, *, join_threads: bool) -> None:
+        """Signal the pool's background services to stop; bounded-join their threads
+        when ``join_threads`` is True.
+
+        Single source of truth for the ordered background-service stop sequence, shared
+        by the signal-only, resume-capable ``stopped`` setter (``join_threads=False``)
+        and the blocking ``shutdown()`` (``join_threads=True``), so the two teardown
+        paths can no longer drift. Each stop is best-effort — a raising step never
+        aborts the rest of teardown. Path-specific extras stay with the caller: the
+        ``stopped`` event and the metrics flush (setter); the ``_shutdown_done``
+        idempotency guard and the per-instance ZMQ client drain (shutdown).
+
+        Ordered (work threads FIRST): idle-checker, skill-rebalance join,
+        candidate-eval, skill-cache idle tick, memory-hint worker, async executor.
+        """
+        # ── (1) idle-checker: signal-only stop, or bounded stop+join ────────────
+        try:
+            if join_threads:
+                self._idle.stop_and_join(timeout=2.0)
+            else:
+                self._idle.stop()
+        except Exception as e:  # noqa: BLE001 — a failing stop must never break teardown
+            logger.debug(f"Idle checker stop failed (non-critical): {e}")
+
+        # ── (1b) skill-rebalance: one-shot self-exiting daemon — bounded join ──
+        if join_threads:
+            _rebal = getattr(self, '_skill_rebalance_thread', None)
+            if isinstance(_rebal, threading.Thread) and _rebal.is_alive():
+                try:
+                    _rebal.join(timeout=2.0)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(f"Skill rebalance thread join failed (non-critical): {e}")
+
+        # ── (2) candidate-eval: signal the timer, then bounded-join the thread ──
+        try:
+            self._candidate_eval_stop.set()  # stop the candidate decision-gate timer
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"Candidate eval timer signal failed (non-critical): {e}")
+        if join_threads:
+            _cet = getattr(self, '_candidate_eval_thread', None)
+            if isinstance(_cet, threading.Thread) and _cet.is_alive():
+                try:
+                    _cet.join(timeout=2.0)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(f"Candidate eval thread join failed (non-critical): {e}")
+
+        # ── (2b) skill-cache idle tick: signal the timer, then bounded-join the thread ──
+        try:
+            self._skill_cache_idle_stop.set()  # stop the skill-cache idle safety tick
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"Skill-cache idle tick signal failed (non-critical): {e}")
+        if join_threads:
+            _sit = getattr(self, '_skill_cache_idle_thread', None)
+            if isinstance(_sit, threading.Thread) and _sit.is_alive():
+                try:
+                    _sit.join(timeout=2.0)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(f"Skill-cache idle tick thread join failed (non-critical): {e}")
+
+        # ── (3) memory-hint: sentinel stop, then bounded-join the worker ──
+        _mhm = getattr(self, 'memory_hint_manager', None)
+        if _mhm is not None:
+            try:
+                _mhm.stop()
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"Memory-hint manager stop failed (non-critical): {e}")
+            if join_threads:
+                _worker = getattr(_mhm, '_worker', None)
+                if isinstance(_worker, threading.Thread) and _worker.is_alive():
+                    try:
+                        _worker.join(timeout=2.0)
+                    except Exception as e:  # noqa: BLE001
+                        logger.debug(f"Memory-hint worker join failed (non-critical): {e}")
+
+        # ── (4) async executor: quick stop; cancel_futures only when joining, so
+        # queued-but-not-started tools don't keep workers alive. When joining, the
+        # worker join cannot be bounded via the public API (ThreadPoolExecutor.shutdown
+        # has no timeout kwarg in 3.12), so we best-effort join the executor's private
+        # _threads set — a lingering worker is acceptable (the goal is to not block, and
+        # to reclaim the non-daemon workers deterministically rather than leaving them
+        # to CPython _python_exit at interpreter shutdown).
+        _registry = getattr(self, '_async_registry', None)
+        if _registry is not None:
+            # Preserve each path's exact kwargs: signal-only stop is shutdown(wait=False);
+            # the blocking stop adds cancel_futures=True.
+            _kwargs = {'wait': False, 'cancel_futures': True} if join_threads else {'wait': False}
+            try:
+                _registry.shutdown(**_kwargs)
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"Async registry shutdown failed (non-critical): {e}")
+            if join_threads:
+                _executor = getattr(_registry, '_executor', None)
+                _exec_threads = getattr(_executor, '_threads', set())
+                for _t in list(_exec_threads):
+                    if isinstance(_t, threading.Thread) and _t.is_alive():
+                        try:
+                            _t.join(timeout=2.0)
+                        except Exception as e:  # noqa: BLE001
+                            logger.debug(f"Async executor worker join failed (non-critical): {e}")
+
     def shutdown(self):
         """Full deterministic stop+join teardown of the pool background threads + ZMQ clients.
 
@@ -655,79 +733,13 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
             return
         self._shutdown_done = True
 
-        # ── (1) idle-checker: bounded stop+join ─────────────────────────────────
-        try:
-            self._idle.stop_and_join(timeout=2.0)
-        except Exception as e:  # noqa: BLE001 — a failing stop must never break teardown
-            logger.debug(f"Idle checker stop_and_join failed (non-critical): {e}")
-
-        # ── (1b) skill-rebalance: one-shot self-exiting daemon — bounded join ──
-        _rebal = getattr(self, '_skill_rebalance_thread', None)
-        if isinstance(_rebal, threading.Thread) and _rebal.is_alive():
-            try:
-                _rebal.join(timeout=2.0)
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"Skill rebalance thread join failed (non-critical): {e}")
-
-        # ── (2) candidate-eval: signal the timer, then bounded-join the thread ──
-        try:
-            self._candidate_eval_stop.set()
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"Candidate eval timer signal failed (non-critical): {e}")
-        _cet = getattr(self, '_candidate_eval_thread', None)
-        if isinstance(_cet, threading.Thread) and _cet.is_alive():
-            try:
-                _cet.join(timeout=2.0)
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"Candidate eval thread join failed (non-critical): {e}")
-
-        # ── (2b) skill-cache idle tick: signal the timer, then bounded-join the thread ──
-        try:
-            self._skill_cache_idle_stop.set()
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"Skill-cache idle tick signal failed (non-critical): {e}")
-        _sit = getattr(self, '_skill_cache_idle_thread', None)
-        if isinstance(_sit, threading.Thread) and _sit.is_alive():
-            try:
-                _sit.join(timeout=2.0)
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"Skill-cache idle tick thread join failed (non-critical): {e}")
-
-        # ── (3) memory-hint: sentinel stop, then bounded-join the worker ──
-        _mhm = getattr(self, 'memory_hint_manager', None)
-        if _mhm is not None:
-            try:
-                _mhm.stop()
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"Memory-hint manager stop failed (non-critical): {e}")
-            _worker = getattr(_mhm, '_worker', None)
-            if isinstance(_worker, threading.Thread) and _worker.is_alive():
-                try:
-                    _worker.join(timeout=2.0)
-                except Exception as e:  # noqa: BLE001
-                    logger.debug(f"Memory-hint worker join failed (non-critical): {e}")
-
-        # ── (4) async executor: quick stop + best-effort bounded join of workers ──
-        # cancel_futures=True so queued-but-not-started tools don't keep workers alive.
-        # CAVEAT: Python 3.12 ThreadPoolExecutor.shutdown has NO timeout kwarg, so the
-        # worker join cannot be bounded via the public API. We best-effort join the
-        # executor's private _threads set — a lingering worker there is acceptable (the
-        # goal is to not block, and to reclaim the non-daemon workers deterministically
-        # rather than leaving them to CPython _python_exit at interpreter shutdown).
-        _registry = getattr(self, '_async_registry', None)
-        if _registry is not None:
-            try:
-                _registry.shutdown(wait=False, cancel_futures=True)
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"Async registry shutdown failed (non-critical): {e}")
-            _executor = getattr(_registry, '_executor', None)
-            _exec_threads = getattr(_executor, '_threads', set())
-            for _t in list(_exec_threads):
-                if isinstance(_t, threading.Thread) and _t.is_alive():
-                    try:
-                        _t.join(timeout=2.0)
-                    except Exception as e:  # noqa: BLE001
-                        logger.debug(f"Async executor worker join failed (non-critical): {e}")
+        # ── (1)-(4) Ordered stop+join of every pool background service ──────────
+        # Work threads FIRST (idle-checker, skill-rebalance, candidate-eval, skill-cache
+        # tick, memory-hint, async executor) — delegated to the shared _perform_teardown()
+        # helper. join_threads=True runs the bounded joins that make this the blocking
+        # counterpart to the signal-only ``stopped`` setter. The ZMQ client drain below
+        # runs LAST, after these threads have been joined.
+        self._perform_teardown(join_threads=True)
 
         # ── (5) ZMQ clients: drain the sockets, then term the owned context LAST ──
         # cleanup_kernels_for_session() shuts down each session's kernel-client sockets and
