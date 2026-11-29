@@ -615,8 +615,7 @@ class ToolExecMixin:
             # Use the centralized resolver instead of duplicating inline logic
             agent_name = getattr(template, 'name', '') or ''
             agent_type = getattr(template, 'agent_type', '') or ''
-            instance_override = (getattr(instance, '_generate_cfg_override', None) if hasattr(
-                instance, '_generate_cfg_override') else None)
+            instance_override = getattr(instance, '_generate_cfg_override', None)
             template_cfg = (getattr(template.llm, 'generate_cfg', None) if getattr(
                 template, 'llm', None) is not None else {})
 
