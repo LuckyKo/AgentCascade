@@ -343,7 +343,6 @@ def _make_usage_callback(instance, telemetry_collector):
                 tel_name = instance.instance_name
                 telemetry_collector.record_token_usage(tel_name, prompt_tokens, completion_tokens, details)
             except Exception as e:
-                from agent_cascade.log import logger
                 logger.debug('Telemetry usage callback error for %s: %s', instance.instance_name, e)
 
     return _on_usage
@@ -503,7 +502,7 @@ def _check_message_truncation(msg):
         True if message indicates truncation, False otherwise
     """
     extra = msg_field(msg, 'extra')
-    # Type safety check: ensure extra is a dict before calling .get() (Issue
+    # Type safety check: ensure extra is a dict before calling .get()
     return extra is not None and isinstance(extra, dict) and extra.get('finish_reason') == 'length'
 
 
