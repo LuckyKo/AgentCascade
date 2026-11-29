@@ -75,6 +75,27 @@ def _classify_load_skill_mode(value) -> str:
 class SystemAgentMixin:
     """Create, reuse, launch, and surface system agents."""
 
+    def _resolve_and_record_skills(self, skill_manager, load_skill_value, task_text,
+                                   context_text, instance_name, inst, mode=None):
+        """Resolve load_skill pairs and record telemetry. Returns the loaded_skills list.
+
+        *mode*: 'auto', 'explicit', or None (auto-detect via _is_explicit_skill_list).
+        """
+        try:
+            loaded_skills = skill_manager.resolve_load_skill_pairs(load_skill_value, task_text,
+                                                                   context_text)
+        except Exception as e:
+            logger.warning('[SKILLS] Failed to resolve skills for %s: %s', instance_name, e)
+            loaded_skills = []
+        _resolved_names = [name for name, _body in loaded_skills]
+        if _resolved_names:
+            _tel = getattr(self.pool, 'telemetry', None)
+            if _tel is not None:
+                if mode is None:
+                    mode = 'explicit' if _is_explicit_skill_list(load_skill_value) else 'auto'
+                _tel.record_skills_loaded(inst.agent_class, _resolved_names, mode)
+        return loaded_skills
+
     def _run_skill_advisor_gate(self, agent_class: str, instance_name: str, args: dict,
                                 caller: str, force_fresh: bool,
                                 log_file: Any) -> Tuple[Optional[List[str]], str, Optional[tuple]]:
@@ -296,20 +317,9 @@ class SystemAgentMixin:
                             if _tel is not None:
                                 _tel.record_skills_loaded(inst.agent_class, _advisor_loaded_names, 'advisor')
                     else:
-                        try:
-                            loaded_skills = skill_manager.resolve_load_skill_pairs(load_skill_value, task_text,
-                                                                                   context_text)
-                        except Exception as e:
-                            logger.warning('[SKILLS] Failed to resolve skills for %s: %s', instance_name, e)
-                            loaded_skills = []
-                        # Telemetry: capture resolved (explicit/auto) skills. Names come
-                        # from the same pairs used for injection so they match exactly.
-                        _resolved_names = [name for name, _body in loaded_skills]
-                        if _resolved_names:
-                            _tel = getattr(self.pool, 'telemetry', None)
-                            if _tel is not None:
-                                _mode = 'explicit' if _is_explicit_skill_list(load_skill_value) else 'auto'
-                                _tel.record_skills_loaded(inst.agent_class, _resolved_names, _mode)
+                        loaded_skills = self._resolve_and_record_skills(
+                            skill_manager, load_skill_value, task_text, context_text,
+                            instance_name, inst)
                 elif auto_skill_mode == AUTO_SKILL_MODE_NONE and _is_explicit_skill_list(load_skill_value):
                     # "none" mode: skip system auto-matching entirely (no Basic keyword
                     # match, no Advanced advisor). Caller-explicit skill lists are still
@@ -321,20 +331,9 @@ class SystemAgentMixin:
                     # leaks. A literal "AUTO" token inside an explicit list is resolved by
                     # name and silently skipped (it won't match a real skill) - existing
                     # resolve_load_skill behavior, preserved so it isn't surprising later.
-                    try:
-                        loaded_skills = skill_manager.resolve_load_skill_pairs(load_skill_value, task_text,
-                                                                               context_text)
-                    except Exception as e:
-                        logger.warning('[SKILLS] Failed to resolve skills for %s: %s', instance_name, e)
-                        loaded_skills = []
-                    # Telemetry: capture explicit skills (this branch is explicit-only by
-                    # construction - _is_explicit_skill_list gate above). Names come from
-                    # the same pairs used for injection so they match exactly.
-                    _resolved_names = [name for name, _body in loaded_skills]
-                    if _resolved_names:
-                        _tel = getattr(self.pool, 'telemetry', None)
-                        if _tel is not None:
-                            _tel.record_skills_loaded(inst.agent_class, _resolved_names, 'explicit')
+                    loaded_skills = self._resolve_and_record_skills(
+                        skill_manager, load_skill_value, task_text, context_text,
+                        instance_name, inst, mode='explicit')
                 # else: "none" mode + AUTO/default -> no auto-matched skills (loaded_skills stays [])
 
                 # (2) Self-Augmentation - gated by the GLOBAL "Enable skills" toggle
