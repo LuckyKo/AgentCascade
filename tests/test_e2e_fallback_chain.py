@@ -1252,14 +1252,22 @@ class TestReacquireLogsRealEndpointIdentity:
         assert true_name == 'b' and true_model == 'model-b', \
             f"fixture must resolve the caller to endpoint b/model-b, got {true_name!r}/{true_model!r}"
 
-        # Minimal host object: reacquire_for only reads self.pool.api_router and calls the static
-        # _safe_note_held_endpoint / _acquire_scheduler_permit helpers. Bind those staticmethods onto
+        # Minimal host object: reacquire_for reads self.pool.api_router and calls the static
+        # _safe_note_held_endpoint / _acquire_scheduler_permit helpers AND the instance-method
+        # _store_reacquired_permit (which in turn calls _run_still_wants_slot). Bind all four onto
         # the host so the real method body runs. A plain namespace keeps this a tight test.
         import types
         host = types.SimpleNamespace(pool=types.SimpleNamespace(api_router=router))
         # Accessed on the class, a @staticmethod is already a plain function (no __func__).
         host._safe_note_held_endpoint = ExecutionEngine._safe_note_held_endpoint
         host._acquire_scheduler_permit = ExecutionEngine._acquire_scheduler_permit
+        # reacquire_for now also calls self._store_reacquired_permit (slot_lifecycle.py:568),
+        # which calls self._run_still_wants_slot (slot_lifecycle.py:467). _run_still_wants_slot is
+        # a @staticmethod -> plain function, store directly. _store_reacquired_permit is an INSTANCE
+        # method, so a plain assignment would mis-bind the first positional arg as self; bind it with
+        # types.MethodType so self == host.
+        host._run_still_wants_slot = ExecutionEngine._run_still_wants_slot
+        host._store_reacquired_permit = types.MethodType(ExecutionEngine._store_reacquired_permit, host)
         inst = types.SimpleNamespace(agent_class='coder', instance_name='caller',
                                      _state_lock=threading.RLock(), _slot_release=None, _slot_key=None)
 

@@ -511,15 +511,17 @@ class TestCompressContextSingleClaimRelease:
             # keep_warm_session=(not dry_run) -> step 8 yields the 3-tuple (summary, caption, session).
             return ('GENERATED SUMMARY', '', l1_session)
 
-        # Force step 14's marker-count guard so 'run'/'raise' consolidate and 'skip' does not.
-        marker_count = 3 if step14 != 'skip' else 0
-
         import contextlib
 
         stack = contextlib.ExitStack()
         stack.enter_context(patch.object(_core, 'invoke_compression_agent', side_effect=fake_invoke))
-        stack.enter_context(patch.object(_AgentPool, 'count_markers', return_value=marker_count))
-        stack.enter_context(patch.object(_AgentPool, 'find_all_marker_indices', return_value=[2, 5, 8]))
+        # Step 14's gate is _should_consolidate(len(find_all_marker_indices(post_history)))
+        # (core.py:1319-1321); count_markers is DEAD since 34c038ee. 'skip' must yield < threshold
+        # markers so should_run is False and _consolidate_markers — hence the L2 threading begin_task
+        # that calls _continue_reusable_system_agent_turn — is never reached.
+        stack.enter_context(patch.object(
+            _AgentPool, 'find_all_marker_indices',
+            return_value=[2, 5, 8] if step14 != 'skip' else []))
         stack.enter_context(patch.object(_settings, 'COMPRESSION_CONSOLIDATION_THRESHOLD', 1))
         stack.enter_context(patch.object(
             _core, 'select_markers_for_consolidation', return_value=([2, 5], 8)))

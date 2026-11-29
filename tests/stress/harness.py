@@ -990,6 +990,17 @@ class _FakeEngine:
         # bound production method raises AttributeError here and the stress scenarios report
         # UNEXPLAINED (see test_stress_slot_pool liveness tests).
         self._safe_note_held_endpoint = ExecutionEngine._safe_note_held_endpoint
+        # Production reacquire_for (bound above) calls self._store_reacquired_permit at
+        # slot_lifecycle.py:568/634, which calls self._run_still_wants_slot (slot_lifecycle.py:467).
+        # Bind both so the production reacquire path resolves on this non-subclassing fake — same
+        # "exercise real code" contract as _safe_note_held_endpoint above. _run_still_wants_slot is
+        # a @staticmethod -> store directly (called with no self); _store_reacquired_permit is an
+        # instance method -> bind with explicit self via a lambda, mirroring _restore_held_slot_state
+        # / _resolve_held_endpoint above. Without these the bound reacquire_for raises AttributeError
+        # here and the stress scenarios report UNEXPLAINED.
+        self._run_still_wants_slot = ExecutionEngine._run_still_wants_slot
+        self._store_reacquired_permit = lambda instance, holder_name, slot_info, release_cb: \
+            ExecutionEngine._store_reacquired_permit(self, instance, holder_name, slot_info, release_cb)
         self._resolve_placeholders = lambda args, instance_name, tool_name: args
         self._cache_tool_args = lambda *a, **k: None
         # Baseline tree (d78f2347~1) calls engine._release_slot directly in the
