@@ -400,11 +400,14 @@ SOFT_CONTINUE_NUDGE_ENABLED: bool = os.getenv('AGENT_CASCADE_SOFT_CONTINUE_NUDGE
 
 # Trust boundary (OWASP LLM01, indirect prompt injection): when ON, untrusted tool
 # outputs are wrapped in <tag> delimiters and a standing system-prompt line tells the
-# model to treat delimited content as data, never instructions. Default ON — untrusted
-# tool output is wrapped by default; set AGENT_CASCADE_UNTRUSTED_TOOL_OUTPUT=0 to
-# opt out. ON-by-default is the safe posture, per the 2026-11-27 security audit
-# (SEC-04), which supersedes the earlier opt-in (default OFF) stance.
-UNTRUSTED_TOOL_OUTPUT_WRAPPER: bool = os.getenv('AGENT_CASCADE_UNTRUSTED_TOOL_OUTPUT', '1') == '1'
+# model to treat delimited content as data, never instructions. Default OFF (opt-in)
+# to keep the per-turn wrapper overhead out of the working set; set
+# AGENT_CASCADE_UNTRUSTED_TOOL_OUTPUT=1 to enable the wrapper. (The 2026-11-27 security
+# audit SEC-04 had made it ON-by-default; it was flipped back to OFF on 2026-11-29
+# because the ~500 persisted wraps in a large session are re-sent every turn, a
+# non-trivial compounding token cost. Re-enable per-deployment if you ingest
+# attacker-controllable content.)
+UNTRUSTED_TOOL_OUTPUT_WRAPPER: bool = os.getenv('AGENT_CASCADE_UNTRUSTED_TOOL_OUTPUT', '0') == '1'
 # Single source of truth for the trust-boundary delimiter tag, shared by the
 # tool-output wrapper (engine/tool_execution.py) and the system-prompt line
 # (engine/turn_setup.py).

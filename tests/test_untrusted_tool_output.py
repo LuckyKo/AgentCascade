@@ -198,9 +198,9 @@ def test_trust_boundary_not_duplicated_on_repeated_refresh(monkeypatch):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_wrapper_default_is_on_and_opt_out_honored(monkeypatch):
-    """The compiled default of ``settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER`` is ON (SEC-04);
-    ``AGENT_CASCADE_UNTRUSTED_TOOL_OUTPUT=0`` turns it off.
+def test_wrapper_default_is_off_and_opt_in_honored(monkeypatch):
+    """The compiled default of ``settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER`` is OFF;
+    ``AGENT_CASCADE_UNTRUSTED_TOOL_OUTPUT=1`` turns it on.
 
     The setting is computed at import time, so the test reloads ``settings`` under a
     controlled environment to observe the compiled default. ``importlib.reload`` re-executes
@@ -214,11 +214,11 @@ def test_wrapper_default_is_on_and_opt_out_honored(monkeypatch):
     try:
         monkeypatch.delenv(env_var, raising=False)
         importlib.reload(settings)
-        assert settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER is True
-
-        monkeypatch.setenv(env_var, '0')
-        importlib.reload(settings)
         assert settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER is False
+
+        monkeypatch.setenv(env_var, '1')
+        importlib.reload(settings)
+        assert settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER is True
     finally:
         if original is None:
             monkeypatch.delenv(env_var, raising=False)
