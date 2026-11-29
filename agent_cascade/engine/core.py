@@ -307,11 +307,11 @@ class ExecutionEngine(LLMCallMixin, CompressionExecMixin, ToolExecMixin, MemoryH
             processed_messages.append(msg)
 
         if not processed_messages:
-            return True
+            return False
 
         # Drain pending compression notifications into the first USER message
         # (in-tool-response pattern)
-        if self.compression_handler and processed_messages:
+        if self.compression_handler:
             first_msg = processed_messages[0]
             try:
                 if isinstance(first_msg.content, str):
@@ -345,8 +345,7 @@ class ExecutionEngine(LLMCallMixin, CompressionExecMixin, ToolExecMixin, MemoryH
             logger.debug(f"Logging failed for {inst_name} (non-critical): {e}")
 
         # Proactive compression check after async child results are injected
-        if processed_messages:
-            self._proactive_compression_check(instance, messages, llm_messages, response, check_label='async-drain')
+        self._proactive_compression_check(instance, messages, llm_messages, response, check_label='async-drain')
 
         return True
 
