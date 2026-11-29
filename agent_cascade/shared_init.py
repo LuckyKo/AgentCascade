@@ -418,6 +418,19 @@ def setup_signal_handler(agent_pool, server=None):
     """
 
     def handle_shutdown(signum, frame):
+        # Forensic capture (capture-only): snapshot every thread BEFORE the graceful
+        # path runs. This handle_shutdown is the LIVE SIGINT handler only because
+        # setup_signal_handler() below re-registers it at start_api_server.py AFTER
+        # create_app()'s earlier registration — last signal.signal() wins; a future
+        # reorder (or the duplicate handler in api_server.py) would silently lose this.
+        # The existing console guard funnels Ctrl+C/Ctrl+Break/window-close/shutdown
+        # here via SIGINT, so this single hook covers the external-kill class. No new
+        # signal.signal() registration, no second SetConsoleCtrlHandler.
+        try:
+            from agent_cascade import crash_forensics
+            crash_forensics.dump_all_threads(f'reason=signal signum={signum}')
+        except Exception:
+            pass
         logger.info('\n[INFO] Initiating graceful shutdown...')
         agent_pool.stopped = True
 

@@ -731,6 +731,21 @@ POST_YIELD_REACQUIRE_TIMEOUT: float = 120.0
 # for rigs with slower cold-starts.
 STATE_HTTP_TIMEOUT: float = float(os.getenv('AGENT_CASCADE_STATE_HTTP_TIMEOUT', 120.0))
 
+
+# Crash-forensics capture layer (agent_cascade.crash_forensics). Kill switch:
+# 1 (default) arms the layer at server start; 0 disables it entirely (install()
+# returns False and the server runs with no forensic capture). Units: count.
+# Env AGENT_CASCADE_CRASH_FORENSICS.
+CRASH_FORENSICS: int = int(os.getenv('AGENT_CASCADE_CRASH_FORENSICS', 1))
+
+# Informational size threshold for the append-only forensic log, in bytes
+# (default 2,000,000 = 2 MB; 0 = never note). The forensic file is tiny (a few
+# KB/run); when it exceeds this size the layer writes a one-line note but does
+# NOT rotate — the file handle is continuously open and faulthandler-bound, so
+# moving it on Windows would raise PermissionError and both handles would keep
+# writing to the renamed inode. Env AGENT_CASCADE_CRASH_FORENSIC_MAX_BYTES.
+CRASH_FORENSIC_MAX_BYTES: int = int(os.getenv('AGENT_CASCADE_CRASH_FORENSIC_MAX_BYTES', 2_000_000))
+
 # Per-endpoint reasoning effort values (UI pulldown → LLM API `reasoning_effort`).
 # "none" means the param is NOT sent (model uses default behavior).
 # "xhigh" maps to "high" at the API level (future-proofing for extended levels).

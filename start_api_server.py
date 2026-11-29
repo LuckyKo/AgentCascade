@@ -357,6 +357,18 @@ if __name__ == '__main__':
     # excepthook above; no-op when fd 2 is already redirected there (start.bat).
     _install_stderr_tee()
 
+    # Forensic capture layer (capture-only): append-only, immediately-flushed
+    # logs/crash_forensic.log + faulthandler + Windows native-fatal filter +
+    # threading.excepthook, so the next death on the call_agent-return / KV
+    # state-restore path is diagnosable. Armed after logging + stderr tee so it
+    # is the last thing up but never blocks boot; a False return (or any failure)
+    # leaves diagnostics silently disabled. No supervisor, no service, no restart.
+    try:
+        from agent_cascade import crash_forensics
+        crash_forensics.install()
+    except Exception:
+        pass
+
     # Startup splash (ASCII banner with version + URL). Additive: runs after logging is
     # up so it also lands in console.log. Non-TTY / AGENT_CASCADE_NO_BANNER → one-liner.
     # Resolve the bind host once, early, so the splash + [OK] banner both report the

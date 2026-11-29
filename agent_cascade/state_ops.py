@@ -20,6 +20,7 @@ import httpx
 
 from agent_cascade.log import _AppLoggerProxy
 from agent_cascade.settings import STATE_HTTP_TIMEOUT
+from agent_cascade import crash_forensics
 
 # Late-bound delegate to the live app logger (see agent_cascade.log._AppLoggerProxy):
 # a module logger (logging.getLogger(__name__)) never reaches the console/file
@@ -450,6 +451,11 @@ def restore_state(api_base: str, model: str, label: str) -> bool:
         timeout = httpx.Timeout(connect=10, read=STATE_HTTP_TIMEOUT, write=10, pool=10)
         deadline = STATE_HTTP_TIMEOUT + _RESTORE_TIMEOUT_MARGIN_S
 
+        # Forensic ENTER (capture-only): bracket the blocking state-load window.
+        # If the process dies before any *_KV_RESTORE_* follow-on marker below,
+        # the death was inside the POST round-trip (the BUG_0353 last-line gap).
+        crash_forensics.mark('KV_RESTORE_ENTER', label=label, url=url, deadline=deadline)
+
         def _post_load():
             return httpx.post(url, json={'label': label}, timeout=timeout)
 
@@ -463,8 +469,16 @@ def restore_state(api_base: str, model: str, label: str) -> bool:
         # intended tradeoff; monitor worker/queue depth if it recurs.
         future = _RESTORE_EXECUTOR.submit(_post_load)
         resp = future.result(timeout=deadline)
+        # Forensic COMPLETE means "the blocking future.result() returned — the
+        # process is alive", NOT "restore succeeded" (A8). The outcome markers
+        # below (NON200 / TIMEOUT / FAILED) carry the result.
+        crash_forensics.mark('KV_RESTORE_COMPLETE', label=label)
 
         if resp.status_code != 200:
+            # Forensic NON200: the round-trip returned but was refused — alive,
+            # not a death (kept separate from COMPLETE so a 500 is never read as OK).
+            crash_forensics.mark('KV_RESTORE_NON200', label=label,
+                                 status=resp.status_code)
             # WARNING, not DEBUG: the caller reports "State restore failed … cleared label"
             # right after, and that line cannot carry the reason (restore_state returns
             # bool). Keeping the engine's sentence here is what makes the pair actionable —
@@ -476,6 +490,10 @@ def restore_state(api_base: str, model: str, label: str) -> bool:
 
         return True
     except concurrent.futures.TimeoutError:
+        # Forensic TIMEOUT: the round-trip did not return within the deadline — a
+        # handled failure, not a death (ENTER is always followed by a *_RESTORE_* marker).
+        crash_forensics.mark('KV_RESTORE_TIMEOUT', label=label,
+                             deadline=STATE_HTTP_TIMEOUT + _RESTORE_TIMEOUT_MARGIN_S)
         # concurrent.futures.TimeoutError is an ALIAS of the builtin TimeoutError (3.11+),
         # so this branch also fires when the WORKER itself raised a TimeoutError. Name an
         # exception only when the worker genuinely raised one (a real transport failure the
@@ -496,6 +514,8 @@ def restore_state(api_base: str, model: str, label: str) -> bool:
         _emit_critical_to_file_handler(message)
         return False
     except Exception as e:
+        # Forensic FAILED: transport/worker fault — a handled failure, not a death.
+        crash_forensics.mark('KV_RESTORE_FAILED', label=label, exc=type(e).__name__)
         # Transport/timeout: the restore did not happen. The reason is the exception, and the
         # caller will warn that the label was cleared — so this must name the failure.
         _warn_restore_failure(label, e)

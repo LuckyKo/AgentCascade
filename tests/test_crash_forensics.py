@@ -1,0 +1,371 @@
+"""Tests for the capture-only crash-forensics layer (agent_cascade.crash_forensics).
+
+Models on ``test_console_ctrl_guard.py`` (fake kernel32 + raw-callable hook for the
+ctypes native filter) and ``test_bug0353_fatal_hooks.py`` (graceful-degrade +
+idempotency). All writes go to a ``tmp_path`` forensic file via the injectable
+``log_path`` — never the production ``logs/``.
+
+Cross-platform note: the real Windows Layer-B (SetUnhandledExceptionFilter) and the
+console guard are NEVER armed here, because test teardown would drop the ctypes
+callback ref and recreate the known dangling-pointer AV (see lesson
+console-guard-dangling-callback-xdist-av). The general install tests pass
+``install_native=False``; the filter BODY is exercised with injected fakes against a
+REAL ctypes struct (B4). The real-AV smoke is Windows-only and opt-in.
+"""
+
+import concurrent.futures
+import builtins
+import ctypes
+import os
+import re
+import threading
+
+import pytest
+
+import agent_cascade.crash_forensics as cf
+import agent_cascade.shared_init as _shared
+
+
+@pytest.fixture(autouse=True)
+def _reset_forensics_state():
+    """Reset the singleton before and after each test (idempotency/degrade tests)."""
+    cf._reset_state()
+    yield
+    cf._reset_state()
+
+
+@pytest.fixture
+def forensic_path(tmp_path):
+    return tmp_path / 'crash_forensic.log'
+
+
+class TestHandleFlushContract:
+
+    def test_install_marks_are_flushed_without_close(self, forensic_path):
+        """install() opens append/line-buffered; a mark() line is on disk WITHOUT
+        closing the handle (explicit flush is the hard-termination survivor)."""
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        cf.mark('KV_RESTORE_ENTER', label='Maine', url='http://x/state/load')
+        raw = forensic_path.read_text(encoding='utf-8')  # handle still open
+        assert '[FOR] INSTALL' in raw
+        assert '[FOR] KV_RESTORE_ENTER' in raw and 'label=Maine' in raw
+        # Enter before any later mark in file order.
+        cf.mark('KV_RESTORE_COMPLETE', label='Maine')
+        raw2 = forensic_path.read_text(encoding='utf-8')
+        assert raw2.index('KV_RESTORE_ENTER') < raw2.index('KV_RESTORE_COMPLETE')
+
+
+class TestGracefulDegrade:
+
+    def test_open_failure_degrades_to_noop_no_raise(self, forensic_path, monkeypatch):
+        """If the handle open fails, install() returns False and mark()/dump() are
+        silent no-ops that never raise (a forensic failure must not crash the server)."""
+        def _boom(*args, **kwargs):
+            raise OSError('simulated open failure')
+        monkeypatch.setattr(builtins, 'open', _boom)
+        assert cf.install(log_path=forensic_path, install_native=False) is False
+        # No crash, no file, returns quietly.
+        cf.mark('KV_RESTORE_ENTER', label='Maine')
+        cf.dump_all_threads(reason='x')
+        assert not forensic_path.exists()
+
+
+class TestIdempotency:
+
+    def test_double_install_single_marker_and_delegates(self, forensic_path, monkeypatch):
+        """Double install() is idempotent (one INSTALL line). threading.excepthook
+        wraps once and still delegates to the previous hook."""
+        sentinel = threading.excepthook  # monkeypatch below restores the true original
+        monkeypatch.setattr(threading, 'excepthook', sentinel)
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        text = forensic_path.read_text(encoding='utf-8')
+        assert text.count('[FOR] INSTALL') == 1, 'install must be idempotent'
+
+        # The installed hook delegates to the saved previous hook.
+        delegations = []
+        monkeypatch.setattr(threading, 'excepthook',
+                            lambda args: delegations.append(args))
+        # Re-install is idempotent (hook NOT re-wrapped); capture by calling the
+        # currently-installed wrapper directly via a fresh install after reset.
+        cf._reset_state()
+        monkeypatch.setattr(threading, 'excepthook',
+                            lambda args: delegations.append(args))
+        cf.install(log_path=forensic_path, install_native=False)
+        installed = threading.excepthook
+        assert installed is not cf.__dict__.get('_prev', sentinel)
+        installed(_make_exc_args())
+        assert len(delegations) == 1, 'wrapper must delegate to the previous hook once'
+
+    def test_native_layer_b_noop_on_non_windows(self, forensic_path):
+        """On non-Windows, install() arms no Layer-B filter (verified no-op)."""
+        if os.name == 'nt':
+            pytest.skip('Layer-B no-op assertion only meaningful off-Windows')
+        assert cf.install(log_path=forensic_path, install_native=True) is True
+        assert cf._NATIVE_FILTER_INSTALLED is False
+
+
+def _make_exc_args():
+    class _Args:
+        thread = threading.current_thread()
+        exc_type = RuntimeError
+        exc_value = RuntimeError('boom')
+        exc_traceback = None
+    return _Args()
+
+
+def _make_exc_args_with_traceback():
+    """exc_args carrying a REAL (non-None) traceback so the frame-write path is
+    exercised (the header-only `_make_exc_args` leaves `exc_traceback=None`)."""
+    try:
+        raise RuntimeError('boom-with-tb')
+    except RuntimeError as e:
+        args = type('_ArgsWithTb', (), {})()
+        args.thread = threading.current_thread()
+        args.exc_type = e.__class__
+        args.exc_value = e
+        args.exc_traceback = e.__traceback__
+        return args
+
+
+class TestThreadExcepthookTraceback:
+
+    def test_thread_exception_traceback_frames_landed(self, forensic_path, monkeypatch):
+        """F1 regression: a thread exception with a real traceback must land its
+        FRAME lines. (Old code wrote `traceback.format_tb()`'s raw list -> TypeError
+        swallowed by the guard -> only the header flushed, frames dropped.)"""
+        monkeypatch.setattr(threading, 'excepthook', lambda args: None)  # silent prev
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        wrapper = threading.excepthook
+        wrapper(_make_exc_args_with_traceback())
+        raw = forensic_path.read_text(encoding='utf-8')
+        assert '[FOR] THREAD_EXCEPTHOOK' in raw
+        # The frame line ", in _make_exc_args_with_traceback" only appears if the
+        # joined traceback was written (header alone never contains it).
+        assert ', in _make_exc_args_with_traceback' in raw, (
+            'F1 regression: traceback frame lines dropped from the forensic file')
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  T4 — native-filter wiring with a REAL ctypes struct (B4: non-vacuous).
+# ──────────────────────────────────────────────────────────────────────────────
+
+class _FakeKernel32:
+    def __init__(self):
+        self.set_unhandled = None
+
+    def SetUnhandledExceptionFilter(self, cb):
+        self.set_unhandled = cb
+        return 1
+
+    def GetCurrentProcess(self):
+        return ctypes.c_void_p(-1).value  # pseudo-handle sentinel
+
+    def CreateFileW(self, *a):
+        return None  # force the minidump-skip path (invalid h_file)
+
+    def CloseHandle(self, h):
+        return 0
+
+
+class _FakeDbgHelp:
+    class MiniDumpWriteDump:
+        argtypes = None
+        restype = None
+
+        @staticmethod
+        def __call__(*a):
+            return False
+
+
+class TestNativeFilterWiring:
+
+    def test_filter_reads_correct_offsets_real_struct(self, forensic_path):
+        """The filter callback is registered, held at module level, reads code/addr
+        through the DOUBLE .contents deref (B1), and returns EXCEPTION_EXECUTE_HANDLER."""
+        # Open handles first (no real OS filter), then inject the fake native filter.
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        k32 = _FakeKernel32()
+        assert cf._install_native_fatal_filter(kernel32=k32, dbghelp=_FakeDbgHelp()) is True
+        assert k32.set_unhandled is not None
+        assert cf._NATIVE_FILTER_REF is not None, 'callback must be held at module level'
+
+        # B4: build a REAL populated struct (not a duck-type) to exercise offsets.
+        EP, ER = cf._build_exception_structs(ctypes)
+        rec = ER()
+        rec.ExceptionCode = 0xC0000005
+        rec.ExceptionAddress = ctypes.c_void_p(0x1234)
+        ep = EP()
+        ep.ExceptionRecord = ctypes.pointer(rec)
+        ep_ptr = ctypes.pointer(ep)
+
+        rc = cf._NATIVE_FILTER_RAW(ep_ptr)
+        assert rc == cf.EXCEPTION_EXECUTE_HANDLER == 1
+        raw = forensic_path.read_text(encoding='utf-8')
+        assert '[FOR] NATIVE_FAULT' in raw
+        assert 'code=0xC0000005' in raw, 'must read ExceptionCode at the correct offset'
+        assert 'addr=0x0000000000001234' in raw, 'must read ExceptionAddress via double .contents'
+
+
+@pytest.mark.skipif(
+    not (os.name == 'nt' and os.environ.get('AC_RUN_WINDOWS_AV_SMOKE') == '1'),
+    reason='Windows-only real-AV smoke; opt-in via AC_RUN_WINDOWS_AV_SMOKE=1 '
+           '(a real access violation kills its process, so it runs in a child, never '
+           'in the test runner — would otherwise break xdist).')
+def test_windows_real_av_smoke(tmp_path):
+    """Real native AV after arming the real filter writes a [FOR] NATIVE_FAULT line
+    AND a minidump under <log dir>/crash_forensics/.
+
+    Windows-only and opt-in: triggers a genuine access violation in a SUBPROCESS
+    (so the test worker is never killed). On non-Windows / unset flag this is
+    skipped (honest — the struct layout is otherwise only exercised via fakes).
+    """
+    import subprocess, sys, textwrap, time
+    path = str(tmp_path / 'crash_forensic.log')
+    dmp_dir = os.path.join(str(tmp_path), 'crash_forensics')
+    child = textwrap.dedent(f"""
+        import sys, os, ctypes
+        sys.path.insert(0, os.path.dirname(r"{cf.__file__}"))
+        from agent_cascade import crash_forensics as cf
+        cf.install(log_path=r"{path}")
+        ctypes.string_at(0, 1)  # trigger a hard access violation
+    """)
+    proc = subprocess.run([sys.executable, '-c', child], timeout=60, capture_output=True)
+    # Poll for BOTH the NATIVE_FAULT line and the minidump. The dump is best-effort,
+    # but a real AV must produce one; if it does not, kernel32.GetCurrentProcess/
+    # CreateFileW restype/argtypes regressed and the minidump silently no-oped (F2).
+    text = ''
+    dmps = []
+    for _ in range(50):
+        if os.path.exists(path):
+            with open(path, encoding='utf-8') as fh:
+                text = fh.read()
+        if os.path.isdir(dmp_dir):
+            dmps = [f for f in os.listdir(dmp_dir) if f.endswith('.dmp')]
+        if 'NATIVE_FAULT' in text and dmps:
+            break
+        time.sleep(0.1)
+    assert '[FOR] NATIVE_FAULT' in text, 'real AV must record a NATIVE_FAULT line'
+    assert dmps, ('minidump regression: no .dmp written despite NATIVE_FAULT — '
+                  'check kernel32.GetCurrentProcess/CreateFileW restype/argtypes (F2)')
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  T5 — bracket semantics in state_ops.restore_state (the regression that matters).
+# ──────────────────────────────────────────────────────────────────────────────
+
+class _FakeFuture:
+    def __init__(self, outcome):
+        self._outcome = outcome  # ('result', resp) | ('timeout',) | ('error', exc)
+
+    def result(self, timeout=None):
+        kind = self._outcome[0]
+        if kind == 'result':
+            return self._outcome[1]
+        if kind == 'timeout':
+            raise concurrent.futures.TimeoutError()
+        raise self._outcome[1]
+
+    def done(self):
+        return False  # treat as abandoned → TIMEOUT branch reports a timeout
+
+    def exception(self):
+        return None
+
+
+class _Resp:
+    def __init__(self, status_code):
+        self.status_code = status_code
+        self.text = ''
+
+    def json(self, *a, **k):
+        return {}
+
+
+def _drive_restore_state(monkeypatch, state_ops, ordering, future):
+    """Run state_ops.restore_state with the executor + httpx + log helpers faked,
+    recording the order of submit() vs crash_forensics.mark() calls."""
+    monkeypatch.setattr(state_ops, '_refusal_detail', lambda resp: 'refused')
+
+    def _rec_mark(event, **fields):
+        ordering.append(('mark', event))
+
+    monkeypatch.setattr(state_ops.crash_forensics, 'mark', _rec_mark)
+
+    def _submit(_fn):
+        ordering.append(('submit',))
+        return future
+
+    monkeypatch.setattr(state_ops._RESTORE_EXECUTOR, 'submit', _submit)
+    state_ops.restore_state('http://127.0.0.1:8000', 'model', 'label-1')
+
+
+def _import_state_ops():
+    import agent_cascade.state_ops as state_ops
+    return state_ops
+
+
+class TestRestoreStateBracket:
+
+    def test_enter_flushed_before_dispatch_and_complete_on_success(self, monkeypatch):
+        ordering = []
+        so = _import_state_ops()
+        _drive_restore_state(monkeypatch, so, ordering,
+                             _FakeFuture(('result', _Resp(200))))
+        # ENTER must precede the off-thread submit; COMPLETE follows the result.
+        kinds = [o[0] if o[0] == 'submit' else o[1] for o in ordering]
+        assert kinds[0] == 'KV_RESTORE_ENTER', 'ENTER must be the first marker'
+        assert kinds.index('submit') < kinds.index('KV_RESTORE_COMPLETE')
+        assert kinds[kinds.index('KV_RESTORE_ENTER') + 1] == 'submit'
+        assert kinds[kinds.index('submit') + 1] == 'KV_RESTORE_COMPLETE'
+
+    def test_non200_marker_follows_complete(self, monkeypatch):
+        ordering = []
+        so = _import_state_ops()
+        _drive_restore_state(monkeypatch, so, ordering,
+                             _FakeFuture(('result', _Resp(500))))
+        kinds = [o[0] if o[0] == 'submit' else o[1] for o in ordering]
+        assert 'KV_RESTORE_COMPLETE' in kinds and 'KV_RESTORE_NON200' in kinds
+        assert kinds.index('KV_RESTORE_COMPLETE') < kinds.index('KV_RESTORE_NON200')
+
+    def test_timeout_marker(self, monkeypatch):
+        ordering = []
+        so = _import_state_ops()
+        _drive_restore_state(monkeypatch, so, ordering, _FakeFuture(('timeout',)))
+        kinds = [o[0] if o[0] == 'submit' else o[1] for o in ordering]
+        assert kinds == ['KV_RESTORE_ENTER', 'submit', 'KV_RESTORE_TIMEOUT']
+
+    def test_failed_marker(self, monkeypatch):
+        ordering = []
+        so = _import_state_ops()
+        _drive_restore_state(monkeypatch, so, ordering,
+                             _FakeFuture(('error', ValueError('transport'))))
+        kinds = [o[0] if o[0] == 'submit' else o[1] for o in ordering]
+        assert kinds == ['KV_RESTORE_ENTER', 'submit', 'KV_RESTORE_FAILED']
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  T6 — signal-dump hook (handle_shutdown dumps all threads first).
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestSignalDumpHook:
+
+    def test_dump_all_threads_records_frames(self, forensic_path):
+        """dump_all_threads writes a BEGIN/END pair with >=1 thread frame."""
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        cf.dump_all_threads(reason='signal signum=2')
+        raw = forensic_path.read_text(encoding='utf-8')
+        assert '[FOR] DUMP_ALL_THREADS_BEGIN' in raw and 'reason=signal' in raw
+        assert '[FOR] DUMP_ALL_THREADS_END' in raw
+        assert re.search(r'frames=\d+', raw) and 'thread ' in raw
+
+    def test_handle_shutdown_first_action_is_dump(self):
+        """Source pin: handle_shutdown's first action calls dump_all_threads (so a
+        console-originated kill leaves a where-was-I snapshot before the graceful path)."""
+        import inspect
+        src = inspect.getsource(_shared.setup_signal_handler)
+        # The dump call must appear before the graceful-shutdown log line.
+        i_dump = src.find('dump_all_threads')
+        i_log = src.find('Initiating graceful shutdown')
+        assert i_dump != -1, 'handle_shutdown must call crash_forensics.dump_all_threads'
+        assert i_dump < i_log, 'the dump must run BEFORE the graceful-shutdown path'

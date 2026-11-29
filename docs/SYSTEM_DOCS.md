@@ -22,6 +22,7 @@
 10. [Skill System](#10-skill-system)
 11. [Tool System & MCP Discovery](#11-tool-system--mcp-discovery)
 12. [External CLI Agents (`call_cli_agent`)](#12-external-cli-agents-call_cli_agent)
+13. [Crash Forensics Capture](#13-crash-forensics-capture)
 
 ---
 
@@ -1910,6 +1911,65 @@ Provider accounts are the scarce resource here: several of them suspend an accou
 ### 12.6 Status surface
 
 `cli_agent_status(pool)` returns, per harness: `enabled`, `auth_type`, `key_configured`, `image_present`, `quota_available`, `model`, `rate_limit_seconds`, `next_run_in_seconds` — plus `authenticated` (True/False/None) for OAuth harnesses. It spawns nothing and never raises; `system_info` renders the same snapshot.
+
+---
+
+## 13. Crash Forensics Capture
+
+The `agent_cascade/crash_forensics.py` layer is a **capture-only** diagnostic subsystem installed
+in `start_api_server.__main__` (immediately after `_install_stderr_tee()`). It maintains an
+append-only, **flush-per-write** log at `logs/crash_forensic.log` (every line prefixed `[FOR]`).
+It is **not** a supervisor: no watchdog, no service, no auto-restart, and it never changes server
+control flow. Its sole purpose is to survive a hard process death and answer one question — *where
+was the server, and what kind of death was it?* Every public call is `try/except: pass`-guarded and
+a forensic failure can never crash or hang the server (the write lock is reentrant).
+
+### What it captures (five mechanisms)
+
+1. **Bracket markers** (`crash_forensics.mark()`): fine-grained ENTER/COMPLETE brackets around the
+   blocking KV state-load (`KV_RESTORE_ENTER/COMPLETE/NON200/TIMEOUT/FAILED` in `state_ops`) and a
+   coarse bracket around the slot-yield re-acquire restore
+   (`SLOT_REACQUIRE_RESTORE_ENTER/COMPLETE` in `tool_dispatcher`).
+2. **`threading.excepthook` wrapper** → `[FOR] THREAD_EXCEPTHOOK` (a worker thread died with an
+   unhandled Python exception; wraps then delegates to the previous hook).
+3. **`atexit` marker** → `[FOR] PROCESS_EXIT` (the process reached a clean shutdown).
+4. **`faulthandler`** (`all_threads=True`, on its own fd) → C-level stack dump of every thread on a
+   segfault / fatal signal.
+5. **Windows native fatal filter** (`SetUnhandledExceptionFilter`) → `[FOR] NATIVE_FAULT` (code +
+   faulting address) plus an optional minidump in `logs/crash_forensics/` (native AV/segfault).
+
+In addition, the SIGINT graceful-shutdown handler calls `dump_all_threads(reason=signal …)` →
+`[FOR] DUMP_ALL_THREADS_BEGIN/END` with a full per-thread stack snapshot, before the normal
+shutdown sequence.
+
+### Reading the log (bracket semantics)
+
+The brackets turn a silent cutoff into a located, typed death:
+
+- **`…_ENTER` without the matching `…_COMPLETE`** → the server died *inside* that blocking operation
+  (for the KV path, mid state-load). What follows tells you the cause:
+  - `[FOR] NATIVE_FAULT` → native access violation / segfault inside the op.
+  - `[FOR] THREAD_EXCEPTHOOK` → unhandled Python exception (a *code-level* signature → reopen trigger).
+  - `DUMP_ALL_THREADS reason=signal` → a Ctrl+C / SIGINT graceful-shutdown snapshot.
+  - **Nothing after ENTER** (clean cutoff, no fatal marker) → an **external hard kill**.
+- **`…_COMPLETE` followed by `_NON200`** → the state-load returned a non-200 (the request completed;
+  this is the A8 case where COMPLETE means "result returned", not "success").
+
+### Configuration
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `AGENT_CASCADE_CRASH_FORENSICS` | `1` | Master kill switch. `0` disables the entire layer (`install()` returns False; no file, no hooks). |
+| `AGENT_CASCADE_CRASH_FORENSIC_MAX_BYTES` | `2000000` | **Informational size hint only** — logged, never used to rotate or move the file (the handle stays open for process life). `0` turns the size note off; there is no on-write rotation. |
+
+### Honest limitation
+
+`taskkill /F`, a window-close that triggers `TerminateProcess`, and an OS-level power kill run **no
+user code** — no in-process handler (faulthandler, `atexit`, or the native filter) gets a chance to
+fire. For those deaths the log can only show the **last bracket entered and never completed**; it
+cannot record the kill itself. That bracket location is the ceiling of what any in-process layer can
+capture — distinguishing "died inside the state-load, externally killed" from every other cause is
+the whole point of the design.
 
 ---
 

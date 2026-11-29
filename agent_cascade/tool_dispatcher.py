@@ -24,6 +24,7 @@ from agent_cascade.agent_instance import ACTIVE_STATES
 from agent_cascade.exceptions import AgentTerminatedError, ToolArgumentValidationError
 from agent_cascade.log import logger
 from agent_cascade.slot_yield_utils import yield_caller_slot
+from agent_cascade import crash_forensics
 
 # Tail-inclusive DMS shield margin for call_cli_agent: the enforced wall-clock is the CLI timeout
 # PLUS the kill+persist teardown tail (_kill_container is capped at 15s), so the holder-DMS shield
@@ -1048,8 +1049,15 @@ class ToolDispatcher:
             if _yielded:
                 logger.debug(f"[SLOT_SYNC_REACQUIRE] Attempting to re-acquire slot for '{caller_name}' after sync child")
                 if is_last_ca:
+                    # Forensic coarse bracket: only the last child runs the full KV
+                    # restore (deferred children and the no-yield branch do not, so they
+                    # are intentionally unbracketed). Isolates a death anywhere in the
+                    # reacquire -> restore_held_slot_state -> restore_state chain.
+                    crash_forensics.mark('SLOT_REACQUIRE_RESTORE_ENTER',
+                                         caller=caller_name, child=instance_name)
                     self.engine.reacquire_after_slot_yield(
                         caller_slot_holder, caller_name, 'sync child', tolerate_failure=False, respect_toggle=False)
+                    crash_forensics.mark('SLOT_REACQUIRE_RESTORE_COMPLETE', caller=caller_name)
                 else:
                     self.engine.reacquire_after_slot_yield(
                         caller_slot_holder, caller_name, 'sync child', tolerate_failure=False, respect_toggle=False,
