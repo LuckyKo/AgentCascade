@@ -738,7 +738,11 @@ Safety Net (handler.py, default 100 compressions):
 
 When an agent accumulates many compression markers over a long session, the markers themselves become a token burden. L2 consolidation merges older markers into a single higher-level summary, reducing marker count while preserving all raw message history in the JSONL log.
 
-**Trigger:** After every successful `compress_context()` call (L1), the system checks the agent's current marker count. If it meets or exceeds `COMPRESSION_CONSOLIDATION_THRESHOLD` (default **8**, env: `AGENT_CASCADE_COMPRESSION_CONSOLIDATION_THRESHOLD`), consolidation is triggered automatically. Consolidation failure is **non-fatal** — normal compression has already succeeded; markers will be consolidated on the next cycle.
+**Trigger:** After every successful `compress_context()` call (L1), the system checks the agent's current markers. Consolidation triggers automatically when **either**:
+- Marker count meets or exceeds `COMPRESSION_CONSOLIDATION_THRESHOLD` (default **8**, env: `AGENT_CASCADE_COMPRESSION_CONSOLIDATION_THRESHOLD`), **or**
+- At least 3 markers are present and their combined token count exceeds `max(COMPRESSION_MARKER_PILE_MIN_TOKENS, effective_limit * COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT / 100)` (defaults **10%** of the effective window, floor **2000** tokens; `0` disables the size trigger). This bounds the resident L1 marker pile on small-window endpoints before it can trigger a compression avalanche.
+
+Consolidation failure is **non-fatal** — normal compression has already succeeded; markers will be consolidated on the next cycle.
 
 **Strategy:** All markers except the newest are consolidated into one L2 marker. The newest marker is preserved because it represents the most recent summary boundary and may reference context not yet superseded.
 
@@ -799,6 +803,7 @@ If JSONL sync fails, a warning is logged: "pool is authoritative; JSONL will be 
 **L2 markers are still markers:** The L2 marker starts with `COMPRESSION_MARKER` and contains `<context_summary>` tags, so it counts toward the threshold on future consolidations. This means repeated long sessions can produce L2→L3-style consolidation (the header remains "L2" cosmetically; there is no depth tracking yet).
 
 **Invariants:**
+- A marker leaves the LLM working set **only** when its covered window is represented elsewhere — either subsumed by a covering L2 roll-up or archived to the session spine (`slice_history_for_llm` preserves all un-subsumed, un-archived markers).
 - Raw messages are **never deleted** from JSONL by consolidation — only redundant marker lines are removed.
 - The tail past the last (newest) marker is **never touched**.
 - Pool and JSONL may diverge in message count (pool has fewer due to discarded raw segments from L1; JSONL retains full history), but the tail-past-last-marker invariant holds in both.

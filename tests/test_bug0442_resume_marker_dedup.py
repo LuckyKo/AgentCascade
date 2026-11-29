@@ -130,28 +130,28 @@ class SlicePool(_ConvMixin):
 
 
 class TestSliceDedup:
-    def test_only_latest_marker_survives_no_duplicate(self):
-        # The working set is culled to the latest marker, so an older marker and a leaked
-        # exact-duplicate of an earlier one never reach the LLM; the kept (latest) marker
-        # appears exactly once.
+    def test_duplicate_marker_in_raw_log_is_deduped_keeps_first(self):
+        # A leaked exact-duplicate marker in the raw conversation yields a single copy in
+        # the stacked working set (first kept), while distinct markers are all preserved.
         pool = SlicePool()
         dup = _marker(1)
+        m2 = _marker(2)
         hist = [
             Message(role=SYSTEM, content='sys'),
             Message(role=USER, content='u0'),
-            _marker(2),
             dup,
             Message(role=ASSISTANT, content='x'),
+            m2,
             dup,           # exact duplicate marker leaked into the raw conversation
         ]
         out = pool.slice_history_for_llm(hist)
         got = [(m.role, m.content) for m in out]
-        want = [(SYSTEM, 'sys'), (USER, 'u0'), (USER, dup.content)]
-        assert got == want, f'working set not culled to the latest marker: {got!r}'
+        want = [(SYSTEM, 'sys'), (USER, 'u0'), (USER, dup.content), (USER, m2.content)]
+        assert got == want, f'working set did not dedupe/stack markers cleanly: {got!r}'
 
-    def test_stacked_markers_cull_to_latest(self):
-        # Stacked working set [SYS][U0][M1][M2][tail] is culled to the latest marker: the
-        # older M1 is dropped, M2 + tail survive.
+    def test_stacked_markers_preserve_all_distinct_markers(self):
+        # Stacked working set [SYS][U0][M1][M2][tail] preserves all distinct markers (no
+        # silent L1 loss — L1 markers are incremental, not cumulative).
         pool = SlicePool()
         hist = [
             Message(role=SYSTEM, content='sys'),
@@ -162,5 +162,6 @@ class TestSliceDedup:
         ]
         out = pool.slice_history_for_llm(hist)
         got = [(m.role, m.content) for m in out]
-        want = [(SYSTEM, 'sys'), (USER, 'u0'), (USER, _marker(2).content), (USER, 'tail')]
+        want = [(SYSTEM, 'sys'), (USER, 'u0'), (USER, _marker(1).content),
+                (USER, _marker(2).content), (USER, 'tail')]
         assert got == want

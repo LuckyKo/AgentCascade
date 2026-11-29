@@ -605,6 +605,12 @@ COMPRESSION_MAX_RETRIES: int = int(
 # Hierarchical memory consolidation settings
 COMPRESSION_CONSOLIDATION_THRESHOLD: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_CONSOLIDATION_THRESHOLD',
                                                          8))  # Markers at which to trigger consolidation
+COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT: float = float(
+    os.getenv('AGENT_CASCADE_COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT',
+              10.0))  # Trigger L2 consolidation when stacked marker tokens exceed X% of effective window (0 = off)
+COMPRESSION_MARKER_PILE_MIN_TOKENS: int = int(
+    os.getenv('AGENT_CASCADE_COMPRESSION_MARKER_PILE_MIN_TOKENS',
+              2000))  # Floor (tokens) for the marker-pile consolidation budget on small windows
 COMPRESSION_MAX_CONSOLIDATION_TOKENS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_MAX_CONSOLIDATION_TOKENS',
                                                           100000))  # Max tokens for consolidation input before aborting
 

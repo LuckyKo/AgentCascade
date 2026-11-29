@@ -18,6 +18,8 @@ from agent_cascade.llm.schema import FUNCTION, USER, Message
 from agent_cascade.prompts.dna import COMPRESSION_MARKER, COMPRESSION_PROMPT
 from agent_cascade.runtime_state import state as _runtime_state
 from agent_cascade.settings import (CHARS_PER_TOKEN_ESTIMATE,
+                                    COMPRESSION_MARKER_PILE_MIN_TOKENS,
+                                    COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT,
                                     COMPRESSION_MAX_CONSOLIDATION_TOKENS, COMPRESSION_MIN_USAGE_PCT,
                                     COMPRESSION_REVIEWER_ENABLED, COMPRESSION_REVIEW_MAX_RETRIES,
                                     DEFAULT_MAX_INPUT_TOKENS)
@@ -140,6 +142,61 @@ def _estimate_usage_pct(agent_pool, target_agent_name: str, history) -> float | 
     return current_tokens / effective_limit * 100
 
 
+def _resolve_effective_limit(agent_pool, target_agent_name: str) -> int:
+    """Resolve the reserve-reduced effective input token limit for ``target_agent_name``."""
+    instance = agent_pool.instances.get(target_agent_name) if hasattr(agent_pool, 'instances') else None
+    max_tokens = None
+    if instance is not None:
+        from agent_cascade.api_integration_pkg.tokens import _resolve_max_tokens
+        max_tokens = _resolve_max_tokens(agent_pool, instance)
+    if not max_tokens:
+        max_tokens = DEFAULT_MAX_INPUT_TOKENS
+
+    reserve = getattr(getattr(agent_pool, 'settings', None), 'compression_context_reserve_tokens', 0) or 0
+    effective_limit = max_tokens - reserve
+    return effective_limit if effective_limit > 0 else max_tokens
+
+
+def _should_consolidate(
+    agent_pool,
+    target_agent_name: str,
+    history,
+    marker_indices: list[int],
+    effective_limit: int | None = None,
+) -> tuple[bool, str]:
+    """Return ``(True, reason)`` when L2 consolidation should run (count OR size budget).
+
+    Consolidation collapses ``N -> 2`` markers (subsuming ``N - 1`` oldest into 1 L2 and
+    keeping the newest), so at least 3 markers are required for the size trigger to shrink
+    the pile. When ``COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT <= 0``, only the count
+    threshold applies.
+    """
+    from agent_cascade.settings import COMPRESSION_CONSOLIDATION_THRESHOLD
+
+    marker_count = len(marker_indices)
+    if marker_count >= COMPRESSION_CONSOLIDATION_THRESHOLD:
+        return True, f"count {marker_count} >= {COMPRESSION_CONSOLIDATION_THRESHOLD}"
+    if marker_count < 3 or COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT <= 0:
+        return False, ''
+    try:
+        pile_tokens = _count_message_tokens([history[i] for i in marker_indices])
+    except Exception as e:
+        logger.debug(f"Marker pile token count failed for '{target_agent_name}' (skipping size trigger): {e}")
+        return False, ''
+    if effective_limit is None:
+        try:
+            effective_limit = _resolve_effective_limit(agent_pool, target_agent_name)
+        except Exception:
+            effective_limit = DEFAULT_MAX_INPUT_TOKENS
+    pile_budget = max(
+        COMPRESSION_MARKER_PILE_MIN_TOKENS,
+        int(effective_limit * COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT / 100),
+    )
+    if pile_tokens > pile_budget:
+        return True, f"pile {pile_tokens} tokens > {pile_budget} budget ({marker_count} markers)"
+    return False, ''
+
+
 def measure_context_usage(agent_pool, target_agent_name: str, history) -> tuple[int, int] | None:
     """Authoritative (numerator, denominator) for a post-compression usage readout.
 
@@ -148,10 +205,10 @@ def measure_context_usage(agent_pool, target_agent_name: str, history) -> tuple[
 
       * Numerator: message tokens (``get_message_stats``) PLUS tool-schema tokens
         (``estimate_functions_tokens`` over the instance's active functions), exactly
-        as ``engine/core.py::_count_history_tokens(..., functions=...)`` counts them.
+        as ``engine/token_budget.py::_count_history_tokens(..., functions=...)`` counts them.
       * Denominator: effective limit = max input tokens minus the compression reserve,
         floored to max if that would go <= 0 — mirroring
-        ``engine/core.py::_get_effective_limit`` so the displayed percentage agrees with
+        ``engine/token_budget.py::_get_effective_limit`` so the displayed percentage agrees with
         the trigger that actually fires.
 
     Pure computation (no LLM call, no pool mutation). Tool-schema counting is fail-soft:
@@ -182,21 +239,9 @@ def measure_context_usage(agent_pool, target_agent_name: str, history) -> tuple[
         except Exception as e:
             logger.debug(f"post-compression usage: tool-schema token count skipped for '{target_agent_name}': {e}")
 
-        # Resolve max input tokens, falling back to the settings default.
-        # Imported locally (not at module level): api_integration_pkg.tokens triggers the
-        # package __init__ -> runner -> agent_pool -> full agent stack, which we don't want
-        # pulled into this module's import time.
-        from agent_cascade.api_integration_pkg.tokens import _resolve_max_tokens
-        max_tokens = _resolve_max_tokens(agent_pool, instance)
-        if not max_tokens:
-            max_tokens = DEFAULT_MAX_INPUT_TOKENS
-
         # Effective limit = max minus reserve, floored to max if that goes <= 0.
-        # Mirrors engine/core.py::_get_effective_limit (compression_exec reserve math).
-        reserve = getattr(agent_pool.settings, 'compression_context_reserve_tokens', 0) or 0
-        effective_limit = max_tokens - reserve
-        if effective_limit <= 0:
-            effective_limit = max_tokens
+        # Mirrors engine/token_budget.py::_get_effective_limit (max minus reserve math).
+        effective_limit = _resolve_effective_limit(agent_pool, target_agent_name)
 
         return current_tokens, effective_limit
     except Exception as e:
@@ -403,6 +448,7 @@ def _consolidate_markers(
     agent_pool,
     target_agent_name: str,
     l1_session=None,
+    effective_limit: int | None = None,
 ) -> None:
     """Post-compression hierarchical consolidation.
 
@@ -449,10 +495,13 @@ def _consolidate_markers(
             history = list(target_inst.conversation)
             marker_indices = AgentPool.find_all_marker_indices(history)
 
-            # Guard: need at least threshold markers to consolidate
-            if len(marker_indices) < COMPRESSION_CONSOLIDATION_THRESHOLD:
+            # Guard: need count threshold OR marker-pile token budget exceeded (with >= 3 markers)
+            should_run, _ = _should_consolidate(
+                agent_pool, target_agent_name, history, marker_indices, effective_limit=effective_limit)
+            if not should_run:
                 logger.debug(f"Consolidation skipped for '{target_agent_name}': "
-                             f"only {len(marker_indices)} markers (< {COMPRESSION_CONSOLIDATION_THRESHOLD})")
+                             f"only {len(marker_indices)} markers (< {COMPRESSION_CONSOLIDATION_THRESHOLD}) "
+                             f"and pile within token budget")
                 return
 
             # Use shared marker selection strategy
@@ -565,9 +614,11 @@ def _consolidate_markers(
             current_markers = AgentPool.find_all_marker_indices(current_history)
 
             # Defensive re-check: markers may have changed since Phase 1
-            if len(current_markers) < COMPRESSION_CONSOLIDATION_THRESHOLD:
-                logger.warning(f"Consolidation aborted for '{target_agent_name}': marker count dropped below threshold "
-                               f"during LLM call ({len(current_markers)} < {COMPRESSION_CONSOLIDATION_THRESHOLD})")
+            should_run_p3, _ = _should_consolidate(
+                agent_pool, target_agent_name, current_history, current_markers, effective_limit=effective_limit)
+            if not should_run_p3:
+                logger.warning(f"Consolidation aborted for '{target_agent_name}': trigger condition no longer met "
+                               f"during LLM call ({len(current_markers)} markers)")
                 return
 
             # Re-select markers to consolidate based on current state
@@ -1258,15 +1309,18 @@ def compress_context(
         if not dry_run:
             try:
                 from agent_cascade.agent_pool import AgentPool
-                from agent_cascade.settings import COMPRESSION_CONSOLIDATION_THRESHOLD
 
                 post_history = agent_pool.get_conversation(target_agent_name)
-                marker_count = AgentPool.count_markers(post_history)
+                post_markers = AgentPool.find_all_marker_indices(post_history)
+                marker_count = len(post_markers)
+                should_run, reason = _should_consolidate(
+                    agent_pool, target_agent_name, post_history, post_markers, effective_limit=None)
 
-                if marker_count >= COMPRESSION_CONSOLIDATION_THRESHOLD:
-                    logger.info(f"Triggering hierarchical consolidation for '{target_agent_name}': "
-                                f"{marker_count} markers present, will consolidate oldest {marker_count - 1}")
-                    _consolidate_markers(agent_pool, target_agent_name, l1_session=l1_session)
+                if should_run:
+                    logger.info(f"Triggering hierarchical consolidation for '{target_agent_name}' "
+                                f"({reason}): will consolidate oldest {marker_count - 1}")
+                    _consolidate_markers(agent_pool, target_agent_name, l1_session=l1_session,
+                                         effective_limit=None)
             except Exception as e:
                 logger.error(f"Hierarchical consolidation failed for '{target_agent_name}' (non-fatal): {e}. "
                              f"Normal compression succeeded; markers will be consolidated on next cycle.")

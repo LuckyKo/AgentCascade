@@ -1,31 +1,32 @@
-"""Compression-avalanche — the LLM working set must carry only the LATEST marker.
+"""Marker-stacking preservation + size-triggered L2 consolidation tests.
 
-``slice_history_for_llm`` derives the working set that (a) is summed as the numerator for
-the context-usage trigger / min-usage guard, (b) backs the post-compression usage readout,
-and (c) is the real prompt shipped to the LLM. When it kept every compression marker from a
-consolidation cycle, those quantities were inflated by up to
-``COMPRESSION_CONSOLIDATION_THRESHOLD - 1`` redundant summaries, triggering extra
-compressions before consolidation could collapse them.
-
-Fix: cull the working set to ``[SYS][U0][latest marker][tail]`` in BOTH branches (stacked
-and un-culled). The newest summary is cumulative, so older ones are redundant; the spine ToC
-already exposes even older archived content. These tests prove the bound (size independent
-of marker count), no 0/1-marker regression, and the stable spine-ToC insertion offset. No LLM.
+``slice_history_for_llm`` must preserve all un-subsumed, un-archived compression markers
+(``[SYS][U0][COMP1..COMPn][tail]``) because L1 summaries are incremental, not cumulative.
+To prevent a large marker pile from causing a compression avalanche on smaller context
+windows, L2 consolidation triggers on EITHER marker count (>= threshold) OR marker-pile
+token budget (> COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT% of effective_limit, with at
+least 3 markers).
 """
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from agent_cascade.compression.helpers import build_marker_message  # noqa: E402
+from agent_cascade.compression import core as compression_core  # noqa: E402
+from agent_cascade.compression.helpers import (build_consolidation_marker_message,  # noqa: E402
+                                                build_marker_message)
 from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER, Message  # noqa: E402
 from agent_cascade.pool.conversation import ConversationMixin  # noqa: E402
 from agent_cascade.prompts.dna import COMPRESSION_MARKER  # noqa: E402
+from agent_cascade.settings import (COMPRESSION_CONSOLIDATION_THRESHOLD,  # noqa: E402
+                                    COMPRESSION_MARKER_PILE_MIN_TOKENS,
+                                    COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT)
 
 
 class SlicePool(ConversationMixin):
@@ -36,12 +37,12 @@ class SlicePool(ConversationMixin):
         return msg.get(field, default) if isinstance(msg, dict) else getattr(msg, field, default)
 
     def get_logger(self, name, agent_class):
-        raise RuntimeError('unused')  # spine_toC path is driven directly via the spine_toc arg
+        raise RuntimeError('unused')
 
 
-def _marker(i):
-    """A compression-marker USER message with content unique to ``i`` (so dedup never merges them)."""
-    return build_marker_message(f'--- summary {i} ---', first_ts=1000.0 + i,
+def _marker(i, extra=''):
+    """A compression-marker USER message with unique sentinel ``i``."""
+    return build_marker_message(f'--- summary {i} {extra} ---', first_ts=1000.0 + i,
                                 last_ts=1500.0 + i, n_messages=4)
 
 
@@ -60,10 +61,7 @@ def _markers_in(msgs):
 
 
 def _unculled_history(n_markers):
-    """[SYS][U0][raw][M1][raw][M2]...[raw][Mn][tail] — markers separated by raw segments.
-
-    The gaps force the un-culled cull branch. Latest marker is at the end of the marker run.
-    """
+    """[SYS][U0][raw][M1][raw][M2]...[raw][Mn][tail] — markers separated by raw segments."""
     h = [Message(role=SYSTEM, content='sys prefix'), Message(role=USER, content='u0 first task')]
     for i in range(1, n_markers + 1):
         h.append(Message(role=ASSISTANT, content=f'raw before marker {i}'))
@@ -73,7 +71,7 @@ def _unculled_history(n_markers):
 
 
 def _stacked_history(n_markers):
-    """[SYS][U0][M1][M2]...[Mn][tail] — consecutive markers, forces the stacked branch."""
+    """[SYS][U0][M1][M2]...[Mn][tail] — consecutive markers."""
     h = [Message(role=SYSTEM, content='sys prefix'), Message(role=USER, content='u0 first task')]
     for i in range(1, n_markers + 1):
         h.append(_marker(i))
@@ -81,69 +79,182 @@ def _stacked_history(n_markers):
     return h
 
 
-class TestWorkingSetIsBoundedByLatestMarker:
-    """The working set must not grow with the number of in-memory markers."""
+def _pile_budget(effective_limit):
+    """Marker-pile token budget: max(floor, pct%% of the effective limit). Mirrors
+    ``_should_consolidate``'s budget so the fixtures cannot drift from production."""
+    return max(
+        COMPRESSION_MARKER_PILE_MIN_TOKENS,
+        int(effective_limit * COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT / 100),
+    )
+
+
+class TestNoSilentL1Loss:
+    """All un-subsumed markers survive in slice_history_for_llm."""
 
     @pytest.mark.parametrize('n', [1, 2, 3, 5])
-    def test_unculled_size_independent_of_marker_count(self, n):
+    def test_unculled_keeps_all_markers_and_drops_raw_gaps(self, n):
         out = SlicePool().slice_history_for_llm(_unculled_history(n))
-        # [SYS][U0][latest marker][tail x2] == 5, regardless of N. With the pre-fix
-        # keep-all behaviour this grew to 1+1+N+2, so N=5 would fail here.
-        assert len(out) == 5, f'N={n} working-set size grew with marker count: {len(out)}'
-        assert _markers_in(out) == [_marker(n).content], \
-            f'N={n} working set kept more than the latest marker: {_markers_in(out)!r}'
+        assert len(out) == 2 + n + 2
+        assert _markers_in(out) == [_marker(i).content for i in range(1, n + 1)]
 
     @pytest.mark.parametrize('n', [1, 2, 3, 5])
-    def test_stacked_size_independent_of_marker_count(self, n):
+    def test_stacked_keeps_all_markers(self, n):
         out = SlicePool().slice_history_for_llm(_stacked_history(n))
-        assert len(out) == 5, f'N={n} working-set size grew with marker count: {len(out)}'
-        assert _markers_in(out) == [_marker(n).content], \
-            f'N={n} working set kept more than the latest marker: {_markers_in(out)!r}'
-
-    def test_unculled_exact_shape(self):
-        # The N=5 un-culled working set is exactly [SYS][U0][M5][tail].
-        out = SlicePool().slice_history_for_llm(_unculled_history(5))
-        want = [(SYSTEM, 'sys prefix'), (USER, 'u0 first task'),
-                (USER, _marker(5).content)] + _contents(_tail())
-        assert _contents(out) == want
-
-    def test_stacked_exact_shape(self):
-        out = SlicePool().slice_history_for_llm(_stacked_history(5))
-        want = [(SYSTEM, 'sys prefix'), (USER, 'u0 first task'),
-                (USER, _marker(5).content)] + _contents(_tail())
-        assert _contents(out) == want
-
-
-class TestNoRegressionFewMarkers:
-    """Sessions with no or one compression must be byte-identical to the pre-fix slice."""
+        assert len(out) == 2 + n + 2
+        assert _markers_in(out) == [_marker(i).content for i in range(1, n + 1)]
 
     def test_zero_marker_history_unchanged(self):
         hist = [Message(role=SYSTEM, content='sys'), Message(role=USER, content='u0'),
                 Message(role=ASSISTANT, content='reply')]
         assert _contents(SlicePool().slice_history_for_llm(hist)) == _contents(hist)
 
-    def test_one_marker_stacked_unchanged(self):
-        # [SYS][U0][M1][tail] is its own latest marker — returned as-is.
-        hist = _stacked_history(1)
-        assert _contents(SlicePool().slice_history_for_llm(hist)) == _contents(hist)
-
-    def test_one_marker_unculled_drops_raw_before_marker(self):
-        # A single marker with a raw gap before it: [SYS][U0][raw][M1][tail] -> [SYS][U0][M1][tail].
-        hist = _unculled_history(1)
-        want = [(SYSTEM, 'sys prefix'), (USER, 'u0 first task'),
-                (USER, _marker(1).content)] + _contents(_tail())
-        assert _contents(SlicePool().slice_history_for_llm(hist)) == want
-
 
 class TestSpineTocOffsetStable:
     """The transient spine ToC keeps a constant KV-cache-safe offset after [SYS][U0]."""
 
     @pytest.mark.parametrize('n', [1, 5])
-    def test_toc_inserted_after_u0_before_marker(self, n):
+    def test_toc_inserted_after_u0_before_first_marker(self, n):
         toc = 'SESSION SPINE (archived L2 segments):'
         out = SlicePool().slice_history_for_llm(_unculled_history(n), spine_toc=toc)
-        # ToC sits immediately after [SYS][U0] and just before the (latest) marker; the offset
-        # is identical for any marker count, so the stable prompt prefix is not re-invalidated.
         assert _contents(out)[:3] == [(SYSTEM, 'sys prefix'), (USER, 'u0 first task'), (USER, toc)]
-        assert out[3].content.startswith(COMPRESSION_MARKER)
-        assert out[3].content == _marker(n).content
+        assert out[3].content == _marker(1).content
+        assert out[2 + n].content == _marker(n).content
+
+
+class TestSizeTriggeredConsolidation:
+    """_should_consolidate fires on marker-pile token budget even when count < threshold."""
+
+    def test_fires_below_count_threshold_when_pile_exceeds_budget(self):
+        assert COMPRESSION_CONSOLIDATION_THRESHOLD > 3
+        hist = _stacked_history(3)
+        marker_indices = [2, 3, 4]
+        effective_limit = 50_000
+        pile_budget = _pile_budget(effective_limit)
+        # Simulate a marker pile strictly above pile_budget tokens
+        with patch.object(compression_core, '_count_message_tokens', return_value=pile_budget + 500):
+            should_run, reason = compression_core._should_consolidate(
+                SlicePool(), 'agent', hist, marker_indices, effective_limit=effective_limit)
+        assert should_run is True
+        assert 'pile' in reason
+
+    def test_does_not_fire_below_three_markers_even_if_oversized(self):
+        hist = _stacked_history(2)
+        with patch.object(compression_core, '_count_message_tokens', return_value=999_999):
+            should_run, _ = compression_core._should_consolidate(
+                SlicePool(), 'agent', hist, [2, 3], effective_limit=20_000)
+        assert should_run is False
+
+    def test_disabled_when_budget_pct_zero(self):
+        hist = _stacked_history(3)
+        with patch.object(compression_core, 'COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT', 0.0), \
+             patch.object(compression_core, '_count_message_tokens', return_value=999_999):
+            should_run, _ = compression_core._should_consolidate(
+                SlicePool(), 'agent', hist, [2, 3, 4], effective_limit=20_000)
+        assert should_run is False
+
+    def test_count_threshold_still_triggers_regardless_of_size(self):
+        n = COMPRESSION_CONSOLIDATION_THRESHOLD
+        hist = _stacked_history(n)
+        indices = list(range(2, 2 + n))
+        with patch.object(compression_core, '_count_message_tokens', return_value=10):
+            should_run, reason = compression_core._should_consolidate(
+                SlicePool(), 'agent', hist, indices, effective_limit=100_000)
+        assert should_run is True
+        assert 'count' in reason
+
+
+class TestBigSessionBounded:
+    """§6.4 avalanche bound: a long session's resident L1 pile stays within the size budget.
+
+    Simulates many L1 compressions on a ~117k-token window. The load-bearing production
+    function is ``_should_consolidate`` (count OR size), driven directly at each
+    post-compression check with the real ``COMPRESSION_MARKER_PILE_*`` defaults; on fire the
+    pile is collapsed N->2 (modelled as one L2 roll-up + the newest marker, the documented
+    shrink). The resident pile is exactly what, unbounded, raised the working-set floor toward
+    the 96% force-threshold and produced the ~113-compression avalanche, so bounding it bounds
+    the floor. The non-vacuity control (size trigger OFF) shows the pile ratchets up to the
+    count threshold — i.e. the test fails if the size branch is removed.
+    """
+
+    WINDOW = 117_000          # mimics the observed avalanche session
+    PER_MARKER_TOKENS = 2_500  # ~1-3k-token L1 summaries
+    TURNS = 40
+
+    def _drive(self, size_trigger_enabled):
+        """Run the simulated session; return (max_pile_tokens, max_resident_markers,
+        consolidations)."""
+        resident = []           # marker Messages currently in the working-set pile
+        max_pile = 0
+        max_resident = 0
+        consolidations = 0
+        budget = _pile_budget(self.WINDOW)
+        pct = COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT if size_trigger_enabled else 0.0
+
+        for _ in range(self.TURNS):
+            resident.append(_marker(len(resident) + 1))
+            max_resident = max(max_resident, len(resident))
+            max_pile = max(max_pile, len(resident) * self.PER_MARKER_TOKENS)
+            # Post-compression check history: [SYS][U0][markers][tail]
+            hist = [Message(role=SYSTEM, content='sys'), Message(role=USER, content='u0')]
+            hist.extend(resident)
+            hist.extend(_tail())
+            indices = list(range(2, 2 + len(resident)))
+            with patch.object(compression_core, 'COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT', pct), \
+                 patch.object(compression_core, '_count_message_tokens',
+                              lambda msgs: len(msgs) * self.PER_MARKER_TOKENS):
+                should_run, _reason = compression_core._should_consolidate(
+                    SlicePool(), 'agent', hist, indices, effective_limit=self.WINDOW)
+            if should_run:
+                consolidations += 1
+                # Modelled N->2 shrink: one L2 roll-up (covers the oldest windows) + newest.
+                newest = resident[-1]
+                l2 = build_consolidation_marker_message(
+                    'roll-up', num_summaries_consolidated=max(len(resident) - 1, 1),
+                    first_ts=1000.0, last_ts=1500.0)
+                resident = [l2, newest]
+
+        return max_pile, max_resident, consolidations
+
+    def test_pile_stays_within_budget_and_below_count_threshold(self):
+        budget = _pile_budget(self.WINDOW)
+        max_pile, max_resident, consolidations = self._drive(size_trigger_enabled=True)
+        # (a) Resident pile never drifts above budget by more than one marker's worth
+        #     (we collapse the instant the check sees it exceed budget).
+        assert max_pile <= budget + self.PER_MARKER_TOKENS, (
+            f'resident pile {max_pile} exceeded budget {budget} by more than one marker')
+        # (b) Size fired before the count threshold on this window, so the pile never
+        #     accumulated to COMPRESSION_CONSOLIDATION_THRESHOLD markers.
+        assert max_resident < COMPRESSION_CONSOLIDATION_THRESHOLD, (
+            f'resident markers {max_resident} reached the count threshold; the size trigger '
+            f'failed to bound the pile (budget={budget}, per-marker={self.PER_MARKER_TOKENS})')
+        assert consolidations > 0, 'no consolidation fired despite a growing pile'
+
+    def test_disabled_size_trigger_grows_pile_past_budget(self):
+        """Non-vacuity control: without the size trigger the pile ratchets up to the count
+        threshold, inflating well past the token budget — the pre-fix avalanche signature."""
+        budget = _pile_budget(self.WINDOW)
+        max_pile, max_resident, _ = self._drive(size_trigger_enabled=False)
+        assert max_pile > budget, (
+            f'pile only reached {max_pile} <= budget {budget} without the size trigger; '
+            'the fixture does not reproduce the unbounded growth the trigger prevents')
+        assert max_resident >= COMPRESSION_CONSOLIDATION_THRESHOLD, (
+            f'pile stopped at {max_resident} markers without the size trigger')
+
+
+class TestAbsentMarkerRepresentation:
+    """§6.2 marker-preservation invariant (the marker-leaving invariant).
+
+    ``slice_history_for_llm`` drops NO marker for un-subsumed, un-archived logs, so the set of
+    absent markers is empty — nothing leaves the working set without representation. RED on the
+    cull, GREEN after the revert.
+    """
+
+    def test_slice_drops_no_unarchived_marker(self):
+        # (1) enforcement half: output markers are a superset of input markers for every
+        #     constructed history, so nothing is dropped (the absent set is empty).
+        for hist in (_stacked_history(4), _unculled_history(4),
+                     _stacked_history(1), _unculled_history(1)):
+            present = set(_markers_in(SlicePool().slice_history_for_llm(hist)))
+            for content in _markers_in(hist):
+                assert content in present, (
+                    f'marker dropped without representation: {content[:40]!r}')
