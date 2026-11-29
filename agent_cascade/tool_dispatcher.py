@@ -14,6 +14,7 @@ Design Pattern: Lazy Initialization (same as AgentLifecycleManager, CompressionH
 
 import os
 import time
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 if TYPE_CHECKING:
@@ -209,6 +210,22 @@ class ToolDispatcher:
                 return float(bound)
         return self._dms_cap_bound()
 
+    @contextmanager
+    def _bounded_blocking_tool(self, instance: 'AgentInstance', tool_name: str, bound: float):
+        """Mark the instance as inside a bounded blocking tool (holder-DMS exclusion).
+
+        Saves and restores the prior _in_blocking_tool value, re-stamps
+        last_activity on exit. Used by call_cli_agent, compress_context,
+        generic tools, and the lazy-MCP pre-flight.
+        """
+        prev = instance._in_blocking_tool
+        instance._in_blocking_tool = (tool_name, time.monotonic(), bound)
+        try:
+            yield
+        finally:
+            instance._in_blocking_tool = prev
+            self.pool._mark_activity(instance.instance_name)
+
     # ── Main Tool Execution Entry Point ──────────────────────────────────────
 
     def execute_tool(self,
@@ -269,14 +286,8 @@ class ToolDispatcher:
             # capped at holder_dms_max_bound_s. Async launches return fast; cleared in finally.
             cli_timeout, _ = self._resolve_cli_timeout(resolved)
             cli_bound = float(cli_timeout) + _CLI_AGENT_TEARDOWN_MARGIN_S
-            instance._in_blocking_tool = ('call_cli_agent', time.monotonic(), cli_bound)
-            try:
+            with self._bounded_blocking_tool(instance, 'call_cli_agent', cli_bound):
                 result = self.handle_call_cli_agent(resolved, instance)
-            finally:
-                instance._in_blocking_tool = None
-                # DMS post-return re-stamp (t293-followup): the sync run held the permit silently, so
-                # re-stamp last_activity on return.
-                self.pool._mark_activity(instance.instance_name)
             self.engine._cache_tool_args(instance.instance_name, tool_name, resolved)
             return result
         elif tool_name == 'compress_context':
@@ -285,14 +296,8 @@ class ToolDispatcher:
             # _llm_call_active on the holder, so a long forced compression is otherwise DMS-vulnerable
             # (plan t292 — same defect class). Mark it with the settings cap (compression is bounded by
             # its own LLM call, not a tool-declared bound) and clear in finally.
-            instance._in_blocking_tool = ('compress_context', time.monotonic(), self._dms_cap_bound())
-            try:
+            with self._bounded_blocking_tool(instance, 'compress_context', self._dms_cap_bound()):
                 result = self.engine.compression_handler.handle_compress_tool(resolved, instance, instance.instance_name)
-            finally:
-                instance._in_blocking_tool = None
-                # DMS post-return re-stamp (t293-followup): compression is silent the whole time, so
-                # re-stamp last_activity on return — see marker note above.
-                self.pool._mark_activity(instance.instance_name)
             self.engine._cache_tool_args(instance.instance_name, tool_name, resolved)
             return result
         else:
@@ -337,8 +342,7 @@ class ToolDispatcher:
             # AttributeError-prone. The marker exists ONLY while actually inside _call_tool, so it
             # never fires between LLM attempts (the retry-loop wedge stays terminated).
             bound = self._resolve_dms_bound(tool_obj, tool_name, resolved, instance)
-            instance._in_blocking_tool = (tool_name, time.monotonic(), bound)
-            try:
+            with self._bounded_blocking_tool(instance, tool_name, bound):
                 result = template._call_tool(
                     tool_name,
                     resolved,
@@ -351,11 +355,6 @@ class ToolDispatcher:
                     is_first_guard=is_first_guard,
                     is_last_guard=is_last_guard,
                 )
-            finally:
-                instance._in_blocking_tool = None
-                # DMS post-return re-stamp (t293-followup): a long sync tool held the permit silently,
-                # so re-stamp last_activity on return — see marker note above.
-                self.pool._mark_activity(instance.instance_name)
             self.engine._cache_tool_args(instance.instance_name, tool_name, resolved)
             return result
 
@@ -387,13 +386,8 @@ class ToolDispatcher:
             if server is None or not mgr.is_parked(server):
                 return  # not an MCP tool / unknown server / already connected/connecting/off
             bound = lazy_connect_dms_bound()
-            prev = instance._in_blocking_tool
-            instance._in_blocking_tool = (f'mcp:{server}', time.monotonic(), bound)
-            try:
+            with self._bounded_blocking_tool(instance, f'mcp:{server}', bound):
                 connected = mgr.ensure_connected(server, pool=self.pool)
-            finally:
-                instance._in_blocking_tool = prev
-                self.pool._mark_activity(instance.instance_name)
             if not connected:
                 logger.debug('[lazy-mcp] on-use connect of %r failed (degrading to stub error)', server)
         except Exception as e:  # noqa: BLE001 — pre-flight must never break the tool call
