@@ -38,6 +38,11 @@ _REUSE_IDLE_EPSILON = 0.1
 from agent_cascade.skills.manager import _is_explicit_skill_list
 
 
+def _conversation_head_is_system(messages) -> bool:
+    """True if *messages* is a non-empty list whose first element has role == SYSTEM."""
+    return bool(messages) and getattr(messages[0], 'role', None) == SYSTEM
+
+
 class SystemAgentMixin:
     """Create, reuse, launch, and surface system agents."""
 
@@ -128,8 +133,7 @@ class SystemAgentMixin:
                     with _existing_inst._state_lock:
                         _early_state = _existing_inst.state
                     if _early_state in (AgentState.IDLE, AgentState.TERMINATED):
-                        if _existing_inst.conversation and len(_existing_inst.conversation) > 0 \
-                                and getattr(_existing_inst.conversation[0], 'role', None) == SYSTEM:
+                        if _conversation_head_is_system(_existing_inst.conversation):
                             _is_early_recall = True
             except Exception as e:  # noqa: BLE001 - never block delegation on a check failure
                 logger.debug('[SKILL-ADVISOR] Early recall check failed (treating as new): %s', e)
@@ -203,8 +207,8 @@ class SystemAgentMixin:
                                       advisor_recommended_skills: Optional[List[str]],
                                       advisor_task_notes: str) -> Tuple[Any, dict]:
         """Build or preserve the child system message and resolve/inject skills."""
-        _is_recall = is_reuse and not session_was_loaded and bool(inst.conversation) \
-            and getattr(inst.conversation[0], 'role', None) == SYSTEM
+        _is_recall = is_reuse and not session_was_loaded \
+            and _conversation_head_is_system(inst.conversation)
         task_text = args.get('task', '')
         skill_manager = getattr(self.pool, 'skill_manager', None)
         context_text = args.get('context', '')  # only used in else branch for resolve_load_skill
@@ -823,7 +827,7 @@ class SystemAgentMixin:
         below and are intentionally NOT duplicated here (single source of truth).
         """
         conv = inst.conversation
-        if not conv or getattr(conv[0], 'role', None) != SYSTEM:
+        if not _conversation_head_is_system(conv):
             return False
         # Hold the reference FIRST: reset_conversation() clears the list, so sys_msg must be
         # captured before it. rebuild_conversation([sys_msg]) then re-sets conversation to
@@ -1067,7 +1071,7 @@ class SystemAgentMixin:
 
             # 8. Conversation present and starting with a SYSTEM message (the prefix we keep).
             conv = inst.conversation
-            if not conv or getattr(conv[0], 'role', None) != SYSTEM:
+            if not _conversation_head_is_system(conv):
                 logger.debug('[SECURITY_REUSE] %s ineligible (gate=bad_conversation_head, rid=%s): len=%d head_role=%r',
                              instance_name, rid, len(conv), getattr(conv[0], 'role', None) if conv else None)
                 return _reject(ReuseRejectReason.BAD_CONVERSATION_HEAD)
