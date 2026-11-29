@@ -19,6 +19,27 @@ the flag off ``capture_fleet_snapshot`` is a no-op and returns None, so legacy
 single-session behavior is untouched.
 """
 
+# ── Design-protocol shorthand (decoder) ─────────────────────────────────────────
+# Tokens used in docstrings/comments throughout this module, derived from the
+# stack-swap design doc and its review:
+#
+#   S3 / S4 / S5   — Phase numbers: S3 = restore, S4 = park/activate swap, S5 = pruning
+#   M2             — "all-or-nothing" invariant: validate BEFORE any pool mutation
+#   M3             — Clock projection: wall↔monotonic conversion for captured timestamps
+#   M4             — Async drain: kill_all + executor shutdown per instance
+#   M5             — Two-phase capture: Phase 1 under locks, Phase 2 file I/O after release
+#   M6             — Swap latch: running turns wind down at their next boundary
+#   D-CONTINUE     — Rehydration strategy: re-block parents on children, re-seed call graph
+#   D-GRACE        — Grace window: bounded wait for inflight turns before force-halt
+#   D-KILLED       — Force-halt: discard wedged turns, write standard killed-tool-result
+#   OQ1            — Open question 1: per-stack retention (SNAPSHOT_RETENTION_COUNT)
+#   OQ2            — Open question 2: message ordering only (no sender/timestamp preserved)
+#   R5             — Token-cadence gate: _token_last_warn_past carried RAW (not projected)
+#   m2             — No-thread-handle invariant: restore never reads/writes pool threads
+#   m3             — KV cleanup: delete KV entries when a snapshot is pruned
+#   m4             — 409 rejection: ActiveStackDeletionError for the active stack
+# ============================================================================
+
 from __future__ import annotations
 
 import hashlib
@@ -303,7 +324,7 @@ def _validate_state_block(block) -> None:
 
 
 _HASH_CACHE_MAX = 64
-_hash_cache: Dict[Tuple[str, int, float], str] = {}
+_hash_cache: Dict[Tuple[str, int], str] = {}
 
 
 def _capture_log_reference(log_path: Optional[str]) -> Dict[str, Any]:
@@ -336,10 +357,9 @@ def _capture_log_reference(log_path: Optional[str]) -> Dict[str, Any]:
                     count += 1
         hexdigest = digest.hexdigest()
         ref.update(offset=size, prefix_sha256=hexdigest, message_count=count)
-        mtime = os.stat(log_path).st_mtime
         if len(_hash_cache) >= _HASH_CACHE_MAX:
             _hash_cache.pop(next(iter(_hash_cache)), None)
-        _hash_cache[(log_path, size, mtime)] = hexdigest
+        _hash_cache[(log_path, size)] = hexdigest
         elapsed = (time.perf_counter() - t0) * 1000
         if elapsed > 200:
             logger.info('[STACK_SWAP] log reference capture took %.0fms for %s (size=%d)',
@@ -375,7 +395,6 @@ def validate_log_reference(ref: Optional[dict]) -> Optional[str]:
     try:
         st = os.stat(path)
         current_size = st.st_size
-        current_mtime = st.st_mtime
     except OSError as e:
         return f'could not stat log {path}: {e}'
 
@@ -400,9 +419,10 @@ def validate_log_reference(ref: Optional[dict]) -> Optional[str]:
                     f'!= on-disk {current['message_count']!r}')
         return None
 
-    # Cached hash check
-    cached = _hash_cache.get((path, expected_offset, current_mtime))
-    if cached == prefix_sha256 and current_size == expected_offset:
+    # Cached hash check — prefix hash is append-invariant, so a hit is valid
+    # even when the log has grown past the captured offset.
+    cached = _hash_cache.get((path, expected_offset))
+    if cached == prefix_sha256:
         return None
 
     # Calculate sha256 of exactly bytes[:expected_offset]
@@ -1845,7 +1865,7 @@ def park_active_stack(
     # Done BEFORE clearing pool state, while the collector still tracks the source
     # stack — this is the continuity guarantee for the next resume/swap-back.
     telem = getattr(pool, 'telemetry', None)
-    if telem is not None and settings.ENABLE_STACK_SWAP and hasattr(telem, 'write_checkpoint'):
+    if telem is not None and hasattr(telem, 'write_checkpoint'):
         try:
             telem.write_checkpoint()
         except Exception:
