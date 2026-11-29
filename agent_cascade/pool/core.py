@@ -430,7 +430,7 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         )
         self._skill_cache_idle_thread.start()
 
-        # ── Memory-Hint System (feature: memory_hint, plan §2.2 / §6.3) ───────
+        # ── Memory-Hint System ─────────────────────────────────────────────────
         # Best-effort: the manager is always created (so a runtime UI toggle takes
         # effect without restart), but its worker + startup rescan only run when
         # memory_hint_enabled. Any init failure is swallowed — hints are non-critical.
@@ -602,7 +602,7 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
             return
         self._shutdown_done = True
 
-        # ── (1) idle-checker: bounded stop+join (the previously-dead stop_and_join) ──
+        # ── (1) idle-checker: bounded stop+join ─────────────────────────────────
         try:
             self._idle.stop_and_join(timeout=2.0)
         except Exception as e:  # noqa: BLE001 — a failing stop must never break teardown
