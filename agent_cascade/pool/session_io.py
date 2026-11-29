@@ -129,6 +129,14 @@ class SessionIOMixin:
             p = ws / p
         return p
 
+    @staticmethod
+    def _filter_dicts(items: list, source_tag: str) -> list:
+        """Keep only dict items; log a debug message if any non-dict items were dropped."""
+        filtered = [msg for msg in items if isinstance(msg, dict)]
+        if len(filtered) != len(items):
+            logger.debug(f"{source_tag}: filtered {len(items) - len(filtered)} non-dict items")
+        return filtered
+
     def _save_instance_state(self, names: set) -> dict:
         """Save state for a set of instance names before bulk dismissal.
 
@@ -531,16 +539,14 @@ class SessionIOMixin:
         try:
             item = json.loads(log_input)
             if isinstance(item, list):
-                filtered = [msg for msg in item if isinstance(msg, dict)]
-                if len(filtered) != len(item):
-                    logger.debug(f"_parse_json_input: filtered {len(item)-len(filtered)} non-dict items from JSON block")
+                filtered = self._filter_dicts(item, '_parse_json_input')
                 # Session boundary detection: keep only last session's messages
                 return self._extract_last_session(filtered), {}
             elif isinstance(item, dict):
                 if 'history' in item:
                     history = item['history']
                     if isinstance(history, list):
-                        filtered = [msg for msg in history if isinstance(msg, dict)]
+                        filtered = self._filter_dicts(history, '_parse_json_input')
                         meta = {}
                         if 'metadata' in item:
                             meta.update(item['metadata'])
@@ -585,9 +591,7 @@ class SessionIOMixin:
             else:
                 result['messages'].append(item)
         elif isinstance(item, list):
-            filtered = [msg for msg in item if isinstance(msg, dict)]
-            if len(filtered) != len(item):
-                logger.debug(f"_parse_json_line: filtered {len(item)-len(filtered)} non-dict items from inline list")
+            filtered = self._filter_dicts(item, '_parse_json_line')
             result['messages'].extend(filtered)
 
         return result
