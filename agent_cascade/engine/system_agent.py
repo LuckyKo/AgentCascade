@@ -43,6 +43,35 @@ def _conversation_head_is_system(messages) -> bool:
     return bool(messages) and getattr(messages[0], 'role', None) == SYSTEM
 
 
+def _classify_load_skill_mode(value) -> str:
+    """Classify a ``load_skill`` value into a gate-mode token.
+
+    Handles every shape an LLM may emit:
+      * JSON-encoded list string (``'["NONE"]'``) → decoded then classified
+      * list → contains AUTO? → AUTO; contains NONE? → NONE; else EXPLICIT
+      * plain string → upper-cased (e.g. ``'none'`` → ``'NONE'``)
+      * anything else → AUTO (safe default)
+    """
+    if isinstance(value, str) and value.strip().startswith('['):
+        import json as _json_gate
+        try:
+            _decoded = _json_gate.loads(value)
+        except (ValueError, TypeError):
+            _decoded = None
+        if isinstance(_decoded, list):
+            value = _decoded
+    if isinstance(value, list):
+        _tokens = [str(x).strip().upper() for x in value]
+        if LOAD_SKILL_AUTO in _tokens:
+            return LOAD_SKILL_AUTO
+        if LOAD_SKILL_NONE in _tokens:
+            return LOAD_SKILL_NONE
+        return 'EXPLICIT'
+    if isinstance(value, str):
+        return value.strip().upper()
+    return LOAD_SKILL_AUTO
+
+
 class SystemAgentMixin:
     """Create, reuse, launch, and surface system agents."""
 
@@ -65,30 +94,7 @@ class SystemAgentMixin:
         # the advisor only runs in AUTO mode. A list of explicit skill names (native
         # or JSON-encoded) is EXPLICIT and skips the advisor; a list that CONTAINS
         # the AUTO token means "auto + extras" and still runs it.
-        if isinstance(load_skill_value, str) and load_skill_value.strip().startswith('['):
-            # Decode a JSON-encoded list string into a real list so it hits the list
-            # branch below. An unparseable '['-prefixed string falls through to the
-            # literal-string branch (safe default).
-            import json as _json_gate
-            try:
-                _decoded = _json_gate.loads(load_skill_value)
-            except (ValueError, TypeError):
-                _decoded = None
-            if isinstance(_decoded, list):
-                load_skill_value = _decoded
-        if isinstance(load_skill_value, list):
-            _tokens = [str(x).strip().upper() for x in load_skill_value]
-            if LOAD_SKILL_AUTO in _tokens:
-                load_skill_mode_upper = LOAD_SKILL_AUTO
-            elif LOAD_SKILL_NONE in _tokens:
-                load_skill_mode_upper = LOAD_SKILL_NONE
-            else:
-                load_skill_mode_upper = 'EXPLICIT'
-        elif isinstance(load_skill_value, str):
-            load_skill_mode_upper = load_skill_value.strip().upper()
-        else:
-            # Unknown/non-str, non-list shape: preserve the prior safe default of AUTO.
-            load_skill_mode_upper = LOAD_SKILL_AUTO
+        load_skill_mode_upper = _classify_load_skill_mode(load_skill_value)
         auto_skill_mode = getattr(self.pool.settings, 'auto_skill_mode', 'basic')
         _skill_mgr_gate = getattr(self.pool, 'skill_manager', None)
 
@@ -264,10 +270,7 @@ class SystemAgentMixin:
             if skill_manager and global_skills_enabled:
                 # (1) Matched/auto skills - gated by the PER-CALL load_skill arg.
                 #     NONE -> no matched skills; otherwise resolve as before.
-                if isinstance(load_skill_value, str):
-                    load_skill_mode_upper = load_skill_value.strip().upper()
-                else:
-                    load_skill_mode_upper = 'AUTO'
+                load_skill_mode_upper = _classify_load_skill_mode(load_skill_value)
                 if load_skill_mode_upper != LOAD_SKILL_NONE and auto_skill_mode != AUTO_SKILL_MODE_NONE:
                     # Basic ("basic") / Advanced ("advanced") behavior - unchanged.
                     if advisor_recommended_skills is not None:
