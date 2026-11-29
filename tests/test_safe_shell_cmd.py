@@ -625,6 +625,17 @@ def test_find_delete_and_cd_prefix_guards():
     check_cd('cd-safe', f'cd {inside} && ls', True)
     check_cd('cd-safe', 'ls', True)
 
+    # Windows drive-change switch: `cd /d <path>` must resolve the PATH, not "/d <path>".
+    # Leaving the switch in the target made every `cd /d ...` command fail containment and
+    # fall into the human approval gate (a system agent has no human → deadlock).
+    from agent_cascade.operation_manager.shell import ON_WINDOWS
+    if ON_WINDOWS:
+        check_cd('cd-safe', f'cd /d {inside} && git rev-parse HEAD', True)
+        check_cd('cd-escape', f'cd /d {outside} && cat secret.txt', False)
+        check_cd('cd-escape', 'cd /d && ls', False)
+        check_cd('cd-escape', 'cd /d .. && ls', False)
+        assert OperationManager._extract_cd_target(f'cd /d {inside} && ls') == inside
+
     assert not failed, f"{len(failed)} guard tests failed: {failed}"
 
 

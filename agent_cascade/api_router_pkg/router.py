@@ -1022,12 +1022,34 @@ class APIRouter:
             timeout=REACQUIRE_TIMEOUT,
         )
 
-        # Store the new permit under the state lock. No other thread can grant this
-        # instance a second permit: SlotPool keys holders by instance name and the
-        # check-before-acquire above already confirmed we hold nothing on this key.
+        # Store the new permit under the state lock. The check-before-acquire above ran
+        # OUTSIDE this lock, so a concurrent post-yield restore (SlotLifecycleMixin
+        # .reacquire_for, e.g. the Security guard returning the caller's slot) can store
+        # its own permit in the window while this acquire was blocked in the FIFO. That
+        # restore is now atomic too, but "atomic" only means it cannot race ITSELF — the
+        # overwrite here would still orphan whichever permit lost. So re-check under the
+        # lock and drop OUR acquire if a permit landed first: never hold two permits on
+        # one instance (single-permit invariant), never orphan one.
         with instance._state_lock:
-            instance._slot_release = release_cb
-            instance._slot_key = desired_key
+            already_held = getattr(instance, '_slot_release', None) is not None
+            if not already_held:
+                instance._slot_release = release_cb
+                instance._slot_key = desired_key
+
+        if already_held:
+            # Release OUTSIDE the state lock — the pool's condition may wake waiters.
+            try:
+                if release_cb is not None:
+                    release_cb()
+            except Exception:
+                logger.error(f"[SLOTPOOL] instance={inst_name} pool={desired_key} "
+                             f"action=acquire-grant-drop reason='permit already held' — releasing "
+                             f"the just-acquired permit FAILED; the pool may stay held", exc_info=True)
+            logger.warning(f"[SLOTPOOL] instance={inst_name} pool={desired_key} "
+                           f"action=acquire-grant-drop reason='permit already held' — a concurrent "
+                           f"restore stored its permit first; released this acquire instead of "
+                           f"overwriting it")
+            return True
 
         logger.debug(f"[SLOTPOOL] instance={inst_name} pool={desired_key} "
                      f"action=acquire-grant waiters={self._pool_waiter_count(desired_key)}{origin_suffix}")

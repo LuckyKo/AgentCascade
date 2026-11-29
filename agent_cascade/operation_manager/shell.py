@@ -25,6 +25,20 @@ MAX_SHELL_TIMEOUT = 3600  # Maximum allowed shell command timeout (1 hour)
 # Platform flag (evaluated once at import time)
 ON_WINDOWS = os.name == 'nt'
 
+# Windows `cd /d <path>` drive-change switch. The switch is not part of the target:
+# leaving it in makes the cd-containment resolver treat "/d N:\..." as a relative
+# path, so a read-only command is denied auto-approval and (for a system agent)
+# falls into the human approval gate, which has no human → deadlock.
+_CD_WINDOWS_FLAG_RE = re.compile(r'^/d\s*', re.IGNORECASE)
+
+# Rejection for a strict read-only command whose cd target resolves outside the
+# allowed roots. Restricted (system-invoked) agents have no human in the loop, so
+# this is REJECTED instead of prompted — distinct from the unsafe-command message
+# so the agent can correct the path rather than switch tools.
+RESTRICTED_OUTSIDE_MSG = ('REJECTED: Command not allowed for system agents. The command '
+                          '(or its cd target) resolves outside the permitted folders. '
+                          'Use __help to see allowed commands.')
+
 # Matches a Python launcher (python / python3 / py) followed by a -c or -e flag.
 # Used by ShellMixin._detect_multiline_python (BUG_0012); the argument itself is
 # scanned separately with quote-state tracking so inner quotes don't hide newlines.
@@ -646,12 +660,21 @@ class ShellMixin:
         """Return the target of a leading 'cd <target> &&'/'cd <target>;' prefix, or
         None if the command has no cd prefix. A targetless 'cd &&' returns '' so the
         caller distinguishes it from "no cd prefix" and rejects it (bare cd moves to
-        $HOME). Mirrors _strip_cd_prefix's parse."""
+        $HOME). Mirrors _strip_cd_prefix's parse.
+
+        On Windows the drive-change switch (``cd /d <path>``) is stripped first: it is
+        part of the cd invocation, not the target, and leaving it in makes the
+        containment resolver reject a legitimate read-only command. A bare ``cd /d``
+        therefore yields '' and is rejected exactly like a bare ``cd``.
+        """
         sep_match = re.search(r'\s*(&&|;)\s*', cmd)
         if sep_match:
             prefix = cmd[:sep_match.start()].strip()
             if prefix.lower().startswith('cd'):
-                return prefix[2:].strip()
+                target = prefix[2:].strip()
+                if ON_WINDOWS:
+                    target = _CD_WINDOWS_FLAG_RE.sub('', target, count=1).strip()
+                return target
         return None
 
     @staticmethod
@@ -1395,6 +1418,14 @@ class ShellMixin:
             if ShellMixin._primary_is_network_capable(command):
                 return ('REJECTED: Network access (curl/python) is not allowed for system '
                         'agents. Only read-only filesystem/git commands are permitted.')
+            # Fail closed: `strict` alone does not guarantee auto-approval — the cd
+            # containment check inside evaluate_shell_command_safety can still deny a
+            # structurally read-only command (target outside the allowed roots). A system
+            # agent has no human in the loop, so REJECT here instead of prompting:
+            # request_user_approval would block until timeout and, on the Security guard,
+            # spawn a nested security check that deadlocks against the check in progress.
+            if not is_safe:
+                return RESTRICTED_OUTSIDE_MSG
 
         # BUG_0425: dry-run returns the command-echo preview AFTER the restricted-agent
         # security rejection (security still enforced) but BEFORE the approval gate and before

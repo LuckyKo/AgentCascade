@@ -6,7 +6,7 @@ from typing import Optional, Union
 
 from agent_cascade.async_shell import _elapsed_for_task
 from agent_cascade.operation_manager.shell import (MAX_SHELL_TIMEOUT, ON_WINDOWS,
-                                                  ShellMixin)
+                                                  RESTRICTED_OUTSIDE_MSG, ShellMixin)
 from agent_cascade.prompts.dna import TOOL_METADATA
 from agent_cascade.settings import (ASYNC_SHELL_DEFAULT_TIMEOUT, AUTO_ASYNC_TIMEOUT_THRESHOLD,
                                     DEFAULT_AUTO_ASYNC_HEARTBEAT, SAFE_MODE_AUTO_RAM_FLOOR_MB,
@@ -981,6 +981,13 @@ class ShellCmd(BaseTool):
             return '[shell_cmd] Dry-run unavailable (no operation_manager attached).'
 
         if not is_safe:
+            # Fail closed for restricted (system-invoked) agents: the strict gate above
+            # only rejects structurally unsafe commands; the widened decision can still
+            # deny a read-only one (cd target outside the allowed roots). A system agent
+            # has no human in the loop, so REJECT rather than prompt — request_user_approval
+            # would block until timeout and (Security guard) nest another security check.
+            if self._is_restricted(agent_name):
+                return RESTRICTED_OUTSIDE_MSG
             description = (f"⚠️ **SECURITY WARNING**: This is a host shell command running in async (background) mode. "
                            f"It can potentially bypass folder restrictions!\n\n"
                            f"**CWD**: {resolved_cwd}\n"

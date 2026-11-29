@@ -36,6 +36,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from agent_cascade.agent_instance import AgentState
 from agent_cascade.api_router import EndpointScheduler
 from agent_cascade.slot_queue import SlotQueueTimeout
 
@@ -197,6 +198,11 @@ class TestT3SecurityYieldReacquire:
         parent_inst._state_lock = threading.RLock()
         parent_inst._slot_release = parent_release
         parent_inst._slot_key = None
+        # Mid-turn active run: caller yields its permit to the child then reacquires.
+        # BUG_0449 drops a re-acquired permit on a non-active run, so pin the caller
+        # as RUNNING (a MagicMock auto-creates truthy is_terminated/state otherwise).
+        parent_inst.is_terminated = False
+        parent_inst.state = AgentState.RUNNING
 
         # Child (Security) will run on a separate thread; it needs the SAME pool.
         child_held_during_run = [False]
@@ -279,6 +285,11 @@ class TestT4CompressorYieldReacquire:
         caller_inst._state_lock = threading.RLock()
         caller_inst._slot_release = caller_release
         caller_inst._slot_key = None
+        # Mid-turn active run: caller yields its permit to the compressor then reacquires.
+        # BUG_0449 drops a re-acquired permit on a non-active run, so pin the caller as
+        # RUNNING (a MagicMock auto-creates truthy is_terminated/state otherwise).
+        caller_inst.is_terminated = False
+        caller_inst.state = AgentState.RUNNING
 
         # Record the order of observable events to assert in-order yield→run→reacquire.
         events: List[str] = []
@@ -552,6 +563,11 @@ class TestT5ReacquireTimeout:
         inst._state_lock = threading.RLock()
         inst._slot_release = None  # Already released before reacquire attempt.
         inst._slot_key = None
+        # Mid-turn active run: caller yields to the child then re-acquires at the FIFO tail.
+        # BUG_0449 drops the grant on a non-active run, so pin the caller as RUNNING (a
+        # MagicMock auto-creates truthy is_terminated/state otherwise).
+        inst.is_terminated = False
+        inst.state = AgentState.RUNNING
 
         # Run the (blocking) reacquire on its own thread: it times out in the fast
         # window, then re-enters the FIFO at the tail and blocks until granted.
@@ -583,6 +599,83 @@ class TestT5ReacquireTimeout:
         assert result_box == [True], 'reacquire_for should return True once granted at tail'
         assert inst._slot_release is not None, \
             '_slot_release must be re-bound (never left slotless) after unbounded grant'
+
+
+# ============================================================================
+# T9 — Re-acquire stale-drop guard (run-exit handoff, BUG_0449)
+# ============================================================================
+
+class TestT9ReacquireStaleDropGuard:
+    """reacquire_for() must DROP (release, not store) a freshly-acquired permit when
+    the run that yielded the slot is no longer active. Otherwise a queued restore on
+    an IDLE/TERMINATED instance parks a permit no thread will ever release, wedging
+    the shared conc=0 pool fleet-wide. Pin both directions: an ACTIVE run stores the
+    permit; IDLE / TERMINATED runs release the just-acquired permit and leave the pool
+    free."""
+
+    _SHARED = '_shared_sequential_slot_'
+
+    @staticmethod
+    def _make_inst(state):
+        """Caller that has already yielded its slot (_slot_release None)."""
+        inst = MagicMock()
+        inst.instance_name = 'caller'
+        inst.agent_class = 'coder'
+        inst._state_lock = threading.RLock()
+        inst._slot_release = None
+        inst._slot_key = None
+        # is_terminated stays False so the drop is driven by STATE, not the flag.
+        inst.is_terminated = False
+        inst.state = state
+        return inst
+
+    @staticmethod
+    def _running(scheduler):
+        pool = scheduler._pools[TestT9ReacquireStaleDropGuard._SHARED]
+        with pool._cond:
+            return list(pool._running)
+
+    def test_running_run_stores_permit(self, scheduler):
+        """Active run (RUNNING): the reacquired permit is bound to the caller."""
+        engine = _make_engine(scheduler, 'http://seq-api', conc=0)
+        inst = self._make_inst(AgentState.RUNNING)
+
+        assert engine.reacquire_for(inst, 'caller', 'after_child') is True
+        assert inst._slot_release is not None, \
+            'An active run must store the re-acquired permit'
+        assert inst._slot_key == self._SHARED
+        assert 'caller' in self._running(scheduler), \
+            'Stored permit must make the caller a live holder in the pool'
+
+        inst._slot_release()
+        assert self._running(scheduler) == [], 'Cleanup: permit must release cleanly'
+
+    def test_idle_run_drops_permit(self, scheduler):
+        """IDLE run (run-exit handoff): the permit is released, not stored."""
+        engine = _make_engine(scheduler, 'http://seq-api', conc=0)
+        inst = self._make_inst(AgentState.IDLE)
+
+        # reacquire_for still returns True (the acquire was handled), but the permit
+        # must be released rather than parked on a run that can never release it.
+        assert engine.reacquire_for(inst, 'caller', 'after_child') is True
+        assert inst._slot_release is None, \
+            'IDLE run must NOT store the re-acquired permit'
+        assert inst._slot_key is None, 'Dropped permit must leave _slot_key unset'
+        # The just-acquired permit must be RELEASED, so the pool is not wedged.
+        assert 'caller' not in self._running(scheduler), \
+            'Dropped permit must be released, never left held in the pool'
+
+    def test_terminated_run_drops_permit(self, scheduler):
+        """TERMINATED run: same drop-and-release as IDLE (state branch of the guard)."""
+        engine = _make_engine(scheduler, 'http://seq-api', conc=0)
+        inst = self._make_inst(AgentState.TERMINATED)
+
+        assert engine.reacquire_for(inst, 'caller', 'after_child') is True
+        assert inst._slot_release is None, \
+            'TERMINATED run must NOT store the re-acquired permit'
+        assert inst._slot_key is None
+        assert 'caller' not in self._running(scheduler), \
+            'Dropped permit must be released, never left held in the pool'
 
 
 if __name__ == '__main__':

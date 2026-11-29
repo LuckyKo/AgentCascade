@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from typing import Any, Optional
 
-from agent_cascade.agent_instance import AgentInstance
+from agent_cascade.agent_instance import ACTIVE_STATES, AgentInstance
 from agent_cascade.exceptions import AgentTerminatedError
 from agent_cascade.log import logger
 from agent_cascade.settings import POST_YIELD_REACQUIRE_TIMEOUT, REACQUIRE_TIMEOUT
@@ -426,6 +426,67 @@ class SlotLifecycleMixin:
             kwargs['hard_cap'] = hard_cap
         return router.scheduler.acquire(**kwargs)
 
+    @staticmethod
+    def _run_still_wants_slot(instance: Any) -> bool:
+        """True if the instance's run is still active (can use a re-acquired permit).
+
+        Must be read under ``instance._state_lock`` (the caller holds it). IDLE/TERMINATED
+        means the run that yielded the slot has already ended, so no thread will ever
+        release a permit stored now. Instances without a state attribute (test doubles /
+        legacy objects) are treated as active so their behavior is unchanged.
+        """
+        if getattr(instance, 'is_terminated', False):
+            return False
+        state = getattr(instance, 'state', None)
+        return state is None or state in ACTIVE_STATES
+
+    def _store_reacquired_permit(self, instance: Any, holder_name: str, slot_info: dict,
+                                 release_cb: Any) -> bool:
+        """Store a freshly acquired permit, or release it when the acquire is stale.
+
+        The check and the store happen under ONE ``instance._state_lock`` acquisition —
+        the same lock every other ``_slot_release`` writer uses — so this is race-proof
+        against the caller's own ``sync_sticky_slot``. Two conditions make the acquire
+        stale:
+
+          1. A permit is already stored (the caller re-acquired on its own while this
+             restore was blocked in the FIFO). Storing ours would overwrite theirs and
+             orphan the first acquisition (LEAK #4).
+          2. The run that yielded the slot is gone (IDLE / TERMINATED). This is the
+             run-exit handoff: the drop-exit release grants the queued restore a permit
+             on an instance that will never release it, wedging the shared conc=0 pool
+             for the whole fleet.
+
+        In both cases the just-acquired permit is released and True is returned (the
+        caller needs no further action). The release runs OUTSIDE the state lock — the
+        pool's condition may wake waiters.
+        """
+        key = slot_info.get('slot_key')
+        with instance._state_lock:
+            already_held = getattr(instance, '_slot_release', None) is not None
+            wanted = (not already_held) and self._run_still_wants_slot(instance)
+            if wanted:
+                instance._slot_release = release_cb
+                instance._slot_key = key
+        if wanted:
+            return True
+
+        reason = 'permit already held' if already_held else 'run no longer active'
+        try:
+            release_cb()
+        except Exception:
+            # A failed release here would leak the permit; log loudly with the pool key
+            # so the next stall diagnosis names it. Never mask the caller's flow.
+            logger.error(f"[SLOTPOOL] instance={holder_name} pool={key} "
+                         f"action=reacquire-stale-drop reason='{reason}' — releasing the "
+                         f"stale permit FAILED; the pool may stay held", exc_info=True)
+            return False
+        logger.warning(f"[SLOTPOOL] instance={holder_name} pool={key} "
+                       f"action=reacquire-stale-drop reason='{reason}' — released the "
+                       f"just-acquired permit instead of storing it on an instance that "
+                       f"no longer needs it")
+        return False
+
     def reacquire_for(self, instance: Any, holder_name: str, context: str = 'reacquire') -> bool:
         """Re-acquire a concurrency slot for an agent after yielding it to a child.
 
@@ -504,16 +565,13 @@ class SlotLifecycleMixin:
                 timeout=REACQUIRE_TIMEOUT,  # module constant — bounded FAST re-acquire window
             )
             if release_cb is not None:
-                with instance._state_lock:
-                    instance._slot_release = release_cb
-                    # Track which slot key this agent holds (for diagnostics).
-                    instance._slot_key = slot_info.get('slot_key')
-                # Best-effort last-released bookkeeping (outside the state lock): record the
-                # endpoint this re-acquire resolved to so a later release updates
-                # _last_released_endpoint even if the LLM call never ran. Never raises.
-                self._safe_note_held_endpoint(router, instance.agent_class, holder_name)
-                if settings.DEBUG_SLOTS:
-                    logger.debug(f"[SLOT_REACQUIRED] {context} - re-acquired slot for '{holder_name}'")
+                if self._store_reacquired_permit(instance, holder_name, slot_info, release_cb):
+                    # Best-effort last-released bookkeeping (outside the state lock): record the
+                    # endpoint this re-acquire resolved to so a later release updates
+                    # _last_released_endpoint even if the LLM call never ran. Never raises.
+                    self._safe_note_held_endpoint(router, instance.agent_class, holder_name)
+                    if settings.DEBUG_SLOTS:
+                        logger.debug(f"[SLOT_REACQUIRED] {context} - re-acquired slot for '{holder_name}'")
                 return True
             else:
                 # Unlimited — acquire returned None, no callback needed. Any permit the
@@ -573,16 +631,14 @@ class SlotLifecycleMixin:
             )
             raise
         if release_cb is not None:
-            with instance._state_lock:
-                instance._slot_release = release_cb
-                instance._slot_key = slot_info.get('slot_key')
-            # Best-effort last-released bookkeeping (outside the state lock): same as the fast
-            # window above — record the endpoint this re-acquire resolved to so a later release
-            # updates _last_released_endpoint even if the LLM call never ran. Never raises.
-            self._safe_note_held_endpoint(router, instance.agent_class, holder_name)
-            if settings.DEBUG_SLOTS:
-                logger.debug(f"[SLOT_REACQUIRED] {context} - re-acquired slot for '{holder_name}' "
-                             f"after unbounded FIFO wait")
+            if self._store_reacquired_permit(instance, holder_name, slot_info, release_cb):
+                # Best-effort last-released bookkeeping (outside the state lock): same as the fast
+                # window above — record the endpoint this re-acquire resolved to so a later release
+                # updates _last_released_endpoint even if the LLM call never ran. Never raises.
+                self._safe_note_held_endpoint(router, instance.agent_class, holder_name)
+                if settings.DEBUG_SLOTS:
+                    logger.debug(f"[SLOT_REACQUIRED] {context} - re-acquired slot for '{holder_name}' "
+                                 f"after unbounded FIFO wait")
             return True
         # Unlimited — acquire returned None, no callback needed. Any permit the
         # caller was still holding is stale by definition; release, don't discard.

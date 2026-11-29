@@ -19,7 +19,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from agent_cascade.operation_manager.shell import ShellMixin
+from agent_cascade.operation_manager.shell import RESTRICTED_OUTSIDE_MSG, ShellMixin
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -207,6 +207,26 @@ class TestSyncRestrictedGate:
         assert result != REJECTED_MSG
         assert not result.startswith('REJECTED')
 
+    def test_restricted_strict_but_outside_target_never_approves(self):
+        """A structurally read-only command denied by cd containment must be REJECTED,
+        never prompted: a system agent has no human in the loop (BUG_0449).
+
+        This is the Security-guard deadlock path: `cd /d <outside> && git ...` is
+        structurally safe, so the strict gate passes, but the widened decision denies
+        it. Falling through to request_user_approval blocks the advisor (and nests a
+        security check inside the running one).
+        """
+        om = self._make_om({'sec': _make_instance(True)})
+
+        def _boom(*a, **k):
+            raise AssertionError('request_user_approval must NOT be called for restricted agents')
+
+        om.request_user_approval = _boom
+        # Simulate the cd-containment denial (strict read-only command, not widened).
+        om.evaluate_shell_command_safety = MagicMock(return_value=(False, []))
+        result = om.execute_shell_command(command='git status', justification='x', agent_name='sec')
+        assert result == RESTRICTED_OUTSIDE_MSG
+
     def test_non_restricted_unsafe_proceeds_to_approval(self):
         """Regression: a normal (non-restricted) agent still goes through the approval path."""
         om = self._make_om({'normal': _make_instance(False)})
@@ -268,6 +288,19 @@ class TestAsyncRestrictedGate:
         assert result != REJECTED_MSG
         assert not result.startswith('REJECTED')
         tracker.launch.assert_called_once()
+
+    def test_restricted_strict_but_outside_target_never_approves(self, shell_cmd_tool):
+        """Async mirror of the sync fail-closed gate (BUG_0449): a strict read-only command
+        denied by cd containment is REJECTED, never prompted."""
+        tracker = MagicMock()
+        pool = self._wire(shell_cmd_tool, {'sec': _make_instance(True)}, tracker)
+        pool.operation_manager.evaluate_shell_command_safety.return_value = (False, [])
+        result = shell_cmd_tool._launch_async(
+            agent_name='sec', command='git status', justification='x',
+            cwd=None, timeout=None, heartbeat_interval=-1)
+        assert result == RESTRICTED_OUTSIDE_MSG
+        tracker.launch.assert_not_called()
+        pool.operation_manager.request_user_approval.assert_not_called()
 
     def test_control_command_bypasses_gate(self, shell_cmd_tool):
         """__status with a tool_id routes to control handling, never the restricted gate."""

@@ -50,6 +50,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from agent_cascade.agent_instance import AgentState
+
 SHARED_KEY = '_shared_sequential_slot_'
 SEQ_BASE = 'http://127.0.0.1:9/v1'  # conc=0 endpoint (shared sequential slot)
 PAR_BASE = 'http://127.0.0.1:10/v1'  # conc>0 endpoint (per-base pool)
@@ -462,6 +464,7 @@ class TestN3WakeupAfterAllocationChange:
 
         par_id = _add_endpoint(router, 'par', PAR_BASE, concurrency_limit=4)
         inst = _make_instance(pool, 'agent1', 'coder')
+        inst.state = AgentState.RUNNING  # mid-turn run (sleep→wakeup reacquire is active)
         # Chain: [conc>0 primary, conc=0 fallback] + Tier-4 default (also conc=0).
         router.set_agent_priorities('coder', [par_id, 'ep0'])
 
@@ -590,6 +593,7 @@ class TestN4SyncChildYieldUnderSticky:
 
         par_id = _add_endpoint(router, 'par', PAR_BASE, concurrency_limit=4)
         parent = _make_instance(pool, 'parent', 'coder')
+        parent.state = AgentState.RUNNING  # mid-turn run (yield→sync-child→reacquire)
         with router._lock:
             # Chain: [conc>0 primary, conc=0 fallback]; cursor advanced → the parent's
             # effective endpoint is the conc=0 fallback (holds the shared slot).
@@ -703,6 +707,7 @@ class TestN5SystemAgentParticipation:
         )
         caller._slot_release = caller_release
         caller._slot_key = SHARED_KEY  # sticky state (the point of N5 vs T3)
+        caller.state = AgentState.RUNNING  # mid-turn run (yield→security-child→reacquire)
 
         engine = _make_engine(router.scheduler, SEQ_BASE, 0)
 
@@ -762,6 +767,7 @@ class TestN5SystemAgentParticipation:
         )
         caller._slot_release = caller_release
         caller._slot_key = SHARED_KEY
+        caller.state = AgentState.RUNNING  # mid-turn run (yield→compressor-child→reacquire)
 
         engine = _make_engine(router.scheduler, SEQ_BASE, 0)
 
@@ -995,6 +1001,11 @@ class TestN8SlotlessNeverUngated:
         inst._state_lock = threading.RLock()
         inst._slot_release = None  # already released before the reacquire attempt
         inst._slot_key = None
+        # Mid-turn active run: yields to the child then re-acquires at the FIFO tail.
+        # BUG_0449 drops the grant on a non-active run, so pin the caller as RUNNING
+        # (a MagicMock auto-creates truthy is_terminated/state otherwise).
+        inst.is_terminated = False
+        inst.state = AgentState.RUNNING
 
         result_box = []
         errors = []
@@ -1613,6 +1624,7 @@ class TestN14UnboundedRequeueAfterFastTimeout:
         monkeypatch.setattr(slot_mod, 'REACQUIRE_TIMEOUT', 0.3)
 
         inst = _make_instance(pool, 'parent', 'coder')
+        inst.state = AgentState.RUNNING  # mid-turn run (yield→sync-child→unbounded reacquire)
         engine = _make_engine(router.scheduler, SEQ_BASE, 0)
 
         # Parent holds the shared slot (lifecycle acquisition), then YIELDS it.
