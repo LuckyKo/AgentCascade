@@ -1082,6 +1082,10 @@ class AgentLifecycleManager:
                     or (isinstance(caller_gen_cfg, dict) and 'disabled_tools' in caller_gen_cfg)
                 )
                 if pool_entry and not caller_has_explicit:
+                    # Strip the baseline-by-absence so only caller-INTENDED disables
+                    # propagate. For admin/reviewer the read-only floor is re-applied
+                    # independently at engine/system_agent.py, engine/helpers.py, and
+                    # engine/tool_execution.py — see REVIEWER/ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS.
                     caller_effective = caller_disabled - DEFAULT_NEW_AGENT_DISABLED_TOOLS
                 merged = merge_disabled_tools(existing_disabled, caller_effective)
                 # Also merge child-specific disabled tools extracted from
@@ -1098,10 +1102,5 @@ class AgentLifecycleManager:
 
                 cfg['disabled_tools'] = list(merged)  # store as list for JSON serialization
                 instance._generate_cfg_override = cfg
-
-                # Defense-in-depth defaults (Security/Compressor) are applied
-                # both here via the
-                # child lookup above AND again at runtime during engine.run() —
-                # idempotent by design.
         except Exception as e:
             logger.debug(f"Settings propagation from {caller} to instance failed (non-critical): {e}")

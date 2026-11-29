@@ -8,7 +8,6 @@
 # Design principles:
 # - One canonical format internally (set[str])
 # - Validates tool names against known registry
-# - Defense-in-depth for Security/Compressor agents is built in
 # ============================================================================
 
 from __future__ import annotations

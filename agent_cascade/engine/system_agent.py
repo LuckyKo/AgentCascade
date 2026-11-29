@@ -413,10 +413,14 @@ class SystemAgentMixin:
         # restricted_shell is set only on the system-agent spawn path, never on call_agent;
         # and propagate_settings always writes a (possibly empty) disabled_tools into the
         # override, which suppresses the resolver's read-only baseline. Merge the read-only
-        # oversight set (Admin, Reviewer) here so enforcement lands at BOTH the offered-schema
-        # and the use-time denial gates (Layer 1 of the resolver). This re-runs on every create
-        # AND reuse — so a warm, session-continuing AFK Admin stays read-only (initialize_conversation
-        # nulls the override, propagate_settings re-bakes it, and this merge follows).
+        # oversight set (Admin, Reviewer) here so the display/legacy resolvers
+        # (_get_disabled_tool_names, system_info) see the correct set. Enforcement is
+        # guaranteed independently at the offered-schema gate (engine/helpers.py) and the
+        # use-time denial gate (engine/tool_execution.py), both of which re-apply the floor
+        # on every call — so this carrier write is NOT load-bearing for enforcement.
+        # This re-runs on every create AND reuse — so a warm, session-continuing AFK Admin
+        # stays consistent (initialize_conversation nulls the override, propagate_settings
+        # re-bakes it, and this merge follows).
         _fc = agent_class.lower()
         _floor = None
         if _fc == 'admin':
