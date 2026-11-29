@@ -19,6 +19,21 @@
 # baseline-by-absence contribution from caller_disabled before unioning, so a
 # caller can only propagate disables it was EXPLICITLY configured with. A
 # caller's genuinely intended disables must still propagate.
+#
+# ── SCOPE LIMITATION ────────────────────────────────────────────────────────
+# These 3 tests assert ONLY on propagate_settings' carrier output
+# (child._generate_cfg_override['disabled_tools']) and never invoke the
+# downstream enforcement gates. They are therefore structurally blind to the
+# REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS floor (constants.py:172, SEC-03 /
+# BUG_0420), which re-unions the read-only set at 3 independent sites AFTER
+# propagate_settings:
+#   1. engine/system_agent.py:420-433  (_initialize_child_run, create+reuse)
+#   2. engine/helpers.py:251-255       (_get_active_functions_from_template,
+#                                      every LLM turn)
+#   3. engine/tool_execution.py:622-631 (_resolve_tool_policy, every tool call)
+# A passing test here does NOT prove the exec tools reach a live Reviewer.
+# See BUG_0448_report.md §"Why the regression tests pass but live behavior
+# is wrong" and the policy decision (Option A vs B).
 # ============================================================================
 
 import threading
