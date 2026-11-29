@@ -632,28 +632,7 @@ class SessionIOMixin:
             return 'Error: No valid messages found in log input.'
 
         # --- 2b. Determine instance name early for exclusion check ----------
-        restore_display_name: Optional[str] = None
-        if settings.ENABLE_STACK_SWAP:
-            persisted_identity = str(metadata.get('instance_name') or '').strip()
-            if target_instance is not None:
-                requested = str(target_instance).strip()
-                if persisted_identity and requested != persisted_identity and \
-                        strip_birth_stamp(requested).lower() == strip_birth_stamp(persisted_identity).lower():
-                    # Legacy-only branch: a display-name target for a stamped log must
-                    # resolve back to the persisted stamp — never mint a new one on
-                    # restore. Clean identities never reach here because
-                    # requested == persisted_identity.
-                    resolved_identity = persisted_identity if is_birth_stamped(persisted_identity) else requested
-                else:
-                    resolved_identity = requested
-            else:
-                resolved_identity = persisted_identity or 'RecoveredSession'
-            restore_display_name = str(metadata.get('display_name') or '').strip() or \
-                strip_birth_stamp(resolved_identity)
-        else:
-            resolved_identity = (target_instance if target_instance is not None
-                                 else metadata.get('instance_name') or 'RecoveredSession')
-            restore_display_name = None
+        resolved_identity, restore_display_name = self._resolve_restore_identity(metadata, target_instance)
         instance_name = self._resolve_instance_name(resolved_identity)
 
         # --- 3. Dismiss ALL instances (sub-agents + roots) -------------------
@@ -684,22 +663,7 @@ class SessionIOMixin:
             self.instance_summaries[instance_name] = marker_summary
 
         # --- 6. Convert dicts -> Message objects (skip bad entries gracefully) -
-        # Build from ``cleaned`` (the RAW log, original order). The stacked
-        # [SYS][U0][markers][tail] working set is LLM-transient — slice_history_for_llm
-        # derives it on the fly. Persisting it into the conversation makes the log (raw)
-        # and the in-memory history (stacked) diverge, so the logger's resume-reconcile
-        # re-emits the tail markers as new ones on every restart (compounding duplicates).
-        msg_objects = []
-        for msg_dict in cleaned:
-            try:
-                msg = Message(**msg_dict)
-            except Exception as e:
-                logger.warning(f"Skipping malformed message on load: {e}")
-                continue
-            # Backfill ts from the log's ISO 'timestamp' string so restored
-            # messages carry a completion timestamp (never overwrite existing).
-            self._backfill_ts_from_dict(msg, msg_dict)
-            msg_objects.append(msg)
+        msg_objects = self._build_restored_messages(cleaned)
 
         # --- 7. Delete old instance, create a fresh one --------------------
         normalized_agent_class = agent_class.strip().lower()
@@ -715,102 +679,245 @@ class SessionIOMixin:
             self._logger._loggers.pop(key, None)
 
         # Swap instance under state lock to prevent races with concurrent callers
-        # (lifecycle_manager.py and ws_handlers.py can call this at runtime)
+        # (lifecycle_manager.py and ws_handlers.py can call this at runtime). Both the
+        # instance swap and the metadata self-heal run atomically under the lock; the
+        # self-heal must precede any downstream consumer of the frozen system prompt.
         with self._execution._state_lock:
-            self.instances.pop(instance_name, None)
-
-            now = time.monotonic()
-            new_inst = AgentInstance(
+            new_inst = self._create_and_hydrate_restored_instance(
                 instance_name=instance_name,
                 agent_class=agent_class,
-                conversation=msg_objects,
-                max_turns=None,
-                parent_instance=None,
-                display_name=restore_display_name,
-                created_at=now,
-                last_activity=now,
-                compression_summary=None,
-                latest_marker_index=-1,
+                msg_objects=msg_objects,
+                restore_display_name=restore_display_name,
+                cleaned=cleaned,
+                metadata=metadata,
             )
-            self.instances[instance_name] = new_inst
-            # Carry the per-session KV birth TS from the PRIOR snapshot envelope — the
-            # envelope is the single home for kv_birth_ts (E1b); the JSONL is NOT. Without
-            # this the instance keeps its freshly-minted __post_init__ stamp and saves under
-            # a new key, so the prior session's <name>_<oldTS> KV can never be loaded (cold
-            # start). Falls back to that fresh mint only when no prior envelope references
-            # this log (genuinely brand-new). The JSONL filename TS is never read or written.
-            try:
-                from agent_cascade.snapshot import find_birth_ts_for_log
-                _carried = find_birth_ts_for_log(self, (metadata or {}).get('current_log_path'))
-                if _carried:
-                    new_inst.kv_birth_ts = _carried
-            except Exception as e:  # KV-identity plumbing must never abort a load
-                logger.debug(f'[KV_LABEL] carry kv_birth_ts from snapshot failed for {instance_name}: {e}')
-            # A session-restored instance must carry _pool_ref,
-            # or release_slot_permit's router recovery (_get_router_from_holder) returns None and
-            # the single _last_released_endpoint write is skipped — leaving the global marker stale
-            # so Tier 1.5 hands the next endpointless agent a foreign model. Mirrors create_instance()
-            # and find_or_create_instance(), which set it on `self` (the AgentPool); done inside the
-            # same state lock that installs the instance.
-            new_inst._pool_ref = self
-            # Arm deferred KV restore: the engine will issue state/load by stable
-            # instance-name label on the first slot-held turn (turn_setup.py boot path).
-            new_inst._boot_kv_restore_pending = True
-            # Re-derive the deferred-MCP discovery tail from the FULL prior history (``cleaned``)
-            # so a resumed instance offers the tools it had already unlocked, without needing to
-            # re-search. Read from ``cleaned`` (the full loaded dict list), not the in-memory
-            # working set. Set even when empty so the attribute is always a plain list.
-            try:
-                _unloaded: list = []
-                _seq: list = []
-                new_inst._discovered_mcp_tools = _rederive_discovered_mcp_tools(cleaned, _unloaded, _seq)
-                new_inst._unloaded_mcp_tools = _unloaded  # names unloaded (and not re-unlocked) in the log
-                new_inst._mcp_unload_seq = _seq[0] if _seq else 0  # next emitted marker #N stays unique
-            except Exception as e:  # defensive: discovery restore must never abort a load
-                logger.debug(f'[DISCOVERY] re-derive _discovered_mcp_tools failed for {instance_name}: {e}')
-                new_inst._discovered_mcp_tools = []
-                new_inst._unloaded_mcp_tools = []
-            self._instances_version += 1
-
-            # On RESTART the root agent is restored here, NOT via
-            # create_main_agent_instance — so the fresh-creation metadata injection never runs.
-            # Inject the Session Metadata block into the restored system message and sync it back
-            # into the DICT list `cleaned` (the rewrite_log_with_history call later in this function
-            # persists from `cleaned`, not from msg_objects), so a restart self-heals the block on
-            # disk. Idempotent: the helper is a no-op if '## Session Metadata' is already present,
-            # and _system_prompt_frozen defaults to False for a freshly built new_inst so it will
-            # NOT skip. `sys_msg` is the system message only when `system_msg` (cleaned[0]) is set,
-            # so isinstance(sys_msg, Message) alone is the correct guard.
-            try:
-                from agent_cascade.lifecycle_manager import _inject_metadata_into_message
-                sys_msg = new_inst.conversation[0]
-                if isinstance(sys_msg, Message):
-                    _inject_metadata_into_message(sys_msg, self, new_inst)
-                    # rewrite_log_with_history writes from the dict list `cleaned`; sync the
-                    # injected content back so the block actually reaches the rewritten log file.
-                    # Invariant: `cleaned[0]` is the system dict whenever `sys_msg` (= conversation[0])
-                    # is a system Message — see working-set construction above.
-                    cleaned[0]['content'] = sys_msg.content
-            except Exception as e:
-                logger.warning(f"[METADATA] Session metadata injection on restore failed for {instance_name}: {e}")
-
-            # Freeze the system prompt AFTER metadata self-heal so the
-            # KV cache prefix is preserved. The prompt was already persisted in the
-            # log; regenerating it (timestamps, log paths, resources) would change
-            # the KV cache prefix and force a full re-prefill of the restored context.
-            # Must come after the injection block above because _inject_metadata_into_message
-            # early-returns when _system_prompt_frozen is True, which would skip the
-            # restart self-heal.
-            new_inst._system_prompt_frozen = True
+            self._self_heal_restored_metadata(new_inst, cleaned, instance_name)
 
         # --- 8. Set up logger pointing to the log file ---------------------
+        self._setup_logger_after_load(
+            key=key,
+            instance_name=instance_name,
+            agent_class=agent_class,
+            normalized_agent_class=normalized_agent_class,
+            new_inst=new_inst,
+            metadata=metadata,
+            cleaned=cleaned,
+        )
+
+        # ── Skills System: Inject self-augmentation skill into loaded instance's system message ──
+        # On restart, only inject self-augmentation (the default root skill).
+        # Do NOT run AUTO matching against old conversation history — that would
+        # match stale tasks from the previous session. AUTO matching is handled
+        # by _create_and_run_agent when a new agent is spawned with a fresh task.
+        try:
+            from agent_cascade.execution_engine import _inject_self_augmentation_skill
+            _inject_self_augmentation_skill(self, new_inst)
+        except Exception as e:
+            logger.warning(f"[SKILLS] Skill injection on load failed for {instance_name}: {e}")
+
+        log_source = 'file' if Path(log_input).exists() else 'JSON input'
+
+        # ── Session-loaded notification (in-tool result / _tool_warnings channel) ──
+        # Tell the freshly-restored instance its context came from disk, so the next turn
+        # knows to re-read key files/logs. Fires for user load (WS/API) and restart alike,
+        # because every load path funnels through this method. Best-effort, never raises.
+        try:
+            from agent_cascade.operation_manager.path_security import _queue_tool_warning
+            _queue_tool_warning(
+                self, instance_name,
+                f"[SESSION LOADED]: Session '{instance_name}' ({agent_class}) was restored from "
+                f"{log_source} — {len(msg_objects)} conversation messages reloaded from disk. "
+                f"Context was reloaded and all agents were dismissed; re-load them from their logs if you need them again.",
+            )
+        except Exception as e:
+            logger.warning(f"[SESSION LOADED] notification failed for {instance_name} (non-critical): {e}")
+
+        return f"Loaded {len(msg_objects)} messages for '{instance_name}' ({agent_class}) from {log_source}."
+
+    def _resolve_restore_identity(
+        self, metadata: dict, target_instance: Optional[str]
+    ) -> Tuple[str, Optional[str]]:
+        """Resolve (resolved_identity, restore_display_name) for a restored session.
+
+        Under ENABLE_STACK_SWAP the persisted birth-stamped identity is authoritative:
+        a display-name target for a stamped log must resolve back to the persisted
+        stamp (legacy-only branch) and never mint a new one on restore. Returns the
+        resolved identity plus the display name (None when stack-swap is off).
+        """
+        if settings.ENABLE_STACK_SWAP:
+            persisted_identity = str(metadata.get('instance_name') or '').strip()
+            if target_instance is not None:
+                requested = str(target_instance).strip()
+                if persisted_identity and requested != persisted_identity and \
+                        strip_birth_stamp(requested).lower() == strip_birth_stamp(persisted_identity).lower():
+                    # Legacy-only branch: a display-name target for a stamped log must
+                    # resolve back to the persisted stamp — never mint a new one on
+                    # restore. Clean identities never reach here because
+                    # requested == persisted_identity.
+                    resolved_identity = persisted_identity if is_birth_stamped(persisted_identity) else requested
+                else:
+                    resolved_identity = requested
+            else:
+                resolved_identity = persisted_identity or 'RecoveredSession'
+            restore_display_name = str(metadata.get('display_name') or '').strip() or \
+                strip_birth_stamp(resolved_identity)
+        else:
+            resolved_identity = (target_instance if target_instance is not None
+                                 else metadata.get('instance_name') or 'RecoveredSession')
+            restore_display_name = None
+        return resolved_identity, restore_display_name
+
+    def _build_restored_messages(self, cleaned: list) -> List[Message]:
+        """Convert raw log dicts to Message objects, skipping malformed entries gracefully.
+
+        Builds from ``cleaned`` (the RAW log, original order). The stacked
+        [SYS][U0][markers][tail] working set is LLM-transient — slice_history_for_llm
+        derives it on the fly. Persisting it into the conversation makes the log (raw)
+        and the in-memory history (stacked) diverge, so the logger's resume-reconcile
+        re-emits the tail markers as new ones on every restart (compounding duplicates).
+        """
+        msg_objects: List[Message] = []
+        for msg_dict in cleaned:
+            try:
+                msg = Message(**msg_dict)
+            except Exception as e:
+                logger.warning(f"Skipping malformed message on load: {e}")
+                continue
+            # Backfill ts from the log's ISO 'timestamp' string so restored
+            # messages carry a completion timestamp (never overwrite existing).
+            self._backfill_ts_from_dict(msg, msg_dict)
+            msg_objects.append(msg)
+        return msg_objects
+
+    def _create_and_hydrate_restored_instance(
+        self,
+        instance_name: str,
+        agent_class: str,
+        msg_objects: List[Message],
+        restore_display_name: Optional[str],
+        cleaned: list,
+        metadata: dict,
+    ) -> AgentInstance:
+        """Pop any stale instance and install a fresh AgentInstance from the restored history.
+
+        MUST be called while holding self._execution._state_lock: lifecycle_manager.py
+        and ws_handlers.py can call this concurrently, so the pop + install must be
+        atomic. Also carries the prior KV birth TS, arms deferred KV restore, re-derives
+        the deferred-MCP discovery tail, and bumps _instances_version. Returns the new instance.
+        """
+        self.instances.pop(instance_name, None)
+
+        now = time.monotonic()
+        new_inst = AgentInstance(
+            instance_name=instance_name,
+            agent_class=agent_class,
+            conversation=msg_objects,
+            max_turns=None,
+            parent_instance=None,
+            display_name=restore_display_name,
+            created_at=now,
+            last_activity=now,
+            compression_summary=None,
+            latest_marker_index=-1,
+        )
+        self.instances[instance_name] = new_inst
+        # Carry the per-session KV birth TS from the PRIOR snapshot envelope — the
+        # envelope is the single home for kv_birth_ts (E1b); the JSONL is NOT. Without
+        # this the instance keeps its freshly-minted __post_init__ stamp and saves under
+        # a new key, so the prior session's <name>_<oldTS> KV can never be loaded (cold
+        # start). Falls back to that fresh mint only when no prior envelope references
+        # this log (genuinely brand-new). The JSONL filename TS is never read or written.
+        try:
+            from agent_cascade.snapshot import find_birth_ts_for_log
+            _carried = find_birth_ts_for_log(self, (metadata or {}).get('current_log_path'))
+            if _carried:
+                new_inst.kv_birth_ts = _carried
+        except Exception as e:  # KV-identity plumbing must never abort a load
+            logger.debug(f'[KV_LABEL] carry kv_birth_ts from snapshot failed for {instance_name}: {e}')
+        # A session-restored instance must carry _pool_ref,
+        # or release_slot_permit's router recovery (_get_router_from_holder) returns None and
+        # the single _last_released_endpoint write is skipped — leaving the global marker stale
+        # so Tier 1.5 hands the next endpointless agent a foreign model. Mirrors create_instance()
+        # and find_or_create_instance(), which set it on `self` (the AgentPool); done inside the
+        # same state lock that installs the instance.
+        new_inst._pool_ref = self
+        # Arm deferred KV restore: the engine will issue state/load by stable
+        # instance-name label on the first slot-held turn (turn_setup.py boot path).
+        new_inst._boot_kv_restore_pending = True
+        # Re-derive the deferred-MCP discovery tail from the FULL prior history (``cleaned``)
+        # so a resumed instance offers the tools it had already unlocked, without needing to
+        # re-search. Read from ``cleaned`` (the full loaded dict list), not the in-memory
+        # working set. Set even when empty so the attribute is always a plain list.
+        try:
+            _unloaded: list = []
+            _seq: list = []
+            new_inst._discovered_mcp_tools = _rederive_discovered_mcp_tools(cleaned, _unloaded, _seq)
+            new_inst._unloaded_mcp_tools = _unloaded  # names unloaded (and not re-unlocked) in the log
+            new_inst._mcp_unload_seq = _seq[0] if _seq else 0  # next emitted marker #N stays unique
+        except Exception as e:  # defensive: discovery restore must never abort a load
+            logger.debug(f'[DISCOVERY] re-derive _discovered_mcp_tools failed for {instance_name}: {e}')
+            new_inst._discovered_mcp_tools = []
+            new_inst._unloaded_mcp_tools = []
+        self._instances_version += 1
+        return new_inst
+
+    def _self_heal_restored_metadata(self, new_inst: AgentInstance, cleaned: list, instance_name: str) -> None:
+        """Re-inject the Session Metadata block on restore, then freeze the system prompt.
+
+        Must be called immediately after _create_and_hydrate_restored_instance, still
+        holding self._execution._state_lock. On RESTART the root agent is restored here,
+        NOT via create_main_agent_instance — so the fresh-creation metadata injection never
+        runs. Inject the Session Metadata block into the restored system message and sync it
+        back into the DICT list ``cleaned`` (the rewrite_log_with_history call later persists
+        from ``cleaned``, not from msg_objects), so a restart self-heals the block on disk.
+        Idempotent: the helper is a no-op if '## Session Metadata' is already present, and
+        _system_prompt_frozen defaults to False for a freshly built new_inst so it will
+        NOT skip. ``sys_msg`` is the system message only when ``system_msg`` (cleaned[0]) is
+        set, so isinstance(sys_msg, Message) alone is the correct guard.
+        """
+        try:
+            from agent_cascade.lifecycle_manager import _inject_metadata_into_message
+            sys_msg = new_inst.conversation[0]
+            if isinstance(sys_msg, Message):
+                _inject_metadata_into_message(sys_msg, self, new_inst)
+                # rewrite_log_with_history writes from the dict list `cleaned`; sync the
+                # injected content back so the block actually reaches the rewritten log file.
+                # Invariant: `cleaned[0]` is the system dict whenever `sys_msg` (= conversation[0])
+                # is a system Message — see working-set construction above.
+                cleaned[0]['content'] = sys_msg.content
+        except Exception as e:
+            logger.warning(f"[METADATA] Session metadata injection on restore failed for {instance_name}: {e}")
+
+        # Freeze the system prompt AFTER metadata self-heal so the
+        # KV cache prefix is preserved. The prompt was already persisted in the
+        # log; regenerating it (timestamps, log paths, resources) would change
+        # the KV cache prefix and force a full re-prefill of the restored context.
+        # Must come after the injection block above because _inject_metadata_into_message
+        # early-returns when _system_prompt_frozen is True, which would skip the
+        # restart self-heal.
+        new_inst._system_prompt_frozen = True
+
+    def _setup_logger_after_load(
+        self,
+        key: Tuple[str, str],
+        instance_name: str,
+        agent_class: str,
+        normalized_agent_class: str,
+        new_inst: AgentInstance,
+        metadata: dict,
+        cleaned: list,
+    ) -> None:
+        """Reattach an AgentInstanceLogger to the restored session (best-effort, never raises).
+
+        Reuses the source log in-place when the load restores it into its own identity
+        (same instance name, modulo birth-stamp); copies only for clone/legacy import
+        where the source is loaded under a different instance name. The log retains the
+        FULL conversation history (``cleaned``), never the LLM-transient working set.
+        """
         try:
             from agent_cascade.logger.agent_instance_logger import AgentInstanceLogger
 
             src = metadata.get('current_log_path')
-            # Reuse the log in-place when the load restores it into its own identity
-            # (same instance name, modulo birth-stamp). Copy only for clone/legacy
-            # import where the source is loaded under a different instance name.
             if src and Path(src).exists():
                 same_identity = (strip_birth_stamp(instance_name).lower()
                                  == strip_birth_stamp(metadata.get('instance_name', '')).lower())
@@ -851,36 +958,6 @@ class SessionIOMixin:
                 self._logger._loggers[key] = log_inst
         except Exception as e:
             logger.warning(f"Logger setup after load (non-critical): {e}")
-
-        # ── Skills System: Inject self-augmentation skill into loaded instance's system message ──
-        # On restart, only inject self-augmentation (the default root skill).
-        # Do NOT run AUTO matching against old conversation history — that would
-        # match stale tasks from the previous session. AUTO matching is handled
-        # by _create_and_run_agent when a new agent is spawned with a fresh task.
-        try:
-            from agent_cascade.execution_engine import _inject_self_augmentation_skill
-            _inject_self_augmentation_skill(self, new_inst)
-        except Exception as e:
-            logger.warning(f"[SKILLS] Skill injection on load failed for {instance_name}: {e}")
-
-        log_source = 'file' if Path(log_input).exists() else 'JSON input'
-
-        # ── Session-loaded notification (in-tool result / _tool_warnings channel) ──
-        # Tell the freshly-restored instance its context came from disk, so the next turn
-        # knows to re-read key files/logs. Fires for user load (WS/API) and restart alike,
-        # because every load path funnels through this method. Best-effort, never raises.
-        try:
-            from agent_cascade.operation_manager.path_security import _queue_tool_warning
-            _queue_tool_warning(
-                self, instance_name,
-                f"[SESSION LOADED]: Session '{instance_name}' ({agent_class}) was restored from "
-                f"{log_source} — {len(msg_objects)} conversation messages reloaded from disk. "
-                f"Context was reloaded and all agents were dismissed; re-load them from their logs if you need them again.",
-            )
-        except Exception as e:
-            logger.warning(f"[SESSION LOADED] notification failed for {instance_name} (non-critical): {e}")
-
-        return f"Loaded {len(msg_objects)} messages for '{instance_name}' ({agent_class}) from {log_source}."
 
     @staticmethod
     def _backfill_ts_from_dict(msg: Message, msg_dict: dict) -> None:
