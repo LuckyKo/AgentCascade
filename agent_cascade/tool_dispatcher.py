@@ -262,8 +262,11 @@ class ToolDispatcher:
         Returns:
             Tool execution result as a string
         """
+        # Resolve placeholders once (shared by all branches); the generic branch
+        # may early-return on a failed parse without caching.
+        resolved = self.engine._resolve_placeholders(tool_args, instance.instance_name, tool_name)
+
         if tool_name == 'call_agent':
-            resolved = self.engine._resolve_placeholders(tool_args, instance.instance_name, tool_name)
             if resolved is None:
                 logger.warning('_resolve_placeholders returned None for %s', instance.instance_name)
             result = self.handle_call_agent(resolved, llm_messages, instance, function_id=function_id,
@@ -272,12 +275,10 @@ class ToolDispatcher:
             self.engine._cache_tool_args(instance.instance_name, tool_name, resolved)
             return result
         elif tool_name == 'dismiss_agent':
-            resolved = self.engine._resolve_placeholders(tool_args, instance.instance_name, tool_name)
             result = self.handle_dismiss_agent(resolved, instance)
             self.engine._cache_tool_args(instance.instance_name, tool_name, resolved)
             return result
         elif tool_name == 'call_cli_agent':
-            resolved = self.engine._resolve_placeholders(tool_args, instance.instance_name, tool_name)
             # call_cli_agent (sync) blocks the holder for up to the CLI timeout (the container is
             # hard-killed at that bound), so mark it as a legitimately-bounded blocking tool — same
             # defect class as compress_context (t292) — so the holder-side DMS does not terminate a
@@ -291,7 +292,6 @@ class ToolDispatcher:
             self.engine._cache_tool_args(instance.instance_name, tool_name, resolved)
             return result
         elif tool_name == 'compress_context':
-            resolved = self.engine._resolve_placeholders(tool_args, instance.instance_name, tool_name)
             # compress_context runs synchronously inline (compression/handler.py) and does NOT set
             # _llm_call_active on the holder, so a long forced compression is otherwise DMS-vulnerable
             # (plan t292 — same defect class). Mark it with the settings cap (compression is bounded by
@@ -305,8 +305,6 @@ class ToolDispatcher:
             template = self.pool.get_template(instance.agent_class)
             if not template:
                 raise ValueError(f"No template for agent class {instance.agent_class}")
-
-            resolved = self.engine._resolve_placeholders(tool_args, instance.instance_name, tool_name)
 
             # ── Lazy MCP on-use connect (BUG_0310 follow-up): connect a parked server BEFORE its
             # tool is invoked. _call_tool re-reads function_map, so replacing the stub with the
