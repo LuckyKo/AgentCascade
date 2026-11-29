@@ -47,6 +47,18 @@ _COMPRESSOR_WINDOW_SAFETY_FACTOR = 0.85
 class CompressionExecMixin:
     """Mixin providing engine-side fallback-compression methods."""
 
+    def _measure_usage(self, instance, llm_messages, max_tokens):
+        """Measure token usage against the effective limit. Returns (current_tokens, effective_limit, usage_pct)."""
+        reserve_tokens = self.pool.settings.compression_context_reserve_tokens
+        effective_limit = max_tokens - reserve_tokens
+        if effective_limit <= 0:
+            effective_limit = max_tokens
+        active_functions = self._get_active_functions_for_counting(instance)
+        with instance._compression_lock:
+            current_tokens = self._count_history_tokens(llm_messages, instance, functions=active_functions)
+        usage_pct = (current_tokens / effective_limit * 100) if effective_limit > 0 else 0
+        return current_tokens, effective_limit, usage_pct
+
     def _check_and_trigger_compression(
         self,
         instance: AgentInstance,
@@ -148,19 +160,15 @@ class CompressionExecMixin:
                 delta_tokens = 0
 
             current_tokens = actual_tokens + delta_tokens
-            max_tokens_for_check = max_tokens_fresh
+            # Compute effective_limit + usage_pct for the delta path
+            effective_limit = max_tokens_fresh - reserve_tokens
+            if effective_limit <= 0:
+                effective_limit = max_tokens_fresh
+            usage_pct = (current_tokens / effective_limit * 100) if effective_limit > 0 else 0
         else:
             # Fallback: first turn or no cached data yet — count the LLM working set.
-            with instance._compression_lock:
-                current_tokens = self._count_history_tokens(llm_messages, instance, functions=active_functions)
-            max_tokens_for_check = max_tokens_fresh
-
-        # Reserve tokens for LLM call overhead (system prompt, function schemas, reasoning)
-        effective_limit = max_tokens_for_check - reserve_tokens
-        if effective_limit <= 0:
-            effective_limit = max_tokens_for_check
-
-        usage_pct = (current_tokens / effective_limit * 100) if effective_limit > 0 else 0
+            current_tokens, effective_limit, usage_pct = self._measure_usage(
+                instance, llm_messages, max_tokens_fresh)
 
         if usage_pct > force_threshold:
             inst_name = instance.instance_name
@@ -246,22 +254,10 @@ class CompressionExecMixin:
         try:
             inst_name = instance.instance_name
             proactive_threshold = self.pool.settings.compression_proactive_threshold
-            reserve_tokens = self.pool.settings.compression_context_reserve_tokens
 
             max_tokens = self._get_max_tokens(instance)
-
-            # Reserve headroom for LLM call overhead (system prompt, function schemas)
-            effective_limit = max_tokens - reserve_tokens
-            if effective_limit <= 0:
-                effective_limit = max_tokens
-
-            active_functions = self._get_active_functions_for_counting(instance)
-            # Count the LLM working set, not the raw log — the proactive trigger must
-            # measure what the LLM receives, not the full persisted conversation.
-            with instance._compression_lock:
-                current_tokens = self._count_history_tokens(llm_messages, instance, functions=active_functions)
-
-            usage_pct = (current_tokens / effective_limit * 100) if effective_limit > 0 else 0
+            current_tokens, effective_limit, usage_pct = self._measure_usage(
+                instance, llm_messages, max_tokens)
 
             if usage_pct > proactive_threshold:
                 logger.info(
