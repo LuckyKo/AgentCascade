@@ -766,7 +766,7 @@ class ToolDispatcher:
         # to its own (default) pool via get_agent_slot_info, and the collision check below handles
         # same-pool→SYNC correctly.
 
-        caller_slot_holder = self.pool.get_instance(caller_name)
+        caller_slot_holder = caller_inst
         router = self.pool.api_router
 
         # Get child's slot info (resolved against the child's own endpoint pool)
