@@ -791,13 +791,14 @@ def _inject_skills_to_system_message(pool, instance_or_sysmsg, skills_to_inject=
     # Ensure consistent order: AVAILABLE AGENTS → Active Skills.
     # If AVAILABLE AGENTS block exists, insert skills after it; otherwise append at end.
     if '## AVAILABLE AGENTS' in sys_msg.content:
-        # Find the end of the AVAILABLE AGENTS block (next ## heading or end).
-        # Pattern captures from the heading through content to next section boundary.
-        pattern = r'## AVAILABLE AGENTS\s*(.*?)(?=\n\n##|\Z)'
-        match = re.search(pattern, sys_msg.content, flags=re.DOTALL)
-        if match:
-            insert_pos = match.end()
-            sys_msg.content = sys_msg.content[:insert_pos] + skills_block + sys_msg.content[insert_pos:]
+        # Extract the existing section and append skills_block to it via
+        # _replace_section, which owns the section-boundary regex (single
+        # source of truth) and provides the byte-identity KV-cache guard.
+        _pat = re.escape('## AVAILABLE AGENTS') + r'.*?(?=\n\n(?:#{1,6}|---)|\Z)'
+        _m = re.search(_pat, sys_msg.content, flags=re.DOTALL)
+        if _m:
+            sys_msg.content = _replace_section(
+                sys_msg.content, '## AVAILABLE AGENTS', _m.group(0) + skills_block)
         else:
             # Fallback: append at end if regex fails
             sys_msg.content += skills_block
