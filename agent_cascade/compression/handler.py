@@ -732,6 +732,17 @@ class CompressionHandler:
                 if _skip_spill:
                     raw_tool_result = self._fixup_truncated_header(raw_tool_result)
 
+        # Step 4-7: Drain notifications, warnings, and truncation footer
+        raw_tool_result = self._drain_text_notifications(
+            instance, raw_tool_result, was_truncated, _hints_shown, _hints_total)
+
+        return raw_tool_result
+
+    def _drain_text_notifications(
+        self, instance: 'AgentInstance', raw_tool_result: str,
+        was_truncated: bool, hints_shown: int, hints_total: int,
+    ) -> str:
+        """Drain cache/warning/pending notifications and append truncation footer (text path)."""
         # Step 4: Drain cache notifications first (will be second from top)
         raw_tool_result = self._drain_cache_notifications(instance, raw_tool_result, prepend=True)
 
@@ -747,8 +758,8 @@ class CompressionHandler:
         # forget to append the marker themselves.
         if was_truncated and '[TRUNCATED' not in raw_tool_result:
             notice = format_truncation_notice(
-                shown_lines=_hints_shown,
-                total_lines=_hints_total,
+                shown_lines=hints_shown,
+                total_lines=hints_total,
                 total_chars=len(raw_tool_result),
             )
             raw_tool_result += f"\n\n{notice}"
