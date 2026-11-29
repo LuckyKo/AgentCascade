@@ -338,8 +338,7 @@ class ExecutionEngine(LLMCallMixin, CompressionExecMixin, ToolExecMixin, MemoryH
                 response.append(msg)
                 self._append_and_log(instance, msg, lock_held=True)
 
-        # Mark activity OUTSIDE the lock to reduce hold time (Fix
-        # Call once per message, not in a nested loop
+        # Mark activity outside the lock to reduce hold time (one stamp per message).
         try:
             for _ in processed_messages:
                 self.pool._mark_activity(inst_name)
