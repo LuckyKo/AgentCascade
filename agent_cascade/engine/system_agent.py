@@ -1093,14 +1093,14 @@ class SystemAgentMixin:
                              instance_name, rid, len(mq.get(instance_name)))
                 return _reject(ReuseRejectReason.QUEUED_MESSAGES)
 
-            # 11. Not currently on the active stack (a live run would be mid-conversation).
+            # 10. Not currently on the active stack (a live run would be mid-conversation).
             with pool._execution._state_lock:
                 if any(n == instance_name for n, _d in pool._execution.active_stack):
                     logger.debug('[SECURITY_REUSE] %s ineligible (gate=on_active_stack, rid=%s): instance on active stack',
                                  instance_name, rid)
                     return _reject(ReuseRejectReason.ON_ACTIVE_STACK)
 
-            # 10. Compression lock must be acquirable WITHOUT blocking — a live compressor or
+            # 11. Compression lock must be acquirable WITHOUT blocking — a live compressor or
             #     rollback holding it means the instance is not quiescent (plan R3). Non-blocking
             #     acquire guarantees we never stall here (test asserts < 0.5s wall time).
             if not inst._compression_lock.acquire(blocking=False):
