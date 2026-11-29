@@ -838,6 +838,15 @@ class CompressionHandler:
 
     # ── Forced Compression Methods (extracted from _force_compression) ────────
 
+    def _inject_usage_warning(self, instance: AgentInstance, llm_messages: List[Message],
+                              usage_pct: float) -> None:
+        """Count the LLM working set and inject a compression warning with matching A/B ratio."""
+        current_tokens = self.engine._count_history_tokens(
+            llm_messages, instance,
+            functions=self.engine._get_active_functions_for_counting(instance))
+        self.engine._inject_compression_warning(instance, usage_pct, current_tokens,
+                                               self.engine._get_effective_limit(instance))
+
     def check_cooldown(self, instance: AgentInstance, llm_messages: List[Message], usage_pct: float,
                        force_bypass_cooldown: bool = False) -> bool:
         """Check if compression cooldown is active.
@@ -865,14 +874,7 @@ class CompressionHandler:
             if not force_bypass_cooldown and elapsed < cooldown:
                 logger.warning(f"Forced compression cooldown active for {inst_name}: "
                                f"{elapsed:.1f}s / {cooldown:.1f}s — skipping this cycle")
-                # Count the LLM working set (not the raw log) so the printed A/B matches
-                # the usage_pct the trigger computed against the working set.
-                current_tokens = self.engine._count_history_tokens(
-                    llm_messages, instance,
-                    functions=self.engine._get_active_functions_for_counting(instance))
-                # Use the effective (reserve-reduced) limit so the printed A/B matches usage_pct.
-                self.engine._inject_compression_warning(instance, usage_pct, current_tokens,
-                                                        self.engine._get_effective_limit(instance))
+                self._inject_usage_warning(instance, llm_messages, usage_pct)
                 return True
 
             # Mark this compression attempt (under lock for thread safety)
@@ -953,14 +955,7 @@ class CompressionHandler:
             if elapsed < backoff:
                 logger.warning(f"[COMPRESSION_BACKOFF] {inst_name}: skipping forced compression "
                                f"(attempt failed {elapsed:.0f}s ago, streak={streak}, backoff={backoff:.0f}s)")
-                # Count the LLM working set (not the raw log) so the printed A/B matches
-                # the usage_pct the trigger computed against the working set.
-                current_tokens = self.engine._count_history_tokens(
-                    llm_messages, instance,
-                    functions=self.engine._get_active_functions_for_counting(instance))
-                # Use the effective (reserve-reduced) limit so the printed A/B matches usage_pct.
-                self.engine._inject_compression_warning(instance, usage_pct, current_tokens,
-                                                        self.engine._get_effective_limit(instance))
+                self._inject_usage_warning(instance, llm_messages, usage_pct)
                 return False  # Explicit: not compressed, keep going
 
         # t151b: forced compression no longer halts any sibling. The Compressor is a pure FIFO
