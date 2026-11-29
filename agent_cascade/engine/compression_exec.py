@@ -13,7 +13,6 @@ is preserved as-is (v3 decision: patch targets point at this true home module).
 from __future__ import annotations
 
 import random
-import time
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
@@ -182,24 +181,10 @@ class CompressionExecMixin:
                     f"compression can reduce it."
                 )
 
-            # Cooldown check + override decision + counter update in a single lock
-            # acquisition to prevent a race between read and write (TOCTOU).
-            with instance._compression_lock:
-                now = time.monotonic()
-                cooldown = self.pool.settings.compression_force_cooldown
-                elapsed = now - instance._last_force_compress_time
-
-                if elapsed < cooldown:
-                    # Override cooldown at critical level — truncation risk > compression cost
-                    logger.warning(
-                        f"[{inst_name}] Overriding compression cooldown at {usage_pct:.1f}% usage "
-                        f"(elapsed={elapsed:.1f}s/{cooldown:.1f}s). Critical threshold reached — must compress."
-                    )
-                    instance._last_force_compress_time = now
-                    instance._force_compress_count += 1
-
-            # Call _force_compression outside the lock to avoid deadlock.
-            return self._force_compression(instance, messages, llm_messages, usage_pct, response)
+            # Call _force_compression with the critical-override flag so the
+            # cooldown gate in check_cooldown is bypassed (truncation risk > cost).
+            return self._force_compression(instance, messages, llm_messages, usage_pct, response,
+                                           force_bypass_cooldown=True)
 
         # Warning injection at >90% (configurable via compression_warning_threshold)
         if usage_pct > self.pool.settings.compression_warning_threshold:
@@ -213,13 +198,15 @@ class CompressionExecMixin:
     def _force_compression(
         self, instance: AgentInstance, messages: List[Message],
         llm_messages: List[Message], usage_pct: float,
-        response: Optional[List[Message]] = None
+        response: Optional[List[Message]] = None,
+        force_bypass_cooldown: bool = False
     ) -> bool:
         """Force compress when token usage exceeds critical threshold. Returns True (continue loop)."""
 
         # Phase 4.2: Delegate to compression_handler (pass response for
         # notification feedback)
-        if self.compression_handler.check_cooldown(instance, llm_messages, usage_pct):
+        if self.compression_handler.check_cooldown(instance, llm_messages, usage_pct,
+                                                   force_bypass_cooldown=force_bypass_cooldown):
             return True
 
         if self.compression_handler.check_overfeeding(instance, llm_messages, response):

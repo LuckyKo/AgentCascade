@@ -838,7 +838,8 @@ class CompressionHandler:
 
     # ── Forced Compression Methods (extracted from _force_compression) ────────
 
-    def check_cooldown(self, instance: AgentInstance, llm_messages: List[Message], usage_pct: float) -> bool:
+    def check_cooldown(self, instance: AgentInstance, llm_messages: List[Message], usage_pct: float,
+                       force_bypass_cooldown: bool = False) -> bool:
         """Check if compression cooldown is active.
 
         Extracted from _check_compression_cooldown() - Phase 3.5
@@ -847,6 +848,9 @@ class CompressionHandler:
             instance: Agent instance
             llm_messages: Working set for warning injection
             usage_pct: Current token usage percentage
+            force_bypass_cooldown: If True, skip the cooldown gate (critical
+                override path — truncation risk outweighs compression cost).
+                The timestamp/counter are still updated under lock.
 
         Returns:
             True if cooldown active (skip compression this cycle)
@@ -858,7 +862,7 @@ class CompressionHandler:
             cooldown = getattr(self.pool.settings, 'compression_force_cooldown', 2.0)
             elapsed = now - instance._last_force_compress_time
 
-            if elapsed < cooldown:
+            if not force_bypass_cooldown and elapsed < cooldown:
                 logger.warning(f"Forced compression cooldown active for {inst_name}: "
                                f"{elapsed:.1f}s / {cooldown:.1f}s — skipping this cycle")
                 # Count the LLM working set (not the raw log) so the printed A/B matches
@@ -874,6 +878,10 @@ class CompressionHandler:
             # Mark this compression attempt (under lock for thread safety)
             instance._last_force_compress_time = now
             instance._force_compress_count += 1
+            if force_bypass_cooldown:
+                logger.warning(
+                    f"[{inst_name}] Overriding compression cooldown at {usage_pct:.1f}% usage "
+                    f"(elapsed={elapsed:.1f}s/{cooldown:.1f}s). Critical threshold reached — must compress.")
 
         return False
 
