@@ -118,6 +118,32 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
             telemetry: TelemetryCollector for performance tracking (injected, not owned).
             operation_manager: OperationManager for blocking approvals (injected, not owned).
         """
+        self._init_data_structures(llm_cfg, api_router, telemetry, operation_manager)
+        self._init_state_and_managers(workspace_dir)
+        self._init_skills(agents_dir)
+        self._init_skill_background_threads()
+        self._init_memory_hints()
+        # ── Agent discovery ──────────────────────────────────────────────────
+        with boot_timing.Phase('discover_agents'):
+            self._discover_agents(agents_dir)
+
+    # ── __init__ extracted helpers ───────────────────────────────────────────
+
+    def _init_data_structures(
+        self,
+        llm_cfg: dict,
+        api_router,
+        telemetry,
+        operation_manager,
+    ) -> None:
+        """Initialize injected dependencies, core registries, config, and settings persistence.
+
+        Sets the process-wide thread stack size, wires up the API router (creating one
+        when not injected), stores injected deps (telemetry / operation_manager), builds
+        the core registries (instances, templates, soul-file bookkeeping), sets
+        configuration (llm_cfg, PoolSettings), initializes attributes required by the
+        settings-load path, then calls _load_pool_settings() and _apply_pending_config().
+        """
         # Set the process-wide thread stack size BEFORE any background thread is
         # created below (threading.stack_size() only affects threads started after the
         # call). Prevents a 32KB-default worker thread from overflowing on deep C-extension
@@ -145,8 +171,8 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self.operation_manager = operation_manager
 
         # ── Core registries (owned directly) ─────────────────────────────────
-        self.instances: Dict[str, AgentInstance] = {}  # instance_name → AgentInstance
-        self.templates: Dict[str, Assistant] = {}  # agent_class → template
+        self.instances: Dict[str, AgentInstance] = {}  # instance_name -> AgentInstance
+        self.templates: Dict[str, Assistant] = {}  # agent_class -> template
         # Soul-file bookkeeping for mtime-based template invalidation.
         # `templates` is a startup cache filled once by _discover_agents(); with no
         # invalidation path, a soul edited on disk is NEVER served to agents spawned
@@ -154,14 +180,14 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # get_template() cheaply detect a stale soul via a single os.stat and reload just
         # that one template. They are keyed by the SAME name templates uses (e.g. 'coder')
         # and populated wherever a template enters templates: _discover_agents(), the
-        # on-demand path in load_agent(), and refresh_agents(). _template_lock (RLock —
+        # on-demand path in load_agent(), and refresh_agents(). _template_lock (RLock -
         # refresh_agents() nests _discover_agents() under it) serializes every mutation of
         # `templates` + these dicts, used by BOTH refresh_agents() and get_template()'s
         # reload path. The content-hash double-check in _reload_template_if_stale() keeps
         # swaps byte-stable, so an mtime-only touch never fires a spurious
         # notify_config_changed()/prefix-cache rebuild. See _reload_template_if_stale().
-        self._template_source: Dict[str, str] = {}  # template name → soul file path
-        self._template_mtime: Dict[str, float] = {}  # template name → recorded mtime
+        self._template_source: Dict[str, str] = {}  # template name -> soul file path
+        self._template_mtime: Dict[str, float] = {}  # template name -> recorded mtime
         self._template_lock = threading.RLock()  # guards templates + the two dicts above
 
         # ── Configuration ───────────────────────────────────────────────────
@@ -175,7 +201,7 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self._pool_settings_path = self.api_router._config_dir / instance_scoped_filename('pool_settings')
         self._settings_save_lock = threading.Lock()  # guards concurrent save operations
         # Seeds runtime_state.state.auto_security through the class-level
-        # property (assignment channel — no persistence). Must stay BEFORE _load_pool_settings()
+        # property (assignment channel - no persistence). Must stay BEFORE _load_pool_settings()
         # so the load path can write through it.
         self.auto_security = True
         self._loaded_auto_security = None  # persistence shadow (None = no persisted value on disk)
@@ -183,7 +209,7 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # Stores the current per-agent disabled_tools dict from the UI settings panel.
         # All agent instances read from this during each turn for real-time updates.
         # Must be created BEFORE _load_pool_settings(): the load path calls
-        # _apply_loaded_disabled_tools() → set_ui_disabled_tools() which acquires this lock.
+        # _apply_loaded_disabled_tools() -> set_ui_disabled_tools() which acquires this lock.
         self._ui_disabled_tools: Dict[str, Any] = {}
         self._ui_disabled_tools_lock = threading.RLock()
         # Pending-config deferral attribute: initialize to None BEFORE _load_pool_settings()
@@ -197,8 +223,16 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self._apply_pending_config()  # apply work folders/workspace that need operation_manager
         boot_timing.mark('pool_settings_load')
 
+    def _init_state_and_managers(self, workspace_dir: Optional[str]) -> None:
+        """Initialize focused managers, simple pool state, async infrastructure, and global state.
+
+        Creates the delegation targets (ParallelAgentManager, LoggerManager, IdleManager),
+        the per-instance state structures (halt/terminate/foreground/thread registries,
+        pool lock, children map), async tool/shell infrastructure, global shutdown flags,
+        version counters, one-time class-default migration, and dismissal callback list.
+        """
         # ── Focused managers (delegation targets) ───────────────────────────
-        # Only LoggerManager and IdleManager get their own files — they have
+        # Only LoggerManager and IdleManager get their own files - they have
         # distinct lifecycles (file I/O, background thread). Halt state and
         # message routing are simple data structures that belong on the pool.
         self._execution = ParallelAgentManager(self)  # parallel execution + active_stack
@@ -228,7 +262,7 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # blocking the engine thread (sync shell_cmd and any other sync child that
         # exposes a Popen). request_terminate_tools uses it to OS-tree-kill the blocking
         # process so the sync call unblocks immediately. _foreground_lock is a leaf lock;
-        # kills are performed OUTSIDE it. Best-effort — a kill failure never blocks the
+        # kills are performed OUTSIDE it. Best-effort - a kill failure never blocks the
         # result-marker path.
         self._foreground_processes: Dict[str,
                                         set] = {}  # instance_name -> set(Popen handles)
@@ -241,8 +275,8 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self.children: Dict[str, List[str]] = {}  # parent_name -> [child_names] for cascade termination
         self._children_lock = threading.RLock()  # guards pool.children + _child_instances
 
-        # Lock hierarchy (for future reference — never nest locks in reverse order):
-        #   _pool_lock → _state_lock → _instance_threads_lock / _children_lock
+        # Lock hierarchy (for future reference - never nest locks in reverse order):
+        #   _pool_lock -> _state_lock -> _instance_threads_lock / _children_lock
         # Current code uses these locks separately (no nesting), but if nested locking is added,
         # always acquire in the above order to prevent deadlocks.
 
@@ -281,7 +315,7 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self._stopped_event = threading.Event()  # M3 fix: stopped flag for emergency shutdown
         self._shutdown_done = False  # idempotency guard for the terminal shutdown() teardown
 
-        # ── Stack swap — gated, absent when ENABLE_STACK_SWAP is off ──
+        # ── Stack swap - gated, absent when ENABLE_STACK_SWAP is off ──
         # _pending_swap_event is the turn-boundary latch: set by park_active_stack to
         # make each in-flight run loop stop at its next turn boundary (run_loop.py).
         # Created lazily under the swap feature flag so the off-path pool is byte-identical
@@ -305,6 +339,14 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # Dismissal callbacks (used by api_server to broadcast real-time tab removal)
         self._on_dismissed_callbacks: list = []
 
+    def _init_skills(self, agents_dir: str) -> None:
+        """Initialize SkillManager, discover skills across all tiers, run candidate gate and metrics migration.
+
+        Creates the SkillManager singleton (with pool back-reference), scans four skill
+        tiers (system, agent, user, candidate) and discovers them in priority order,
+        runs the candidate decision gate once, and performs the one-time schema-1.3
+        metrics migration. All non-critical failures are swallowed to avoid blocking pool init.
+        """
         # ── Skills System: Initialize SkillManager and discover skills ────────
         from agent_cascade.skills import SkillManager
         self.skill_manager = SkillManager()
@@ -317,26 +359,26 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self.agents_dir = Path(agents_dir)
         _skill_tiers = []
 
-        # Tier 1 — system/global skills (agents/global/skills/); path below is a legacy no-op, auto-discovered via Tier 2
+        # Tier 1 - system/global skills (agents/global/skills/); path below is a legacy no-op, auto-discovered via Tier 2
         _system_skills = _project_root / '.qwen' / 'skills'
         if _system_skills.exists():
             _skill_tiers.append(_system_skills)
 
-        # Tier 2 — agent-specific: agents/<name>/skills/
+        # Tier 2 - agent-specific: agents/<name>/skills/
         if self.agents_dir.is_dir():
             for _agent_dir in sorted(self.agents_dir.iterdir()):
                 _agent_skills = _agent_dir / 'skills'
                 if _agent_skills.is_dir():
                     _skill_tiers.append(_agent_skills)
 
-        # Tier 3 — user-defined: workspace/skills/
+        # Tier 3 - user-defined: workspace/skills/
         _user_skills = _project_root / 'workspace' / 'skills'
         if _user_skills.exists():
             _skill_tiers.append(_user_skills)
 
-        # Tier 4 — upgrade candidates: agents/global/candidates/ (highest priority; a
+        # Tier 4 - upgrade candidates: agents/global/candidates/ (highest priority; a
         # candidate always wins the serving race while it exists until the decision gate
-        # promotes or discards it). Scan order is irrelevant — priority decides.
+        # promotes or discards it). Scan order is irrelevant - priority decides.
         _candidate_skills = self.agents_dir / 'global' / 'candidates'
         if _candidate_skills.exists():
             _skill_tiers.append(_candidate_skills)
@@ -349,20 +391,27 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # candidates left pending from a previous session).
         try:
             self.skill_manager.evaluate_candidates()
-        except Exception as e:  # noqa: BLE001 — never block pool init on the gate
+        except Exception as e:  # noqa: BLE001 - never block pool init on the gate
             logger.warning(f"Initial candidate evaluation failed (non-critical): {e}")
 
         # ── Skill invalidation: one-time metrics migration to schema 1.3 ───────
-        # Best-effort, idempotent and cheap — runs synchronously post-discover so the
+        # Best-effort, idempotent and cheap - runs synchronously post-discover so the
         # registry + _skill_paths are populated (needed for the orphan guard + status
         # defaults). Guarantees migration on first 1.3-aware startup; manual re-runs go
         # through POST /api/skills/migrate. Never blocks pool init.
         try:
             with boot_timing.Phase('migrate_metrics_v13'):
                 self.skill_manager._migrate_metrics_to_v13()
-        except Exception as e:  # noqa: BLE001 — never block pool init on the migration
+        except Exception as e:  # noqa: BLE001 - never block pool init on the migration
             logger.warning(f"Skill metrics migration to schema 1.3 failed (non-critical): {e}")
 
+    def _init_skill_background_threads(self) -> None:
+        """Launch skill rebalance, candidate-eval, and cache-idle-tick background threads.
+
+        All three are best-effort daemon threads launched post-discovery. Each is
+        individually try/except-wrapped (rebalance) or self-gating so that a failure
+        never blocks pool init.
+        """
         # ── Skill invalidation: adaptive count-cap rebalance (feature: skill_invalidation) ──
         # One-shot, background, AFTER discover()+candidate-gate+migration so it sees a
         # consistent registry and an already-migrated store. Best-effort; gated by the UI
@@ -400,7 +449,7 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                     daemon=True,
                 )
                 self._skill_rebalance_thread.start()
-        except Exception as e:  # noqa: BLE001 — never block pool init on the rebalance pass
+        except Exception as e:  # noqa: BLE001 - never block pool init on the rebalance pass
             logger.warning(f"Skill rebalance launch failed (non-critical): {e}")
 
         # Safety-net timer: re-runs the gate every CANDIDATE_EVAL_INTERVAL_SECONDS to catch
@@ -417,9 +466,9 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
 
         # Idle safety tick: eviction otherwise only runs at a root task boundary, so a long-idle
         # pool never gets one. This slow periodic timer lets cache_evict_tick shadow-observe
-        # probation TTL / over-target eviction decisions while idle — the production call sites
+        # probation TTL / over-target eviction decisions while idle - the production call sites
         # pass commit=False (log-only), so no real eviction happens until commit is enabled. The
-        # tick self-gates on skill_cache_active_enabled → a no-op call when the cache is off.
+        # tick self-gates on skill_cache_active_enabled -> a no-op call when the cache is off.
         from agent_cascade.settings import SKILL_CACHE_IDLE_TICK_SECONDS
         self._skill_cache_idle_stop = threading.Event()
         self._skill_cache_idle_thread = threading.Thread(
@@ -430,10 +479,17 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         )
         self._skill_cache_idle_thread.start()
 
+    def _init_memory_hints(self) -> None:
+        """Initialize and optionally start the MemoryHintManager.
+
+        Best-effort: the manager is always created (so a runtime UI toggle takes
+        effect without restart), but its worker + startup rescan only run when
+        memory_hint_enabled. Any init failure is swallowed - hints are non-critical.
+        """
         # ── Memory-Hint System ─────────────────────────────────────────────────
         # Best-effort: the manager is always created (so a runtime UI toggle takes
         # effect without restart), but its worker + startup rescan only run when
-        # memory_hint_enabled. Any init failure is swallowed — hints are non-critical.
+        # memory_hint_enabled. Any init failure is swallowed - hints are non-critical.
         try:
             from agent_cascade.memory_hint import MemoryHintManager
             self.memory_hint_manager = MemoryHintManager(self)
@@ -442,16 +498,13 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                 # Rescan is backgrounded; see MemoryHintManager.rescan_vaults_background()
                 # for the single-source-of-truth empty-window invariant.
                 self.memory_hint_manager.rescan_vaults_background()
-                # Kickoff only — the vault walk is backgrounded, so this times the thread
+                # Kickoff only - the vault walk is backgrounded, so this times the thread
                 # spawn, not the rescan. Inside the guard so it never fires when hints are off.
                 boot_timing.mark('memory_hint_rescan')
-        except Exception as e:  # noqa: BLE001 — never block pool init on the hint system
+        except Exception as e:  # noqa: BLE001 - never block pool init on the hint system
             logger.warning(f"Memory-hint manager init failed (non-critical): {e}")
             self.memory_hint_manager = None
 
-        # ── Agent discovery ──────────────────────────────────────────────────
-        with boot_timing.Phase('discover_agents'):
-            self._discover_agents(agents_dir)
 
     def has_active_agent(self) -> bool:
         """Return True if any pool instance is in an active state.
