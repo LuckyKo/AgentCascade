@@ -292,6 +292,7 @@ proxy / SSH tunnel — only the runbook differs). See `docs/secure-remote-contro
 - **Concurrency Management:** Limits how many agents can simultaneously call a given agent class's endpoint, preventing rate limit violations
 - **Failover Logic:** Automatically retries failed requests on alternative endpoints
 - **Per-Class Quotas:** Different agent classes may have different concurrency limits based on their LLM cost and rate limits
+- **Fleet Rate Limiter (opt-in, `AGENT_CASCADE_FLEET_RATE_LIMIT_ENABLED=1`):** Coordinates parallel agents sharing a normalized `api_base` (`api_router_pkg/fleet_limiter.py`) at `call_with_fallback`'s pre-fire gate via a reservation-based RPM token bucket (eliminating sliding-window expiry stampedes), an optional aggregate TPM pre-throttle (`rate_limit_tpm`, with pre-flight payload token estimation and post-call usage reconciliation), and a shared reactive HTTP 429 cooldown honouring `Retry-After` with staggered wakeups. Single-agent endpoints (`concurrency_limit` 0 or 1) bypass cooperative cooldown/stagger as a no-op; default OFF preserves the legacy per-endpoint sliding window and per-agent backoff.
 
 **Persistence and instance separation:** endpoints, `agent_priorities`, and the General Settings
 `default_llm_cfg` persist in the project `config/` dir under an instance-scoped name (same rule

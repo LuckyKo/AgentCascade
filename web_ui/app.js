@@ -7542,9 +7542,13 @@ function renderApiEndpoints() {
                </label>
              </div>
              <div style="display:flex;gap:8px;margin-top:6px;">
-               <label class="setting-field" style="flex:1;">
+               <label class="setting-field" style="flex:1 1 120px;min-width:0;">
                  <span>Rate Limit (rpm)</span>
                  <input type="number" min="0" step="1" class="ep-input-rate-limit" value="${ep.rate_limit_rpm ?? 0}" title="Requests per minute. 0 = unlimited">
+               </label>
+               <label class="setting-field" style="flex:1 1 120px;min-width:0;">
+                 <span>Rate Limit (tpm)</span>
+                 <input type="number" min="0" step="1000" class="ep-input-rate-limit-tpm" value="${ep.rate_limit_tpm ?? 0}" title="Tokens per minute (optional pre-throttle). 0 = unlimited">
                </label>
              </div>
              <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;">
@@ -7871,6 +7875,7 @@ function handleApiEndpointBlur(e) {
   _epSet(ep, card, 'max_input_tokens', '.ep-input-tokens', parseInt);
 
   _epSet(ep, card, 'rate_limit_rpm', '.ep-input-rate-limit', parseInt);
+  _epSet(ep, card, 'rate_limit_tpm', '.ep-input-rate-limit-tpm', parseInt);
 
   // Per-endpoint cost pricing (per-1M-token USD). parseFloat → blank keeps the
   // stored value (BUG_0060); a parsed 0 means "unpriced".
@@ -8521,6 +8526,7 @@ if (btnAddEndpoint) {
         concurrency_limit: -1, // -1 = unlimited (backend default)
         max_input_tokens: 0,
         rate_limit_rpm: 0,
+        rate_limit_tpm: 0,
         temperature: 0,
         top_p: 0,
         top_k: 0,

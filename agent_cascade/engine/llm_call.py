@@ -21,6 +21,7 @@ import traceback
 from dataclasses import dataclass
 from typing import Iterator, List, Optional
 
+from agent_cascade import settings
 from agent_cascade.agent_instance import AgentInstance
 from agent_cascade.error_reporting import (TB_DEDUP, build_terminal_message, is_rate_limited,
                                            summarize_exhaustion)
@@ -1730,6 +1731,7 @@ class LLMCallMixin:
                                     'model': ep.model,
                                     'max_input_tokens': val,
                                     'rate_limit_rpm': getattr(ep, 'rate_limit_rpm', 0),
+                                    'rate_limit_tpm': getattr(ep, 'rate_limit_tpm', 0),
                                     'concurrency_limit': getattr(ep, 'concurrency_limit', 0),
                                 }
                                 if prev_tokens != val:
@@ -1801,8 +1803,19 @@ class LLMCallMixin:
 
                 # Register usage callback to capture response tokens at streaming layer (ground-truth tracking)
                 _telemetry_collector = getattr(self.pool, 'telemetry', None)  # Same pattern as self._telemetry() helper
-                if _telemetry_collector is not None:
-                    merged_cfg['_on_usage'] = _make_usage_callback(instance, _telemetry_collector)
+                _base_usage_cb = _make_usage_callback(instance, _telemetry_collector) if _telemetry_collector is not None else None
+                _fleet_limiter = getattr(self.pool.api_router, '_fleet_limiter', None)
+                if _fleet_limiter is not None and settings.FLEET_RATE_LIMIT_ENABLED:
+                    def _usage_with_fleet(pt: int, ct: int, details=None, _base_cb=_base_usage_cb, _fl=_fleet_limiter, _ab=api_base):
+                        if _base_cb is not None:
+                            _base_cb(pt, ct, details)
+                        try:
+                            _fl.reconcile_thread_usage(_ab, int(pt or 0) + int(ct or 0))
+                        except Exception:
+                            pass
+                    merged_cfg['_on_usage'] = _usage_with_fleet
+                elif _base_usage_cb is not None:
+                    merged_cfg['_on_usage'] = _base_usage_cb
 
                 # Capture NInfer's retained-session digest so a later state/save targets
                 # the caller's catalog cell, not slot 0 (BUG_0187). Independent of telemetry.

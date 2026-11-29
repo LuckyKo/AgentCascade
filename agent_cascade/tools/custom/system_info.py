@@ -727,6 +727,7 @@ class SystemInfo(BaseTool):
                 # set (>0) since 0 means "use global default", not unlimited.
                 max_input = int(getattr(ep, 'max_input_tokens', 0) or 0)
                 rate_rpm = int(getattr(ep, 'rate_limit_rpm', 0) or 0)
+                rate_tpm = int(getattr(ep, 'rate_limit_tpm', 0) or 0)
                 conc = int(getattr(ep, 'concurrency_limit', 0) or 0)
                 max_out = int(getattr(ep, 'max_tokens', 0) or 0)
                 limits = [
@@ -734,6 +735,8 @@ class SystemInfo(BaseTool):
                     f'rate {rate_rpm} rpm' if rate_rpm > 0 else 'rate unlimited',
                     f'concurrency {conc}' if conc > 0 else 'concurrency unlimited',
                 ]
+                if rate_tpm > 0:
+                    limits.append(f'{rate_tpm} tpm')
                 if max_out > 0:
                     limits.append(f'max output {max_out} tok')
 

@@ -23,18 +23,20 @@ from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Tu
 
 import requests
 
+from agent_cascade import settings
 from agent_cascade.api_router_pkg.endpoints import (CANONICAL_AGENT_TYPES, MAX_CAPTION_LENGTH,
                                                     RATE_LIMIT_WINDOW_SECONDS, APIEndpoint,
                                                     api_endpoints_config_path,
                                                     is_live_api_endpoints_path, is_test_process,
                                                     migrate_legacy_api_endpoints_config)
+from agent_cascade.api_router_pkg.fleet_limiter import FleetRateLimiter, FleetRateLimitWaitExceeded
 from agent_cascade.api_router_pkg.helpers import (_interruptible_sleep,
                                                  _should_abort_lockfree)
 from agent_cascade.api_router_pkg.normalization import normalize_api_base
 from agent_cascade.api_router_pkg.scheduler import EndpointScheduler
 from agent_cascade.cost import is_priced
 from agent_cascade.error_reporting import (TB_DEDUP, format_endpoint_error,
-                                          is_model_scoped_failure)
+                                          is_model_scoped_failure, is_rate_limited)
 from agent_cascade.exceptions import AgentTerminatedError, ContextWindowExceeded, ServerBusyError
 from agent_cascade.retry_policy import POLICY_DEFAULT, RetryPolicy, calculate_backoff, is_deterministic_client_error
 from agent_cascade.settings import (BREAKER_BASE_WINDOW_SECONDS, BREAKER_MAX_WINDOW_SECONDS, BREAKER_WINDOW_GROWTH,
@@ -348,6 +350,10 @@ class APIRouter:
         # api_base -> deque of timestamps (seconds since epoch) for efficient sliding window.
         self._endpoint_call_history: Dict[str, Deque[float]] = {}
 
+        # Fleet-level shared rate limiter (token bucket + cooperative 429 cooldown)
+        # keyed by normalized api_base; gated by settings.FLEET_RATE_LIMIT_ENABLED.
+        self._fleet_limiter = FleetRateLimiter()
+
         # Cooldown tracking: (normalized_base, model) → last failure timestamp (epoch seconds).
         # Failed endpoints are skipped during cooldown to prevent hammering dead servers.
         # Keyed per-(base, model) so shared-base endpoints on one physical server are independent.
@@ -459,6 +465,7 @@ class APIRouter:
             # Clean up rate limit history for this endpoint's api_base
             if endpoint_api_base in self._endpoint_call_history:
                 del self._endpoint_call_history[endpoint_api_base]
+            self._fleet_limiter.clear(endpoint_api_base)
 
             # Also clean up any agent_priorities referencing this endpoint
             for agent_type in list(self.agent_priorities.keys()):
@@ -2470,6 +2477,7 @@ class APIRouter:
 
             concurrency_limit = 0
             rate_limit_rpm = 0  # Default: unlimited
+            rate_limit_tpm = 0  # Default: unlimited
 
             # Resolve endpoint-specific settings — always try to read from
             # the endpoint config, even for the default fallback endpoint.
@@ -2486,6 +2494,7 @@ class APIRouter:
                         max_retries = ep.max_retries
                         concurrency_limit = ep.concurrency_limit
                         rate_limit_rpm = ep.rate_limit_rpm
+                        rate_limit_tpm = getattr(ep, 'rate_limit_tpm', 0)
                         break
 
             def execute_api_call():
@@ -2576,9 +2585,31 @@ class APIRouter:
                         raise AgentTerminatedError(_inst_name or 'unknown')
 
                     try:
-                        # Rate limiting: check and enforce per-endpoint rate limit before each call attempt.
+                        # Rate limiting: enforce per-endpoint/fleet limits before each call attempt.
                         # Each retry attempt counts against the rate limit.
-                        if rate_limit_rpm > 0:
+                        if settings.FLEET_RATE_LIMIT_ENABLED:
+                            _single_agent = (concurrency_limit in (0, 1))
+                            _est_tokens = 0
+                            if rate_limit_tpm > 0:
+                                _est_tokens = self._estimate_payload_tokens(messages, functions=functions) or 0
+                            try:
+                                self._fleet_limiter.acquire_slot(
+                                    endpoint_base,
+                                    rate_limit_rpm=rate_limit_rpm,
+                                    rate_limit_tpm=rate_limit_tpm,
+                                    est_tokens=_est_tokens,
+                                    pool=self._pool,
+                                    instance_name=_inst_name,
+                                    single_agent=_single_agent,
+                                    endpoint_name=endpoint_name,
+                                )
+                            except FleetRateLimitWaitExceeded as wait_exc:
+                                wait_err = (f"Endpoint '{endpoint_name}' @ {endpoint_base} "
+                                            f"skipped: {wait_exc}")
+                                logger.warning(f"[APIRouter] {wait_err}")
+                                all_errors.append(wait_err)
+                                break
+                        elif rate_limit_rpm > 0:
                             with self._lock:
                                 if endpoint_base not in self._endpoint_call_history:
                                     self._endpoint_call_history[endpoint_base] = collections.deque()
@@ -2622,8 +2653,10 @@ class APIRouter:
 
                         result = execute_api_call()
 
-                        # Success on this base → close any open/half-open breaker.
+                        # Success on this base → close any open/half-open breaker and reset 429 streak.
                         self._breaker_on_success(endpoint_base)
+                        if settings.FLEET_RATE_LIMIT_ENABLED:
+                            self._fleet_limiter.notify_success(endpoint_base)
 
                         # Track the last successful endpoint config for automatic recovery.
                         # Stored only after complete success (including all retries), not during retries.
@@ -2662,6 +2695,9 @@ class APIRouter:
                         return result
 
                     except Exception as e:
+                        if settings.FLEET_RATE_LIMIT_ENABLED:
+                            self._fleet_limiter.clear_thread_reservation()
+
                         # AgentTerminatedError is a clean abort signal — re-raise immediately
                         # without logging, retrying, or moving to next endpoint.
                         if isinstance(e, AgentTerminatedError):
@@ -2846,12 +2882,27 @@ class APIRouter:
                         if TB_DEDUP.should_log_full_tb(TB_DEDUP.get_tb_key(e)):
                             logger.debug(f"[APIRouter] {error_msg}\nTraceback:\n{traceback.format_exc()}")
 
+                        _fleet_delay = 0.0
+                        if settings.FLEET_RATE_LIMIT_ENABLED and is_rate_limited(e):
+                            _fleet_delay = self._fleet_limiter.notify_rate_limited(
+                                endpoint_base,
+                                e,
+                                attempt=attempt,
+                                single_agent=(concurrency_limit in (0, 1)),
+                            )
+
                         if attempt < max_retries:
                             # Busy-loading 503s wait long enough to span a real model load
-                            # (honour Retry-After when present); everything else keeps the
-                            # centralized backoff policy (consistent with execution engine).
+                            # (honour Retry-After when present); HTTP 429 uses the shared fleet
+                            # cooldown when enabled (honouring Retry-After); everything else
+                            # keeps the centralized backoff policy.
                             if self._is_server_busy_loading(e):
                                 delay = self._busy_aware_delay(e, attempt + 1)
+                            elif _fleet_delay > 0.0:
+                                delay = _fleet_delay
+                            elif settings.FLEET_RATE_LIMIT_ENABLED and is_rate_limited(e):
+                                ra = _retry_after_seconds(e)
+                                delay = max(calculate_backoff(attempt + 1, self.policy), ra or 0.0)
                             else:
                                 delay = calculate_backoff(attempt + 1, self.policy)
                             logger.info(f"[APIRouter] Backing off {delay:.1f}s before retry "
@@ -3768,6 +3819,7 @@ class APIRouter:
             n_failures = len(self._endpoint_failure_times)
             self._endpoint_blacklist.clear()
             self._endpoint_failure_times.clear()
+            self._fleet_limiter.clear()
 
             # Also drop the last-successful endpoint (Tier-3 fallback source). It is a raw
             # llm_cfg captured from whatever endpoint last succeeded; if the user changed an

@@ -165,6 +165,7 @@ class APIEndpoint:
     concurrency_limit: int = -1        # -1 = unlimited, 0 = sequential delegation, 1+ = max parallel requests
     max_input_tokens: int = 0          # 0 = unlimited/auto, 1+ = specific limit for this model
     rate_limit_rpm: int = 0            # Rate limit in requests per minute (0 = unlimited)
+    rate_limit_tpm: int = 0            # Rate limit in tokens per minute (0 = unlimited)
 
     # ── Sampler parameters (per-endpoint overrides) ──────────────────────
     temperature: float = 0.0           # 0.0 = use global/default

@@ -5,14 +5,19 @@ router depends on all three. Import order below is bottom-up.
 """
 
 from agent_cascade.api_router_pkg import endpoints  # noqa: F401  (import-order side effect)
+from agent_cascade.api_router_pkg import fleet_limiter  # noqa: F401  (import-order side effect)
 from agent_cascade.api_router_pkg import helpers  # noqa: F401  (import-order side effect)
 from agent_cascade.api_router_pkg import router  # noqa: F401  (import-order side effect)
 from agent_cascade.api_router_pkg import scheduler  # noqa: F401  (import-order side effect)
+from agent_cascade.api_router_pkg.fleet_limiter import (FleetRateLimiter,
+                                                        FleetRateLimitWaitExceeded)
 
 __all__ = [
     'APIRouter',
     'EndpointScheduler',
     'APIEndpoint',
+    'FleetRateLimiter',
+    'FleetRateLimitWaitExceeded',
     'ensure_api_endpoints_config',
     'MAX_CAPTION_LENGTH',
     'RATE_LIMIT_WINDOW_SECONDS',

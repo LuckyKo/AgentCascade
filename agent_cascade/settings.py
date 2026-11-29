@@ -839,6 +839,33 @@ SERVER_BUSY_RETRY_DELAY_SECONDS: float = float(
     os.getenv('AGENT_CASCADE_SERVER_BUSY_RETRY_DELAY_SECONDS',
               0.0))  # Minimum seconds to wait before the next retry on a busy-loading 503, so the per-endpoint budget spans a real model load. 0 = generic backoff (Retry-After is still honoured when present). Bounded by LLM_CALL_DEADLINE_SECONDS
 
+# ── Fleet-level shared rate limiter (anti-thundering-herd) ───────────────────
+# Master switch for the shared per-normalized-api_base token-bucket rate limiter and
+# cooperative HTTP 429 cooldown. False (default, 0) preserves the legacy per-endpoint
+# sliding-window deque and per-agent-only retry backoff. Set to 1/true to enable.
+FLEET_RATE_LIMIT_ENABLED: bool = os.getenv(
+    'AGENT_CASCADE_FLEET_RATE_LIMIT_ENABLED', '0'
+).strip().lower() in ('1', 'true', 'yes', 'on')
+# Fraction of rate_limit_rpm allowed as initial/max token-bucket burst capacity [0.0, 1.0]
+# (always >= 1 request when rate_limit_rpm > 0). 1.0 = full-minute burst; 0.25 smooths spikes.
+FLEET_RATE_LIMIT_BURST_FRACTION: float = max(0.0, min(1.0, float(
+    os.getenv('AGENT_CASCADE_FLEET_RATE_LIMIT_BURST_FRACTION', '1.0'))))
+# Minimum shared fleet cooldown (seconds) on HTTP 429 when Retry-After is absent. 0 = off
+# (rely only on Retry-After or per-agent backoff).
+FLEET_429_BASE_COOLDOWN_SECONDS: float = max(0.0, float(
+    os.getenv('AGENT_CASCADE_FLEET_429_BASE_COOLDOWN_SECONDS', '2.0')))
+# Maximum shared fleet cooldown (seconds) on HTTP 429. 0 = uncapped.
+FLEET_429_MAX_COOLDOWN_SECONDS: float = max(0.0, float(
+    os.getenv('AGENT_CASCADE_FLEET_429_MAX_COOLDOWN_SECONDS', '60.0')))
+# Per-waiter stagger step (seconds) applied when queued callers wake after a shared 429
+# cooldown so parallel agents do not fire on the same millisecond. 0 = off.
+FLEET_RATE_LIMIT_STAGGER_SECONDS: float = max(0.0, float(
+    os.getenv('AGENT_CASCADE_FLEET_RATE_LIMIT_STAGGER_SECONDS', '0.25')))
+# Max seconds a single attempt will wait in the fleet rate-limit gate before failing over
+# to the next endpoint in the fallback chain. 0 = unbounded wait (up to call deadline).
+FLEET_RATE_LIMIT_MAX_WAIT_SECONDS: float = max(0.0, float(
+    os.getenv('AGENT_CASCADE_FLEET_RATE_LIMIT_MAX_WAIT_SECONDS', '120.0')))
+
 # Settings for token estimation
 # Aggressive estimate used for telemetry and output estimation.
 # Based on typical English text (~4 chars/token).
