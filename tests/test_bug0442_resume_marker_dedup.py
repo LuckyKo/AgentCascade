@@ -130,7 +130,10 @@ class SlicePool(_ConvMixin):
 
 
 class TestSliceDedup:
-    def test_duplicated_marker_collapses_to_one(self):
+    def test_only_latest_marker_survives_no_duplicate(self):
+        # The working set is culled to the latest marker, so an older marker and a leaked
+        # exact-duplicate of an earlier one never reach the LLM; the kept (latest) marker
+        # appears exactly once.
         pool = SlicePool()
         dup = _marker(1)
         hist = [
@@ -142,13 +145,13 @@ class TestSliceDedup:
             dup,           # exact duplicate marker leaked into the raw conversation
         ]
         out = pool.slice_history_for_llm(hist)
-        markers = _marker_positions(out)
-        # Two distinct marker contents (dup + marker2) — the leaked duplicate collapses.
-        assert len(set(markers)) == 2, f'expected 2 distinct markers, got {markers!r}'
-        assert markers.count(dup.content) == 1, 'duplicate marker not collapsed'
+        got = [(m.role, m.content) for m in out]
+        want = [(SYSTEM, 'sys'), (USER, 'u0'), (USER, dup.content)]
+        assert got == want, f'working set not culled to the latest marker: {got!r}'
 
-    def test_distinct_markers_byte_identical_no_dup(self):
-        # Regression: the normal (clean) path is unchanged by the dedup.
+    def test_stacked_markers_cull_to_latest(self):
+        # Stacked working set [SYS][U0][M1][M2][tail] is culled to the latest marker: the
+        # older M1 is dropped, M2 + tail survive.
         pool = SlicePool()
         hist = [
             Message(role=SYSTEM, content='sys'),
@@ -159,6 +162,5 @@ class TestSliceDedup:
         ]
         out = pool.slice_history_for_llm(hist)
         got = [(m.role, m.content) for m in out]
-        want = [(SYSTEM, 'sys'), (USER, 'u0'), (USER, _marker(1).content),
-                (USER, _marker(2).content), (USER, 'tail')]
+        want = [(SYSTEM, 'sys'), (USER, 'u0'), (USER, _marker(2).content), (USER, 'tail')]
         assert got == want

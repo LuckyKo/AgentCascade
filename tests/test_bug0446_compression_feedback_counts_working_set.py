@@ -72,9 +72,9 @@ class _Instance:
 class _Pool(ConversationMixin):
     """Minimal pool exercising the REAL ``slice_history_for_llm`` (the unit under test).
 
-    ConversationMixin supplies slice_history_for_llm, _dedupe_marker_messages and
-    _maybe_insert_spine_toc; only ``_msg_field`` and the instance/settings/get_template
-    surface that measure_context_usage reads have to be provided.
+    ConversationMixin supplies slice_history_for_llm and _maybe_insert_spine_toc;
+    only ``_msg_field`` and the instance/settings/get_template surface that
+    measure_context_usage reads have to be provided.
     """
     _msg_field = staticmethod(_msg_field)
 

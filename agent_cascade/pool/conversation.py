@@ -130,36 +130,16 @@ class ConversationMixin:
         active_set = conv[active_start_idx:]
         return active_start_idx, active_set, latest_marker
 
-    def _dedupe_marker_messages(self, msgs: List[Message]) -> List[Message]:
-        """Return a fresh list with duplicate compression markers dropped (first kept).
-
-        Safety net for the slice chokepoint: the stacked working set is built here from
-        the markers in ``history``, so a duplicate marker that ever reached the raw log
-        would otherwise be stacked twice and reach the LLM. Keeping the first occurrence
-        preserves chronology; non-marker messages pass through untouched. Always returns a
-        new list (never the caller's) so the caller may mutate it safely, and is a no-op
-        in content when no duplicate marker exists — the slice stays byte-identical for
-        marker-free and clean logs (KV-cache invariant).
-        """
-        seen: set = set()
-        out: List[Message] = []
-        for msg in msgs:
-            content = self._msg_field(msg, 'content')
-            if isinstance(content, str) and content.startswith(COMPRESSION_MARKER):
-                if content in seen:
-                    continue
-                seen.add(content)
-            out.append(msg)
-        return out
-
     def slice_history_for_llm(self, history: List[Message],
                               spine_toc: str | None = None) -> List[Message]:
-        """Extract the working set from a conversation.
+        """Extract the LLM working set from a conversation.
 
-        After load_session_from_log() Fix 1, the working set is already built correctly
-        (culling happened at load time). This function now acts as a safety guard:
-        - If markers are already stacked near the start (post-cull), return a copy.
-        - If there are gaps between markers (unculled data still present), apply culling.
+        The normal path culls at load time; this defensively re-applies that cull. Both
+        marker layouts are bounded to ``[SYS][U0][latest marker][tail]`` so the usage
+        trigger and the post-compression readout stay independent of how many summaries
+        have accumulated:
+        - Markers stacked near the start (post-cull) → drop the older markers.
+        - Gaps between markers (unculled data still present) → cull now.
         """
         if not history:
             return []
@@ -196,13 +176,24 @@ class ConversationMixin:
                 markers_stacked = False
 
         if markers_stacked:
-            # Already culled at load time — return a copy (defensive: drop any duplicate
-            # marker that may have leaked into the raw log).
-            return self._maybe_insert_spine_toc(self._dedupe_marker_messages(history), spine_toc)
+            # Bound to [prefix][latest marker][tail]. The stacking check above guarantees
+            # first_marker_pos is at most expected_start+1, so the prefix is exactly [SYS][U0];
+            # the only thing to drop are the older markers. The working set is the numerator for
+            # both the usage trigger and the post-compression readout, and the real prompt is
+            # rebuilt from it — if every summary in a consolidation cycle survives here, those
+            # quantities inflate and trigger extra compressions. The older markers are
+            # redundant for this numerator, and their archived content stays reachable
+            # for drill-in via the spine ToC — so keep only the newest.
+            culled = (history[:first_marker_pos] + [history[last_marker_idx]]
+                      + history[last_marker_idx + 1:])
+            return self._maybe_insert_spine_toc(culled, spine_toc)
 
-        # Unculled data still present — apply culling now per design §5.2: [SYS][U0][COMP...][tail]
+        # Unculled data still present — apply culling now per design §5.2: [SYS][U0][COMP][tail]
         tail = list(history[last_marker_idx + 1:])
-        marker_msgs = [history[i] for i in marker_indices]
+        # Keep only the latest marker. The older markers are redundant for the
+        # trigger/feedback numerator (their archived content stays reachable via the
+        # spine ToC), so keeping them would only inflate the working set.
+        marker_msgs = [history[last_marker_idx]]
 
         # Find U0: first non-marker user message before the last marker
         u0 = None
@@ -222,8 +213,7 @@ class ConversationMixin:
         result.extend(marker_msgs)
         result.extend(tail)
 
-        # Defensive: drop any duplicate marker before handing the working set to the LLM.
-        return self._maybe_insert_spine_toc(self._dedupe_marker_messages(result), spine_toc)
+        return self._maybe_insert_spine_toc(result, spine_toc)
 
     _SPINE_TOC_MAX = 20
 
