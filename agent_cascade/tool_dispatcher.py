@@ -790,7 +790,7 @@ class ToolDispatcher:
 
                 # Case 3: Caller holds no slot → ASYNC is safe (handled by else branch below)
 
-                if caller_holds_slot and child_slot_info and child_slot_info['needs_slot']:
+                if caller_holds_slot:
                     # Case 4/5: Caller holds a slot. Check for pool collision.
                     caller_slot_key = self._compute_slot_key(caller_slot_holder.agent_class)
 
