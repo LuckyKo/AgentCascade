@@ -494,8 +494,8 @@ class SystemAgentMixin:
                 if _update_counter % 5 == 0:
                     # Issue Y2: Use shared helper method instead of duplicated
                     # logic
-                    current_conv = list(inst.conversation) if hasattr(inst, 'conversation') else conv
-                    self._update_webui_state(instance_name, inst.agent_class, inst, current_conv, final_resp)
+                    self._update_webui_state(instance_name, inst.agent_class, inst,
+                                             list(inst.conversation), final_resp)
 
                 # -- Push stream_update to frontend during sub-agent execution --
                 _last_sub_send, _sub_last_resp_len = broadcast_stream_update(
@@ -541,8 +541,8 @@ class SystemAgentMixin:
         # (Fix
         # Ensures even short-lived agents (<5 turns) appear in the WebUI
         # Issue Y2: Use shared helper method instead of duplicated logic
-        current_conv = list(inst.conversation) if hasattr(inst, 'conversation') else conv
-        self._update_webui_state(instance_name, inst.agent_class, inst, current_conv, final_resp)
+        self._update_webui_state(instance_name, inst.agent_class, inst,
+                                 list(inst.conversation), final_resp)
 
         # -- Push final stream_update after sub-agent completes ---------------
         # FIX A (turn-end frame dedup): the old code forced last_send=0.0 so the
