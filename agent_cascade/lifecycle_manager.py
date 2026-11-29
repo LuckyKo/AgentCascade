@@ -980,127 +980,121 @@ class AgentLifecycleManager:
 
                     instance._generate_cfg_override = cfg
 
-                # Centralized disabled_tools resolution — see
-                # agent_cascade.utils.disabled_tools
-                from agent_cascade.utils.disabled_tools import (merge_disabled_tools, normalize_disabled_tools,
-                                                                resolve_disabled_tools_for_agent)
-
-                # Resolve caller's full disabled set (includes class defaults
-                # via resolver)
-                caller_type = getattr(caller_template, 'agent_type', '') or ''
-                caller_name = getattr(caller_template, 'name', '') or ''
-                caller_disabled = resolve_disabled_tools_for_agent(
-                    instance_override=getattr(caller_inst, '_generate_cfg_override', None),
-                    template_cfg=getattr(caller_template.llm, 'generate_cfg', None),
-                    agent_name=caller_name,
-                    agent_type=caller_type,
+                self._resolve_child_disabled_tools(
+                    instance, caller, caller_template, caller_inst,
+                    target_template, agent_class,
                 )
-
-                # Also resolve disabled tools FOR THE CHILD AGENT from the
-                # caller's per-agent dict.
-                # The caller's _generate_cfg_override may contain a dict like
-                # {'Compressor': [...], 'Coder': [...]} — we need to look up
-                # the child's entry.
-                target_name = getattr(target_template, 'name', '') or agent_class
-                target_type = getattr(target_template, 'agent_type', '') or ''
-                # Fallback to instance's agent_class for defense-in-depth
-                # (matches execution_engine.py)
-                if not target_type:
-                    target_type = getattr(instance, 'agent_class', '') or ''
-                # Read the live pool entry for the child's class FIRST.
-                # A live pool entry is explicit user config for that class, but the
-                # caller's _generate_cfg_override may be None (unwarmed caller, and
-                # the reuse path which nulls it in initialize_conversation). Resolving
-                # from a None override leaves the resolver's Layer-4 gate at
-                # has_explicit_config=False, which attaches the read-only
-                # DEFAULT_NEW_AGENT_DISABLED_TOOLS baseline to the child override.
-                # The live-pool union below can only ADD disabled tools, so a pool
-                # entry like {'Researcher': ['forget_last']} could never re-enable
-                # baseline tools (shell_cmd/write_file/edit_file/...). Feeding the
-                # pool entry through instance_override flips has_explicit_config=True
-                # so the baseline is skipped and the pool entry becomes authoritative
-                # for the child. Soul/discovered agents WITHOUT a pool entry keep the
-                # baseline (intended read-only-by-default behavior).
-                pool_entry = set()
-                if self.pool and hasattr(self.pool, 'get_ui_disabled_tools_for_agent'):
-                    raw_pool_entry = self.pool.get_ui_disabled_tools_for_agent(target_name, target_type)
-                    # Accept collections only — guards against None and against bare
-                    # MagicMock pool doubles whose auto-attributes are truthy.
-                    if isinstance(raw_pool_entry, (set, frozenset, list, tuple)):
-                        pool_entry = set(raw_pool_entry)
-
-                caller_override = getattr(caller_inst, '_generate_cfg_override', None)
-                child_override_src = caller_override
-                if pool_entry:
-                    # Preserve the caller's explicit dict-form entries (e.g. per-agent
-                    # dicts like {'Compressor': [...]}) and layer the pool entry under
-                    # the child's own name key. Caller-level flat lists apply to every
-                    # agent and already reach the child via caller_disabled below, so
-                    # replacing a flat form with this targeted dict loses nothing.
-                    base_override = dict(caller_override) if isinstance(caller_override, dict) else {}
-                    caller_dt = base_override.get('disabled_tools')
-                    if isinstance(caller_dt, dict):
-                        merged_dt = dict(caller_dt)
-                        merged_dt[target_name] = sorted(pool_entry | normalize_disabled_tools(caller_dt.get(target_name)))
-                    else:
-                        merged_dt = {target_name: sorted(pool_entry)}
-                    base_override['disabled_tools'] = merged_dt
-                    child_override_src = base_override
-
-                child_disabled_from_caller_cfg = resolve_disabled_tools_for_agent(
-                    instance_override=child_override_src,
-                    template_cfg=getattr(caller_template.llm, 'generate_cfg', None),
-                    agent_name=target_name,
-                    agent_type=target_type,
-                )
-
-                # Propagate caller's disabled tools into child instance
-                # override.
-                # Merge with any existing disabled_tools already on the child
-                # config.
-                cfg = (copy.deepcopy(instance._generate_cfg_override) if instance._generate_cfg_override else
-                       (target_template.llm.generate_cfg or {}).copy())
-
-                existing_disabled = normalize_disabled_tools(cfg.get('disabled_tools'))
-                # The caller's disabled tools restrict the child only to the extent the
-                # caller was *explicitly* configured with them. A caller whose override
-                # and template both lack 'disabled_tools' resolves to the read-only
-                # DEFAULT_NEW_AGENT_DISABLED_TOOLS baseline purely by absence (unwarmed
-                # caller / reuse-nulled override). OR-ing that inherited baseline into the
-                # child would silently re-disable tools the child's own UI config enables —
-                # the pool union below can only ADD, never subtract, so an explicitly
-                # configured child (e.g. a Reviewer) would lose shell_cmd/write_file/
-                # edit_file/code_interpreter it never asked to lose. Mirror the child-side
-                # has_explicit_config flip above: when the child has a live pool entry,
-                # drop the caller's baseline-by-absence contribution so only caller-INTENDED
-                # disables propagate. Tools the child's config truly disables are re-added
-                # by the pool union below, so nothing caller-intended is lost.
-                caller_effective = caller_disabled
-                caller_gen_cfg = getattr(caller_template.llm, 'generate_cfg', None)
-                caller_has_explicit = (
-                    (isinstance(caller_override, dict) and 'disabled_tools' in caller_override)
-                    or (isinstance(caller_gen_cfg, dict) and 'disabled_tools' in caller_gen_cfg)
-                )
-                if pool_entry and not caller_has_explicit:
-                    # Strip the baseline-by-absence so only caller-INTENDED disables
-                    # propagate. For admin/reviewer the read-only floor is re-applied
-                    # independently at engine/system_agent.py, engine/helpers.py, and
-                    # engine/tool_execution.py — see REVIEWER/ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS.
-                    caller_effective = caller_disabled - DEFAULT_NEW_AGENT_DISABLED_TOOLS
-                merged = merge_disabled_tools(existing_disabled, caller_effective)
-                # Also merge child-specific disabled tools extracted from
-                # caller's per-agent dict.
-                # This ensures entries like {'Compressor': [...]} are properly
-                # applied to the child.
-                merged = merge_disabled_tools(merged, child_disabled_from_caller_cfg)
-
-                # Check live pool config for real-time tool updates.
-                # (pool_entry was already read above for the baseline
-                # decision; re-unioning it here is idempotent and keeps caller
-                # explicit disables additive.)
-                merged = merge_disabled_tools(merged, pool_entry)
-
-                cfg['disabled_tools'] = list(merged)  # store as list for JSON serialization
-                instance._generate_cfg_override = cfg
         except Exception as e:
             logger.debug(f"Settings propagation from {caller} to instance failed (non-critical): {e}")
+
+    def _resolve_child_disabled_tools(self, instance, caller, caller_template, caller_inst,
+                                      target_template, agent_class):
+        """Centralized disabled_tools resolution — see agent_cascade.utils.disabled_tools."""
+        from agent_cascade.utils.disabled_tools import (merge_disabled_tools, normalize_disabled_tools,
+                                                        resolve_disabled_tools_for_agent)
+
+        # Resolve caller's full disabled set (includes class defaults via resolver)
+        caller_type = getattr(caller_template, 'agent_type', '') or ''
+        caller_name = getattr(caller_template, 'name', '') or ''
+        caller_disabled = resolve_disabled_tools_for_agent(
+            instance_override=getattr(caller_inst, '_generate_cfg_override', None),
+            template_cfg=getattr(caller_template.llm, 'generate_cfg', None),
+            agent_name=caller_name,
+            agent_type=caller_type,
+        )
+
+        # Also resolve disabled tools FOR THE CHILD AGENT from the
+        # caller's per-agent dict.
+        target_name = getattr(target_template, 'name', '') or agent_class
+        target_type = getattr(target_template, 'agent_type', '') or ''
+        if not target_type:
+            target_type = getattr(instance, 'agent_class', '') or ''
+
+        # Read the live pool entry for the child's class FIRST.
+        # A live pool entry is explicit user config for that class, but the
+        # caller's _generate_cfg_override may be None (unwarmed caller, and
+        # the reuse path which nulls it in initialize_conversation). Resolving
+        # from a None override leaves the resolver's Layer-4 gate at
+        # has_explicit_config=False, which attaches the read-only
+        # DEFAULT_NEW_AGENT_DISABLED_TOOLS baseline to the child override.
+        # The live-pool union below can only ADD disabled tools, so a pool
+        # entry like {'Researcher': ['forget_last']} could never re-enable
+        # baseline tools (shell_cmd/write_file/edit_file/...). Feeding the
+        # pool entry through instance_override flips has_explicit_config=True
+        # so the baseline is skipped and the pool entry becomes authoritative
+        # for the child. Soul/discovered agents WITHOUT a pool entry keep the
+        # baseline (intended read-only-by-default behavior).
+        pool_entry = set()
+        if self.pool and hasattr(self.pool, 'get_ui_disabled_tools_for_agent'):
+            raw_pool_entry = self.pool.get_ui_disabled_tools_for_agent(target_name, target_type)
+            if isinstance(raw_pool_entry, (set, frozenset, list, tuple)):
+                pool_entry = set(raw_pool_entry)
+
+        caller_override = getattr(caller_inst, '_generate_cfg_override', None)
+        child_override_src = caller_override
+        if pool_entry:
+            # Preserve the caller's explicit dict-form entries (e.g. per-agent
+            # {'Compressor': [...]}). The pool entry is class-level and already
+            # reached the child via caller_disabled below, so
+            # replacing a flat form with this targeted dict loses nothing.
+            base_override = dict(caller_override) if isinstance(caller_override, dict) else {}
+            caller_dt = base_override.get('disabled_tools')
+            if isinstance(caller_dt, dict):
+                merged_dt = dict(caller_dt)
+                merged_dt[target_name] = sorted(pool_entry | normalize_disabled_tools(caller_dt.get(target_name)))
+            else:
+                merged_dt = {target_name: sorted(pool_entry)}
+            base_override['disabled_tools'] = merged_dt
+            child_override_src = base_override
+
+        child_disabled_from_caller_cfg = resolve_disabled_tools_for_agent(
+            instance_override=child_override_src,
+            template_cfg=getattr(caller_template.llm, 'generate_cfg', None),
+            agent_name=target_name,
+            agent_type=target_type,
+        )
+
+        # Propagate caller's disabled tools into child instance override.
+        # Merge with any existing disabled_tools already on the child config.
+        cfg = (copy.deepcopy(instance._generate_cfg_override) if instance._generate_cfg_override else
+               (target_template.llm.generate_cfg or {}).copy())
+
+        existing_disabled = normalize_disabled_tools(cfg.get('disabled_tools'))
+        # The caller's disabled tools restrict the child only to the extent the
+        # caller was *explicitly* configured with them. A caller whose override
+        # and template both lack 'disabled_tools' resolves to the read-only
+        # DEFAULT_NEW_AGENT_DISABLED_TOOLS baseline purely by absence (unwarmed
+        # caller / reuse-nulled override). OR-ing that inherited baseline into the
+        # child would silently re-disable tools the child's own UI config enables —
+        # the pool union below can only ADD, never subtract, so an explicitly
+        # configured child (e.g. a Reviewer) would lose shell_cmd/write_file/
+        # edit_file/code_interpreter it never asked to lose. Mirror the child-side
+        # has_explicit_config flip above: when the child has a live pool entry,
+        # drop the caller's baseline-by-absence contribution so only caller-INTENDED
+        # disables propagate. Tools the child's config truly disables are re-added
+        # by the pool union below, so nothing caller-intended is lost.
+        caller_effective = caller_disabled
+        caller_gen_cfg = getattr(caller_template.llm, 'generate_cfg', None)
+        caller_has_explicit = (
+            (isinstance(caller_override, dict) and 'disabled_tools' in caller_override)
+            or (isinstance(caller_gen_cfg, dict) and 'disabled_tools' in caller_gen_cfg)
+        )
+        if pool_entry and not caller_has_explicit:
+            # Strip the baseline-by-absence so only caller-INTENDED disables
+            # propagate. For admin/reviewer the read-only floor is re-applied
+            # independently at engine/system_agent.py, engine/helpers.py, and
+            # engine/tool_execution.py — see REVIEWER/ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS.
+            caller_effective = caller_disabled - DEFAULT_NEW_AGENT_DISABLED_TOOLS
+        merged = merge_disabled_tools(existing_disabled, caller_effective)
+        # Also merge child-specific disabled tools extracted from
+        # caller's per-agent dict.
+        merged = merge_disabled_tools(merged, child_disabled_from_caller_cfg)
+
+        # Check live pool config for real-time tool updates.
+        # (pool_entry was already read above for the baseline
+        # decision; re-unioning it here is idempotent and keeps caller
+        # explicit disables additive.)
+        merged = merge_disabled_tools(merged, pool_entry)
+
+        cfg['disabled_tools'] = list(merged)  # store as list for JSON serialization
+        instance._generate_cfg_override = cfg
