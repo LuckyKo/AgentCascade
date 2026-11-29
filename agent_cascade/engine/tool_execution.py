@@ -32,6 +32,17 @@ from agent_cascade.tools.mcp_manager import MCPManager
 from agent_cascade.utils.pool_validation import validate_message_pool
 
 
+def _function_id_of(message) -> Optional[str]:
+    """Extract ``function_id`` from an assistant message (dict- or object-shaped).
+
+    ``_detect_tool`` (agent.py) accepts both dict-shaped and object-shaped
+    messages, so every extraction site must handle both. This is the single
+    source of truth for that extraction.
+    """
+    extra = message.get('extra', {}) if isinstance(message, dict) else (getattr(message, 'extra', None) or {})
+    return extra.get('function_id')
+
+
 # Tools whose STRING output is attacker-controllable (file/web/log/shell/code reads).
 # v1 allowlist. web_search is a web fetch whose result string is attacker-controllable,
 # so it is wrapped like web_extractor. Excluded: view_media/view_image (multimodal),
@@ -342,8 +353,7 @@ class ToolExecMixin:
                 # call BEFORE executing
                 # This is critical — without it, the LLM API can't match tool
                 # results to tool calls
-                extra_data = out.get('extra', {}) if isinstance(out, dict) else (getattr(out, 'extra', None) or {})
-                function_id = extra_data.get('function_id')
+                function_id = _function_id_of(out)
 
                 # P8-4: bind tool_result before the try. The finally block references tool_result
                 # unconditionally (the _postprocess_tool_result call in the finally); on the AgentTerminatedError re-raise
@@ -675,8 +685,7 @@ class ToolExecMixin:
                     logger.info(f"Auto-denying tool '{tool_name}' for agent {inst_name} — tool is {deny_reason}.")
 
                 # Extract function_id from the assistant message that had the tool call
-                extra_data = out.get('extra', {}) if isinstance(out, dict) else (getattr(out, 'extra', None) or {})
-                _orphan_function_id = extra_data.get('function_id')  # Use same pattern as primary loop
+                _orphan_function_id = _function_id_of(out)  # Use same pattern as primary loop
 
                 # Add placeholder FUNCTION result for unexecuted tool.
                 # Use denial message if tool is disabled/inexistent, otherwise skip message.
@@ -794,8 +803,7 @@ class ToolExecMixin:
         """
         fn_content = TOOL_TERMINATED_TEXT.format(inst_name=inst_name)
         # Extract function_id with the same pattern as the orphan/primary-loop path.
-        extra_data = out.get('extra', {}) if isinstance(out, dict) else (getattr(out, 'extra', None) or {})
-        function_id = extra_data.get('function_id')
+        function_id = _function_id_of(out)
         # Build defensively: even if the first construction raises, retry with the same
         # safe defaults so we always have a marker to append (no orphaned function_call).
         try:
@@ -1158,8 +1166,7 @@ class ToolExecMixin:
         tool_result = f"Tool '{tool_name}' was auto-denied because it is {deny_reason} for this agent. This tool cannot be used."
 
         # Extract function_id from the assistant message that had the tool call
-        extra_data = out.get('extra', {}) if isinstance(out, dict) else (getattr(out, 'extra', None) or {})
-        function_id = extra_data.get('function_id')
+        function_id = _function_id_of(out)
 
         # Telemetry: record tool call start and end for auto-denied tools
         if (tel := self._telemetry()) is not None:
@@ -1318,8 +1325,7 @@ class ToolExecMixin:
         per-member emit failure can never abort the run or crash the dispatch loop. A
         best-effort "execution failed" result stands in when the real message cannot be
         built."""
-        extra = getattr(out, 'extra', None) or {}
-        function_id = extra.get('function_id')
+        function_id = _function_id_of(out)
         result_chars = len(result_str) if isinstance(result_str, str) else 0
         success, tool_error = True, ''
         try:
