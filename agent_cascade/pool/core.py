@@ -372,12 +372,11 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                 _k = float((self.llm_cfg or {}).get('skill_active_target_k', 1.0))
                 _min_cap = int((self.llm_cfg or {}).get('skill_active_min_cap', 20))
                 _max_cap = int((self.llm_cfg or {}).get('skill_active_max_cap', 200))
-                # Phase C scoring constants (research §5/§7): read from llm_cfg with the same
-                # defaults as manager.py so the pass works before Phase E lands the named
-                # settings; once E adds the keys, saved values flow through unchanged. Each value is
-                # re-clamped via the single source-of-truth table (settings.SKILL_SCORE_SETTINGS) so
-                # a stray out-of-range llm_cfg entry can't escape its [lo,hi] range. The llm_cfg key
-                # 'skill_score_rflood' maps to the r_floor recency factor (must stay < 1).
+                # Scoring constants: optional keys in llm_cfg with defaults matching
+                # manager.py; each value is re-clamped via the single source-of-truth table
+                # (settings.SKILL_SCORE_SETTINGS) so a stray out-of-range llm_cfg entry can't
+                # escape its [lo,hi] range. The llm_cfg key 'skill_score_rflood' maps to the
+                # r_floor recency factor (must stay < 1).
                 from agent_cascade.settings import SKILL_SCORE_SETTINGS, clamp_skill_setting
                 _cfg = self.llm_cfg or {}
                 _score_kwargs = {
