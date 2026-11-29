@@ -137,7 +137,7 @@ class ExecutionEngine(LLMCallMixin, CompressionExecMixin, ToolExecMixin, MemoryH
             # Durable activity clock: advance the persisted cumulative
             # user-turn counter once per turn. Same guard as telemetry → fires exactly once
             # per run(). Best-effort — a skill-manager failure must never break the loop.
-            sm = getattr(self.pool, 'skill_manager', None) if hasattr(self, 'pool') else None
+            sm = getattr(self.pool, 'skill_manager', None)
             if sm is not None:
                 try:
                     sm.bump_activity_turn()
