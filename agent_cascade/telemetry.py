@@ -1431,8 +1431,7 @@ class TelemetryCollector:
                     # second, conflicting $ figure.
                     _iu = self._ensure_instance_usage(instance_name)
                     _iu['priced'] = True
-                    if _call_cost:
-                        _iu['cost'] += _call_cost
+                    _iu['cost'] += _call_cost
 
             # One greppable debug line per KV-cache miss so
             # unexpected prompt reprocesses can be tracked from console.log. The server's
@@ -1440,7 +1439,7 @@ class TelemetryCollector:
             # (the latency/ttft values show how expensive that was). When the waste
             # detector also flagged this miss, append the root cause and wasted tokens.
             if call.get('cache_status') == 'miss':
-                pt = int(call.get('classified_prompt_tokens') or 0)
+                pt = prompt_tokens
                 ct = int(call.get('cached_tokens') or 0)
                 waste_suffix = ''
                 waste_args = ()
@@ -2505,12 +2504,7 @@ class TelemetryCollector:
             raise_on_error: If True, raises on I/O failure (for critical events like session_end).
                            If False, logs warning and increments write_failures counter.
         """
-        # Stamp every telemetry record with the DNA
-        # version that produced it. Module constants, read once per record; both the
-        # JSONL line and the in-memory events buffer get the fields (the fields land
-        # here, not in the model-only fingerprint — the DNA label is threaded
-        # separately and never touches fingerprint_config's params). Set-if-absent so
-        # a caller that already set an explicit value wins.
+        # Stamp DNA version + prompt hash (set-if-absent so explicit caller values win).
         event.setdefault('dna_version', dna.DNA_VERSION)
         event.setdefault('prompt_hash', dna.PROMPT_HASH)
 
@@ -2576,21 +2570,11 @@ class TelemetryCollector:
                 _logger.warning('Periodic telemetry checkpoint failed: %s', e)
 
     def _write_critical_event(self, event: Dict):
-        """Append an event to the JSONL log file; raise on I/O failure.
-
-        Unlike ``_write_event`` this does not swallow exceptions — use for
-        events that should be guaranteed to persist (e.g., session_end).
-        Thread-safe via module-level lock. Uses cached file handle.
-        """
+        """Append an event to the JSONL log; raise on I/O failure (guaranteed persistence)."""
         self._write_to_file(event, raise_on_error=True)
 
     def _write_event(self, event: Dict):
-        """Append an event to the JSONL log file and in-memory buffer.
-
-        Thread-safe via module-level lock. Uses cached file handle.
-        Failures are logged at WARNING level with a failure counter.
-        Every write is flushed to avoid data loss on crash.
-        """
+        """Append an event to the JSONL log; failures are logged, not raised (best-effort)."""
         self._write_to_file(event, raise_on_error=False)
 
     def close(self):
