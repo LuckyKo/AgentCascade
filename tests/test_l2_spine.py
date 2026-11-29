@@ -25,12 +25,13 @@ import os
 import re
 import threading
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from agent_cascade.agent_instance import AgentInstance
 from agent_cascade.compression import core as _core
-from agent_cascade.compression.core import _archive_subsumed_l2s
+from agent_cascade.compression.core import _archive_subsumed_l2s, _consolidate_markers
 from agent_cascade.compression.helpers import (
     build_consolidation_marker_message,
     build_marker_message,
@@ -39,6 +40,7 @@ from agent_cascade.compression.helpers import (
 )
 from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER, Message
 from agent_cascade.pool.conversation import ConversationMixin
+from agent_cascade.utils.utils import extract_text_from_message
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -476,3 +478,77 @@ class TestBypassPathsCarryToc:
         assert result is not None, 'cache-extend path should return the working set, not rebuild'
         _, llm_messages, _ = result
         assert _has_toc(llm_messages), 'ToC missing in the [CACHE_EXTEND] slice'
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 6. Spine write is once-per-consolidation, independent of review rounds
+# ──────────────────────────────────────────────────────────────────────────────
+# The compaction-review retry loop lives in _validate_and_reconsolidate (the core.py
+# `for retry in range(COMPRESSION_REVIEW_MAX_RETRIES)` loop), which is called ONCE from
+# _consolidate_markers' Phase 2.5 and returns only (summary, caption). The spine write
+# (_archive_subsumed_l2s) is a SINGLE call in Phase 3, outside that loop. So N review rounds
+# ⇒ exactly one spine file per subsumed L2 marker — review retries must NEVER multiply spine
+# writes. This guard forces a LOSS verdict with N>1 retries (proving the loop really ran) and
+# asserts exactly one spine file lands on disk.
+
+
+def _consolidation_marker_indices(history):
+    return [i for i, m in enumerate(history)
+            if extract_text_from_message(m, add_upload_info=False).startswith('--- CONTEXT COMPRESSED')]
+
+
+def _run_consolidation_with_review_rounds(tmp_path, retries):
+    """Drive one _consolidate_markers pass through a forced-LOSS review gate of `retries`
+    rounds (one subsumed L2 marker), returning (spine_files, reviewer_call_count)."""
+    history = [
+        Message(role=SYSTEM, content='sys'),
+        Message(role=USER, content='u0'),
+        _l2_marker(caption='Subsumed L2', summary='older rolled-up summary'),  # index 2 -> subsumed
+        _l1_marker('newest L1'),  # index 3 -> kept
+    ]
+
+    inst = MagicMock()
+    inst.agent_class = 'coder'
+    inst.conversation = list(history)
+    inst._compression_lock = threading.Lock()
+    inst.rebuild_conversation = MagicMock()
+
+    pool = MagicMock(stopped=False)
+    pool.get_instance.return_value = inst
+    pool.get_logger.return_value = _FakeLogger(str(tmp_path / 'target.jsonl'), metadata={})
+
+    reviewer_calls = {'n': 0}
+
+    def _review(**kwargs):
+        reviewer_calls['n'] += 1
+        return (False, ['carried item'])  # always LOSS → forces the retry loop to exhaust
+
+    with patch('agent_cascade.agent_pool.AgentPool') as MockAP, \
+            patch('agent_cascade.settings.COMPRESSION_CONSOLIDATION_THRESHOLD', 2), \
+            patch('agent_cascade.compressor_reuse.acquire_warm_consolidation', return_value=None), \
+            patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
+            patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', retries), \
+            patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
+                  return_value=('CONSOLIDATED', 'cap')), \
+            patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
+                  side_effect=_review):
+        MockAP.find_all_marker_indices.side_effect = _consolidation_marker_indices
+        _consolidate_markers(pool, 'target')
+
+    spine_dir = tmp_path / 'spine'
+    files = sorted(os.listdir(spine_dir)) if spine_dir.exists() else []
+    return files, reviewer_calls['n']
+
+
+class TestSpineWriteOncePerConsolidation:
+
+    def test_spine_written_once_regardless_of_review_rounds(self, tmp_path):
+        retries = 3  # N>1: the gate runs one initial review + `retries` re-consolidations
+        spine_files, reviewer_calls = _run_consolidation_with_review_rounds(tmp_path, retries)
+
+        # Precondition the guard is about: the retry loop genuinely ran N>1 rounds.
+        assert reviewer_calls == retries + 1, \
+            f'expected {retries + 1} reviewer passes (1 initial + {retries} retries), got {reviewer_calls}'
+        # The invariant: N review rounds must not multiply the single spine write.
+        assert len(spine_files) == 1, \
+            f'review rounds multiplied spine writes: {spine_files}'

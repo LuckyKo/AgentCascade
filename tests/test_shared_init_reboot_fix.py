@@ -19,6 +19,8 @@ Run:  pytest tests/test_shared_init_reboot_fix.py -v
 import inspect
 from types import SimpleNamespace
 
+import pytest
+
 from agent_cascade import shared_init
 from agent_cascade.shared_init import _env_float, configure_and_start_pool
 
@@ -31,12 +33,13 @@ IDLE_ENV_VARS = (
 
 
 class _FakeSettings:
-    """Minimal stand-in for PoolSettings carrying the three startup-managed fields."""
+    """Minimal stand-in for PoolSettings carrying the startup-managed fields."""
 
     def __init__(self, **kw):
         self.idle_timeout_seconds = kw.get('idle_timeout_seconds', 1600.0)
         self.system_agent_idle_timeout_seconds = kw.get('system_agent_idle_timeout_seconds', 300.0)
         self.idle_check_interval = kw.get('idle_check_interval', 60.0)
+        self.compression_review_max_retries = kw.get('compression_review_max_retries', 2)
 
 
 class _FakePool:
@@ -155,6 +158,33 @@ def test_partial_override_leaves_other_keys_untouched(monkeypatch):
     assert pool.settings.system_agent_idle_timeout_seconds == 300.0
     assert pool.settings.idle_check_interval == 45.0
     assert pool.save_calls == 1
+
+
+@pytest.mark.parametrize('expected', [1, 4])
+def test_configure_and_start_pool_mirrors_review_max_retries(expected):
+    """Boot leg: configure_and_start_pool must mirror pool.settings.compression_review_max_retries
+    into the consumer module globals (core + agent_invoker), so a fresh boot via
+    start_api_server.py / start_multi_agent.py honours the persisted value instead of silently
+    reverting to the module default until someone edits the UI. The save path already did this;
+    boot did not — this is the leg the live defect lived in."""
+    import agent_cascade.compression.agent_invoker as _invoker
+    import agent_cascade.compression.core as _core
+
+    # Force the module default first so we prove boot CHANGES it, not that it already matched.
+    orig_core = _core.COMPRESSION_REVIEW_MAX_RETRIES
+    orig_invoker = _invoker.COMPRESSION_REVIEW_MAX_RETRIES
+    _core.COMPRESSION_REVIEW_MAX_RETRIES = 2
+    _invoker.COMPRESSION_REVIEW_MAX_RETRIES = 2
+    try:
+        pool = _FakePool(compression_review_max_retries=expected)
+        configure_and_start_pool(pool, None, None, None)
+        assert _core.COMPRESSION_REVIEW_MAX_RETRIES == expected, \
+            f'boot did not mirror into core: {_core.COMPRESSION_REVIEW_MAX_RETRIES}'
+        assert _invoker.COMPRESSION_REVIEW_MAX_RETRIES == expected, \
+            f'boot did not mirror into agent_invoker: {_invoker.COMPRESSION_REVIEW_MAX_RETRIES}'
+    finally:
+        _core.COMPRESSION_REVIEW_MAX_RETRIES = orig_core
+        _invoker.COMPRESSION_REVIEW_MAX_RETRIES = orig_invoker
 
 
 def test_initialize_infrastructure_reads_env_without_hardcoded_defaults():

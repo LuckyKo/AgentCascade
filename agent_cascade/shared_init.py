@@ -229,6 +229,14 @@ def configure_and_start_pool(agent_pool, idle_timeout: Optional[float],
         if startup_cfg and hasattr(agent_pool, '_save_pool_settings'):
             agent_pool._save_pool_settings()  # Persist the explicitly-overridden values
 
+        # Mirror the persisted review-retry cap into its consumer module globals (core +
+        # agent_invoker hold import-time copies). The UI save path live-patches them, but a
+        # fresh boot is the only other entry into this value and must seed it from disk here,
+        # or every restart silently reverts to the settings default until someone edits the UI.
+        from agent_cascade.config_handlers import apply_compression_review_max_retries
+        apply_compression_review_max_retries(
+            getattr(agent_pool.settings, 'compression_review_max_retries', 2))
+
     try:
         agent_pool.start()
         logger.debug('[INIT] AgentPool background services started')
