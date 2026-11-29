@@ -1,10 +1,8 @@
 """
-ToolDispatcher — Phase 4.3 of the AgentCascade Architecture Rewrite.
+ToolDispatcher — tool execution and call_agent routing for the AgentCascade engine.
 
-Handles all tool execution and call_agent routing. Extracted from ExecutionEngine
-to reduce God Object complexity.
-
-See DESIGN_REWRITE.md §4.3 for design rationale.
+Handles all tool dispatch (generic tools, call_agent, call_cli_agent,
+compress_context, dismiss_agent) and the holder-DMS bounded-tool marker.
 
 Design Pattern: Lazy Initialization (same as AgentLifecycleManager, CompressionHandler)
 - __init__ receives pool only
@@ -107,8 +105,8 @@ class ToolDispatcher:
     def _compute_slot_key(self, agent_class: str) -> str:
         """Compute the slot key for an agent class.
 
-        Extracted from inline computations in handle_call_agent to avoid
-        duplication. Same logic as EndpointScheduler.acquire().
+        Compute the effective concurrency for an agent class.
+        Same logic as EndpointScheduler.acquire().
 
         Args:
             agent_class: The agent class name
@@ -154,7 +152,7 @@ class ToolDispatcher:
         return t, t >= 1
 
     def _validate_tool_args(self, tool_obj, tool_name: str, args) -> None:
-        """BUG_0411 S1 tool-argument dispatch gate.
+        """Tool-argument dispatch gate.
 
         Validates ``args`` against ``tool_obj``'s schema BEFORE execution. Gated by the
         ``TOOL_ARG_VALIDATION_ENFORCED`` kill-switch; MCP tools additionally honor
@@ -242,8 +240,6 @@ class ToolDispatcher:
                      is_last_guard: bool = True) -> str:
         """Execute a tool by name.
 
-        Extracted from ExecutionEngine._execute_tool() - Phase 4.3
-
         This is the main routing method that dispatches to appropriate handlers:
         - call_agent → handle_call_agent()
         - dismiss_agent → handle_dismiss_agent()
@@ -306,7 +302,7 @@ class ToolDispatcher:
             if not template:
                 raise ValueError(f"No template for agent class {instance.agent_class}")
 
-            # ── Lazy MCP on-use connect (BUG_0310 follow-up): connect a parked server BEFORE its
+            # ── Lazy MCP on-use connect: connect a parked server BEFORE its
             # tool is invoked. _call_tool re-reads function_map, so replacing the stub with the
             # live tool here is picked up in THIS same call. This is the mandatory correctness
             # backstop: a session reload re-offers previously discovered MCP tools with NO
@@ -319,7 +315,7 @@ class ToolDispatcher:
             # placeholder pass failed to parse (resolved is None → gate the RAW string).
             tool_obj = getattr(template, 'function_map', {}).get(tool_name)
 
-            # ── BUG_0411 S1: tool-argument dispatch gate ──
+            # ── Tool-argument dispatch gate ──
             # Validate arguments BEFORE execution. On a successful parse we gate the resolved dict;
             # on a failed parse (resolved is None) we gate the RAW tool_args string, which restores
             # the truncation/brace-balance precheck and its self-diagnosing message. A gate
@@ -357,7 +353,7 @@ class ToolDispatcher:
             return result
 
     def _maybe_lazy_connect_mcp(self, instance, tool_name: str) -> None:
-        """Pre-flight for lazy MCP connect (BUG_0310 follow-up, directive #2 backstop).
+        """Pre-flight for lazy MCP connect: ensure a parked server is connected before use.
 
         If `tool_name` is an MCP tool whose server is currently PARKED, connect that server
         (bounded, single-flight via MCPManager.ensure_connected) before `_call_tool` runs, so
@@ -597,7 +593,7 @@ class ToolDispatcher:
                           is_last_ca: bool = True) -> str:
         """Handle call_agent tool call.
 
-        Extracted from ExecutionEngine._handle_call_agent() - Phase 4.3
+        Routes a child agent invocation through the sync/async dispatch path.
 
         This method orchestrates the entire call_agent flow:
         1. Validates arguments via _validate_call_agent_args()
@@ -617,7 +613,7 @@ class ToolDispatcher:
         """
         caller_name = instance.instance_name
 
-        # Extracted to _validate_call_agent_args() - Phase 4.3
+        # Validate call_agent arguments (agent_class, instance_name, task, etc.)
         instance_name, agent_class, error = self._validate_call_agent_args(args, caller_name)
         if error:
             return error
@@ -719,7 +715,7 @@ class ToolDispatcher:
                     f"Available classes: {', '.join(available)}. "
                     f"Use one of these or check your spelling.")
 
-        # Extracted to _check_nesting_depth() - Phase 4.3
+        # Check nesting depth limit
         caller_depth = 0
         if caller_inst := self.pool.get_instance(instance.instance_name):
             caller_depth = getattr(caller_inst, '_nest_depth', 0)
@@ -823,7 +819,7 @@ class ToolDispatcher:
     def handle_dismiss_agent(self, args: Any, instance: 'AgentInstance') -> str:
         """Handle dismiss_agent tool call.
 
-        Extracted from ExecutionEngine._handle_dismiss_agent() - Phase 4.3
+        Dismisses a sub-agent instance, ending its current task.
 
         Removes another agent from the pool. Prevents dismissing self or supervisor.
         You can only dismiss your own children, or if you are a root orchestrator (no parent),
@@ -1070,7 +1066,7 @@ class ToolDispatcher:
                          args: dict, child_depth: int) -> str:
         """Run child agent asynchronously via register_async_call.
 
-        Extracted from ExecutionEngine._handle_call_agent() - Phase 4.3
+        Registers the child in the pool and returns immediately.
 
         Args:
             caller_name, function_id, agent_class, instance_name, args, child_depth
@@ -1114,7 +1110,7 @@ class ToolDispatcher:
                                   caller_name: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         """Validate call_agent tool arguments.
 
-        Extracted from ExecutionEngine._handle_call_agent() - Phase 4.3
+        Checks agent_class existence, instance_name format, and task presence.
 
         Args:
             args: Tool arguments dictionary
@@ -1147,7 +1143,7 @@ class ToolDispatcher:
         # preserves the conversation. For either, an omitted agent_class is valid because
         # the instance already carries the only coherent class: derive it. That is exactly
         # equivalent to the caller re-sending the class by hand — the documented contract
-        # ("continued regardless of agent_class") with no new ambiguity (BUG_0143).
+        # ("continued regardless of agent_class") with no new ambiguity.
         # A name that does not exist genuinely needs a class for the spawn, so keep the
         # rejection (and its exact message). (self.pool may be None in validation-only
         # contexts → no existing instance → still rejected.)
@@ -1202,7 +1198,7 @@ class ToolDispatcher:
     def _check_nesting_depth(self, instance: 'AgentInstance', child_depth: int) -> Optional[str]:
         """Check if nesting depth limit exceeded.
 
-        Extracted from ExecutionEngine._handle_call_agent() - Phase 4.3
+        Returns an error string if the child would exceed MAX_NESTING_DEPTH, else None.
 
         Args:
             instance: Caller agent instance
