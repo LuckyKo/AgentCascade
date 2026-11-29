@@ -9,8 +9,8 @@ Adapted for the COMPRESSION key family (deliberate difference from the slot_queu
 the sibling compression keys are purely server-backed and carry NO ``s['<key>']`` localStorage
 mirror line in saveSettings() (it would be dropped by the ui-prefs allowlist, i.e. dead code),
 so this file asserts the two REAL app.js write seams (POOL_SETTINGS_MAP entry + getGenerateCfg
-write) rather than a third localStorage mirror. The live-apply behavior (both consumer module
-namespaces + the 0 = gate-off no-op) is covered in
+write) rather than a third localStorage mirror. The live-apply behavior (the live pool.settings
+source + the 0 = gate-off no-op) is covered in
 tests/test_compression_review_max_retries_setting.py.
 """
 
@@ -79,8 +79,8 @@ class TestWiringSeams:
 class TestHandlerRoundTrip:
     """The handler writes the value into pool.settings (live, no restart).
 
-    It also mirrors into the two consumer module namespaces (BUG_0419 strategy A) — this class
-    saves/restores those module globals so the write does not leak into the rest of the suite.
+    After Option C the value lives only in pool.settings (the live source) — there is no
+    module-global mirror to save/restore, so the write can't leak into the rest of the suite.
     """
 
     def _run_handler(self, value):
@@ -98,20 +98,21 @@ class TestHandlerRoundTrip:
         pool = self._run_handler(3)
         assert pool.settings.compression_review_max_retries == 3
 
-    def test_handler_mirrors_into_both_consumer_namespaces(self):
+    def test_handler_updates_live_source_not_consumer_globals(self):
+        """Hardening guard (delete-imports): the handler writes pool.settings (the live source); the
+        import-time consumer module-global mirror is fully retired — neither core nor agent_invoker
+        even carries a COMPRESSION_REVIEW_MAX_RETRIES attribute anymore."""
         import agent_cascade.compression.agent_invoker as ai
         import agent_cascade.compression.core as core
-
         from agent_cascade.agent_instance import PoolSettings
         from agent_cascade.config_handlers import CONFIG_HANDLERS
 
-        saved_core, saved_ai = core.COMPRESSION_REVIEW_MAX_RETRIES, ai.COMPRESSION_REVIEW_MAX_RETRIES
-        try:
-            pool = MagicMock()
-            pool.settings = PoolSettings()
-            CONFIG_HANDLERS[KEY]({KEY: 4}, pool, [])
-            assert core.COMPRESSION_REVIEW_MAX_RETRIES == 4
-            assert ai.COMPRESSION_REVIEW_MAX_RETRIES == 4
-        finally:
-            core.COMPRESSION_REVIEW_MAX_RETRIES = saved_core
-            ai.COMPRESSION_REVIEW_MAX_RETRIES = saved_ai
+        pool = MagicMock()
+        pool.settings = PoolSettings()
+        CONFIG_HANDLERS[KEY]({KEY: 4}, pool, [])
+        assert pool.settings.compression_review_max_retries == 4        # live source updated
+        # Mirror fully retired: the consumer module globals no longer exist (import removed).
+        assert not hasattr(core, 'COMPRESSION_REVIEW_MAX_RETRIES'), \
+            'core still carries COMPRESSION_REVIEW_MAX_RETRIES — mirror must stay retired (Option C)'
+        assert not hasattr(ai, 'COMPRESSION_REVIEW_MAX_RETRIES'), \
+            'agent_invoker still carries COMPRESSION_REVIEW_MAX_RETRIES — mirror must stay retired'

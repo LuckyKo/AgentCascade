@@ -6,7 +6,8 @@ import threading
 import time
 
 from agent_cascade.compression.agent_invoker import invoke_compression_agent
-from agent_cascade.compression.helpers import (_refine_tool_call_boundary,
+from agent_cascade.compression.helpers import (_effective_review_retries,
+                                               _refine_tool_call_boundary,
                                                build_consolidation_marker_message, build_marker_message,
                                                compute_discard_count, extract_l2_caption_from_marker,
                                                extract_last_supervisor_task, extract_summary_from_marker,
@@ -21,7 +22,7 @@ from agent_cascade.settings import (CHARS_PER_TOKEN_ESTIMATE,
                                     COMPRESSION_MARKER_PILE_MIN_TOKENS,
                                     COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT,
                                     COMPRESSION_MAX_CONSOLIDATION_TOKENS, COMPRESSION_MIN_USAGE_PCT,
-                                    COMPRESSION_REVIEWER_ENABLED, COMPRESSION_REVIEW_MAX_RETRIES,
+                                    COMPRESSION_REVIEWER_ENABLED,
                                     DEFAULT_MAX_INPUT_TOKENS)
 from agent_cascade.utils.tokenization_qwen import count_tokens as qwen_count
 from agent_cascade.utils.utils import (estimate_functions_tokens, extract_text_from_message, get_message_stats,
@@ -261,8 +262,9 @@ def _validate_and_reconsolidate(
     """Post-consolidation data-integrity gate. ADVISORY-ON-FAILURE.
 
     Reviews the Phase-2 consolidated summary with a separate, tool-less Compressor reviewer
-    instance. On a LOSS verdict it re-runs consolidation up to COMPRESSION_REVIEW_MAX_RETRIES
-    times, pinning the flagged items verbatim, and keeps the best-so-far (fewest flagged items;
+    instance. On a LOSS verdict it re-runs consolidation up to the live
+    pool.settings.compression_review_max_retries (clamped 0..5) times, pinning the flagged items
+    verbatim, and keeps the best-so-far (fewest flagged items;
     ties resolve to the latest attempt). Returns ``(summary, caption)`` to splice into the marker.
 
     The caption is tracked alongside every summary (parallel ``best_caption``) so the caption
@@ -284,7 +286,10 @@ def _validate_and_reconsolidate(
     # Disabled -> reviewer is never invoked; behavior identical to the pre-gate path.
     # Decision 1 (BUG_0419): 0 review rounds == gate fully off — return early so the
     # initial review, re-consolidations, ERROR log and LOSS telemetry all stay off.
-    if not COMPRESSION_REVIEWER_ENABLED or COMPRESSION_REVIEW_MAX_RETRIES == 0:
+    if not COMPRESSION_REVIEWER_ENABLED:
+        return initial_summary, initial_caption
+    effective_retries = _effective_review_retries(agent_pool)
+    if effective_retries == 0:
         return initial_summary, initial_caption
 
     try:
@@ -322,7 +327,7 @@ def _validate_and_reconsolidate(
         attempts = 1
         stopped_break = False
 
-        for retry in range(COMPRESSION_REVIEW_MAX_RETRIES):
+        for retry in range(effective_retries):
             if getattr(agent_pool, 'stopped', False):
                 stopped_break = True
                 break

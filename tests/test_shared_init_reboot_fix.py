@@ -160,31 +160,23 @@ def test_partial_override_leaves_other_keys_untouched(monkeypatch):
     assert pool.save_calls == 1
 
 
-@pytest.mark.parametrize('expected', [1, 4])
-def test_configure_and_start_pool_mirrors_review_max_retries(expected):
-    """Boot leg: configure_and_start_pool must mirror pool.settings.compression_review_max_retries
-    into the consumer module globals (core + agent_invoker), so a fresh boot via
-    start_api_server.py / start_multi_agent.py honours the persisted value instead of silently
-    reverting to the module default until someone edits the UI. The save path already did this;
-    boot did not — this is the leg the live defect lived in."""
+@pytest.mark.parametrize('persisted', [1, 4])
+def test_configure_and_start_pool_no_longer_mirrors_review_max_retries(persisted):
+    """Hardening guard (Option C, delete-imports): boot no longer seeds a module-global mirror, and the
+    consumer modules (core, agent_invoker) no longer even import COMPRESSION_REVIEW_MAX_RETRIES — so boot has
+    nothing to re-mirror. Asserts pool.settings carries the persisted value (live source survives) AND that
+    neither consumer module carries the dead global (re-add would turn this RED)."""
     import agent_cascade.compression.agent_invoker as _invoker
     import agent_cascade.compression.core as _core
 
-    # Force the module default first so we prove boot CHANGES it, not that it already matched.
-    orig_core = _core.COMPRESSION_REVIEW_MAX_RETRIES
-    orig_invoker = _invoker.COMPRESSION_REVIEW_MAX_RETRIES
-    _core.COMPRESSION_REVIEW_MAX_RETRIES = 2
-    _invoker.COMPRESSION_REVIEW_MAX_RETRIES = 2
-    try:
-        pool = _FakePool(compression_review_max_retries=expected)
-        configure_and_start_pool(pool, None, None, None)
-        assert _core.COMPRESSION_REVIEW_MAX_RETRIES == expected, \
-            f'boot did not mirror into core: {_core.COMPRESSION_REVIEW_MAX_RETRIES}'
-        assert _invoker.COMPRESSION_REVIEW_MAX_RETRIES == expected, \
-            f'boot did not mirror into agent_invoker: {_invoker.COMPRESSION_REVIEW_MAX_RETRIES}'
-    finally:
-        _core.COMPRESSION_REVIEW_MAX_RETRIES = orig_core
-        _invoker.COMPRESSION_REVIEW_MAX_RETRIES = orig_invoker
+    pool = _FakePool(compression_review_max_retries=persisted)
+    configure_and_start_pool(pool, None, None, None)
+    assert pool.settings.compression_review_max_retries == persisted  # live source loaded/kept
+    # Mirror target gone entirely: boot cannot have mirrored into an attribute that doesn't exist.
+    assert not hasattr(_core, 'COMPRESSION_REVIEW_MAX_RETRIES'), \
+        'core carries COMPRESSION_REVIEW_MAX_RETRIES — the import-time mirror must stay retired (Option C)'
+    assert not hasattr(_invoker, 'COMPRESSION_REVIEW_MAX_RETRIES'), \
+        'agent_invoker carries COMPRESSION_REVIEW_MAX_RETRIES — mirror must stay retired'
 
 
 def test_initialize_infrastructure_reads_env_without_hardcoded_defaults():

@@ -123,8 +123,8 @@ def _verdict_list(*tuples):
 
 def _run_gate(review_side_effect, *, cons_return='CONSOLIDATED', retries=2, enabled=True, pool=None, mock_cons=None, mock_rev=None):
     pool = pool if pool is not None else MagicMock(stopped=False)
+    pool.settings.compression_review_max_retries = retries
     with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', enabled), \
-            patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', retries), \
             patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                   return_value=(cons_return, '')) as mc, \
             patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
@@ -153,13 +153,14 @@ class TestGateDirect:
             seen_preserve.append(kwargs.get('preserve_items'))
             return ('ROUND2', '')
 
+        pool = MagicMock(stopped=False)
+        pool.settings.compression_review_max_retries = 2
         with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
-                patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', 2), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       side_effect=cons_side_effect) as mc, \
                 patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
                       side_effect=_always([(False, ['BUG_0309']), (True, [])])) as mr:
-            result, _ = _validate_and_reconsolidate(**_KW)
+            result, _ = _validate_and_reconsolidate(**{**_KW, 'agent_pool': pool})
 
         assert result == 'ROUND2'            # round-2 summary accepted after PASS
         assert mc.call_count == 1            # exactly one retry
@@ -209,13 +210,14 @@ class TestGateDirect:
             return (False, ['i%d' % n for n in range(counts[cand])])
 
         seq = iter(['R1', 'R2'])  # two retries return distinct summaries
+        pool = MagicMock(stopped=False)
+        pool.settings.compression_review_max_retries = 2
         with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
-                patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', 2), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       side_effect=lambda **k: (next(seq), '')), \
                 patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
                       side_effect=review):
-            result, _ = _validate_and_reconsolidate(**_KW)
+            result, _ = _validate_and_reconsolidate(**{**_KW, 'agent_pool': pool})
 
         assert result == 'R2'  # fewest flagged items (1) beats initial (3) and R1 (5)
 
@@ -224,13 +226,14 @@ class TestGateDirect:
             return (False, ['one'])  # every attempt flags exactly one item → all ties
 
         seq = iter(['R1', 'R2'])
+        pool = MagicMock(stopped=False)
+        pool.settings.compression_review_max_retries = 2
         with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
-                patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', 2), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       side_effect=lambda **k: (next(seq), '')), \
                 patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
                       side_effect=review):
-            result, _ = _validate_and_reconsolidate(**_KW)
+            result, _ = _validate_and_reconsolidate(**{**_KW, 'agent_pool': pool})
         assert result == 'R2'  # latest attempt wins ties
 
     def test_disabled_never_invokes_reviewer(self):
@@ -251,6 +254,7 @@ class TestGateDirect:
     def test_exhaustion_records_telemetry(self):
         retries = COMPRESSION_REVIEW_MAX_RETRIES  # attempts == retries + 1 (1 initial review + N re-consolidations)
         pool = MagicMock(stopped=False)
+        pool.settings.compression_review_max_retries = retries
         tel = MagicMock()
         fake_engine = MagicMock()
         fake_engine._telemetry.return_value = tel
@@ -259,7 +263,6 @@ class TestGateDirect:
                 patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
                       side_effect=_always([(False, ['x'])])), \
                 patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
-                patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', retries), \
                 patch('agent_cascade.execution_engine.ExecutionEngine', return_value=fake_engine):
             _validate_and_reconsolidate(**{**_KW, 'agent_pool': pool})
         tel.record_compaction_validation_loss.assert_called_once()
@@ -290,6 +293,7 @@ def _integration_run(review_side_effect, inv_con_side_effect, *, retries=2, enab
     mock_pool.get_instance.return_value = mock_inst
     mock_pool.get_logger.return_value._consolidate_markers_in_jsonl.return_value = True
     mock_pool.stopped = False  # explicit: let the gate retry loop run
+    mock_pool.settings.compression_review_max_retries = retries
 
     with patch('agent_cascade.agent_pool.AgentPool') as MockAP:
         MockAP.find_all_marker_indices.side_effect = lambda h: [
@@ -297,7 +301,6 @@ def _integration_run(review_side_effect, inv_con_side_effect, *, retries=2, enab
         ]
         with patch('agent_cascade.settings.COMPRESSION_CONSOLIDATION_THRESHOLD', 5), \
                 patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', enabled), \
-                patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', retries), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       side_effect=inv_con_side_effect) as mc, \
                 patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
@@ -408,11 +411,11 @@ class TestReviewerUsesCompressorInstance:
         fake_engine = MagicMock()
         fake_engine._create_system_agent.side_effect = fake_create
         pool = MagicMock()
+        pool.settings.compression_review_max_retries = retries
         pool.get_agent.return_value = MagicMock()  # _ensure_compressor_loaded short-circuits
 
         with patch.object(ai, '_execute_compressor_and_extract_summary',
                           return_value=(verdict, '')) as execute, \
-                patch.object(ai, 'COMPRESSION_REVIEW_MAX_RETRIES', retries), \
                 patch('agent_cascade.execution_engine.ExecutionEngine', return_value=fake_engine):
             result = ai.invoke_compaction_reviewer(pool, 'INCOMING', 'OUTGOING', 'Caller')
 

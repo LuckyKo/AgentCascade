@@ -669,8 +669,8 @@ class TestGateWarmSessionLoop:
 
     def _run(self, *, warm_session, review_fn, retries=2, cons_return=('CONSOLIDATED', '')):
         pool = MagicMock(stopped=False)
+        pool.settings.compression_review_max_retries = retries
         with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
-                patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', retries), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       return_value=cons_return) as mc, \
                 patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
@@ -710,8 +710,8 @@ class TestGateWarmSessionLoop:
             seen.append(kwargs.get('preserve_items'))
             return ('FRESH_ROUND', '')
         pool = MagicMock(stopped=False)
+        pool.settings.compression_review_max_retries = 2
         with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
-                patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', 2), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       side_effect=cons) as mc, \
                 patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
@@ -735,8 +735,8 @@ class TestGateWarmSessionLoop:
             seen.append(kwargs.get('preserve_items'))
             return ('FRESH', '')
         pool = MagicMock(stopped=False)
+        pool.settings.compression_review_max_retries = 1
         with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
-                patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', 1), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       side_effect=cons) as mc, \
                 patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
@@ -1002,6 +1002,7 @@ class TestConsolidateMarkersClaimRelease:
         """Run one _consolidate_markers end-to-end with a live held session claim."""
         pool = _invoker_pool()
         pool.stopped = stopped
+        pool.settings.compression_review_max_retries = 2
         pool.get_instance.return_value = _target_inst(target)
         session = _real_session(pool)
         held = []  # observed claim-holder while the gate actually ran
@@ -1024,7 +1025,6 @@ class TestConsolidateMarkersClaimRelease:
                       side_effect=cons_exc if cons_exc is not None
                       else (lambda **kw: ('CONSOLIDATED', ''))) as mc, \
                 patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
-                patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', 2), \
                 patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
                       side_effect=_review):
             _consolidate_markers(pool, target)

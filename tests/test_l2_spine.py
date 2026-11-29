@@ -484,7 +484,7 @@ class TestBypassPathsCarryToc:
 # 6. Spine write is once-per-consolidation, independent of review rounds
 # ──────────────────────────────────────────────────────────────────────────────
 # The compaction-review retry loop lives in _validate_and_reconsolidate (the core.py
-# `for retry in range(COMPRESSION_REVIEW_MAX_RETRIES)` loop), which is called ONCE from
+# `for retry in range(pool.settings.compression_review_max_retries)` loop), which is called ONCE from
 # _consolidate_markers' Phase 2.5 and returns only (summary, caption). The spine write
 # (_archive_subsumed_l2s) is a SINGLE call in Phase 3, outside that loop. So N review rounds
 # ⇒ exactly one spine file per subsumed L2 marker — review retries must NEVER multiply spine
@@ -514,6 +514,7 @@ def _run_consolidation_with_review_rounds(tmp_path, retries):
     inst.rebuild_conversation = MagicMock()
 
     pool = MagicMock(stopped=False)
+    pool.settings.compression_review_max_retries = retries
     pool.get_instance.return_value = inst
     pool.get_logger.return_value = _FakeLogger(str(tmp_path / 'target.jsonl'), metadata={})
 
@@ -527,7 +528,6 @@ def _run_consolidation_with_review_rounds(tmp_path, retries):
             patch('agent_cascade.settings.COMPRESSION_CONSOLIDATION_THRESHOLD', 2), \
             patch('agent_cascade.compressor_reuse.acquire_warm_consolidation', return_value=None), \
             patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
-            patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', retries), \
             patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                   return_value=('CONSOLIDATED', 'cap')), \
             patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',

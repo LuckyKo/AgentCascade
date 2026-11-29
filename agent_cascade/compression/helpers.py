@@ -7,7 +7,7 @@ from typing import Any, List, Tuple
 
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, USER, Message
 from agent_cascade.prompts.dna import COMPRESSION_BASELINE_TEMPLATE
-from agent_cascade.settings import COMPRESSION_MAX_LAST_TASK_CHARS
+from agent_cascade.settings import COMPRESSION_MAX_LAST_TASK_CHARS, COMPRESSION_REVIEW_MAX_RETRIES
 from agent_cascade.utils.utils import extract_text_from_message
 
 logger = logging.getLogger(__name__)
@@ -35,6 +35,26 @@ LAST_TASK_SECTION = '\n\n<last_supervisor_task>\n{task}\n</last_supervisor_task>
 # trips through JSONL). Skipped when the caption is empty, so a legacy L2 carries no such tag and
 # the archive hook falls back to the summary's first line.
 L2_CAPTION_SECTION = '\n\n<l2_caption>{caption}</l2_caption>'
+
+
+def _effective_review_retries(agent_pool) -> int:
+    """Live-source retry count for the compaction-review gate.
+
+    Reads pool.settings.compression_review_max_retries at call time (the live truth updated by the UI save
+    handler and loaded from pool_settings.json at boot), re-applies the 0..5 clamp (PoolSettings.from_dict
+    does NOT clamp, and a stale/partial persisted value must not escape the bound), and falls back to the
+    import-time settings default only when the pool genuinely lacks .settings. 0 == gate fully off.
+
+    NOTE for tests: a bare MagicMock pool auto-creates settings.compression_review_max_retries as a child
+    mock, whose int() == 1 — it never reaches the fallback default here. Any test must set
+    pool.settings.compression_review_max_retries explicitly. See .agent_lessons/magicmock-pool-setting-truthy-default.md
+    """
+    try:
+        settings = getattr(agent_pool, 'settings', None)
+        raw = getattr(settings, 'compression_review_max_retries', COMPRESSION_REVIEW_MAX_RETRIES)
+        return max(0, min(5, int(raw)))
+    except (TypeError, ValueError):
+        return max(0, min(5, int(COMPRESSION_REVIEW_MAX_RETRIES)))
 
 
 def is_compression_marker(msg: Any) -> bool:

@@ -3586,14 +3586,6 @@ if __name__ == '__main__':
 
     operation_mgr.agent_pool = agent_pool
 
-    # BUG_0419 (strategy A): live-apply the persisted L2 compaction-review retry count into
-    # the two consumer module namespaces (core.py loop bound, agent_invoker.py prompt text).
-    # They hold `from settings import` copies frozen at import time, so a value persisted to
-    # pool_settings.json would otherwise be ignored until the next UI save. getattr-guard keeps
-    # a stale/partial settings payload from crashing boot; default 2 == the settings default.
-    from agent_cascade.config_handlers import apply_compression_review_max_retries
-    apply_compression_review_max_retries(
-        getattr(agent_pool.settings, 'compression_review_max_retries', 2))
     # BUG_0417: live-apply the persisted skill-hint bandit weight into memory_hint.manager's
     # module namespace (same import-time-copy concern as compression_review_max_retries above).
     from agent_cascade.config_handlers import apply_skill_bandit_weight

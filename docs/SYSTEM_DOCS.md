@@ -779,7 +779,7 @@ same system-agent path as consolidation, with **all tools disabled** and `max_tu
 (`COMPACTION_REVIEWER_MAX_TURNS`). Its review role and `[PASS]` / `[LOSS: itemA, itemB, ...]` verdict
 contract are carried in `COMPACTION_REVIEWER_PROMPT` (`dna.py`) because the Compressor soul is
 summarizer-oriented. On `[LOSS: ...]` the gate re-runs consolidation up to
-`COMPRESSION_REVIEW_MAX_RETRIES` times (default **2**), pinning the flagged items verbatim
+`pool.settings.compression_review_max_retries` times (default **2**, live-configurable), pinning the flagged items verbatim
 (`preserve_items`) and keeping the best-so-far (fewest flagged items; ties → latest). The gate is
 **advisory/fail-open**: a reviewer launch error, a malformed verdict, or retry exhaustion never
 blocks compaction — the best available summary is spliced (exhaustion logs an error + telemetry).

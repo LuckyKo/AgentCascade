@@ -8,37 +8,19 @@ Covers three seams of the feature (clone of tests/test_auto_skill_min_turns_sett
 2. The ``PoolSettings.compression_review_max_retries`` dataclass field — default matches the
    settings constant + persistence round-trip (auto-persists via asdict/from_dict).
 3. The live gate at ``compression/core.py::_validate_and_reconsolidate`` — proves that when the
-   live ``COMPRESSION_REVIEW_MAX_RETRIES`` is 0 the gate is a byte-identical no-op (no initial
-   review LLM call, no re-consolidation, no LOSS telemetry), i.e. 0 == the reviewer gate being
-   off (decision 1). A non-zero value must still run the gate (guards the `== 0` short-circuit
-   against over-firing).
+   live ``pool.settings.compression_review_max_retries`` is 0 the gate is a byte-identical
+   no-op (no initial review LLM call, no re-consolidation, no LOSS telemetry), i.e. 0 == the
+   reviewer gate being off (decision 1). A non-zero value must still run the gate (guards the
+   `== 0` short-circuit against over-firing).
 
 Related: plans/BUG_0419_compression-review-retries-ui-plan.md.
 """
 
-from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agent_cascade.agent_instance import PoolSettings
-
-
-@contextmanager
-def _restored_review_globals():
-    """Restore the two consumer module globals so a handler apply() never leaks past a test.
-
-    The handler calls ``apply_compression_review_max_retries``, which mutates
-    ``compression.core.COMPRESSION_REVIEW_MAX_RETRIES`` and
-    ``compression.agent_invoker.COMPRESSION_REVIEW_MAX_RETRIES`` at module scope. Snapshot both
-    and restore on exit so the write stays local to the test.
-    """
-    import agent_cascade.compression.agent_invoker as ai
-    import agent_cascade.compression.core as core
-
-    saved = (core.COMPRESSION_REVIEW_MAX_RETRIES, ai.COMPRESSION_REVIEW_MAX_RETRIES)
-    try:
-        yield
-    finally:
-        core.COMPRESSION_REVIEW_MAX_RETRIES, ai.COMPRESSION_REVIEW_MAX_RETRIES = saved
 
 
 class TestHandlerCompressionReviewMaxRetries:
@@ -49,8 +31,7 @@ class TestHandlerCompressionReviewMaxRetries:
 
         pool = MagicMock()
         pool.settings = PoolSettings()
-        with _restored_review_globals():
-            CONFIG_HANDLERS['compression_review_max_retries']({'compression_review_max_retries': value}, pool, [])
+        CONFIG_HANDLERS['compression_review_max_retries']({'compression_review_max_retries': value}, pool, [])
         return pool.settings.compression_review_max_retries
 
     def test_handler_valid_values(self):
@@ -109,9 +90,9 @@ class TestLiveGateZeroIsNoOp:
         from agent_cascade.compression.core import _validate_and_reconsolidate
 
         pool = MagicMock(stopped=False)
+        pool.settings.compression_review_max_retries = retries
         # Reviewer always returns LOSS: without the 0 short-circuit this would force a retry.
         with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', enabled), \
-                patch('agent_cascade.compression.core.COMPRESSION_REVIEW_MAX_RETRIES', retries), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       return_value=('CONSOLIDATED', '')) as mc, \
                 patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
@@ -139,3 +120,41 @@ class TestLiveGateZeroIsNoOp:
         result, mc, mr = self._run_gate(2, enabled=False)
         assert result == 'INITIAL'
         assert mr.call_count == 0 and mc.call_count == 0
+
+
+class TestLiveSourceReadSites:
+    _KW = dict(
+        target_agent_name='Target',
+        summaries_to_consolidate=['S1', 'S2'],
+        summary_spans=[(None, None), (None, None)],
+        initial_summary='INITIAL',
+    )
+
+    @pytest.mark.parametrize('setting,expected', [(1, 1), (3, 3)])
+    def test_gate_runs_exactly_live_setting_retries(self, setting, expected):
+        """(a) Read sites honor the LIVE pool setting: setting=N => exactly N re-consolidations.
+        Parametrized over [1,3] (both != the production default 2) so a hardcoded bound cannot pass."""
+        from agent_cascade.compression.core import _validate_and_reconsolidate
+
+        pool = MagicMock(stopped=False)
+        pool.settings.compression_review_max_retries = setting   # live source
+        with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
+             patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
+                   return_value=('C', '')) as mc, \
+             patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
+                   return_value=(False, ['x'])) as mr:
+            _validate_and_reconsolidate(agent_pool=pool, **self._KW)
+        assert mc.call_count == expected   # bounded by the LIVE setting, not the constant (2)
+        assert mr.call_count == expected + 1   # initial review + `setting` retries
+
+    def test_old_consumer_global_is_absent(self):
+        """(b) Mirror truly dead (delete-imports): core and agent_invoker no longer even carry a
+        COMPRESSION_REVIEW_MAX_RETRIES global, so there is nothing left to mirror into — and no consumer
+        reads it, so resurrecting it with a bare assignment has no effect on the retry bound."""
+        import agent_cascade.compression.agent_invoker as ai
+        import agent_cascade.compression.core as core
+
+        assert not hasattr(core, 'COMPRESSION_REVIEW_MAX_RETRIES'), \
+            'core still imports COMPRESSION_REVIEW_MAX_RETRIES — mirror must stay retired (Option C)'
+        assert not hasattr(ai, 'COMPRESSION_REVIEW_MAX_RETRIES'), \
+            'agent_invoker still imports COMPRESSION_REVIEW_MAX_RETRIES — mirror must stay retired'

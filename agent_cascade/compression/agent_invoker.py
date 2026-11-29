@@ -15,13 +15,13 @@ from agent_cascade import compressor_reuse
 from agent_cascade.agent_instance import AgentState
 # Import shared broadcast helper (replaces duplicated inline broadcast loops)
 from agent_cascade.api_integration import broadcast_stream_update
-from agent_cascade.compression.helpers import format_marker_timestamp
+from agent_cascade.compression.helpers import _effective_review_retries, format_marker_timestamp
 from agent_cascade.exceptions import AgentTerminatedError
 from agent_cascade.llm.schema import ASSISTANT
 from agent_cascade.prompts.dna import (COMPACTION_REVIEWER_PROMPT, COMPRESSION_END_MARKER, COMPRESSION_PROMPT,
                                        CONSOLIDATION_PRESERVE_ITEMS_INSTRUCTION, CONSOLIDATION_PROMPT)
 from agent_cascade.settings import (COMPACTION_REVIEWER_MAX_TURNS, COMPRESSION_AGENT_TIMEOUT, COMPRESSION_MAX_RETRIES,
-                                    COMPRESSION_REVIEW_MAX_RETRIES, COMPRESSOR_AGENT_MAX_TURNS, COMPRESSOR_REUSE_ENABLED,
+                                    COMPRESSOR_AGENT_MAX_TURNS, COMPRESSOR_REUSE_ENABLED,
                                     COMPRESSOR_REVIEWER_WARM_NAME, COMPRESSOR_WARM_NAME)
 # Shared slot-yield helper (three-path yield + pool-holder diagnostic), deduplicated
 # from security_handler.py. Depends only on stdlib+logging — no circular import.
@@ -1089,7 +1089,7 @@ def invoke_compaction_reviewer(
     review_prompt = COMPACTION_REVIEWER_PROMPT.format(
         incoming_summaries=incoming_summaries.strip(),
         outgoing_summary=outgoing_summary.strip(),
-        max_retries=COMPRESSION_REVIEW_MAX_RETRIES,
+        max_retries=_effective_review_retries(agent_pool),
         end_instruction=end_instruction,
     )
 
