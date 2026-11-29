@@ -439,6 +439,10 @@ def validate_log_reference(ref: Optional[dict]) -> Optional[str]:
         if bytes_read != expected_offset:
             return f'failed to read {expected_offset} bytes from {path} (read {bytes_read})'
         actual_hash = digest.hexdigest()
+        # Memoize for the next list/validate call (prefix hash is append-invariant).
+        if len(_hash_cache) >= _HASH_CACHE_MAX:
+            _hash_cache.pop(next(iter(_hash_cache)), None)
+        _hash_cache[(path, expected_offset)] = actual_hash
         if actual_hash != prefix_sha256:
             return (f'prefix hash mismatch for {path}: snapshot {prefix_sha256[:12]}... '
                     f'!= on-disk {actual_hash[:12]}...')
