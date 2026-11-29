@@ -121,6 +121,14 @@ def _rederive_discovered_mcp_tools(messages, unloaded_out: 'list | None' = None,
 
 
 class SessionIOMixin:
+    def _resolve_log_path(self, log_input: str) -> Path:
+        """Resolve a log path: if relative, prefix with workspace dir (or DEFAULT_WORKSPACE)."""
+        p = Path(log_input)
+        if not p.is_absolute():
+            ws = self._logger.workspace_dir if self._logger.workspace_dir else Path(DEFAULT_WORKSPACE)
+            p = ws / p
+        return p
+
     def _save_instance_state(self, names: set) -> dict:
         """Save state for a set of instance names before bulk dismissal.
 
@@ -488,10 +496,7 @@ class SessionIOMixin:
         metadata = {}
 
         # Resolve potential file path
-        potential_path = Path(log_input)
-        if not potential_path.is_absolute():
-            ws = self._logger.workspace_dir if self._logger.workspace_dir else Path(DEFAULT_WORKSPACE)
-            potential_path = ws / potential_path
+        potential_path = self._resolve_log_path(log_input)
 
         # --- Strategy 1: File path ---
         if potential_path.exists() and potential_path.is_file():
@@ -618,12 +623,8 @@ class SessionIOMixin:
             # A missing path is not "no messages" — surface a distinct, path-inclusive
             # error. Only reached when parsing yielded nothing, so a JSON/JSONL string that
             # parses (even with a '/' inside its content, e.g. a URL in a message body) is
-            # consumed by _parse_json_input and never misrouted here. Reuse the same
-            # relative-path resolution as _parse_json_input (workspace_dir / DEFAULT_WORKSPACE).
-            _p = Path(log_input)
-            if not _p.is_absolute():
-                _ws = self._logger.workspace_dir if self._logger.workspace_dir else Path(DEFAULT_WORKSPACE)
-                _p = _ws / _p
+            # consumed by _parse_json_input and never misrouted here.
+            _p = self._resolve_log_path(log_input)
             if (not _p.exists()) and ('/' in log_input or '\\' in log_input
                     or log_input.lower().endswith(('.jsonl', '.json'))):
                 return f'Error: Log file not found: {_p}'
