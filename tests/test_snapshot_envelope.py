@@ -553,9 +553,11 @@ class TestClockProjection:
         pool.instances['Maine_20261115_143022'].last_activity = now_mono - 5.0
         env = capture_fleet_snapshot(pool)
         clocks = env.to_dict()['instances']['Maine_20261115_143022']['clocks']
-        # Projected within a second of "60s ago" / "5s ago" in wall-clock terms.
-        assert abs(clocks['created_at'] - (time.time() - 60.0)) < 1.0
-        assert abs(clocks['last_activity'] - (time.time() - 5.0)) < 1.0
+        # Projected within 3s of "60s ago" / "5s ago" in wall-clock terms.
+        # 3.0s threshold: capture_fleet_snapshot takes variable time under
+        # xdist parallel load (observed 1.66s drift); 1.0s was flaky.
+        assert abs(clocks['created_at'] - (time.time() - 60.0)) < 3.0
+        assert abs(clocks['last_activity'] - (time.time() - 5.0)) < 3.0
 
     def test_monotonic_to_wall_roundtrip(self):
         mono = time.monotonic()
