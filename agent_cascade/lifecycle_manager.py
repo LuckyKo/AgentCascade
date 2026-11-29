@@ -14,7 +14,7 @@ import time
 from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 
 from agent_cascade.agent_instance import AgentInstance, AgentState, SystemPromptFrozenError
-from agent_cascade.constants import NON_LLM_KEYS
+from agent_cascade.constants import DEFAULT_NEW_AGENT_DISABLED_TOOLS, NON_LLM_KEYS
 from agent_cascade.llm.schema import SYSTEM, USER, Message
 from agent_cascade.exceptions import LogFileNotFoundError
 from agent_cascade.log import logger
@@ -1062,7 +1062,28 @@ class AgentLifecycleManager:
                        (target_template.llm.generate_cfg or {}).copy())
 
                 existing_disabled = normalize_disabled_tools(cfg.get('disabled_tools'))
-                merged = merge_disabled_tools(existing_disabled, caller_disabled)
+                # The caller's disabled tools restrict the child only to the extent the
+                # caller was *explicitly* configured with them. A caller whose override
+                # and template both lack 'disabled_tools' resolves to the read-only
+                # DEFAULT_NEW_AGENT_DISABLED_TOOLS baseline purely by absence (unwarmed
+                # caller / reuse-nulled override). OR-ing that inherited baseline into the
+                # child would silently re-disable tools the child's own UI config enables —
+                # the pool union below can only ADD, never subtract, so an explicitly
+                # configured child (e.g. a Reviewer) would lose shell_cmd/write_file/
+                # edit_file/code_interpreter it never asked to lose. Mirror the child-side
+                # has_explicit_config flip above: when the child has a live pool entry,
+                # drop the caller's baseline-by-absence contribution so only caller-INTENDED
+                # disables propagate. Tools the child's config truly disables are re-added
+                # by the pool union below, so nothing caller-intended is lost.
+                caller_effective = caller_disabled
+                caller_gen_cfg = getattr(caller_template.llm, 'generate_cfg', None)
+                caller_has_explicit = (
+                    (isinstance(caller_override, dict) and 'disabled_tools' in caller_override)
+                    or (isinstance(caller_gen_cfg, dict) and 'disabled_tools' in caller_gen_cfg)
+                )
+                if pool_entry and not caller_has_explicit:
+                    caller_effective = caller_disabled - DEFAULT_NEW_AGENT_DISABLED_TOOLS
+                merged = merge_disabled_tools(existing_disabled, caller_effective)
                 # Also merge child-specific disabled tools extracted from
                 # caller's per-agent dict.
                 # This ensures entries like {'Compressor': [...]} are properly
