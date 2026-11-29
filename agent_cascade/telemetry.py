@@ -70,7 +70,7 @@ def _classify_tool_failure(error: str) -> str:
         return 'permission'
     return 'other'
 
-# Cache-waste diagnosis thresholds (borrow-audit #7, mirrors pi cache-stats.ts).
+# Cache-waste diagnosis thresholds (mirrors pi cache-stats.ts).
 # A detected miss is only counted as waste when the reprocessed prompt exceeds
 # this floor — small deltas are normal prompt variation, not wasted recompute.
 CACHE_MISS_NOISE_FLOOR_TOKENS = 1024
@@ -145,7 +145,7 @@ class TelemetryCollector:
         # Active LLM call tracking (keyed by instance_name)
         self._active_llm_calls: Dict[str, Dict] = {}
 
-        # Cache-waste diagnosis (borrow-audit #7): per-instance snapshot of the
+        # Cache-waste diagnosis: per-instance snapshot of the
         # PREVIOUS call, used to detect needlessly reprocessed prompts. Keyed by
         # instance_name -> {prev_prompt_tokens, prev_ts_ms, prev_model, reported_cache}.
         # reported_cache is STICKY: once a call on this instance reports cached_tokens > 0
@@ -204,7 +204,7 @@ class TelemetryCollector:
             'llm_cache_hits': 0,
             'llm_cache_misses': 0,
             'llm_cache_unknown': 0,
-            # Cache-waste diagnosis (borrow-audit #7): prompt tokens needlessly
+            # Cache-waste diagnosis: prompt tokens needlessly
             # reprocessed because a warm KV cache could not be reused, plus how
             # many such misses were detected. llm_wasted_cost ($-only) accumulates
             # only when MODEL_PRICING has the model; token totals are the primary
@@ -230,7 +230,7 @@ class TelemetryCollector:
         # Additive: session-global llm_cache_hits/misses are unchanged.
         self._cache_stats: Dict[str, Dict] = {}
 
-        # Per-instance token accumulators (cost/token-budget Slice 2).
+        # Per-instance token accumulators.
         # Session-lifetime, keyed by instance name; updated at the single
         # record_llm_call_end choke point (under _telemetry_lock). Backs the
         # tokens-mode budget warnings (run_loop, GENERATED view) and the
@@ -252,7 +252,7 @@ class TelemetryCollector:
         # fingerprint is model-only), so this is a separate accumulator from _config_stats.
         self._agent_class_stats: Dict[str, Dict] = {}
 
-        # Per-DNA-version aggregates (Phase 1) — a PARALLEL bin to the
+        # Per-DNA-version aggregates — a PARALLEL bin to the
         # model-only _config_stats, keyed by dna.DNA_VERSION. Additive: it does
         # NOT re-key or affect the model-only A/B rows or the cache attribution.
         # Fed only from record_turn_start (runs) and record_turn_end (per-turn
@@ -292,7 +292,7 @@ class TelemetryCollector:
         # exactly the __init__ defaults.
         self._empty_aggregate_template = self._serialize_state()
 
-        # Guard against duplicate session_end events (BUG 8 fix)
+        # Guard against duplicate session_end events
         self._session_ended = False
 
         # Count real (non-checkpoint) events written since the last
@@ -743,7 +743,7 @@ class TelemetryCollector:
                 'llm_calls': 0,
                 'cache_hits': 0,
                 'cache_misses': 0,
-                # Cache-waste diagnosis (borrow-audit #7), additive; read with
+                # Cache-waste diagnosis, additive; read with
                 # .get(...,0) so rows persisted before this field still work.
                 'wasted_tokens': 0,
                 'waste_count': 0,
@@ -940,8 +940,8 @@ class TelemetryCollector:
             if fp:
                 # Credit the turn's wall-clock to the RESOLVED model's row when the
                 # turn resolved an endpoint (follow-up), so the serving
-                # endpoint (dflash2) carries the turn time while the configured-model
-                # row (Swift-1.5) stays duration- and call-free and is dropped from the
+                # endpoint carries the turn time while the configured-model
+                # row stays duration- and call-free and is dropped from the
                 # A/B dump. The turn_end EVENT below keeps the configured ``fp`` (what
                 # the user configured) for JSONL reconciliation. For a normal agent
                 # resolved == configured, so the credit target is unchanged.
@@ -1102,8 +1102,8 @@ class TelemetryCollector:
                     call['model'] = model
                     # Re-key the A/B attribution to the RESOLVED model (
                     # follow-up). The turn's configured fingerprint is the wrong row
-                    # for a ``use_last_endpoint`` agent (e.g. configured Swift-1.5 but
-                    # actually served by dflash2): it would carry an ``llm_calls`` it
+                    # for a ``use_last_endpoint`` agent (configured model differs
+                    # from the one actually serving): it would carry an ``llm_calls`` it
                     # never served. Record the resolved model's fingerprint on the open
                     # turn so ``record_llm_call_end`` and ``record_turn_end`` credit
                     # llm_calls/latency/duration to the endpoint that actually served
@@ -1174,7 +1174,7 @@ class TelemetryCollector:
     def detect_cache_waste(prev, prompt_tokens, cached_tokens, model, now_ms):
         """Estimate needlessly reprocessed prompt tokens for a call vs. its predecessor.
 
-        Token-level, provider-agnostic cache-waste detector (borrow-audit #7), mirroring
+        Token-level, provider-agnostic cache-waste detector, mirroring
         pi's ``cache-stats.ts`` ``detectMiss``. Compares this call against the previous
         classified call on the same instance (``prev`` = the per-instance snapshot) to
         decide whether the KV cache that *should* have been reusable was lost, and tag
@@ -1310,7 +1310,7 @@ class TelemetryCollector:
                             elif fp and fp in self._config_stats:
                                 self._config_stats[fp]['cache_misses'] += 1
                             # Retained for the [KV_CACHE_MISS] debug line emitted in
-                            # record_llm_call_end (todo.md:105).
+                            # record_llm_call_end.
                             call['cached_tokens'] = int(cached or 0)
             except Exception as e:
                 _logger.debug('Cache classification from usage failed for %s: %s', instance_name, e)
@@ -1363,7 +1363,7 @@ class TelemetryCollector:
             latency_ms = (end_time - call['start_time']) * 1000
             ttft_ms = ((call['first_token_time'] - call['start_time']) * 1000) if call['first_token_time'] > 0 else 0
 
-            # ── Cache-waste diagnosis (borrow-audit #7) ──────────────────────────
+            # ── Cache-waste diagnosis ──────────────────────────────────────────────
             # Compare this call against the previous one on the same instance to
             # measure needlessly reprocessed prompt tokens and tag the likely root
             # cause (see detect_cache_waste). Only calls the server actually reported
@@ -1434,7 +1434,7 @@ class TelemetryCollector:
                     if _call_cost:
                         _iu['cost'] += _call_cost
 
-            # todo.md:105 — one greppable debug line per KV-cache miss so
+            # One greppable debug line per KV-cache miss so
             # unexpected prompt reprocesses can be tracked from console.log. The server's
             # cached_tokens is authoritative: a miss means the full prompt was reprocessed
             # (the latency/ttft values show how expensive that was). When the waste
@@ -1470,7 +1470,7 @@ class TelemetryCollector:
                 'timestamp': _now_iso(),
             }
 
-            # Additive cache-waste fields (borrow-audit #7) — present only on calls
+            # Additive cache-waste fields — present only on calls
             # the detector flagged as a meaningful miss, so the JSONL event schema
             # stays backward compatible for existing consumers.
             if scan is not None:
@@ -1496,7 +1496,7 @@ class TelemetryCollector:
             if not call.get('cache_classified'):
                 self._session_stats['llm_cache_unknown'] += 1
 
-            # ── Per-instance token accumulators (Slice 2) ───────────────────────
+            # ── Per-instance token accumulators ─────────────────────────────────
             # Both views come from the SAME call record: `total_tokens` is
             # prompt+completion (the context/throughput view) and `generated_tokens`
             # is completion-only (the tokens-mode BUDGET view). Both accumulate
@@ -1529,11 +1529,11 @@ class TelemetryCollector:
                     acs['total_streaming_time_ms'] += streaming_time_ms
                 turn['input_tokens_est'] += call['input_tokens_est']
                 turn['output_tokens_est'] += actual_output
-                # Update per-config latency fields (BUG 5 fix). Attribute to the
+                # Update per-config latency fields. Attribute to the
                 # RESOLVED model when this call's endpoint was resolved (
                 # follow-up): a use_last_endpoint call's llm_calls + latency land on
-                # the endpoint that actually served it (dflash2), NOT its configured
-                # template model (Swift-1.5). Falls back to the configured fp when no
+                # the endpoint that actually served it, NOT its configured
+                # template model. Falls back to the configured fp when no
                 # endpoint was resolved; for a normal agent resolved == configured so
                 # the row is identical to before (no regression).
                 fp = (turn.get('resolved_config_fingerprint')
@@ -1613,7 +1613,7 @@ class TelemetryCollector:
             return float(rec['cost'])
 
     def reset_instance_total_tokens(self, instance) -> None:
-        """Clear the per-instance accumulator (Slice 4 may re-baseline a run)."""
+        """Clear the per-instance accumulator (re-baseline a run)."""
         with _telemetry_lock:
             self._instance_usage.pop(self._resolve_instance_key(instance), None)
 
@@ -1848,7 +1848,7 @@ class TelemetryCollector:
     ):
         """Record a context compression event."""
         with _telemetry_lock:
-            # Reset this instance's cache-waste baseline (borrow-audit #7). A
+            # Reset this instance's cache-waste baseline. A
             # compression legitimately rewrites/shrinks the prompt, so the previous
             # call's prompt length is no longer a valid comparison target — without
             # this reset the first post-compression call (smaller prompt, cached=0)
@@ -2074,7 +2074,7 @@ class TelemetryCollector:
             # (classified/total). Distinct from llm_cache_hit_ratio above, which is
             # hits/(hits+misses) over only the classified calls.
             'llm_cache_classified_ratio': llm_cache_classified_ratio,
-            # ── Cache-waste diagnosis (borrow-audit #7) ─────────────────────────
+            # ── Cache-waste diagnosis ─────────────────────────────────────────────
             # Wasted prompt tokens + how many misses were detected, provider-agnostic.
             # llm_wasted_cost ($-only) is surfaced ONLY when MODEL_PRICING is configured;
             # without pricing the key is absent so consumers see no misleading $-value.
@@ -2111,7 +2111,7 @@ class TelemetryCollector:
 
         Rows with ``llm_calls == 0`` are filtered out here — the single source of
         truth for EVERY surface (API, web UI via app.js, and the system_info dump) —
-        so a never-served CONFIGURED template row (e.g. Swift-1.5) is never a ghost.
+        so a never-served CONFIGURED template row is never a ghost.
         The raw JSONL turn_end event still records the configured fp for reconciliation;
         only this comparison VIEW hides it.
 
@@ -2125,8 +2125,8 @@ class TelemetryCollector:
             for fp, cs in self._config_stats.items():
                 # Filter rows that served no LLM call so EVERY surface agrees (API,
                 # web UI via app.js, and the system_info dump).
-                # A ``use_last_endpoint`` agent's CONFIGURED template row (e.g.
-                # Swift-1.5) served nothing: its call was re-keyed to the resolved
+                # A ``use_last_endpoint`` agent's CONFIGURED template row
+                # served nothing: its call was re-keyed to the resolved
                 # endpoint, so this row carries 0 llm_calls and must not appear as a
                 # ghost. The raw JSONL turn_end event still records the configured fp
                 # for reconciliation; only the comparison VIEW hides it.
@@ -2194,7 +2194,7 @@ class TelemetryCollector:
                         round(_cache_hits / _cache_total, 3)
                         if _cache_total > 0 else None
                     ),
-                    # Cache-waste diagnosis (borrow-audit #7). .get(...,0) tolerates
+                    # Cache-waste diagnosis. .get(...,0) tolerates
                     # rows persisted before the field existed.
                     'wasted_tokens': cs.get('wasted_tokens', 0),
                     'waste_count': cs.get('waste_count', 0),
@@ -2254,7 +2254,7 @@ class TelemetryCollector:
         return result
 
     def get_dna_comparison(self) -> List[Dict]:
-        """Per-DNA-version stats for A/B DNA comparison (Phase 1).
+        """Per-DNA-version stats for A/B DNA comparison.
 
         A PARALLEL view to ``get_config_comparison`` (which groups by model only).
         Rows are keyed by ``dna_version`` and carry the counters that were flushed
@@ -2467,7 +2467,7 @@ class TelemetryCollector:
             # model row's hit ratio recovers once last-endpoint misses are booked
             # to their own resolved endpoint.
             cache_attribution = self.get_cache_attribution()
-            dna_comparison = self.get_dna_comparison()   # Phase 1
+            dna_comparison = self.get_dna_comparison()
 
         event = {
             'type': 'session_end',
@@ -2478,7 +2478,7 @@ class TelemetryCollector:
             'cache_attribution': cache_attribution,
             'agent_class_comparison': agent_class_comparison,
             'skill_usage': skill_usage,
-            'dna_comparison': dna_comparison,           # Phase 1 (additive)
+            'dna_comparison': dna_comparison,           # additive
         }
         try:
             self.write_checkpoint()      # raw-state snapshot for the next resume
