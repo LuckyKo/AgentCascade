@@ -2653,10 +2653,8 @@ class APIRouter:
 
                         result = execute_api_call()
 
-                        # Success on this base → close any open/half-open breaker and reset 429 streak.
+                        # Success on this base → close any open/half-open breaker.
                         self._breaker_on_success(endpoint_base)
-                        if settings.FLEET_RATE_LIMIT_ENABLED:
-                            self._fleet_limiter.notify_success(endpoint_base)
 
                         # Track the last successful endpoint config for automatic recovery.
                         # Stored only after complete success (including all retries), not during retries.

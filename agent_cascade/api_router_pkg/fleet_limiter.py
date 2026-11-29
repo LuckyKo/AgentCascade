@@ -49,11 +49,13 @@ class FleetRateLimitWaitExceeded(RuntimeError):
 
 @dataclass
 class FleetReservation:
-    """Tracks one pre-flight reservation so cancellations can refund and TPM can reconcile."""
+    """Tracks one pre-flight reservation so cancellations can refund and TPM can reconcile.
+
+    ``base_key`` keys the reservation to its endpoint; ``tpm_cost``/``reconciled``
+    drive post-call reconciliation in ``reconcile_thread_usage``.
+    """
     base_key: str
-    rpm_cost: float = 0.0
     tpm_cost: float = 0.0
-    wait_seconds: float = 0.0
     reconciled: bool = False
 
 
@@ -137,7 +139,7 @@ class _EndpointFleetState:
     """Shared rate-limit and 429-cooldown state for one normalized ``api_base``."""
 
     __slots__ = ('lock', 'rpm_bucket', 'tpm_bucket', 'cooldown_until',
-                 'cooldown_stagger_seq', 'consecutive_429')
+                 'cooldown_stagger_seq')
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -145,7 +147,6 @@ class _EndpointFleetState:
         self.tpm_bucket: Optional[_TokenBucket] = None
         self.cooldown_until: float = 0.0
         self.cooldown_stagger_seq: int = 0
-        self.consecutive_429: int = 0
 
 
 def _retry_after_seconds(error: Exception) -> Optional[float]:
@@ -291,11 +292,12 @@ class FleetRateLimiter:
 
         reservation = FleetReservation(
             base_key=base_key,
-            rpm_cost=rpm_cost,
             tpm_cost=tpm_cost,
-            wait_seconds=total_wait,
         )
         if tpm > 0:
+            # Thread-ident keying assumes _on_usage (stream consumption) runs on the SAME
+            # thread as acquire_slot. A cross-thread mismatch is a safe no-op in
+            # reconcile_thread_usage (the stale entry is never read) — bounded, not a leak.
             tid = threading.get_ident()
             with self._lock:
                 self._thread_reservations[tid] = reservation
@@ -326,7 +328,6 @@ class FleetRateLimiter:
 
         with state.lock:
             now = self._clock()
-            state.consecutive_429 += 1
             exp_cd = base_cd * (2 ** min(max(0, attempt), 4)) if base_cd > 0.0 else 0.0
             if exp_cd > 0.0:
                 # Full-jitter spread around [0.5 * exp_cd, exp_cd] to avoid synchronized waves.
@@ -360,16 +361,6 @@ class FleetRateLimiter:
                 f"{effective_delay:.2f}s (Retry-After={ra})"
             )
         return effective_delay
-
-    def notify_success(self, api_base: str) -> None:
-        """Reset consecutive 429 counter on successful call."""
-        base_key = normalize_api_base(api_base)
-        with self._lock:
-            state = self._states.get(base_key)
-        if state is None:
-            return
-        with state.lock:
-            state.consecutive_429 = 0
 
     def reconcile_tokens(self, api_base: str, estimated_tokens: int, actual_tokens: int) -> None:
         """Reconcile TPM bucket with actual ``prompt_tokens + completion_tokens``."""
