@@ -283,9 +283,6 @@ class SessionIOMixin:
           5. Clear pending approvals (unblocks any threads waiting for user approval)
           6. Dismiss sub-agent instances (prevents stale context across sessions)
 
-        Does:
-          - Dismiss sub-agent instances (prevents stale context across sessions)
-
         Does NOT:
           - Clear conversations of root orchestrator (user expects to Resume from the same point)
           - Clear instance_summaries, terminated_instances, or any session data
@@ -312,7 +309,7 @@ class SessionIOMixin:
         # Clean up any pending waiters to prevent blocked grants on resume.
         # MUST run before slot release: a woken FIFO waiter must be cancelled, not
         # granted the slot that is about to be freed (see stop-session race fix).
-        if hasattr(self, 'api_router') and self.api_router:
+        if self.api_router:
             try:
                 cancelled = self.api_router.scheduler.cancel_all()
                 if cancelled > 0:
@@ -438,7 +435,7 @@ class SessionIOMixin:
         with self._execution._state_lock:
             stack_len = len(self._execution.active_stack)
         slot_info = ''
-        if hasattr(self, 'api_router') and self.api_router:
+        if self.api_router:
             sched = self.api_router.scheduler
             status = sched.get_status()
             totals = {k: v['active_count'] for k, v in status.items() if v['active_count'] > 0}
