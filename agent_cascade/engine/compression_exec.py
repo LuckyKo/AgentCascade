@@ -374,24 +374,18 @@ class CompressionExecMixin:
         # length-parity break with no ToC, and the ToC must be in the single slice chokepoint.
         _render = getattr(self.pool, '_render_spine_toc', None)
         spine_toc = _render(inst_name, inst.agent_class) if (_render and inst) else ''
-        sliced = self.pool.slice_history_for_llm(conv, spine_toc) if isinstance(spine_toc, str) and spine_toc else self.pool.slice_history_for_llm(conv)
+        sliced = self.pool.slice_history_for_llm(conv, spine_toc) if spine_toc else self.pool.slice_history_for_llm(conv)
         llm_messages.clear()
         llm_messages.extend(list(sliced))  # Already a new list from slice_history_for_llm
 
         # ── Cache Invalidation (after rebuild)
         # ────────────────────────────────────
-        # Invalidate token count cache so next _count_history_tokens does fresh
-        # count
+        # Invalidate token count cache, LLM preprocessing cache, and sync instance
+        # references so next turn sees the rebuilt working sets.
         if inst:
             inst._cached_token_count = 0
             _invalidate_token_cache(inst)  # Critical: invalidates ALL cache fields including _last_actual_token_count
-
-        # Invalidate LLM preprocessing cache for this instance's template
-        if inst:
             self._clear_llm_preprocess_cache(inst, inst_name)
-
-        # Sync the instance caches (Fix LLM Reprocessing)
-        if inst:
             inst._cached_messages = messages
             inst._cached_llm_messages = llm_messages
             inst._last_config_version = self.pool._config_version
