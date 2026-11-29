@@ -196,6 +196,9 @@ class ToolExecMixin:
         # Shared with orphan handling via _resolve_tool_policy.
         _primary_template, _primary_disabled_tools, _primary_function_map = self._resolve_tool_policy(instance)
 
+        # Telemetry collector (stable for the duration of this batch).
+        _tel = self._telemetry()
+
         # ── Parallel-call_agent / media_gen batch detection (single source of truth) ───────
         # A parent may issue several call_agent (or media_gen) tool calls in ONE turn_output.
         # Their parent context is identical across the batch (no LLM generation between tool
@@ -343,9 +346,9 @@ class ToolExecMixin:
                 _tool_error = ''
 
                 # Telemetry: record tool call start (non-blocking)
-                if (tel := self._telemetry()) is not None:
+                if _tel is not None:
                     try:
-                        tel.record_tool_call_start(inst_name, tool_name)
+                        _tel.record_tool_call_start(inst_name, tool_name)
                     except Exception:
                         pass
 
@@ -468,9 +471,9 @@ class ToolExecMixin:
                         instance._mcp_tools_used.add(tool_name)
                 finally:
                     # Telemetry: record tool call end (non-blocking, always called)
-                    if (tel := self._telemetry()) is not None:
+                    if _tel is not None:
                         try:
-                            tel.record_tool_call_end(
+                            _tel.record_tool_call_end(
                                 inst_name,
                                 tool_name,
                                 success=_tool_success,
