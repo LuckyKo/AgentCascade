@@ -181,7 +181,7 @@ class CompressionExecMixin:
                 cooldown = self.pool.settings.compression_force_cooldown
                 elapsed = now - instance._last_force_compress_time
 
-                if elapsed < cooldown and usage_pct > force_threshold:
+                if elapsed < cooldown:
                     # Override cooldown at critical level — truncation risk > compression cost
                     logger.warning(
                         f"[{inst_name}] Overriding compression cooldown at {usage_pct:.1f}% usage "
