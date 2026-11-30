@@ -409,13 +409,21 @@ class LogIndexer:
 
     # ── Knowledge corpus ────────────────────────────────────────────────────
 
+    #: Time budget (seconds) for the knowledge scan per pass. Keeps any single
+    #: tool call responsive; remaining files are picked up on the next search.
+    _KNOWLEDGE_TIME_BUDGET_S = 5.0
+
     def _index_knowledge(self, con: sqlite3.Connection) -> dict[str, int]:
         """Index memory-vault Markdown and global SKILL.md files. Returns counts."""
+        import time as _time
         counts = {'indexed': 0, 'skipped': 0}
         meta = {row[0]: (row[1], row[2]) for row in
                 con.execute('SELECT path, mtime_ns, size FROM knowledge_meta')}
+        deadline = _time.monotonic() + self._KNOWLEDGE_TIME_BUDGET_S
 
         for file_path, kind, name in self._knowledge_files():
+            if _time.monotonic() > deadline:
+                break  # defer remaining files to the next pass
             key = str(file_path)
             try:
                 st = os.stat(file_path)
