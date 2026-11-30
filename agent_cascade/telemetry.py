@@ -1481,6 +1481,14 @@ class TelemetryCollector:
                 event['waste_root_cause'] = scan['root_cause']
                 event['idle_ms'] = round(scan['idle_ms'], 1)
 
+            # Additive cache classification (hit/miss) for per-cohort cache-hit-ratio
+            # telemetry (dna_cohort). Present only when the server reported usable
+            # usage (cache_classified), so the llm_call event schema stays backward
+            # compatible: unclassified and pre-feature records carry no cache_status
+            # and read as neither-hit-nor-miss (consumers must .get(...)).
+            if call.get('cache_classified'):
+                event['cache_status'] = call.get('cache_status')
+
             # Update session stats
             self._session_stats['total_llm_calls'] += 1
             self._session_stats['total_input_tokens_est'] += call['input_tokens_est']

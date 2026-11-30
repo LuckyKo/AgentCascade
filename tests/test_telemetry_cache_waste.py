@@ -273,3 +273,23 @@ class TestDetectCacheWastePure:
     def test_bad_input_degrades_to_none(self):
         # Must never raise on malformed values (mirrors classify_cache_hit).
         assert TelemetryCollector.detect_cache_waste('junk', 'junk', 'junk', None, 'x') is None
+
+
+class TestLlmCallEventCarriesCacheStatus:
+    """Producer side of dna_cohort.cache_hit_ratio: the persisted llm_call event
+    must carry cache_status (hit/miss) so the cohort pooler can measure cache
+    discipline. Drives the REAL record_token_usage -> record_llm_call_end path
+    (not an injected value), which is the only way to prove the producer works."""
+
+    def test_hit_and_miss_persisted_and_absent_when_unclassified(self, collector):
+        _classify(collector, 'hit_inst', prompt=5000, cached=4000)   # hit (>=5% floor)
+        _classify(collector, 'miss_inst', prompt=5000, cached=0)     # miss (no cache share)
+        # Unclassified: start -> end with NO usage -> never cache-classified.
+        collector.record_llm_call_start('raw_inst', model='m')
+        collector.record_llm_call_end('raw_inst')
+        by_inst = {e['instance']: e for e in collector.events
+                   if e.get('type') == 'llm_call'}
+        assert by_inst['hit_inst']['cache_status'] == 'hit'
+        assert by_inst['miss_inst']['cache_status'] == 'miss'
+        # Unclassified call carries NO cache_status key (schema stays backward compatible).
+        assert 'cache_status' not in by_inst['raw_inst']

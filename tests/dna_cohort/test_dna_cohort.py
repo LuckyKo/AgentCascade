@@ -34,10 +34,16 @@ def _tool_call(ph, success=True, tool_name='read_file', dna_version='1.1.0'):
             'success': success, 'tool_name': tool_name}
 
 
-def _llm_call(ph, model='m1', wasted=0, tokens_in=10, tokens_out=5, dna_version='1.1.0'):
-    return {'type': 'llm_call', 'prompt_hash': ph, 'dna_version': dna_version,
-            'model': model, 'wasted_tokens': wasted,
-            'input_tokens_est': tokens_in, 'output_tokens_est': tokens_out}
+def _llm_call(ph, model='m1', wasted=0, tokens_in=10, tokens_out=5,
+              cache_status=None, dna_version='1.1.0'):
+    rec = {'type': 'llm_call', 'prompt_hash': ph, 'dna_version': dna_version,
+           'model': model, 'wasted_tokens': wasted,
+           'input_tokens_est': tokens_in, 'output_tokens_est': tokens_out}
+    # cache_status is conditional, mirroring the real llm_call schema: present only
+    # when the server reported usable usage; absent on older/unclassified records.
+    if cache_status is not None:
+        rec['cache_status'] = cache_status
+    return rec
 
 
 def _write(fp, records):
@@ -64,7 +70,8 @@ def _row(**kw):
                 tool_acc=98.0, edit_acc=96.0, llm_calls_per_task=10.0,
                 coder_review_per_task=2.0, waste_per_session=5000.0,
                 loops_per_task=0.0, retries_per_task=0.1, latency_p50_ms=1000.0,
-                cost_per_task=10000.0, model_mix={'m1': 100}, ghost=False,
+                cost_per_task=10000.0, cache_hit_ratio=0.0, cache_waste_ratio=0.0,
+                model_mix={'m1': 100}, ghost=False,
                 first_seen='T0', last_seen='T9')
     base.update(kw)
     return dc.CohortRow(**base)
@@ -154,6 +161,33 @@ def test_cost_single_level(tmp_path):
                           if r['type'] == 'llm_call')) / 2
     assert row.cost_per_task == pytest.approx(turn_only)
     assert row.cost_per_task != pytest.approx(double_count)
+
+
+def test_cache_hit_and_waste_ratios(tmp_path):
+    """Per-cohort cache discipline (additive): ``cache_hit_ratio`` = cache hits /
+    llm_calls; ``cache_waste_ratio`` = wasted_tokens / total_prompt_tokens. Records
+    predating cache_status / input_tokens_est must not crash and read as non-hits
+    with a 0.0 ratio (the older-schema + div-zero complement)."""
+    recs = [
+        # Cohort HIT: 2 hits + 2 misses -> hit ratio 0.5; 100 wasted of 400 prompt -> 0.25.
+        _turn_end('HIT'),
+        _llm_call('HIT', tokens_in=100, cache_status='hit'),
+        _llm_call('HIT', tokens_in=100, cache_status='hit'),
+        _llm_call('HIT', tokens_in=100, cache_status='miss'),
+        _llm_call('HIT', tokens_in=100, cache_status='miss', wasted=100),
+        # Cohort OLD: a record predating cache_status / input_tokens_est -> 0.0, no crash.
+        _turn_end('OLD'),
+        {'type': 'llm_call', 'prompt_hash': 'OLD', 'dna_version': '1.0.0'},
+    ]
+    rows = dc.count_cohorts(recs)
+    assert rows['HIT'].cache_hit_ratio == pytest.approx(0.5)
+    assert rows['HIT'].cache_waste_ratio == pytest.approx(0.25)
+    # Older schema (no cache_status, no input_tokens_est): safe defaults, no crash.
+    assert rows['OLD'].cache_hit_ratio == 0.0
+    assert rows['OLD'].cache_waste_ratio == 0.0
+    # Render surfaces both new ratios between cost/task and waste/session.
+    line = dc._render_cohort_line(rows['HIT'])
+    assert 'cache_hit=0.50' in line and 'cache_waste=0.25' in line
 
 
 # ── §3-S/X/Y — ghost + empty baseline ───────────────────────────────────────

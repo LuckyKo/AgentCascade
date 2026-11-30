@@ -62,11 +62,12 @@ CUT_CANDIDATE = 'CUT_CANDIDATE'
 
 # Metrics the gate/report consume, in fixed render order. Higher-is-better ones
 # are flagged so the templated narrative can classify better/worse correctly.
-HIGHER_IS_BETTER: frozenset[str] = frozenset({'tool_acc', 'edit_acc'})
+HIGHER_IS_BETTER: frozenset[str] = frozenset({'tool_acc', 'edit_acc', 'cache_hit_ratio'})
 METRIC_ORDER: tuple[str, ...] = (
     'tool_acc', 'edit_acc', 'llm_calls_per_task', 'coder_review_per_task',
     'waste_per_session', 'loops_per_task', 'retries_per_task',
     'latency_p50_ms', 'cost_per_task',
+    'cache_hit_ratio', 'cache_waste_ratio',
 )
 
 # Telemetry record types that contribute to cohort aggregation. Everything else
@@ -104,6 +105,8 @@ class CohortRow:
     retries_per_task: float
     latency_p50_ms: float
     cost_per_task: float            # sum(turn_end.{input,output}_tokens_est)/tasks
+    cache_hit_ratio: float          # fraction of llm_calls that were cache hits (0.0-1.0)
+    cache_waste_ratio: float        # wasted_tokens / total_prompt_tokens (0.0-1.0, 0 when no prompt tokens)
     model_mix: dict[str, int]       # model -> llm_call count (P2 confound)
     ghost: bool                     # total llm_calls == 0 -> drop from A/B
     first_seen: str
@@ -301,6 +304,15 @@ def count_cohorts(records: list[dict]) -> dict[str, CohortRow]:
         # Cost single-level rule (G-C1): turn_end token estimates ONLY.
         cost = sum(r.get('input_tokens_est', 0) + r.get('output_tokens_est', 0) for r in turns)
 
+        # Cache-waste telemetry (additive; read with .get so records predating
+        # cache_status/wasted_tokens default safely). cache_hit_ratio = cache hits
+        # / total llm_calls; cache_waste_ratio = wasted prompt tokens / total prompt
+        # tokens over the SAME llm_call set (waste already summed above).
+        cache_hits = sum(1 for r in llm if r.get('cache_status') == 'hit')
+        total_prompt = sum(r.get('input_tokens_est', 0) for r in llm)
+        cache_hit_ratio = _safe_div(cache_hits, len(llm))
+        cache_waste_ratio = _safe_div(waste, total_prompt)
+
         ts = [r.get('timestamp') for r in rs if r.get('timestamp')]
         first_seen = min(ts) if ts else ''
         last_seen = max(ts) if ts else ''
@@ -323,6 +335,8 @@ def count_cohorts(records: list[dict]) -> dict[str, CohortRow]:
             retries_per_task=_safe_div(retries, tasks),
             latency_p50_ms=latency_p50,
             cost_per_task=_safe_div(cost, tasks),
+            cache_hit_ratio=cache_hit_ratio,
+            cache_waste_ratio=cache_waste_ratio,
             model_mix=dict(Counter(r.get('model') for r in llm if r.get('model'))),
             ghost=ghost,
             first_seen=first_seen,
@@ -561,7 +575,9 @@ def _fmt(v: float) -> str:
 def _render_cohort_line(row: CohortRow) -> str:
     return (f'N={row.n_sessions}  tasks={row.tasks}  tool_acc={row.tool_acc:.1f}%  '
             f'edit_acc={row.edit_acc:.1f}%  llm_calls/task={_fmt(row.llm_calls_per_task)}  '
-            f'cost/task={row.cost_per_task:.0f}  waste/session={row.waste_per_session:.0f}  '
+            f'cost/task={row.cost_per_task:.0f}  '
+            f'cache_hit={row.cache_hit_ratio:.2f}  cache_waste={row.cache_waste_ratio:.2f}  '
+            f'waste/session={row.waste_per_session:.0f}  '
             f'loops/task={_fmt(row.loops_per_task)}  retries/task={_fmt(row.retries_per_task)}  '
             f'p50={row.latency_p50_ms:.0f}ms  models={len(row.model_mix)}')
 
