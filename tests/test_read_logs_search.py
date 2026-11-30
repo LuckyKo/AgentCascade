@@ -281,3 +281,56 @@ def test_list_instances_helper(tmp_path):
     assert names == sorted(names)               # alphabetical, distinct
     assert list_instances(db, limit=1) == names[:1]
     assert list_instances(db.parent / 'missing.db') == []   # missing DB, never raises
+
+
+class TestPartialIndexProgressNote:
+    """When a corpus's index build hits its time budget, the search output reports
+    how far that build got (files indexed + percent) instead of a vague note.
+
+    The real index is built once via ``_rebuild`` so ``search_all`` still returns
+    hits; only the per-corpus ``*_partial`` / ``*_files_*`` counts are overridden so
+    the rendering is asserted without forcing a genuinely slow build."""
+
+    @pytest.fixture
+    def pool(self, tmp_path):
+        p = _pool(tmp_path, enabled=True)
+        lines = ['{"metadata": {"instance_name": "orch"}}']
+        lines += [json.dumps({'role': 'user', 'content': f'quantum item {i}',
+                              'timestamp': f'2026-01-01T00:00:0{i}'}) for i in range(3)]
+        _write_jsonl(_log_dir(p) / 'orch.jsonl', lines)
+        _rebuild(p)        # real DB exists, so search_all returns hits regardless
+        return p
+
+    def test_log_partial_note_reports_file_progress(self, pool, monkeypatch):
+        from agent_cascade.log_index import update_index as _real
+        monkeypatch.setattr(
+            'agent_cascade.log_index.update_index',
+            lambda *a, **k: {**_real(*a, **k), 'log_partial': True,
+                             'log_files_done': 45, 'log_files_total': 128})
+        result = _tool(pool).call({'search': 'quantum', 'source': 'log'})
+        assert ('[note] Log index: 45/128 files indexed (35%). '
+                'Re-run next turn for full coverage.') in result
+
+    def test_knowledge_partial_note_reports_file_progress(self, pool, monkeypatch):
+        from agent_cascade.log_index import update_index as _real
+        monkeypatch.setattr(
+            'agent_cascade.log_index.update_index',
+            lambda *a, **k: {**_real(*a, **k), 'knowledge_partial': True,
+                             'knowledge_files_done': 12, 'knowledge_files_total': 45})
+        result = _tool(pool).call({'search': 'quantum'})
+        assert ('[note] Knowledge index: 12/45 files indexed (27%). '
+                'Re-run next turn for full coverage.') in result
+
+    def test_zero_total_falls_back_to_generic_note(self, pool, monkeypatch):
+        """files_total==0 would render a misleading '0/0 (0%)', so the generic
+        'still building' wording is used instead."""
+        monkeypatch.setattr(
+            'agent_cascade.log_index.update_index',
+            lambda *a, **k: {'indexed': 0, 'skipped': 0, 'rescanned': 0, 'errors': 0,
+                             'log_partial': True, 'log_files_done': 0, 'log_files_total': 0,
+                             'knowledge_indexed': 0, 'knowledge_skipped': 0,
+                             'knowledge_partial': False,
+                             'knowledge_files_total': 0, 'knowledge_files_done': 0})
+        result = _tool(pool).call({'search': 'notherequantumxyz'})
+        assert '[note] Log index is still building (time budget hit).' in result
+        assert 'files indexed' not in result

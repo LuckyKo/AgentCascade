@@ -212,6 +212,9 @@ def update_index(log_dir: Path, *, full: bool = False,
         ``log_partial``, ``knowledge_indexed``, ``knowledge_skipped``,
         ``knowledge_partial``. The ``*_partial`` flags are True when that corpus's
         time budget was hit and the remaining work is deferred to the next call.
+        ``log_files_total`` / ``log_files_done`` and ``knowledge_files_total`` /
+        ``knowledge_files_done`` report how many files that corpus found and how
+        many were reached this pass, so a partial build can show progress.
     """
     indexer = LogIndexer(log_dir, vault_roots=vault_roots, skill_root=skill_root)
     return indexer.update(full=full, include_knowledge=include_knowledge)
@@ -274,8 +277,10 @@ class LogIndexer:
             logger.debug('[LOG_INDEX] FTS5 unavailable; skipping index build')
             return {'indexed': 0, 'skipped': 0, 'rescanned': 0, 'errors': 0,
                     'log_partial': False,
+                    'log_files_total': 0, 'log_files_done': 0,
                     'knowledge_indexed': 0, 'knowledge_skipped': 0,
-                    'knowledge_partial': False}
+                    'knowledge_partial': False,
+                    'knowledge_files_total': 0, 'knowledge_files_done': 0}
 
         con = self._connect()
         try:
@@ -296,7 +301,8 @@ class LogIndexer:
                     if include_knowledge:
                         knowledge_counts = self._index_knowledge(con)
                     else:
-                        knowledge_counts = {'indexed': 0, 'skipped': 0, 'partial': False}
+                        knowledge_counts = {'indexed': 0, 'skipped': 0, 'partial': False,
+                                            'files_total': 0, 'files_done': 0}
                     con.commit()
                 except Exception:
                     # Derived index: dropping the whole (uncommitted) pass loses
@@ -312,9 +318,13 @@ class LogIndexer:
             'rescanned': log_counts['rescanned'],
             'errors': log_counts['errors'],
             'log_partial': log_counts.get('partial', False),
+            'log_files_total': log_counts['files_total'],
+            'log_files_done': log_counts['files_done'],
             'knowledge_indexed': knowledge_counts['indexed'],
             'knowledge_skipped': knowledge_counts['skipped'],
             'knowledge_partial': knowledge_counts.get('partial', False),
+            'knowledge_files_total': knowledge_counts['files_total'],
+            'knowledge_files_done': knowledge_counts['files_done'],
         }
 
     # ── Log corpus ──────────────────────────────────────────────────────────
@@ -333,7 +343,8 @@ class LogIndexer:
         """
         import time as _time
         counts: dict[str, int | bool] = {'indexed': 0, 'skipped': 0,
-                                         'rescanned': 0, 'errors': 0, 'partial': False}
+                                         'rescanned': 0, 'errors': 0, 'partial': False,
+                                         'files_total': 0, 'files_done': 0}
         if not self.log_dir.is_dir():
             return counts
 
@@ -341,11 +352,17 @@ class LogIndexer:
                 con.execute('SELECT file_path, mtime_ns, size, inode, indexed_lines, '
                             'indexed_bytes FROM log_index_meta')}
 
+        # Materialize once so files_total and files_done are derived from the same
+        # enumerated set: files_done counts every file the loop reached (before a
+        # budget break), so it equals files_total whenever the pass is not partial.
+        files = sorted(self.log_dir.glob('*.jsonl'))
+        counts['files_total'] = len(files)
         deadline = _time.monotonic() + self._LOG_TIME_BUDGET_S
-        for file_path in sorted(self.log_dir.glob('*.jsonl')):
+        for file_path in files:
             if _time.monotonic() > deadline:
                 counts['partial'] = True
                 break  # defer remaining files to the next pass
+            counts['files_done'] += 1
             if not file_path.is_file():
                 continue
             key = str(file_path)
@@ -536,15 +553,21 @@ class LogIndexer:
         are deferred to the next pass.
         """
         import time as _time
-        counts: dict[str, int | bool] = {'indexed': 0, 'skipped': 0, 'partial': False}
+        # Materialize the lazy generator once so files_total and files_done are
+        # derived from the same enumerated set: files_done counts every file the
+        # loop reached, so it equals files_total whenever the pass is not partial.
+        files = list(self._knowledge_files())
+        counts: dict[str, int | bool] = {'indexed': 0, 'skipped': 0, 'partial': False,
+                                         'files_total': len(files), 'files_done': 0}
         meta = {row[0]: (row[1], row[2]) for row in
                 con.execute('SELECT path, mtime_ns, size FROM knowledge_meta')}
         deadline = _time.monotonic() + self._KNOWLEDGE_TIME_BUDGET_S
 
-        for file_path, kind, name in self._knowledge_files():
+        for file_path, kind, name in files:
             if _time.monotonic() > deadline:
                 counts['partial'] = True
                 break  # defer remaining files to the next pass
+            counts['files_done'] += 1
             key = str(file_path)
             try:
                 st = os.stat(file_path)

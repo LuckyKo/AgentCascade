@@ -150,8 +150,10 @@ class TestIncremental:
         counts = update_index(log_dir, sync=True)
         assert counts == {'indexed': 0, 'skipped': 0, 'rescanned': 0, 'errors': 0,
                           'log_partial': False,
+                          'log_files_total': 1, 'log_files_done': 1,
                           'knowledge_indexed': 0, 'knowledge_skipped': 0,
-                          'knowledge_partial': False}
+                          'knowledge_partial': False,
+                          'knowledge_files_total': 0, 'knowledge_files_done': 0}
         assert _row_count(index_path_for(log_dir)) == 2
 
     def test_append_indexes_only_the_new_line(self, log_dir):
@@ -438,3 +440,41 @@ class TestPerFileRollback:
         assert len(search_logs(db, 'keep badline')) == 1   # restored by the savepoint
         assert len(search_logs(db, 'BOOM')) == 0           # never committed
         assert len(search_logs(db, 'keep goodline')) == 1
+
+
+class TestFileProgressCounts:
+    """The ``*_files_total`` / ``*_files_done`` counters that let a partial build
+    report progress. ``done`` counts every file the scan reached, so it equals
+    ``total`` whenever the pass is not partial."""
+
+    def test_log_files_count_only_jsonl_files(self, log_dir):
+        """files_total counts only ``*.jsonl`` files; done==total on a full pass."""
+        _write_log(log_dir / 'a.jsonl', [json.dumps(METADATA), _entry('user', 'one')])
+        _write_log(log_dir / 'b.jsonl', [json.dumps(METADATA), _entry('user', 'two')])
+        (log_dir / 'ignore.txt').write_text('not a log', encoding='utf-8')  # distractor
+        counts = update_index(log_dir, sync=True)
+        assert counts['log_files_total'] == 2      # the .txt is not counted
+        assert counts['log_partial'] is False
+        # Not partial: every file found was reached this pass.
+        assert counts['log_files_done'] == counts['log_files_total']
+
+    def test_knowledge_files_count_memories_and_skills(self, log_dir, tmp_path):
+        """knowledge_files_total spans vault ``*.md`` plus ``*/SKILL.md`` files."""
+        vault = tmp_path / 'vault'
+        vault.mkdir()
+        (vault / 'm1.md').write_text('quantum memory one', encoding='utf-8')
+        (vault / 'm2.md').write_text('quantum memory two', encoding='utf-8')
+        skill = tmp_path / 'skills' / 'skl'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text('a skill body', encoding='utf-8')
+        counts = update_index(log_dir, vault_roots=[vault],
+                              skill_root=tmp_path / 'skills', sync=True)
+        assert counts['knowledge_files_total'] == 3   # 2 memories + 1 skill
+        assert counts['knowledge_files_done'] == 3
+        assert counts['knowledge_partial'] is False
+
+    def test_empty_corpora_report_zero_counts(self, log_dir):
+        """No log files and no vault/skill: totals and done are 0, not an error."""
+        counts = update_index(log_dir, sync=True)
+        assert (counts['log_files_total'], counts['log_files_done']) == (0, 0)
+        assert (counts['knowledge_files_total'], counts['knowledge_files_done']) == (0, 0)

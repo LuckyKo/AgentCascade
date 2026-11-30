@@ -50,6 +50,22 @@ def _as_text(value) -> str:
     return '' if value is None else str(value)
 
 
+def _partial_index_note(corpus: str, done: int, total: int) -> str:
+    """Progress note for a corpus whose index build hit the time budget.
+
+    Shows ``done``/``total`` files reached so the caller sees how far the build got
+    before being deferred. When ``total`` is 0 (corpus has no files, or the counts
+    are unavailable) a ``0/0 (0%)`` line would read as a false "nothing to do", so
+    fall back to the generic 'still building' wording instead.
+    """
+    if total <= 0:
+        return (f'[note] {corpus} index is still building (time budget hit). '
+                'Results may be incomplete — re-run the search on the next turn for full coverage.')
+    pct = round(done / total * 100)
+    return (f'[note] {corpus} index: {done}/{total} files indexed ({pct}%). '
+            'Re-run next turn for full coverage.')
+
+
 @register_tool('read_logs', allow_overwrite=True)
 class ReadLogs(BaseTool):
     """Read agent log files with middle-point truncation, optionally filter-matched."""
@@ -558,11 +574,12 @@ class ReadLogs(BaseTool):
         # Partial-index notes explain an incomplete — possibly empty — result set.
         notes = []
         if idx_result.get('log_partial'):
-            notes.append('[note] Log index is still building (time budget hit). '
-                         'Results may be incomplete — re-run the search on the next turn for full coverage.')
+            notes.append(_partial_index_note(
+                'Log', idx_result.get('log_files_done', 0), idx_result.get('log_files_total', 0)))
         if idx_result.get('knowledge_partial'):
-            notes.append('[note] Knowledge index is still building (time budget hit). '
-                         'Results may be incomplete — re-run the search on the next turn for full coverage.')
+            notes.append(_partial_index_note(
+                'Knowledge', idx_result.get('knowledge_files_done', 0),
+                idx_result.get('knowledge_files_total', 0)))
 
         if not hits:
             lines = [f"No matches for '{search}' across {_sources_phrase(source)}."]
