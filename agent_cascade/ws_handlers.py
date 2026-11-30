@@ -250,6 +250,34 @@ def _cleanup_active_stack(agent_pool, logger) -> None:
         logger.warning(f"[STOP_CLEANUP_ERROR] Error during slot/stack cleanup: {e}")
 
 
+def _extract_instance_name_from_log(path: str) -> str:
+    """Read the first JSONL line of a session log and return its instance identity.
+
+    Returns the ``metadata.instance_name`` string when present, otherwise
+    ``DEFAULT_SESSION_NAME`` on absence or any I/O/parse error.
+
+    (Extracted from handle_load_session.)
+    """
+    instance_name = DEFAULT_SESSION_NAME
+    try:
+        # encoding='utf-8': log files are written as UTF-8 JSONL; the platform
+        # default (cp1252 on Windows) crashes on any non-ASCII byte.
+        # errors='replace': a partially-written line must not abort session load.
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            first_line = f.readline().strip()
+            if first_line:
+                first_data = json.loads(first_line)
+                if isinstance(first_data, dict):
+                    meta = first_data.get('metadata', {})
+                    extracted = meta.get('instance_name') if isinstance(meta, dict) else None
+                    if extracted:
+                        instance_name = str(extracted).strip()
+    except (OSError, json.JSONDecodeError, KeyError, UnicodeDecodeError) as e:
+        from agent_cascade.log import logger
+        logger.debug(f"Failed to read metadata from {path}: {e}, using default instance name")
+    return instance_name
+
+
 class WsMessageHandler:
     """Dispatches WebSocket messages to appropriate handler methods.
 
@@ -2332,23 +2360,7 @@ class WsMessageHandler:
         # Extract instance_name from log file metadata BEFORE loading.
         # This avoids fragile regex parsing of status strings and lets the
         # loaded session's own metadata determine its identity.
-        instance_name = DEFAULT_SESSION_NAME
-        try:
-            # encoding='utf-8': log files are written as UTF-8 JSONL; the platform
-            # default (cp1252 on Windows) crashes on any non-ASCII byte.
-            # errors='replace': a partially-written line must not abort session load.
-            with open(path, 'r', encoding='utf-8', errors='replace') as f:
-                first_line = f.readline().strip()
-                if first_line:
-                    first_data = json.loads(first_line)
-                    if isinstance(first_data, dict):
-                        meta = first_data.get('metadata', {})
-                        extracted = meta.get('instance_name') if isinstance(meta, dict) else None
-                        if extracted:
-                            instance_name = str(extracted).strip()
-        except (OSError, json.JSONDecodeError, KeyError, UnicodeDecodeError) as e:
-            from agent_cascade.log import logger
-            logger.debug(f"Failed to read metadata from {path}: {e}, using default instance name")
+        instance_name = _extract_instance_name_from_log(path)
 
         from agent_cascade.agent_identity import disambiguate_instance_name, strip_birth_stamp
 
