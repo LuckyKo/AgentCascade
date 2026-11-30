@@ -1367,95 +1367,13 @@ class TelemetryCollector:
             latency_ms = (end_time - call['start_time']) * 1000
             ttft_ms = ((call['first_token_time'] - call['start_time']) * 1000) if call['first_token_time'] > 0 else 0
 
-            # ── Cache-waste diagnosis ──────────────────────────────────────────────
-            # Compare this call against the previous one on the same instance to
-            # measure needlessly reprocessed prompt tokens and tag the likely root
-            # cause (see detect_cache_waste). Only calls the server actually reported
-            # usage for are measurable: an unclassified call carries only a char-count
-            # prompt estimate and no authoritative cached_tokens, so it must neither be
-            # attributed as waste nor poison the baseline snapshot.
-            scan = None
-            if call.get('cache_classified'):
-                usage = call.get('usage_details') or {}
-                # Authoritative cached_tokens for BOTH hit and miss comes from the usage
-                # details; record_token_usage only copies it onto the call for misses.
-                cached_tokens = int(usage.get('cached_tokens') or call.get('cached_tokens') or 0)
-                prompt_tokens = int(call.get('classified_prompt_tokens') or call.get('input_tokens_est') or 0)
-                model = call.get('model') or ''
-                now_ms = time.time() * 1000
-                prev = self._cache_scan_state.get(instance_name)
-                scan = self.detect_cache_waste(prev, prompt_tokens, cached_tokens, model, now_ms)
-                if scan is not None:
-                    self._session_stats['llm_wasted_tokens'] += scan['missed']
-                    self._session_stats['llm_waste_count'] += 1
-                    # Optional $-cost: only for models with pricing configured. Token
-                    # waste is the primary, provider-agnostic metric regardless.
-                    pricing = MODEL_PRICING.get(model)
-                    if pricing:
-                        delta = max(0.0, pricing.get('input_per_m', 0.0) - pricing.get('cache_read_per_m', 0.0))
-                        self._session_stats['llm_wasted_cost'] += scan['missed'] * delta / 1e6
-                    # Attribute to the config row via the fingerprint snapshotted at call
-                    # start (same source as the cache hit/miss classifier).
-                    fp = call.get('config_fingerprint') or ''
-                    if fp and fp in self._config_stats:
-                        self._config_stats[fp]['wasted_tokens'] += scan['missed']
-                        self._config_stats[fp]['waste_count'] += 1
-                # Refresh the baseline for the NEXT call. A model switch is NOT a reset
-                # (it is itself a counted waste event above); only a compression clears it.
-                self._cache_scan_state[instance_name] = {
-                    'prev_prompt_tokens': prompt_tokens,
-                    'prev_ts_ms': now_ms,
-                    'prev_model': model,
-                    'reported_cache': (prev.get('reported_cache', False) if prev else False) or (cached_tokens > 0),
-                }
-
-                # Session spend ($): accumulate this call's cost using the
-                # authoritative server-usage tokens (this block runs only for
-                # calls the server reported usage for — never a char estimate).
-                # Per-endpoint pricing is snapshotted at call start (model-only
-                # fingerprint cannot look it up). cost.py returns None when the
-                # endpoint is unpriced, so default-off installs stay at $0 → no
-                # session_cost key in the summary.
-                endpoint_pricing = call.get('pricing')
-                if endpoint_pricing:
-                    _call_cost = tokens_to_cost(
-                        {
-                            'prompt_tokens': prompt_tokens,
-                            'completion_tokens': int(call.get('completion_tokens') or 0),
-                            'cached_tokens': cached_tokens,
-                        },
-                        endpoint_pricing,
-                    )
-                    if _call_cost:
-                        self._session_stats['session_cost'] += _call_cost
-                        # Attribute the SAME authoritative cost to the per-instance
-                        # accumulator here (not in the broad token block below): reusing
-                        # this _call_cost under the same cache-classified + priced gate
-                        # guarantees get_instance_cost ties out with session_cost — no
-                        # second, conflicting $ figure.
-                        _iu = self._ensure_instance_usage(instance_name)
-                        _iu['priced'] = True
-                        _iu['cost'] += _call_cost
-
-            # One greppable debug line per KV-cache miss so
-            # unexpected prompt reprocesses can be tracked from console.log. The server's
-            # cached_tokens is authoritative: a miss means the full prompt was reprocessed
-            # (the latency/ttft values show how expensive that was). When the waste
-            # detector also flagged this miss, append the root cause and wasted tokens.
-            if call.get('cache_status') == 'miss':
-                pt = prompt_tokens
-                ct = int(call.get('cached_tokens') or 0)
-                waste_suffix = ''
-                waste_args = ()
-                if scan is not None:
-                    waste_suffix = ' wasted_tokens=%d idle_ms=%.0f rootCause=%s'
-                    waste_args = (scan['missed'], scan['idle_ms'], scan['root_cause'])
-                _logger.debug(
-                    '[KV_CACHE_MISS] %s model=%s prompt_tokens=%d cached_tokens=%d '
-                    'cached_pct=%.1f latency_ms=%.1f ttft_ms=%.1f — prompt reprocessed' + waste_suffix,
-                    instance_name, call.get('model') or '?', pt, ct,
-                    (100.0 * ct / pt) if pt else 0.0, latency_ms, ttft_ms, *waste_args,
-                )
+            # ── Cache-waste diagnosis (helper): compares this call against the
+            # previous one on the instance, updates waste/cost/config stats, and
+            # returns the scan plus the authoritative prompt/cached token counts.
+            scan, prompt_tokens, cached_tokens = self._apply_cache_waste_diagnosis(call, instance_name)
+            # One greppable debug line per KV-cache miss (helper).
+            self._log_kv_cache_miss(
+                call, instance_name, prompt_tokens, cached_tokens, latency_ms, ttft_ms, scan)
 
             # Direct measurement: streaming time = end_time - first_token_time (not indirect subtraction)
             streaming_time_ms = max((end_time - call['first_token_time']) * 1000, 0) if call['first_token_time'] > 0 else 0
@@ -1489,81 +1407,200 @@ class TelemetryCollector:
             if call.get('cache_classified'):
                 event['cache_status'] = call.get('cache_status')
 
-            # Update session stats
-            self._session_stats['total_llm_calls'] += 1
-            self._session_stats['total_input_tokens_est'] += call['input_tokens_est']
-            self._session_stats['total_output_tokens_est'] += actual_output
-            if streaming_time_ms > 0:
-                # Only streamed output has streaming time, so only it belongs in
-                # the TPS numerator.
-                self._session_stats['total_streamed_output_tokens'] += actual_output
-            self._session_stats['total_llm_latency_ms'] += latency_ms
-            self._session_stats['total_ttft_ms'] += ttft_ms
-            self._session_stats['total_streaming_time_ms'] += streaming_time_ms
-            self._session_stats['llm_calls_by_model'][call['model']] += 1
-            # Cache coverage: a call that never received a usable
-            # usage classification is "unknown", never silently neither-hit-nor-
-            # miss. Guarantees hits + misses + unknown == total_llm_calls.
-            if not call.get('cache_classified'):
-                self._session_stats['llm_cache_unknown'] += 1
-
-            # ── Per-instance token accumulators ─────────────────────────────────
-            # Both views come from the SAME call record: `total_tokens` is
-            # prompt+completion (the context/throughput view) and `generated_tokens`
-            # is completion-only (the tokens-mode BUDGET view). Both accumulate
-            # session-lifetime over EVERY call, so the budget still advances on
-            # calls the server never classified. The $ cost is NOT accumulated
-            # here — it is attributed in the cache-waste block above, so it matches
-            # session_cost exactly. Read via get_instance_total_tokens() /
-            # get_instance_generated_tokens() / get_instance_cost().
-            _iu = self._ensure_instance_usage(instance_name)
-            _iu['total_tokens'] = _iu['total_tokens'] + int(call['input_tokens_est'] or 0) + int(actual_output or 0)
-            _iu['generated_tokens'] = _iu['generated_tokens'] + int(actual_output or 0)
-
-            # Update active turn and per-config latency stats
-            turn = self._active_turns.get(instance_name)
-            if turn:
-                turn['llm_calls'] += 1
-                # Per-turn time breakdown — flush onto the turn_end event.
-                turn['llm_latency_ms'] += latency_ms
-                turn['ttft_ms'] += ttft_ms
-                turn['streaming_time_ms'] += streaming_time_ms
-                # Attribute this LLM call to the calling instance's agent class.
-                # Guarded: no active turn / empty class → not attributed (no spurious row).
-                ac = turn.get('agent_class') or ''
-                if ac:
-                    acs = self._ensure_agent_class_stats(ac)
-                    acs['llm_calls'] += 1
-                    # Time breakdown: the same latency/streaming values that are
-                    # credited to the config row, so the two tables reconcile.
-                    acs['total_llm_latency_ms'] += latency_ms
-                    acs['total_streaming_time_ms'] += streaming_time_ms
-                turn['input_tokens_est'] += call['input_tokens_est']
-                turn['output_tokens_est'] += actual_output
-                # Update per-config latency fields. Attribute to the
-                # RESOLVED model when this call's endpoint was resolved (
-                # follow-up): a use_last_endpoint call's llm_calls + latency land on
-                # the endpoint that actually served it, NOT its configured
-                # template model. Falls back to the configured fp when no
-                # endpoint was resolved; for a normal agent resolved == configured so
-                # the row is identical to before (no regression).
-                fp = (turn.get('resolved_config_fingerprint')
-                      or turn.get('config_fingerprint', ''))
-                if fp and fp in self._config_stats:
-                    cs = self._config_stats[fp]
-                    cs['total_llm_latency_ms'] += latency_ms
-                    cs['total_ttft_ms'] += ttft_ms
-                    cs['total_streaming_time_ms'] += streaming_time_ms
-                    # Live per-config llm_calls + tokens (moved from record_turn_end).
-                    cs['llm_calls'] += 1
-                    cs['input_tokens_est'] += call['input_tokens_est']
-                    cs['output_tokens_est'] += actual_output
-                    if streaming_time_ms > 0:
-                        cs['streamed_output_tokens'] += actual_output
-                if ac:
-                    self._ensure_agent_class_stats(ac)['tokens_generated'] += actual_output
+            self._update_session_stats_llm(call, actual_output, latency_ms, ttft_ms, streaming_time_ms)
+            self._update_instance_usage(instance_name, call, actual_output)
+            self._update_turn_and_config_stats(instance_name, call, actual_output, latency_ms, ttft_ms, streaming_time_ms)
 
         self._write_event(event)
+
+    def _apply_cache_waste_diagnosis(self, call, instance_name: str):
+        """Compare this call against the previous one on the same instance to
+        measure needlessly reprocessed prompt tokens and tag the likely root cause.
+
+        Called under _telemetry_lock (see record_llm_call_end).
+
+        Returns (scan, prompt_tokens, cached_tokens). For calls the server did not
+        report usable usage for (cache_classified falsy) returns (None, 0, 0) so the
+        call is neither attributed as waste nor poisons the baseline snapshot.
+        """
+        if not call.get('cache_classified'):
+            return None, 0, 0
+        usage = call.get('usage_details') or {}
+        # Authoritative cached_tokens for BOTH hit and miss comes from the usage
+        # details; record_token_usage only copies it onto the call for misses.
+        cached_tokens = int(usage.get('cached_tokens') or call.get('cached_tokens') or 0)
+        prompt_tokens = int(call.get('classified_prompt_tokens') or call.get('input_tokens_est') or 0)
+        model = call.get('model') or ''
+        now_ms = time.time() * 1000
+        prev = self._cache_scan_state.get(instance_name)
+        scan = self.detect_cache_waste(prev, prompt_tokens, cached_tokens, model, now_ms)
+        if scan is not None:
+            self._session_stats['llm_wasted_tokens'] += scan['missed']
+            self._session_stats['llm_waste_count'] += 1
+            # Optional $-cost: only for models with pricing configured. Token
+            # waste is the primary, provider-agnostic metric regardless.
+            pricing = MODEL_PRICING.get(model)
+            if pricing:
+                delta = max(0.0, pricing.get('input_per_m', 0.0) - pricing.get('cache_read_per_m', 0.0))
+                self._session_stats['llm_wasted_cost'] += scan['missed'] * delta / 1e6
+            # Attribute to the config row via the fingerprint snapshotted at call
+            # start (same source as the cache hit/miss classifier).
+            fp = call.get('config_fingerprint') or ''
+            if fp and fp in self._config_stats:
+                self._config_stats[fp]['wasted_tokens'] += scan['missed']
+                self._config_stats[fp]['waste_count'] += 1
+        # Refresh the baseline for the NEXT call. A model switch is NOT a reset
+        # (it is itself a counted waste event above); only a compression clears it.
+        self._cache_scan_state[instance_name] = {
+            'prev_prompt_tokens': prompt_tokens,
+            'prev_ts_ms': now_ms,
+            'prev_model': model,
+            'reported_cache': (prev.get('reported_cache', False) if prev else False) or (cached_tokens > 0),
+        }
+
+        # Session spend ($): accumulate this call's cost using the
+        # authoritative server-usage tokens (this block runs only for
+        # calls the server reported usage for — never a char estimate).
+        # Per-endpoint pricing is snapshotted at call start (model-only
+        # fingerprint cannot look it up). cost.py returns None when the
+        # endpoint is unpriced, so default-off installs stay at $0 → no
+        # session_cost key in the summary.
+        endpoint_pricing = call.get('pricing')
+        if endpoint_pricing:
+            _call_cost = tokens_to_cost(
+                {
+                    'prompt_tokens': prompt_tokens,
+                    'completion_tokens': int(call.get('completion_tokens') or 0),
+                    'cached_tokens': cached_tokens,
+                },
+                endpoint_pricing,
+            )
+            if _call_cost:
+                self._session_stats['session_cost'] += _call_cost
+                # Attribute the SAME authoritative cost to the per-instance
+                # accumulator here (not in the broad token block below): reusing
+                # this _call_cost under the same cache-classified + priced gate
+                # guarantees get_instance_cost ties out with session_cost — no
+                # second, conflicting $ figure.
+                _iu = self._ensure_instance_usage(instance_name)
+                _iu['priced'] = True
+                _iu['cost'] += _call_cost
+        return scan, prompt_tokens, cached_tokens
+
+    def _log_kv_cache_miss(self, call, instance_name: str, prompt_tokens, cached_tokens,
+                           latency_ms, ttft_ms, scan):
+        """Emit one greppable debug line per KV-cache miss so unexpected prompt
+        reprocesses can be tracked from console.log.
+
+        Called under _telemetry_lock (see record_llm_call_end).
+        """
+        if call.get('cache_status') != 'miss':
+            return
+        # The server's cached_tokens is authoritative: a miss means the full prompt
+        # was reprocessed (the latency/ttft values show how expensive that was).
+        pt = prompt_tokens
+        ct = int(call.get('cached_tokens') or 0)
+        waste_suffix = ''
+        waste_args = ()
+        # When the waste detector also flagged this miss, append the root cause and
+        # wasted tokens.
+        if scan is not None:
+            waste_suffix = ' wasted_tokens=%d idle_ms=%.0f rootCause=%s'
+            waste_args = (scan['missed'], scan['idle_ms'], scan['root_cause'])
+        _logger.debug(
+            '[KV_CACHE_MISS] %s model=%s prompt_tokens=%d cached_tokens=%d '
+            'cached_pct=%.1f latency_ms=%.1f ttft_ms=%.1f — prompt reprocessed' + waste_suffix,
+            instance_name, call.get('model') or '?', pt, ct,
+            (100.0 * ct / pt) if pt else 0.0, latency_ms, ttft_ms, *waste_args,
+        )
+
+    def _update_session_stats_llm(self, call, actual_output, latency_ms, ttft_ms, streaming_time_ms):
+        """Accumulate this call's counters onto the session-wide stats.
+
+        Called under _telemetry_lock (see record_llm_call_end).
+        """
+        self._session_stats['total_llm_calls'] += 1
+        self._session_stats['total_input_tokens_est'] += call['input_tokens_est']
+        self._session_stats['total_output_tokens_est'] += actual_output
+        if streaming_time_ms > 0:
+            # Only streamed output has streaming time, so only it belongs in
+            # the TPS numerator.
+            self._session_stats['total_streamed_output_tokens'] += actual_output
+        self._session_stats['total_llm_latency_ms'] += latency_ms
+        self._session_stats['total_ttft_ms'] += ttft_ms
+        self._session_stats['total_streaming_time_ms'] += streaming_time_ms
+        self._session_stats['llm_calls_by_model'][call['model']] += 1
+        # Cache coverage: a call that never received a usable
+        # usage classification is "unknown", never silently neither-hit-nor-
+        # miss. Guarantees hits + misses + unknown == total_llm_calls.
+        if not call.get('cache_classified'):
+            self._session_stats['llm_cache_unknown'] += 1
+
+    def _update_instance_usage(self, instance_name: str, call, actual_output):
+        """Accumulate per-instance token views from the same call record.
+
+        Called under _telemetry_lock (see record_llm_call_end).
+
+        `total_tokens` is prompt+completion (context/throughput view) and
+        `generated_tokens` is completion-only (tokens-mode BUDGET view). Both
+        accumulate session-lifetime over EVERY call, so the budget still advances
+        on calls the server never classified. The $ cost is NOT accumulated here —
+        it is attributed in the cache-waste block, so it matches session_cost
+        exactly. Read via get_instance_total_tokens() /
+        get_instance_generated_tokens() / get_instance_cost().
+        """
+        _iu = self._ensure_instance_usage(instance_name)
+        _iu['total_tokens'] = _iu['total_tokens'] + int(call['input_tokens_est'] or 0) + int(actual_output or 0)
+        _iu['generated_tokens'] = _iu['generated_tokens'] + int(actual_output or 0)
+
+    def _update_turn_and_config_stats(self, instance_name: str, call, actual_output,
+                                      latency_ms, ttft_ms, streaming_time_ms):
+        """Update active-turn and per-config latency/token stats for this call.
+
+        Called under _telemetry_lock (see record_llm_call_end).
+        """
+        turn = self._active_turns.get(instance_name)
+        if not turn:
+            return
+        turn['llm_calls'] += 1
+        # Per-turn time breakdown — flush onto the turn_end event.
+        turn['llm_latency_ms'] += latency_ms
+        turn['ttft_ms'] += ttft_ms
+        turn['streaming_time_ms'] += streaming_time_ms
+        # Attribute this LLM call to the calling instance's agent class.
+        # Guarded: no active turn / empty class → not attributed (no spurious row).
+        ac = turn.get('agent_class') or ''
+        if ac:
+            acs = self._ensure_agent_class_stats(ac)
+            acs['llm_calls'] += 1
+            # Time breakdown: the same latency/streaming values that are
+            # credited to the config row, so the two tables reconcile.
+            acs['total_llm_latency_ms'] += latency_ms
+            acs['total_streaming_time_ms'] += streaming_time_ms
+        turn['input_tokens_est'] += call['input_tokens_est']
+        turn['output_tokens_est'] += actual_output
+        # Update per-config latency fields. Attribute to the
+        # RESOLVED model when this call's endpoint was resolved (
+        # follow-up): a use_last_endpoint call's llm_calls + latency land on
+        # the endpoint that actually served it, NOT its configured
+        # template model. Falls back to the configured fp when no
+        # endpoint was resolved; for a normal agent resolved == configured so
+        # the row is identical to before (no regression).
+        fp = (turn.get('resolved_config_fingerprint')
+              or turn.get('config_fingerprint', ''))
+        if fp and fp in self._config_stats:
+            cs = self._config_stats[fp]
+            cs['total_llm_latency_ms'] += latency_ms
+            cs['total_ttft_ms'] += ttft_ms
+            cs['total_streaming_time_ms'] += streaming_time_ms
+            # Live per-config llm_calls + tokens (moved from record_turn_end).
+            cs['llm_calls'] += 1
+            cs['input_tokens_est'] += call['input_tokens_est']
+            cs['output_tokens_est'] += actual_output
+            if streaming_time_ms > 0:
+                cs['streamed_output_tokens'] += actual_output
+        if ac:
+            self._ensure_agent_class_stats(ac)['tokens_generated'] += actual_output
 
     def _resolve_instance_key(self, instance) -> str:
         """Accept an instance name (str) or an object exposing `.instance_name`."""
