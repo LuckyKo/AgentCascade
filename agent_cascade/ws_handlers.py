@@ -149,6 +149,107 @@ def _validate_session_display_name(name: Optional[str]) -> str:
     return cleaned[:64]
 
 
+def _transition_agents_to_idle(agent_pool, logger) -> tuple[int, list[str]]:
+    """Transition every ACTIVE agent in ``agent_pool`` to IDLE on a stop.
+
+    Extracted from ``WsMessageHandler.do_stop`` (behaviour-neutral). Returns the
+    number of agents transitioned and the list of instance names whose in-flight
+    telemetry turn must be closed downstream.
+    """
+    # Transition ALL active agents to IDLE state (not just reset)
+    from agent_cascade.agent_instance import ACTIVE_STATES, AgentState, InvalidStateTransition
+
+    transitioned = 0
+    # Instances we force-transition to IDLE here. Their in-flight telemetry turn
+    # must be closed below — record the names as we go.
+    closed_turn_instances = []
+    for inst_name, instance in list(agent_pool.instances.items()):
+        try:
+            agent_pool._mark_activity(inst_name)
+
+            with instance._state_lock:
+                current_state = instance.state
+                if current_state in ACTIVE_STATES:
+                    instance._transition(AgentState.IDLE)
+                    transitioned += 1
+                    closed_turn_instances.append(inst_name)
+                    logger.info(f"Stop: Transitioned {inst_name} from {current_state.name} to IDLE")
+
+            # Clear any pending continue merge state on stop
+            with instance._compression_lock:
+                if instance._continue_saved_msg is not None:
+                    logger.debug(f"[CONTINUE_FIX] Stop handler cleared _continue_saved_msg for {inst_name}")
+                    instance._continue_saved_msg = None
+        except InvalidStateTransition as e:
+            logger.warning(f"[STOP_ERROR] Invalid state transition for {inst_name}: {e}")
+        except Exception as e:
+            logger.warning(f"[STOP_ERROR] Failed to transition {inst_name} to IDLE: {e}")
+
+    return transitioned, closed_turn_instances
+
+
+def _close_stopped_turns(agent_pool, closed_turn_instances: list[str], logger) -> None:
+    """Close telemetry turns left open by the stop-transition (extracted from do_stop).
+
+    Stop transitions agents to IDLE directly in this handler and
+    bypasses the engine's _run_finalize (engine/run_loop.py) — the only other
+    record_turn_end call site. Without this, the stopped turn stays open in
+    TelemetryManager._active_turns and the next record_turn_start discards it
+    (losing its duration and LLM/tool attribution). record_turn_end pops and
+    no-ops on a missing turn, so this is idempotent even if the engine's own
+    finalize also runs.
+    """
+    if (tel := getattr(agent_pool, 'telemetry', None)) is not None:
+        for name in closed_turn_instances:
+            try:
+                tel.record_turn_end(name)
+            except Exception as e:
+                logger.warning(f"[STOP_TEL] record_turn_end failed for {name}: {e}")
+
+
+def _diagnose_stuck_slots(agent_pool, logger) -> None:
+    """Log a post-stop slot diagnostic (extracted from do_stop)."""
+    # Diagnostic: Check for stuck slots after stop (only pay the get_status()
+    # cost when debug logging is on — avoids per-stop I/O in production).
+    if logger.isEnabledFor(logging.DEBUG) and \
+            hasattr(agent_pool, 'api_router') and agent_pool.api_router:
+        sched = agent_pool.api_router.scheduler
+        status = sched.get_status()
+        stuck = {k: v for k, v in status.items() if v['active_count'] > 0}
+        if stuck:
+            logger.warning(f"Stuck slots detected after stop_session: "
+                           f"{stuck}")
+        else:
+            logger.debug('All slots released cleanly after stop_session')
+
+
+def _cleanup_active_stack(agent_pool, logger) -> None:
+    """Prune terminated entries from the active stack and clear halted state
+    (extracted from do_stop).
+    """
+    # Clean up active stack and halted state after stop_session()
+    try:
+        if hasattr(agent_pool, '_execution') and hasattr(agent_pool._execution, 'active_stack'):
+            with agent_pool._execution._state_lock:
+                original_len = len(agent_pool._execution.active_stack)
+                # Mutate in place instead of replacing the list
+                agent_pool._execution.active_stack[:] = [
+                    (name, depth)
+                    for name, depth in agent_pool._execution.active_stack
+                    if name not in agent_pool.terminated_instances
+                ]
+                removed_count = original_len - len(agent_pool._execution.active_stack)
+                if removed_count > 0:
+                    logger.debug(
+                        f"[STOP_STACK_CLEANUP] Removed {removed_count} terminated entries from active_stack")
+
+        # Clear _halted_instances to prevent stale pause state after stop
+        if hasattr(agent_pool, '_halted_instances'):
+            agent_pool._halted_instances.clear()
+    except Exception as e:
+        logger.warning(f"[STOP_CLEANUP_ERROR] Error during slot/stack cleanup: {e}")
+
+
 class WsMessageHandler:
     """Dispatches WebSocket messages to appropriate handler methods.
 
@@ -427,92 +528,22 @@ class WsMessageHandler:
         if not agent_pool:
             return
 
-        # Transition ALL active agents to IDLE state (not just reset)
-        from agent_cascade.agent_instance import ACTIVE_STATES, AgentState, InvalidStateTransition
-
-        transitioned = 0
-        # Instances we force-transition to IDLE here. Their in-flight telemetry turn
-        # must be closed below — record the names as we go.
-        closed_turn_instances = []
-        for inst_name, instance in list(agent_pool.instances.items()):
-            try:
-                agent_pool._mark_activity(inst_name)
-
-                with instance._state_lock:
-                    current_state = instance.state
-                    if current_state in ACTIVE_STATES:
-                        instance._transition(AgentState.IDLE)
-                        transitioned += 1
-                        closed_turn_instances.append(inst_name)
-                        logger.info(f"Stop: Transitioned {inst_name} from {current_state.name} to IDLE")
-
-                # Clear any pending continue merge state on stop
-                with instance._compression_lock:
-                    if instance._continue_saved_msg is not None:
-                        logger.debug(f"[CONTINUE_FIX] Stop handler cleared _continue_saved_msg for {inst_name}")
-                        instance._continue_saved_msg = None
-            except InvalidStateTransition as e:
-                logger.warning(f"[STOP_ERROR] Invalid state transition for {inst_name}: {e}")
-            except Exception as e:
-                logger.warning(f"[STOP_ERROR] Failed to transition {inst_name} to IDLE: {e}")
+        transitioned, closed_turn_instances = _transition_agents_to_idle(agent_pool, logger)
 
         # Halt threads, release slots, and unblock pending approvals
         agent_pool.stop_session()
 
-        # Stop transitions agents to IDLE directly in this handler and
-        # bypasses the engine's _run_finalize (engine/run_loop.py) — the only other
-        # record_turn_end call site. Without this, the stopped turn stays open in
-        # TelemetryManager._active_turns and the next record_turn_start discards it
-        # (losing its duration and LLM/tool attribution). record_turn_end pops and
-        # no-ops on a missing turn, so this is idempotent even if the engine's own
-        # finalize also runs.
-        if (tel := getattr(agent_pool, 'telemetry', None)) is not None:
-            for name in closed_turn_instances:
-                try:
-                    tel.record_turn_end(name)
-                except Exception as e:
-                    logger.warning(f"[STOP_TEL] record_turn_end failed for {name}: {e}")
+        _close_stopped_turns(agent_pool, closed_turn_instances, logger)
 
         # Increment run generation AFTER slot release
         agent_pool._run_generation += 1
 
-        # Diagnostic: Check for stuck slots after stop (only pay the get_status()
-        # cost when debug logging is on — avoids per-stop I/O in production).
-        if logger.isEnabledFor(logging.DEBUG) and \
-                hasattr(agent_pool, 'api_router') and agent_pool.api_router:
-            sched = agent_pool.api_router.scheduler
-            status = sched.get_status()
-            stuck = {k: v for k, v in status.items() if v['active_count'] > 0}
-            if stuck:
-                logger.warning(f"Stuck slots detected after stop_session: "
-                               f"{stuck}")
-            else:
-                logger.debug('All slots released cleanly after stop_session')
+        _diagnose_stuck_slots(agent_pool, logger)
 
         logger.debug(
             f"Transitioned {transitioned} agent(s) to IDLE, generation now={agent_pool._run_generation}")
 
-        # Clean up active stack and halted state after stop_session()
-        try:
-            if hasattr(agent_pool, '_execution') and hasattr(agent_pool._execution, 'active_stack'):
-                with agent_pool._execution._state_lock:
-                    original_len = len(agent_pool._execution.active_stack)
-                    # Mutate in place instead of replacing the list
-                    agent_pool._execution.active_stack[:] = [
-                        (name, depth)
-                        for name, depth in agent_pool._execution.active_stack
-                        if name not in agent_pool.terminated_instances
-                    ]
-                    removed_count = original_len - len(agent_pool._execution.active_stack)
-                    if removed_count > 0:
-                        logger.debug(
-                            f"[STOP_STACK_CLEANUP] Removed {removed_count} terminated entries from active_stack")
-
-            # Clear _halted_instances to prevent stale pause state after stop
-            if hasattr(agent_pool, '_halted_instances'):
-                agent_pool._halted_instances.clear()
-        except Exception as e:
-            logger.warning(f"[STOP_CLEANUP_ERROR] Error during slot/stack cleanup: {e}")
+        _cleanup_active_stack(agent_pool, logger)
 
     @staticmethod
     def apply_afk(agent_pool, enabled: bool, message: Optional[str] = None,
