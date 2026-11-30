@@ -441,6 +441,12 @@ class AgentInstance:
     # state_ops.kv_save_effectively_enabled). Set/cleared by shell_cmd._execute_safe;
     # also cleared on termination below.
     _safe_mode_kv: bool = False
+    # BUG_0455: per-session work folders restored from a session log's metadata dict.
+    # {'ro': [...], 'rw': [...]} or None. None = use the live operation_manager folders
+    # (a fresh instance). Set only on restored sessions whose log carried folder keys, so
+    # old logs and folder-less restores leave it None (a no-op). Consumed by
+    # engine.helpers._build_session_metadata (display) and pool.session_io (enforcement).
+    _saved_work_folders: Optional[dict] = None
     _cached_llm_messages: List[Message] = field(default_factory=list)  # Sliced working set for LLM
     _last_config_version: int = field(default=-1)  # Pool config version at last rebuild
     _system_prompt_frozen: bool = field(

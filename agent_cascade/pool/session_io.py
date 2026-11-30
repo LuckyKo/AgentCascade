@@ -858,6 +858,31 @@ class SessionIOMixin:
             logger.debug(f'[DISCOVERY] re-derive _discovered_mcp_tools failed for {instance_name}: {e}')
             new_inst._discovered_mcp_tools = []
             new_inst._unloaded_mcp_tools = []
+
+        # BUG_0455 (Phase 2 + 4a): restore per-session work folders from the log's
+        # machine-readable metadata dict (see logger.AgentInstanceLogger, which now writes
+        # them at save time). Two planes, both needed (report F5):
+        #   Phase 2 — stash on the instance so the display builder shows the SAVED folders,
+        #             not the (possibly divergent) current global OM.
+        #   Phase 4a — swap the live operation_manager so enforcement (path_security
+        #             allow-list + code-interpreter mounts, which read the live OM) grants
+        #             the SAME set the prompt claims. A display-only restore would leave the
+        #             restored agent told one folder set while being granted another.
+        # This runs under self._execution._state_lock (caller contract), which is exactly
+        # where mutating the single pool-wide OM singleton is safe. It is the single-active-
+        # session enforcement path: with concurrent live sessions holding different folder
+        # sets, this clobbers the global — per-instance folder views (Phase 4b) are the
+        # multi-session-safe future enhancement, flagged here rather than silently ignored.
+        saved_ro = (metadata or {}).get('extra_work_folders_ro') or []
+        saved_rw = (metadata or {}).get('extra_work_folders_rw') or []
+        if saved_ro or saved_rw:
+            new_inst._saved_work_folders = {'ro': saved_ro, 'rw': saved_rw}
+            om = getattr(self, 'operation_manager', None)
+            if om is not None:
+                try:
+                    om.set_extra_work_folders(saved_ro, saved_rw)
+                except Exception as e:  # must never abort a load
+                    logger.warning(f'[WORK FOLDERS] global OM swap on load failed for {instance_name}: {e}')
         self._instances_version += 1
         return new_inst
 

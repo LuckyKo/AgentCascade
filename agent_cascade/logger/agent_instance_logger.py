@@ -79,7 +79,8 @@ class AgentInstanceLogger:
                  instance_name: str,
                  log_dir: str,
                  base_metadata: Optional[Dict] = None,
-                 log_path: Optional[str] = None):
+                 log_path: Optional[str] = None,
+                 operation_manager=None):
         self.agent_class = (agent_class or '').strip().lower()  # Normalize for case-insensitive tracking
         self.instance_name = instance_name
         self.start_time = datetime.datetime.now()
@@ -95,6 +96,18 @@ class AgentInstanceLogger:
             filename = f"{self.agent_class}_{instance_name}_{timestamp}.jsonl"
             self.log_path = os.path.join(log_dir, filename)
 
+        # BUG_0455: the work folders + workspace root are the machine-readable snapshot
+        # that lets save/load round-trip per-session work-folder config. They are read
+        # from the live operation_manager singleton at creation time (the live source of
+        # truth — see engine/helpers._build_session_metadata, which renders the same
+        # values into the human-readable '## Session Metadata' block). When no
+        # operation_manager is supplied (bare construction / load path, which reuses
+        # base_metadata), the defaults below keep working_dir a best-effort fallback and
+        # the folder keys empty, so old sessions and folder-less restores stay no-ops.
+        _om = operation_manager
+        _base_dir = getattr(_om, 'base_dir', None) if _om is not None else None
+        _working_dir = str(_base_dir) if _base_dir else (os.getcwd() if hasattr(os, 'getcwd') else 'Unknown')
+
         self.data = {
             'metadata': {
                 'agent_class': self.agent_class,  # Already normalized to lowercase
@@ -102,9 +115,11 @@ class AgentInstanceLogger:
                 'start_timestamp': self.start_time.isoformat(),
                 'last_update': self.start_time.isoformat(),
                 'current_log_path': self.log_path,
-                'working_dir': os.getcwd(),  # Default to current CWD
+                'working_dir': _working_dir,  # Workspace root (om.base_dir when available)
                 'supervisor': 'System',  # Default supervisor
                 'caption': '',  # Session caption (set by compressor; first meaningful one wins)
+                'extra_work_folders_ro': [str(p) for p in (getattr(_om, 'extra_work_folders_ro', []) if _om is not None else [])],
+                'extra_work_folders_rw': [str(p) for p in (getattr(_om, 'extra_work_folders_rw', []) if _om is not None else [])],
             },
             'history': []
         }

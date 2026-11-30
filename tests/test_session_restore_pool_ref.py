@@ -15,6 +15,7 @@ production: LM Studio endpoints all on one api_base, differing only by ``model``
 import json
 import os
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -252,3 +253,66 @@ class TestSessionRestoreReleaseLastReleasedEndpoint:
         assert not recovery_warnings, \
             f"T1.5: session-restored release still logged a router-recovery WARNING " \
             f"(the incident's signature): {[r.getMessage() for r in recovery_warnings]}"
+
+# ── BUG_0455: enforcement plane — load swaps the live global OM (Phase 2 + 4a) ──
+
+def _log_with_folders(instance_name, folders_ro, folders_rw):
+    """JSONL whose line-1 metadata dict carries work-folder keys (what Phase 1 persists),
+    plus system + user messages so the working set is non-empty."""
+    lines = [
+        json.dumps({'metadata': {'instance_name': instance_name, 'agent_class': 'Orchestrator',
+                                 'extra_work_folders_ro': folders_ro,
+                                 'extra_work_folders_rw': folders_rw}}),
+        json.dumps({'role': 'system', 'content': 'You are a test orchestrator.'}),
+        json.dumps({'role': 'user', 'content': 'Do the thing.'}),
+    ]
+    return '\n'.join(lines)
+
+
+class TestWorkFoldersRestoreOnLoad:
+    """A restored session must grant (and show) the folders IT was saved with, not whatever
+    the single global operation_manager currently holds."""
+
+    def test_load_swaps_global_om_to_saved_folders(self, router, tmp_path):
+        from agent_cascade.operation_manager import OperationManager
+        om = OperationManager(base_dir=str(tmp_path / 'workspace'))  # agent_pool=None → no notify
+        pool = _make_pool(router)
+        pool.operation_manager = om
+
+        # Start with a divergent global folder set.
+        x = tmp_path / 'x'; x.mkdir()
+        om.set_extra_work_folders([str(x)], [str(x)])
+
+        a = tmp_path / 'a'; a.mkdir()
+        b = tmp_path / 'b'; b.mkdir()
+        c = tmp_path / 'c'; c.mkdir()
+        status = pool.load_session_from_log(
+            _log_with_folders('Maine', [str(a)], [str(b), str(c)]),
+            target_instance='Maine', clear_sub_agents_before_load=False)
+
+        assert not str(status).startswith('Error'), f"session load failed: {status}"
+
+        # Phase 4a: enforcement plane now grants the SAVED folders, not the divergent [x].
+        assert {Path(p).resolve() for p in om.extra_work_folders_ro} == {a.resolve()}
+        assert {Path(p).resolve() for p in om.extra_work_folders_rw} == {b.resolve(), c.resolve()}
+
+        # Phase 2: the raw saved set is stashed on the instance (display, Phase 3).
+        inst = pool.instances['Maine']
+        assert inst._saved_work_folders == {'ro': [str(a)], 'rw': [str(b), str(c)]}
+
+    def test_load_without_folders_is_a_no_op(self, router, tmp_path):
+        from agent_cascade.operation_manager import OperationManager
+        om = OperationManager(base_dir=str(tmp_path / 'workspace'))
+        pool = _make_pool(router)
+        pool.operation_manager = om
+
+        keep = tmp_path / 'keep'; keep.mkdir()
+        om.set_extra_work_folders([str(keep)], [str(keep)])
+
+        # _sample_log has no folder keys (an old session) → strict no-op.
+        status = pool.load_session_from_log(
+            _sample_log('Maine'), target_instance='Maine', clear_sub_agents_before_load=False)
+
+        assert not str(status).startswith('Error'), f"session load failed: {status}"
+        assert {Path(p).resolve() for p in om.extra_work_folders_rw} == {keep.resolve()}
+        assert pool.instances['Maine']._saved_work_folders is None

@@ -1014,6 +1014,16 @@ def _build_session_metadata(pool, instance) -> str:
         logger.debug('Session metadata build failed: %s', e)
         working_dir = os.getcwd() if hasattr(os, 'getcwd') else 'Unknown'
 
+    # BUG_0455: a restored session must show the folders IT was saved with, not the current
+    # global operation_manager folders (the global can diverge from this session's saved set).
+    # Phase 2 of the fix stashes the log's folder snapshot on the instance; prefer it here.
+    # isinstance(dict) guard: fresh instances have _saved_work_folders=None and MagicMock
+    # test doubles have an auto-attr that is not a dict, so both fall through to the live OM.
+    saved_folders = getattr(instance, '_saved_work_folders', None)
+    if isinstance(saved_folders, dict):
+        extra_ro = sorted(str(p) for p in saved_folders.get('ro', []))
+        extra_rw = sorted(str(p) for p in saved_folders.get('rw', []))
+
     if not stable:
         # Root agent only knows its supervisor is the user; sub-agents get their caller as supervisor.
         if instance.parent_instance is None:
@@ -1038,8 +1048,8 @@ def _build_session_metadata(pool, instance) -> str:
             log_path = getattr(log_inst, 'log_path', 'Unknown')
             if om is None:
                 working_dir = log_inst.data['metadata'].get('working_dir', 'Unknown')
-                extra_ro = sorted(log_inst.data['metadata'].get('extra_paths_ro', []))
-                extra_rw = sorted(log_inst.data['metadata'].get('extra_paths_rw', []))
+                extra_ro = sorted(log_inst.data['metadata'].get('extra_work_folders_ro', []))
+                extra_rw = sorted(log_inst.data['metadata'].get('extra_work_folders_rw', []))
         except (AttributeError, KeyError) as e:
             logger.debug('Logger metadata access failed for %s: %s', inst_name, e)
 
