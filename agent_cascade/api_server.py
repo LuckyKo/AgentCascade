@@ -2648,17 +2648,25 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                               role: str = None, limit: int = 20):
         """FTS5 full-text search across session logs + memory/skill knowledge.
 
-        Gated on ``PoolSettings.enable_log_index`` (403 when off). Builds the index
-        incrementally, then runs the query in a worker thread (blocking SQLite).
+        Gated on ``PoolSettings.enable_log_index`` (409 when off) and on the
+        interpreter's FTS5 support (503 when the module is missing). Builds the
+        index incrementally, then runs the query in a worker thread (blocking
+        SQLite). An index-build or query failure surfaces as 400.
         """
+        import sqlite3
+
         from agent_cascade.instance_id import get_session_log_dir
         from agent_cascade.log_index import (
-            INDEX_DISABLED_MSG, SearchError, index_path_for,
-            resolve_skill_root, resolve_vault_roots, search_all, update_index,
+            FTS5_UNAVAILABLE_MSG, INDEX_DISABLED_MSG, SearchError, asdict,
+            index_path_for, is_fts5_available, resolve_skill_root,
+            resolve_vault_roots, search_all, update_index,
         )
 
         if not getattr(getattr(agent_pool, 'settings', None), 'enable_log_index', False):
-            return JSONResponse(status_code=403, content={'message': INDEX_DISABLED_MSG})
+            return JSONResponse(status_code=409, content={'error': INDEX_DISABLED_MSG})
+
+        if not is_fts5_available():
+            return JSONResponse(status_code=503, content={'error': FTS5_UNAVAILABLE_MSG})
 
         def _run():
             log_dir = get_session_log_dir(agent_pool)
@@ -2667,13 +2675,13 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 vault_roots=resolve_vault_roots(agent_pool),
                 skill_root=resolve_skill_root(agent_pool),
             )
-            return [h.__dict__ for h in search_all(
+            return [asdict(h) for h in search_all(
                 index_path_for(log_dir), q, source=source, instance=instance,
                 role=role, limit=limit)]
 
         try:
             hits = await asyncio.to_thread(_run)
-        except SearchError as e:
+        except (SearchError, OSError, sqlite3.DatabaseError) as e:
             return JSONResponse(status_code=400, content={'message': f'search failed: {e}'})
 
         return {'query': q, 'count': len(hits), 'hits': hits}

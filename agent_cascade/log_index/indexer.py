@@ -53,9 +53,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS log_entries USING fts5(
 );
 """
 
-# ``indexed_lines`` is a cursor: the number of PHYSICAL lines consumed by the last
-# index pass (including blank / marker lines that were not turned into entries). On
-# an append we skip exactly this many physical lines before indexing the tail.
+# ``indexed_lines`` is a cursor: the number of newline-terminated PHYSICAL lines
+# consumed by the last index pass (including blank / marker lines that were not
+# turned into entries). On an append we skip exactly this many physical lines
+# before indexing the tail. A trailing line without a terminator is an in-progress
+# write, so it is left out of the cursor and re-read once the write completes.
 _LOG_META_DDL = """
 CREATE TABLE IF NOT EXISTS log_index_meta(
   file_path TEXT PRIMARY KEY,
@@ -303,10 +305,18 @@ class LogIndexer:
         lines = text.splitlines()
         instance_default = self._instance_name_from_head(lines, file_path)
 
+        # A trailing line without a newline is an in-progress write (the writer
+        # has not flushed its terminator yet). Do NOT index it and do NOT count it
+        # in the cursor: store only the newline-terminated line count so the
+        # completed line is re-read (and correctly indexed) on the next pass.
+        consumed = len(lines) if text.endswith('\n') else max(len(lines) - 1, 0)
+
         indexed = 0
         skipped = 0
         rows = []
         for line_no, line in enumerate(lines, start=1):
+            if line_no > consumed:
+                break  # remainder is the incomplete trailing line — defer it.
             if line_no <= cursor:
                 continue
             entry = self._parse_entry_line(line, instance_default)
@@ -328,7 +338,7 @@ class LogIndexer:
             'VALUES (?, ?, ?, ?, ?) '
             'ON CONFLICT(file_path) DO UPDATE SET mtime_ns=excluded.mtime_ns, '
             'size=excluded.size, inode=excluded.inode, indexed_lines=excluded.indexed_lines',
-            (key, mtime_ns, size, inode, len(lines)))
+            (key, mtime_ns, size, inode, consumed))
         con.commit()
         return {'indexed': indexed, 'skipped': skipped, 'rescanned': rescanned}
 

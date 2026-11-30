@@ -125,6 +125,36 @@ class TestIncremental:
         assert _row_count(index_path_for(log_dir)) == 3
         assert len(search_logs(index_path_for(log_dir), 'gamma')) == 1
 
+    def test_incomplete_trailing_line_deferred_then_indexed(self, log_dir):
+        """A trailing line without a newline is an in-progress write.
+
+        It must NOT be counted into the ``indexed_lines`` cursor (else the completed
+        line is skipped as already-seen on the next pass), and must be indexed
+        exactly once after its newline lands. Guards the partial-line cursor bug.
+        """
+        f = log_dir / 'orch.jsonl'
+        # Two newline-terminated lines + a third WITHOUT a trailing newline.
+        f.write_text(
+            json.dumps(METADATA) + '\n' + _entry('user', 'completealpha') + '\n'
+            + _entry('user', 'partialbeta'),   # in-progress: no terminator
+            encoding='utf-8')
+        update_index(log_dir)
+        db = index_path_for(log_dir)
+        # Only the two terminated lines are consumed; the partial beta is deferred.
+        assert len(search_logs(db, 'completealpha')) == 1
+        assert len(search_logs(db, 'partialbeta')) == 0
+
+        # The write completes: beta gets its newline and a new gamma line follows.
+        with f.open('a', encoding='utf-8') as fh:
+            fh.write('\n' + _entry('user', 'followupgamma') + '\n')
+        second = update_index(log_dir)
+        # beta is now indexed exactly once (not skipped, not doubled), gamma too.
+        assert len(search_logs(db, 'partialbeta')) == 1
+        assert len(search_logs(db, 'followupgamma')) == 1
+        assert len(search_logs(db, 'completealpha')) == 1
+        assert _row_count(db) == 3
+        assert second['rescanned'] == 0  # same inode, append path
+
     def test_cursor_survives_mixed_content_prefix_no_double_indexing(self, log_dir):
         """The ``indexed_lines`` cursor counts PHYSICAL lines (incl. skipped ones).
 

@@ -123,7 +123,7 @@ class TestSearchMode:
     def test_bad_syntax_surfaced_as_error(self, pool):
         _log_dir(pool)  # ensure the dir exists so the run reaches the query
         result = _tool(pool).call({'search': 'AND OR ('})
-        assert result.startswith('Error: search failed:')
+        assert result.startswith('Error: index build failed:')
 
     def test_limit_clamped_in_output(self, pool):
         log_dir = _log_dir(pool)

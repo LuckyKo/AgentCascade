@@ -21,6 +21,7 @@ from .search import (
     INDEX_DISABLED_MSG,
     SearchError,
     SearchHit,
+    asdict,
     search_all,
     search_knowledge,
     search_logs,
@@ -53,7 +54,7 @@ def resolve_vault_roots(agent_pool) -> list[Path]:
         return []
 
 
-def resolve_skill_root(agent_pool):
+def resolve_skill_root(agent_pool) -> Path | None:
     """Caller-side builder of the ``agents/global/skills`` dir fed to the indexer.
 
     Returns ``None`` when the pool exposes no ``agents_dir``; the indexer skips
@@ -75,6 +76,7 @@ __all__ = [
     'LogIndexer',
     'SearchError',
     'SearchHit',
+    'asdict',
     'index_path_for',
     'is_fts5_available',
     'resolve_skill_root',

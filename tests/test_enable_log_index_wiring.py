@@ -10,6 +10,8 @@ handler coverage, so it must pass with the bumped count.
 
 from dataclasses import fields
 
+import pytest
+
 from agent_cascade.agent_instance import PoolSettings
 from agent_cascade.config_handlers import CONFIG_HANDLERS
 from agent_cascade.settings_registry import (
@@ -74,7 +76,9 @@ class TestHandler:
         CONFIG_HANDLERS[KEY]({'enable_log_index': 0}, pool, [])
         assert pool.settings.enable_log_index is False
 
-    def test_handler_missing_key_defaults_false(self):
+    def test_handler_missing_key_raises(self):
+        """Subscript access (matching siblings): a missing key is a wiring bug and
+        must fail loudly, not be silently defaulted."""
         class _Settings:
             enable_log_index = True
 
@@ -82,8 +86,9 @@ class TestHandler:
             settings = _Settings()
 
         pool = _Pool()
-        CONFIG_HANDLERS[KEY]({}, pool, [])
-        assert pool.settings.enable_log_index is False
+        with pytest.raises(KeyError):
+            CONFIG_HANDLERS[KEY]({}, pool, [])
+        assert pool.settings.enable_log_index is True  # untouched on the raise
 
 
 class TestRegistryIntegrity:

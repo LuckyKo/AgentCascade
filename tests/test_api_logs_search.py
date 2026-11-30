@@ -1,20 +1,21 @@
 """Tests for the ``GET /api/logs/search`` REST endpoint.
 
-Covers the flag gate (403 when disabled), a successful log search (200, ``hits``
-serialized to plain dicts), and a bad MATCH expression surfaced as 400. The pool is a
-duck-typed stub (MagicMock with the real attrs the handler touches); auth is disabled
-by default so the request reaches the handler. Everything runs under ``tmp_path``.
+Covers the flag gate (409 when disabled), the FTS5-support gate (503 when the
+module is missing), a successful log search (200, ``hits`` serialized to plain
+dicts), and a bad MATCH expression surfaced as 400. The pool is a duck-typed stub
+(MagicMock with the real attrs the handler touches); auth is disabled by default
+so the request reaches the handler. Everything runs under ``tmp_path``.
 """
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from agent_cascade.api_server import create_app
 from agent_cascade.instance_id import get_session_log_dir
-from agent_cascade.log_index import DEFAULT_DB_NAME, INDEX_DISABLED_MSG
+from agent_cascade.log_index import DEFAULT_DB_NAME, FTS5_UNAVAILABLE_MSG, INDEX_DISABLED_MSG
 from fastapi.testclient import TestClient
 
 
@@ -46,12 +47,25 @@ def _write_log(pool, name, lines):
 
 class TestFlagGate:
 
-    def test_disabled_returns_403_with_pointer(self, tmp_path):
+    def test_disabled_returns_409_with_pointer(self, tmp_path):
         client = _client(_pool(tmp_path, enabled=False))
         r = client.get('/api/logs/search', params={'q': 'anything'})
-        assert r.status_code == 403
-        assert r.json()['message'] == INDEX_DISABLED_MSG
+        assert r.status_code == 409
+        assert r.json()['error'] == INDEX_DISABLED_MSG
         assert not (get_session_log_dir(_pool(tmp_path, enabled=False)) / DEFAULT_DB_NAME).exists()
+
+
+class TestFTS5Gate:
+
+    def test_fts5_unavailable_returns_503(self, tmp_path):
+        """Enabled but the interpreter's SQLite lacks FTS5 -> 503, before any indexing."""
+        pool = _pool(tmp_path, enabled=True)
+        with patch('agent_cascade.log_index.is_fts5_available', return_value=False):
+            r = _client(pool).get('/api/logs/search', params={'q': 'anything'})
+        assert r.status_code == 503
+        assert r.json()['error'] == FTS5_UNAVAILABLE_MSG
+        # Short-circuits before update_index -> no index DB created.
+        assert not (get_session_log_dir(pool) / DEFAULT_DB_NAME).exists()
 
 
 class TestSearch:

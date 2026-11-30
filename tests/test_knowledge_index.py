@@ -179,6 +179,31 @@ class TestSourceFilterAndInterleave:
         assert sources[0] == 'log'
         assert set(sources[1:]) == {'memory', 'skill'}
 
+    def test_search_all_round_robin_exact_source_sequence(self, tmp_path):
+        """Two log hits + two knowledge hits must interleave as
+        ``[log, knowledge, log, knowledge]`` — true round-robin, NOT all-logs-first
+        then all-knowledge. Uses two memories (same source) so the exact ``source``
+        sequence is deterministic and proves the merge alternates per within-source
+        rank (bm25 scores across the two tables are not comparable).
+        """
+        log_dir = tmp_path / 'logs'
+        log_dir.mkdir()
+        (log_dir / 'orch.jsonl').write_text('\n'.join([
+            json.dumps({'metadata': {'instance_name': 'orch'}}),
+            json.dumps({'role': 'user', 'content': 'flux in log one', 'timestamp': 't'}),
+            json.dumps({'role': 'assistant', 'content': 'flux in log two', 'timestamp': 't'}),
+        ]) + '\n', encoding='utf-8')
+        vault = tmp_path / '.agent_lessons'
+        vault.mkdir()
+        (vault / 'm1.md').write_text('# M1\nflux in memory one', encoding='utf-8')
+        (vault / 'm2.md').write_text('# M2\nflux in memory two', encoding='utf-8')
+
+        update_index(log_dir, vault_roots=[vault], skill_root=None)
+        db = index_path_for(log_dir)
+
+        sources = [h.source for h in search_all(db, 'flux')]
+        assert sources == ['log', 'memory', 'log', 'memory']
+
     def test_search_all_source_filters(self, db):
         assert [h.source for h in search_all(db, 'flux', source='log')] == ['log']
         assert [h.source for h in search_all(db, 'flux', source='skill')] == ['skill']

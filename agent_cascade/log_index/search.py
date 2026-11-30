@@ -75,8 +75,10 @@ def _connect_read(db_path: Path) -> sqlite3.Connection:
     return con
 
 
-def _run(db_path: Path, sql: str, params: tuple) -> list[SearchHit]:
+def _run(db_path: Path, sql: str, params: tuple) -> list[tuple]:
     """Execute a hit-query; translate an OperationalError into a SearchError.
+
+    Returns raw ``fetchall()`` tuples; callers convert them to :class:`SearchHit`.
 
     Empty results are a normal ``[]`` (an index with no matching rows), NOT an
     error. A missing table / bad MATCH raises ``sqlite3.OperationalError``, which

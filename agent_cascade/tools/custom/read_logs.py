@@ -483,8 +483,8 @@ class ReadLogs(BaseTool):
                 role=params.get('role'),
                 limit=params.get('limit', 20),
             )
-        except SearchError as e:
-            return f'Error: search failed: {e}'
+        except (SearchError, ImportError, OSError) as e:
+            return f'Error: index build failed: {e}'
 
         lines = [f"OK: Search '{search}' hits {len(hits)}", '```']
         for h in hits:
