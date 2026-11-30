@@ -168,6 +168,21 @@ class RunLoopMixin:
                 # Track current turn on instance for system_info tool access
                 instance._current_turn = max_turns - turns_available + 1
 
+                # ── CADENCE SNAPSHOT (control-plane only, kv=None) ───────────────
+                # The root agent takes a periodic fleet snapshot every
+                # SNAPSHOT_CADENCE_TURNS turns. Children are skipped (only the root
+                # owns the stack); maybe_autosave_on_cadence does the remaining gating
+                # (ENABLE_STACK_SWAP + autosave + lock) and never writes KV.
+                if (_ac_settings.ENABLE_STACK_SWAP
+                        and _ac_settings.SNAPSHOT_CADENCE_TURNS > 0
+                        and instance._current_turn % _ac_settings.SNAPSHOT_CADENCE_TURNS == 0
+                        and getattr(instance, 'parent_instance', None) is None):
+                    try:
+                        from agent_cascade.snapshot import maybe_autosave_on_cadence
+                        maybe_autosave_on_cadence(self.pool, inst_name, instance._current_turn)
+                    except Exception:  # a cadence save must never fail a run
+                        pass
+
                 # Flag to track if we disabled tools this iteration (for safe
                 # cleanup)
                 final_turn_tools_disabled = False

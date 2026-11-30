@@ -1014,6 +1014,49 @@ def _parse_corrupt_snapshot_retention() -> int:
 CORRUPT_SNAPSHOT_RETENTION_COUNT: int = _parse_corrupt_snapshot_retention()
 
 
+def _parse_snapshot_cadence_turns() -> int:
+    """Defensively parse AGENT_CASCADE_SNAPSHOT_CADENCE_TURNS; fall back to 10.
+
+    ``0`` disables the cadence trigger (no periodic autosave); a negative value is
+    treated as off too, so a malformed override never turns the timer on.
+    """
+    raw = os.getenv('AGENT_CASCADE_SNAPSHOT_CADENCE_TURNS', '10').strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 10
+    return value if value >= 0 else 0
+
+
+# Cadence trigger: the root run loop captures a control-plane-only fleet snapshot
+# (kv=None, never a KV cache write) once every ``SNAPSHOT_CADENCE_TURNS`` root-agent
+# turns. ``0`` = off. Only read when ENABLE_STACK_SWAP and SNAPSHOT_AUTOSAVE_ENABLED
+# are both on. Units: turns. Default 10.
+SNAPSHOT_CADENCE_TURNS: int = _parse_snapshot_cadence_turns()
+
+
+def _parse_snapshot_history_size() -> int:
+    """Defensively parse AGENT_CASCADE_SNAPSHOT_HISTORY_SIZE; fall back to 3.
+
+    Bounds how far back ``rollback_to_snapshot`` can reach. Values below 1 clamp to
+    1 (always allow rolling back to the newest snapshot). The rollback window is the
+    newest of these of the per-stack list that ``SNAPSHOT_RETENTION_COUNT`` retains.
+    """
+    raw = os.getenv('AGENT_CASCADE_SNAPSHOT_HISTORY_SIZE', '3').strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 3
+    return value if value >= 1 else 1
+
+
+# Number of most-recent per-stack snapshots reachable by rollback (the rollback
+# ring-buffer window over the registry's write-ordered list). The on-disk rotation
+# is the existing ``prune_snapshots`` retention; this only bounds the rollback index
+# window. Units: snapshots. Default 3. Only read when ENABLE_STACK_SWAP is on.
+SNAPSHOT_HISTORY_SIZE: int = _parse_snapshot_history_size()
+
+
 def _parse_stream_tail() -> int:
     """Defensively parse AGENT_CASCADE_STREAM_TAIL; fall back to 1 on bad values.
 

@@ -776,6 +776,7 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
       GET    /api/stacks                      list active + parked stacks/snapshots
       POST   /api/stacks/swap                 { "target_stack_id": str } -> swap_stack
       POST   /api/stacks/{stack_id}/snapshot   capture a non-destructive snapshot
+      POST   /api/stacks/{stack_id}/rollback   restore control-plane state from a saved snapshot (no KV)
       DELETE /api/stacks/{stack_id}            delete a parked stack (409 if active)
     """
     from fastapi import APIRouter
@@ -871,6 +872,35 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
         except Exception as e:  # noqa: BLE001
             logger.exception('[STACK_OPS] REST delete snapshot %r of stack %r failed', snapshot_id, stack_id)
             return JSONResponse(status_code=500, content={'message': f'delete failed: {e}'})
+
+    @router.post('/api/stacks/{stack_id}/rollback')
+    async def api_rollback_stack(stack_id: str, data: dict | None = None):
+        """Roll the fleet back to a previous snapshot (control-plane only, never restores KV).
+
+        Body: ``{ "index"?: int }`` — indexes the stack's write-ordered snapshot ring
+        buffer (newest last), ``-1`` = newest (default), ``0`` = oldest reachable.
+        Blocking (rehydrates the fleet), so it runs on a worker thread. ``ValueError``
+        (unknown stack / out-of-range index) -> 400; ``SnapshotIntegrityError`` (target
+        not safely restorable, e.g. collides with live instances of the active stack) -> 422.
+        """
+        if not settings.ENABLE_STACK_SWAP:
+            return _off()
+        if agent_pool is None:
+            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+        index = (data or {}).get('index', -1)
+        if not isinstance(index, int):
+            return JSONResponse(status_code=400,
+                                content={'message': "'index' must be an integer (default -1)"})
+        from agent_cascade.snapshot import SnapshotIntegrityError, rollback_to_snapshot
+        try:
+            return await asyncio.to_thread(rollback_to_snapshot, agent_pool, stack_id, index=index)
+        except ValueError as e:
+            return JSONResponse(status_code=400, content={'message': str(e)})
+        except SnapshotIntegrityError as e:
+            return JSONResponse(status_code=422, content={'message': str(e)})
+        except Exception as e:  # noqa: BLE001 — surface restore errors without a 500 traceback body
+            logger.exception('[STACK_OPS] REST rollback of stack %r failed', stack_id)
+            return JSONResponse(status_code=500, content={'message': f'rollback failed: {e}'})
 
     return router
 

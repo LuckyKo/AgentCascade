@@ -1495,6 +1495,11 @@ def load_boot_stack(pool) -> Optional[SnapshotEnvelope]:
         return None
     try:
         env = load_snapshot_from_disk(Path(path_str))
+        repaired = repair_snapshot(env)          # salvage soft-block corruption (boot-repair)
+        if repaired is None:                     # corrupt identity/log -> non-repairable
+            logger.warning('[STACK_SWAP] boot snapshot not repairable - legacy load')
+            return None
+        env = repaired
         validate_envelope_integrity(env)         # missing/truncated/diverged log -> legacy
     except (ValueError, OSError, SnapshotIntegrityError) as exc:
         logger.warning('[STACK_SWAP] boot snapshot unusable (%s) - legacy load', exc)
@@ -2373,3 +2378,174 @@ def maybe_autosave_on_task_end(pool, instance_name: str) -> None:
         logger.exception('[STACK_SWAP] task-end autosave failed (non-fatal)')
     finally:
         lock.release()
+
+
+# ── Control-plane-only capture helpers (cadence / rollback) ──────────────────
+
+def _no_kv_saver(instance, kv_cfg) -> None:
+    """``kv_saver`` override that never writes KV.
+
+    :func:`capture_fleet_snapshot` calls this instead of :func:`_save_streaming_kv`,
+    so the multi-GB KV cache is never touched and every instance's ``kv`` block stays
+    ``None`` — a control-plane-only snapshot by construction. The expensive save path
+    is skipped entirely; only the cheap read-only predicate still runs.
+    """
+    return None
+
+
+def maybe_autosave_on_cadence(pool, instance_name: str, turn_count: int) -> None:
+    """Root-agent turn cadence -> a control-plane-only snapshot (kv=None). Never raises.
+
+    The root run loop calls this once per turn with the root's ``_current_turn``; it
+    captures only when ``turn_count`` is a multiple of ``SNAPSHOT_CADENCE_TURNS``. No-op
+    unless ENABLE_STACK_SWAP, SNAPSHOT_AUTOSAVE_ENABLED and SNAPSHOT_CADENCE_TURNS > 0
+    are all on AND the instance is the stack root. Reuses the task-end autosave lock so a
+    cadence save never races a task-end/park save. Passes :func:`_no_kv_saver` so NO KV
+    cache is written (control-plane-only by contract)."""
+    cadence = settings.SNAPSHOT_CADENCE_TURNS
+    if not (settings.ENABLE_STACK_SWAP and settings.SNAPSHOT_AUTOSAVE_ENABLED
+            and cadence > 0) or turn_count <= 0 or turn_count % cadence != 0:
+        return
+    inst = getattr(pool, 'get_instance', lambda _: None)(instance_name)
+    if inst is None or getattr(inst, 'parent_instance', None) is not None:
+        return
+    latch = getattr(pool, '_pending_swap_event', None)
+    if latch is not None and latch.is_set():
+        return                       # a park/swap owns the fleet right now
+    lock = getattr(pool, '_stack_autosave_lock', None)
+    if lock is None:
+        lock = threading.Lock()
+        pool._stack_autosave_lock = lock
+    if not lock.acquire(blocking=False):
+        return                       # a save is already in flight
+    try:
+        snapshot_stack(pool, trigger='cadence', kv_saver=_no_kv_saver)
+    except Exception:
+        logger.exception('[STACK_SWAP] cadence autosave failed (non-fatal)')
+    finally:
+        lock.release()
+
+
+# ── Boot-repair (Feature 2) ──────────────────────────────────────────────────
+
+# Soft blocks that a corrupt snapshot can be salvaged by resetting to an empty
+# container. ``state`` is handled specially (must carry a valid AgentState name) and
+# ``identity``/``log`` are NON-repairable and deliberately excluded here.
+_REPAIRABLE_SOFT_BLOCKS = (
+    'clocks', 'compression', 'system_prompt', 'token_counters', 'budget',
+    'loop_detection', 'mcp', 'memory_hints', 'llm_override',
+)
+
+
+def _repair_snapshot_instance(snap: 'InstanceSnapshot') -> Optional[List[str]]:
+    """Repair one instance snapshot's blocks in place. Returns the names of blocks that
+    were reset, or ``None`` when the instance is unrecoverable.
+
+    identity and log are NON-repairable: the instance name keys the restore and the
+    JSONL log is the single source of truth for message content, so a corrupt one
+    makes the whole snapshot unsafe to restore. A corrupt ``state`` block is reset to a
+    valid IDLE block (restore indexes ``AgentState[snap.state['state']]`` strictly, so
+    an empty dict would crash it); every other soft block that is present-but-wrong-typed
+    (lets ``from_dict`` pass but would crash restore later) is reset to ``{}``. KV is left
+    untouched — boot-repair restores existing snapshots verbatim where possible.
+    """
+    ident = snap.identity
+    if (not isinstance(ident, dict)
+            or not isinstance(ident.get('instance_name'), str)
+            or not ident.get('instance_name')):
+        return None
+    if validate_log_reference(snap.log):  # returns a reason string on failure
+        return None
+
+    repaired: List[str] = []
+    try:
+        _validate_state_block(snap.state)
+    except (ValueError, KeyError):
+        snap.state = {
+            'state': 'IDLE', 'is_terminated': False,
+            'terminated_reason': None, 'restricted_shell': False,
+        }
+        repaired.append('state')
+
+    for block_name in _REPAIRABLE_SOFT_BLOCKS:
+        if not isinstance(getattr(snap, block_name, None), dict):
+            setattr(snap, block_name, {})
+            repaired.append(block_name)
+
+    return repaired
+
+
+def repair_snapshot(envelope: 'SnapshotEnvelope') -> Optional['SnapshotEnvelope']:
+    """Best-effort salvage of a partially-corrupt envelope for the boot-restore path.
+
+    Validates each instance's blocks individually. Blocks that pass are kept verbatim;
+    blocks that fail are replaced with safe, restorable defaults. ``identity`` and
+    ``log`` are non-repairable, so if any instance has a corrupt one this returns
+    ``None`` and the caller falls back to legacy log replay. Repairs mutate ``envelope``
+    in place; returns it on success, ``None`` if any instance is unrecoverable. The
+    caller must still run the log integrity gate afterwards.
+    """
+    if not isinstance(envelope, SnapshotEnvelope) or not envelope.instances:
+        return None
+    repaired_blocks: Dict[str, List[str]] = {}
+    for name, snap in envelope.instances.items():
+        repaired = _repair_snapshot_instance(snap)
+        if repaired is None:
+            logger.warning(
+                '[STACK_SWAP] boot snapshot unrecoverable: instance %s has a corrupt '
+                'identity/log block (non-repairable) - falling back to log replay', name)
+            return None
+        if repaired:
+            repaired_blocks[name] = repaired
+
+    if repaired_blocks:
+        logger.warning('[STACK_SWAP] boot snapshot partially repaired (stack %s): reset '
+                       'corrupt block(s) to safe defaults: %s',
+                       envelope.stack_id, repaired_blocks)
+    return envelope
+
+
+# ── Rollback (Feature 3) ─────────────────────────────────────────────────────
+
+def rollback_to_snapshot(pool, stack_id: str, *, index: int = -1,
+                         registry: Optional['StackRegistry'] = None) -> Dict[str, Any]:
+    """Roll the fleet back to a previous snapshot — control-plane only, NEVER restores KV.
+
+    Indexes the stack's write-ordered snapshot ring buffer (newest last), bounded to the
+    ``SNAPSHOT_HISTORY_SIZE`` most-recent entries: ``index=-1`` is the newest, ``index=0``
+    the oldest reachable. Loads, repairs and re-validates the target, blanks every KV
+    block (rollback never touches KV), then rehydrates via :func:`restore_fleet_snapshot`
+    — which is all-or-nothing (it validates name collisions/log state BEFORE mutating),
+    so a failed rollback leaves the pool untouched. Raises ``ValueError`` for an unknown
+    stack or out-of-range index, and :class:`SnapshotIntegrityError` when the target is
+    not safely restorable (e.g. it collides with live instances of the active stack — park
+    or swap away first). Returns ``{'stack_id', 'snapshot_id', 'index'}``.
+    """
+    if not settings.ENABLE_STACK_SWAP:
+        raise ValueError('snapshot rollback requires ENABLE_STACK_SWAP')
+    reg = ensure_registry_loaded(pool) if registry is None else registry
+    entries = reg._snapshots.get(stack_id)
+    if not entries:
+        raise ValueError(f'unknown stack {stack_id!r}')
+    history = max(1, settings.SNAPSHOT_HISTORY_SIZE)
+    window = entries[-history:]
+    try:
+        snapshot_id, path_str = window[index]
+    except IndexError:
+        raise ValueError(
+            f'rollback index {index} out of range (reachable window holds '
+            f'{len(window)} snapshot(s))') from None
+
+    env = load_snapshot_from_disk(Path(path_str))
+    repaired = repair_snapshot(env)
+    if repaired is None:
+        raise SnapshotIntegrityError(f'snapshot {snapshot_id} is not repairable')
+    validate_envelope_integrity(env)
+    for snap in env.instances.values():
+        snap.kv = None           # rollback is control-plane only — never restore KV
+    restore_fleet_snapshot(pool, env)
+    reg.set_active(stack_id)
+    _persist_active_stack(stack_id)
+    logger.info('[STACK_OPS] rolled back stack %s to snapshot %s (index %d)',
+                stack_id, snapshot_id, index)
+    return {'stack_id': stack_id, 'snapshot_id': snapshot_id, 'index': index}
