@@ -54,6 +54,7 @@ class LoggerManager:
                     log_dir=str(self.log_dir),
                     base_metadata=base_metadata,
                     operation_manager=getattr(self.pool, 'operation_manager', None),
+                    api_router=getattr(self.pool, 'api_router', None),
                 )
             return self._loggers[key]
 
@@ -85,5 +86,6 @@ class LoggerManager:
                 log_dir=str(self.log_dir),
                 base_metadata={'supervisor': 'User'},
                 operation_manager=getattr(self.pool, 'operation_manager', None),
+                api_router=getattr(self.pool, 'api_router', None),
             )
         return

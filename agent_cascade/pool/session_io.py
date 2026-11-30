@@ -883,6 +883,51 @@ class SessionIOMixin:
                     om.set_extra_work_folders(saved_ro, saved_rw)
                 except Exception as e:  # must never abort a load
                     logger.warning(f'[WORK FOLDERS] global OM swap on load failed for {instance_name}: {e}')
+        # BUG_0456 (Phase 2 + 3a): restore a session's own per-agent-class endpoint fallback
+        # lists. Persisted by logger.AgentInstanceLogger as a normalized {class: [endpoint_id]}
+        # snapshot at save time (see Phase 1). Unlike work folders there is NO display plane
+        # (endpoint lists never render into the Session Metadata block) — this is a two-plane
+        # (persist + enforcement) fix. Two steps:
+        #   Phase 2 — stash the raw snapshot on the instance so callers / a future per-instance
+        #             override (Phase 3b) can see what THIS session actually saved.
+        #   Phase 3a — single-session global swap: for each class, trim the saved list against
+        #             the LIVE api_router.endpoints keys + USE_LAST_ENDPOINT (endpoint ids are
+        #             uuid4s, so a recreated endpoint has a new id and any stale saved id must
+        #             be dropped), then feed it through api_router.set_agent_priorities so the
+        #             normal validation / _agent_types_with_priorities bookkeeping / cursor reset
+        #             / _save run — never poke the dict directly. Opt-in gate: restore a class
+        #             ONLY when its trimmed list EQUALS the current global for that class, i.e.
+        #             the user did NOT change the fallback config since save. If they differ, the
+        #             current global is newer — leave it untouched (prefer current, no clobber).
+        # Like the folder swap above, this mutates the one global router under _state_lock, so
+        # concurrent sessions holding a different snapshot would clobber each other — per-instance
+        # overrides (Phase 3b) are the multi-session-safe future, flagged here not hidden.
+        saved_priorities = (metadata or {}).get('agent_priorities_snapshot')
+        # isinstance(dict) guard: fresh logs carry no key (None) and MagicMock test doubles
+        # auto-create a truthy NON-dict attribute; both must fall through to a strict no-op.
+        if isinstance(saved_priorities, dict) and saved_priorities:
+            new_inst._saved_agent_priorities = dict(saved_priorities)  # Phase 2 stash
+            api_router = getattr(self, 'api_router', None)
+            if api_router is not None:
+                try:
+                    from agent_cascade.api_router_pkg.router import USE_LAST_ENDPOINT
+                    live_eps = getattr(api_router, 'endpoints', None)
+                    live_ids = set(live_eps.keys()) if isinstance(live_eps, dict) else set()
+                    to_restore = {}
+                    for cls, ids in saved_priorities.items():
+                        if not isinstance(ids, list):
+                            continue
+                        trimmed = [eid for eid in ids
+                                   if eid in live_ids or eid == USE_LAST_ENDPOINT]
+                        # Empty trimmed = every saved id is stale → leave global untouched
+                        # (set_agent_priorities on an empty list would DELETE current config).
+                        if trimmed and trimmed == api_router.get_agent_priorities(cls):
+                            to_restore[cls] = trimmed
+                    for cls, trimmed in to_restore.items():
+                        api_router.set_agent_priorities(cls, trimmed)
+                except Exception as e:  # must never abort a load
+                    logger.warning(
+                        f'[ENDPOINT PRIORITIES] snapshot restore on load failed for {instance_name}: {e}')
         self._instances_version += 1
         return new_inst
 

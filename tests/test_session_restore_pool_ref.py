@@ -316,3 +316,144 @@ class TestWorkFoldersRestoreOnLoad:
         assert not str(status).startswith('Error'), f"session load failed: {status}"
         assert {Path(p).resolve() for p in om.extra_work_folders_rw} == {keep.resolve()}
         assert pool.instances['Maine']._saved_work_folders is None
+
+
+def _log_with_priorities(instance_name, snapshot, agent_class='coder'):
+    """JSONL whose line 1 is a metadata wrapper carrying an agent_priorities_snapshot.
+
+    Mirrors what ``AgentInstanceLogger`` writes at save time (BUG_0456 Phase 1): the first
+    line is a ``{'metadata': {...}}`` wrapper that ``_parse_json_input`` (Strategy 2) merges
+    into the returned metadata dict; the following lines are the conversation. The user line
+    carries NO top-level ``metadata`` key so it stays a message (see ``_parse_json_line``).
+    """
+    lines = [
+        json.dumps({'metadata': {'agent_class': agent_class,
+                                 'agent_priorities_snapshot': snapshot}}),
+        json.dumps({'role': 'system', 'content': 'You are a test coder.'}),
+        json.dumps({'role': 'user', 'content': 'Fix the bug.'}),
+    ]
+    return '\n'.join(lines)
+
+
+def _spy_set_agent_priorities(router):
+    """Wrap ``router.set_agent_priorities`` to record ``(agent_type, [ids])`` calls.
+
+    The Phase-3a restore is a CONTENT no-op by design — it re-applies the already-current
+    list under the opt-in gate — so asserting the final global value can NEVER distinguish
+    "restore ran" from "restore skipped" (deleting the restore block leaves value-only tests
+    green). Recording the set_agent_priorities ARGUMENTS is the only falsifiable check on that
+    branch. Install AFTER test setup so the spy captures only load-time calls. ``APIRouter`` is
+    not slotted, so the instance-attribute override shadows the bound method; the original is
+    still invoked, so behavior (validation / cursor reset / _save) is preserved.
+    """
+    calls = []
+    orig = router.set_agent_priorities
+
+    def _spy(agent_type, endpoint_ids):
+        calls.append((agent_type, list(endpoint_ids)))
+        return orig(agent_type, endpoint_ids)
+
+    router.set_agent_priorities = _spy
+    return calls
+
+
+class TestEndpointPrioritiesRestore:
+    """BUG_0456: per-agent-class endpoint fallback lists round-trip through save/load.
+
+    Uses the real ``load_session_from_log`` + a real (isolated) router, mirroring the work-
+    folder tests above. Endpoints added via ``_add_endpoint`` get deterministic ids (``ep_<name>``).
+    Because the opt-in gate makes a same-config restore a content no-op, the load-bearing
+    assertions spy on ``set_agent_priorities`` (see ``_spy_set_agent_priorities``).
+    """
+
+    def test_round_trip_restores_snapshot(self, router):
+        """Save {'coder':[e1,e2]} → load → restore branch fires with the saved list.
+
+        The spy is the falsifiable assertion: with the Phase-3a block removed, set_agent_priorities
+        is never called during load and this fails. The final global value is also checked (belt).
+        """
+        e1 = _add_endpoint(router, 'e1', 'http://127.0.0.1:5101/v1')
+        e2 = _add_endpoint(router, 'e2', 'http://127.0.0.1:5102/v1')
+        router.set_agent_priorities('coder', [e1, e2])  # config active "when saved"
+        snap = {'coder': [e1, e2]}
+        calls = _spy_set_agent_priorities(router)  # install AFTER setup
+
+        pool = _make_pool(router)
+        status = pool.load_session_from_log(
+            _log_with_priorities('Maine', snap),
+            target_instance='Maine', clear_sub_agents_before_load=False)
+        assert not str(status).startswith('Error'), f"session load failed: {status}"
+
+        inst = pool.instances.get('Maine')
+        assert inst is not None
+        assert inst._saved_agent_priorities == snap          # Phase 2: raw snapshot stashed
+        assert ('coder', [e1, e2]) in calls                  # Phase 3: restore branch actually ran
+        assert router.get_agent_priorities('coder') == [e1, e2]  # global resolves to saved list
+
+    def test_trims_dead_endpoint_on_restore(self, router):
+        """Save [e1,e2,e3], delete e2, load → the restore is fed the TRIMMED [e1,e3], never the raw save.
+
+        Endpoint ids are uuid4, so a removed endpoint's id is dead and must be trimmed. After
+        ``remove_endpoint`` the live global is already [e1,e3] (remove_endpoint auto-prunes it,
+        router.py:470-474) — so the final GLOBAL value [e1,e3] does NOT by itself prove our trim
+        ran. The falsifiable assertion is on the spy argument: the trimmed [e1,e3] was passed, and
+        the raw (untrimmed) [e1,e2,e3] was NEVER passed. A naive raw pass-through, or a broken
+        trim (which would make trimmed != current and skip the call), both fail this.
+        """
+        e1 = _add_endpoint(router, 'e1', 'http://127.0.0.1:5111/v1')
+        e2 = _add_endpoint(router, 'e2', 'http://127.0.0.1:5112/v1')
+        e3 = _add_endpoint(router, 'e3', 'http://127.0.0.1:5113/v1')
+        router.set_agent_priorities('coder', [e1, e2, e3])
+        snap = {'coder': [e1, e2, e3]}  # captured while all three existed
+        router.remove_endpoint(e2)       # e2 dead; live global auto-pruned to [e1, e3]
+        calls = _spy_set_agent_priorities(router)  # install AFTER the removal
+
+        pool = _make_pool(router)
+        status = pool.load_session_from_log(
+            _log_with_priorities('Maine', snap),
+            target_instance='Maine', clear_sub_agents_before_load=False)
+        assert not str(status).startswith('Error'), f"session load failed: {status}"
+
+        assert ('coder', [e1, e3]) in calls                  # trim ran: trimmed list passed
+        assert ('coder', [e1, e2, e3]) not in calls          # raw (untrimmed) save never passed
+        assert router.get_agent_priorities('coder') == [e1, e3]  # dead id absent
+        assert pool.instances['Maine']._saved_agent_priorities == snap  # Phase 2 stash is the raw save
+
+    def test_skips_restore_when_user_changed_config(self, router):
+        """Save [e1], change global to [e1,e4], load → no restore call for this class.
+
+        Opt-in rule: trimmed [e1] != current [e1,e4] → prefer the (newer) current config. The
+        spy shows no 'coder' restore call (an always-restore bug would call it and fail this),
+        while the Phase-2 stash is still set.
+        """
+        e1 = _add_endpoint(router, 'e1', 'http://127.0.0.1:5121/v1')
+        e4 = _add_endpoint(router, 'e4', 'http://127.0.0.1:5124/v1')
+        snap = {'coder': [e1]}  # saved when coder had only e1
+        router.set_agent_priorities('coder', [e1, e4])  # user changed config after save
+        calls = _spy_set_agent_priorities(router)  # install AFTER setup
+
+        pool = _make_pool(router)
+        status = pool.load_session_from_log(
+            _log_with_priorities('Maine', snap),
+            target_instance='Maine', clear_sub_agents_before_load=False)
+        assert not str(status).startswith('Error'), f"session load failed: {status}"
+
+        assert all(at != 'coder' for at, _ in calls)         # opt-in skipped this class
+        assert router.get_agent_priorities('coder') == [e1, e4]  # current preserved (no clobber)
+        assert pool.instances['Maine']._saved_agent_priorities == snap  # Phase 2 stash still set
+
+    def test_snapshot_absent_is_a_no_op(self, router):
+        """Old session with no snapshot key → no restore call, global unchanged, stash None."""
+        e1 = _add_endpoint(router, 'e1', 'http://127.0.0.1:5131/v1')
+        router.set_agent_priorities('coder', [e1])
+        calls = _spy_set_agent_priorities(router)  # install AFTER setup
+
+        pool = _make_pool(router)
+        # _sample_log carries no agent_priorities_snapshot key (a legacy log).
+        status = pool.load_session_from_log(
+            _sample_log('Maine'), target_instance='Maine', clear_sub_agents_before_load=False)
+        assert not str(status).startswith('Error'), f"session load failed: {status}"
+
+        assert all(at != 'coder' for at, _ in calls)         # strict no-op
+        assert router.get_agent_priorities('coder') == [e1]  # unchanged
+        assert pool.instances['Maine']._saved_agent_priorities is None

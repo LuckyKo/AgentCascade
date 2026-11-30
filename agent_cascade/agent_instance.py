@@ -447,6 +447,11 @@ class AgentInstance:
     # old logs and folder-less restores leave it None (a no-op). Consumed by
     # engine.helpers._build_session_metadata (display) and pool.session_io (enforcement).
     _saved_work_folders: Optional[dict] = None
+    # BUG_0456: per-session endpoint fallback lists restored from a session log's metadata
+    # dict — {normalized_agent_class: [endpoint_id, ...]} or None. None = resolve against the
+    # live global api_router (a fresh instance). Set only on restored sessions whose log
+    # carried a non-empty snapshot, so old logs and snapshot-less restores stay a no-op.
+    _saved_agent_priorities: Optional[dict] = None
     _cached_llm_messages: List[Message] = field(default_factory=list)  # Sliced working set for LLM
     _last_config_version: int = field(default=-1)  # Pool config version at last rebuild
     _system_prompt_frozen: bool = field(

@@ -80,7 +80,8 @@ class AgentInstanceLogger:
                  log_dir: str,
                  base_metadata: Optional[Dict] = None,
                  log_path: Optional[str] = None,
-                 operation_manager=None):
+                 operation_manager=None,
+                 api_router=None):
         self.agent_class = (agent_class or '').strip().lower()  # Normalize for case-insensitive tracking
         self.instance_name = instance_name
         self.start_time = datetime.datetime.now()
@@ -108,6 +109,20 @@ class AgentInstanceLogger:
         _base_dir = getattr(_om, 'base_dir', None) if _om is not None else None
         _working_dir = str(_base_dir) if _base_dir else (os.getcwd() if hasattr(os, 'getcwd') else 'Unknown')
 
+        # BUG_0456: the per-agent-class endpoint fallback lists (router.agent_priorities:
+        # normalized agent_class -> [endpoint_id, ...]) are a global, class-keyed singleton,
+        # so a loaded session would otherwise resolve against whatever the global router holds
+        # at load time — not the config active when the session was saved. Snapshot the live
+        # api_router's map at creation (deep-copied via list(v) so a later mutation of the
+        # live router never aliases into this saved dict). When no api_router is supplied
+        # (bare construction / the load path, which reuses base_metadata) or the value is not
+        # a real dict (a MagicMock double auto-creates a truthy non-dict attribute), the guard
+        # below yields {} — so old sessions and snapshot-less restores stay no-ops. The key
+        # round-trips back through the base_metadata merge further down.
+        _priorities = getattr(api_router, 'agent_priorities', {}) if api_router is not None else {}
+        _priorities_snapshot = ({k: list(v) for k, v in _priorities.items()}
+                                if isinstance(_priorities, dict) else {})
+
         self.data = {
             'metadata': {
                 'agent_class': self.agent_class,  # Already normalized to lowercase
@@ -120,6 +135,7 @@ class AgentInstanceLogger:
                 'caption': '',  # Session caption (set by compressor; first meaningful one wins)
                 'extra_work_folders_ro': [str(p) for p in (getattr(_om, 'extra_work_folders_ro', []) if _om is not None else [])],
                 'extra_work_folders_rw': [str(p) for p in (getattr(_om, 'extra_work_folders_rw', []) if _om is not None else [])],
+                'agent_priorities_snapshot': _priorities_snapshot,  # BUG_0456: normalized class -> [endpoint ids]
             },
             'history': []
         }
