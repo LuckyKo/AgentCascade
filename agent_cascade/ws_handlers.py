@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, ClassVar, Dict, Optional
 
+logger = logging.getLogger(__name__)
+
 # Re-exports for backward compatibility (Phase 4b refactor)
 from agent_cascade import settings
 from agent_cascade.session_state_store import DEFAULT_SESSION_NAME
@@ -730,6 +732,7 @@ class WsMessageHandler:
         """Handle 'message' — user sends a new message to start agent generation."""
         text = data.get('text', '').strip()
         if not text:
+            logger.debug('Dropped empty/whitespace message frame from %s', getattr(self, 'client_id', '?'))
             return
 
         # UI-only ephemeral commands (e.g. /help, /models): build a reply and ship it
