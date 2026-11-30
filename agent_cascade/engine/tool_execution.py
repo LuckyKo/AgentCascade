@@ -13,7 +13,7 @@ import os
 import time
 import traceback
 from pathlib import Path
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 
 from agent_cascade.agent_instance import AgentInstance
 from agent_cascade.error_reporting import TB_DEDUP, format_crash
@@ -30,6 +30,26 @@ from agent_cascade.settings import (DEFAULT_TOOL_RESULT_MAX_CHARS, DEFAULT_WILD_
                                     UNTRUSTED_TOOL_OUTPUT_TAG, UNTRUSTED_TOOL_OUTPUT_WRAPPER)
 from agent_cascade.tools.mcp_manager import MCPManager
 from agent_cascade.utils.pool_validation import validate_message_pool
+
+
+class DispatchResult(NamedTuple):
+    """Outcome of a single dispatched tool call (see ``_dispatch_single_tool``).
+
+    ``tool_result`` / ``tool_success`` are consumed by the orchestrator loop to build
+    the FUNCTION result message. ``terminate_active`` is the latch state after the
+    post-dispatch terminate check. The six batch markers are PER-CALL ("this call
+    ran/reached call_agent / media_gen / guard"); the caller ORs them into the
+    batch-accumulated flags that gate the deferred-restore safety net.
+    """
+    tool_result: str
+    tool_success: bool
+    terminate_active: bool
+    ran_ca: bool
+    reached_last_ca: bool
+    ran_mg: bool
+    reached_last_mg: bool
+    ran_guard: bool
+    reached_last_guard: bool
 
 
 def _function_id_of(message) -> Optional[str]:
@@ -340,174 +360,30 @@ class ToolExecMixin:
 
                 used_any_tool = True
 
-                # Track tool success/failure — needed for function_id matching and
-                # frontend isToolFailure()
-                _tool_success = True
-                _tool_error = ''
-
-                # Telemetry: record tool call start (non-blocking)
-                if _tel is not None:
-                    try:
-                        _tel.record_tool_call_start(inst_name, tool_name)
-                    except Exception:
-                        pass
-
-                # Extract function_id from the assistant message that had the tool
-                # call BEFORE executing
-                # This is critical — without it, the LLM API can't match tool
-                # results to tool calls
+                # Extract function_id from the assistant message that had the tool call
+                # BEFORE executing — critical: without it the LLM API can't match the
+                # FUNCTION result to the tool call.
                 function_id = _function_id_of(out)
 
-                # P8-4: bind tool_result before the try. The finally block references tool_result
-                # unconditionally (the _postprocess_tool_result call in the finally); on the AgentTerminatedError re-raise
-                # path execute_tool never binds it, so an UnboundLocalError there would mask the
-                # AgentTerminatedError. An empty string is a safe, post-processable default.
-                tool_result = ''
-
-                try:
-                    # Set current instance name in thread-local for _resolve_path
-                    # warnings
-                    set_current_instance_name(inst_name)
-
-                    try:
-                        # Phase 4.3: Delegate to ToolDispatcher
-                        # Parallel-call_agent batch flags: for a call_agent, derive its batch position from
-                        # the pre-scanned ca_indices (single source of truth — never recomputed elsewhere).
-                        # A single call_agent → both True → byte-identical to today. Non-call_agent tools get
-                        # the safe defaults (True/True) so their behavior is unchanged.
-                        # Parallel-media_gen batch flags: same static batch detection via mg_indices. A single
-                        # media_gen → both True → byte-identical to today; non-media_gen tools get True/True.
-                        if tool_name == 'call_agent':
-                            ran_ca = True
-                            is_first_ca, is_last_ca = self._batch_position(_out_idx, ca_indices)
-                            if is_last_ca:
-                                reached_last_ca = True
-                            is_first_vram = is_last_vram = True
-                            is_first_guard = is_last_guard = True
-                        elif tool_name == 'media_gen':
-                            ran_mg = True
-                            is_first_vram, is_last_vram = self._batch_position(_out_idx, mg_indices)
-                            if is_last_vram:
-                                reached_last_mg = True
-                            is_first_ca = is_last_ca = True
-                            is_first_guard = is_last_guard = True
-                        elif tool_name == 'shell_cmd' and _out_idx in guard_indices:
-                            # Guard-needing shell_cmd: shares ONE KV save/restore with the batch.
-                            # Only the first guard arms the advisor save, only the LAST runs the full
-                            # restore; the middle guards defer (keep the label pending). A single guard
-                            # -> both True -> byte-identical to today. An auto-approved shell_cmd is NOT
-                            # in guard_indices and falls to the else branch (full save/restore default).
-                            ran_guard = True
-                            is_first_guard, is_last_guard = self._batch_position(_out_idx, guard_indices)
-                            if is_last_guard:
-                                reached_last_guard = True
-                            is_first_ca = is_last_ca = True
-                            is_first_vram = is_last_vram = True
-                        else:
-                            is_first_ca = is_last_ca = True
-                            is_first_vram = is_last_vram = True
-                            is_first_guard = is_last_guard = True
-                        tool_result = self.tool_dispatcher.execute_tool(instance,
-                                                                        tool_name,
-                                                                        tool_args,
-                                                                        llm_messages,
-                                                                        function_id=function_id,
-                                                                        is_first_ca=is_first_ca,
-                                                                        is_last_ca=is_last_ca,
-                                                                        is_first_vram=is_first_vram,
-                                                                        is_last_vram=is_last_vram,
-                                                                        is_first_guard=is_first_guard,
-                                                                        is_last_guard=is_last_guard)
-                    except AgentTerminatedError:
-                        # Clean abort from a stop-check during tool execution. Record the termination
-                        # in telemetry (success=False, error='terminated') so the finally's
-                        # record_tool_call_end reflects a failed call rather than a spurious success,
-                        # then re-raise for the caller.
-                        _tool_success = False
-                        _tool_error = 'terminated'
-                        raise
-                    except ToolArgumentValidationError as e:
-                        # BUG_0411 S1: argument-gate rejection (raised by the dispatcher arg-gate or
-                        # a tool's own validate_args). Render the self-diagnosing message verbatim
-                        # as an ERROR result, mark the call failed, and carry the machine-readable
-                        # reason in telemetry. Kept ahead of `except Exception` so the gate's compact
-                        # message is not replaced by the dispatcher-crash formatting below.
-                        tool_result = f'ERROR: {e}'
-                        _tool_success = False
-                        _tool_error = e.reason
-                    except Exception as e:
-                        # R3: present dispatcher/plumbing crashes with the SAME shape as a tool crash
-                        # (agent.py:_call_tool) — one compact root-cause line at ERROR, full traceback
-                        # demoted to DEBUG and deduped per (root type+msg). The LLM-facing result stays
-                        # compact (no multi-frame stack) for consistency with the tool-crash path.
-                        tool_result = self._format_tool_dispatch_error(e, tool_name, inst_name)
-                        _tool_success = False
-                        _tool_error = str(e)
-                    # Cache full output (if exceeds threshold)
-                    if isinstance(tool_result, str):
-                        self._cache_tool_output(inst_name,
-                                                tool_name,
-                                                tool_result,
-                                                threshold=self.pool.settings.cache_threshold_chars)
-
-                    # ── Post-execution success detection
-                    # ────────────────────────────────
-                    # Many tools return an error message as a string instead of
-                    # raising an exception.
-                    # NOTE: This uses first-line heuristics — false positives are
-                    # possible for tools
-                    # that return structured error-like output. Only affects
-                    # telemetry metrics and
-                    # frontend tool status display, not execution flow.
-                    if _tool_success and isinstance(tool_result, str):
-                        _tool_success, _tool_error = self._detect_tool_result_failure(tool_result)
-
-                    # Track MCP tool usage for post-compression unload (see
-                    # settings.UNLOAD_UNUSED_TOOLS_POST_COMPRESSION). Tracking is NOT gated by the
-                    # knob — it is a GIL-atomic set.add bounded by the deferred-set size, and the
-                    # hook (compression handler) decides what to do with it. Only MCP (deferred)
-                    # tools are tracked; core tools are never in the unload universe.
-                    if _tool_success and MCPManager.is_mcp_tool(tool_name):
-                        instance._mcp_tools_used.add(tool_name)
-                finally:
-                    # Telemetry: record tool call end (non-blocking, always called)
-                    if _tel is not None:
-                        try:
-                            _tel.record_tool_call_end(
-                                inst_name,
-                                tool_name,
-                                success=_tool_success,
-                                result_chars=len(tool_result) if isinstance(tool_result, str) else 0,
-                                error=_tool_error,
-                                is_call_agent=(tool_name == 'call_agent'),
-                            )
-                        except Exception:
-                            pass
-
-                    # Assemble final tool result with consistent layout of warnings,
-                    # output, and truncation (always runs even on exceptions).
-                    if self.compression_handler:
-                        # Only post-process when a compression handler is configured. tool_result is
-                        # always bound here (initialized to '' before the try), so this reference is
-                        # safe even on the AgentTerminatedError re-raise path. The post-processing body
-                        # lives in _postprocess_tool_result.
-                        tool_result = self._postprocess_tool_result(instance, inst_name, tool_name, tool_result)
-
-                    # Clear thread-local instance name after draining to prevent
-                    # stale references across concurrent calls
-                    clear_current_instance_name()
-
-                # ── terminate-tools: overwrite the just-returned result ────────────────
-                # The signal was set DURING this blocking call (the loop head checked and
-                # did not see it). Replace the real tool output with the [TOOL TERMINATED]
-                # marker and force tool_success=False BEFORE fn_msg is built. A foreground
-                # OS-tree-kill failure never surfaces here as an exception — this overwrite
-                # is what guarantees the marker regardless of kill outcome. consume is
-                # check-and-clear, so the tools after this one are marked right below.
-                if not terminate_active and self._consume_terminate_tools(inst_name):
-                    terminate_active = True
-                    tool_result = TOOL_TERMINATED_TEXT.format(inst_name=inst_name)
-                    _tool_success = False
+                # Dispatch the single tool call: the telemetry span (start/end), the
+                # dispatcher call + three failure modes, output caching, string-error
+                # detection, MCP-usage tracking, result post-processing, and the
+                # post-dispatch terminate latch all live in _dispatch_single_tool. The
+                # per-call batch markers come back on the result and are ORed into the
+                # batch-accumulated flags below — those flags gate the deferred-restore
+                # safety net in the enclosing try/finally.
+                res = self._dispatch_single_tool(
+                    instance, inst_name, tool_name, tool_args, llm_messages, function_id,
+                    ca_indices, mg_indices, guard_indices, _out_idx, _tel, terminate_active)
+                terminate_active = res.terminate_active
+                ran_ca = ran_ca or res.ran_ca
+                reached_last_ca = reached_last_ca or res.reached_last_ca
+                ran_mg = ran_mg or res.ran_mg
+                reached_last_mg = reached_last_mg or res.reached_last_mg
+                ran_guard = ran_guard or res.ran_guard
+                reached_last_guard = reached_last_guard or res.reached_last_guard
+                tool_result = res.tool_result
+                _tool_success = res.tool_success
 
                 # Track compress_context execution and record telemetry
                 if tool_name == 'compress_context':
@@ -597,6 +473,185 @@ class ToolExecMixin:
             self._proactive_compression_check(instance, messages, llm_messages, response, check_label='post-tool')
 
         return used_any_tool
+
+    def _resolve_dispatch_batch_flags(self, tool_name: str, out_idx: int, ca_indices: set[int],
+                                      mg_indices: set[int], guard_indices: set[int]) -> tuple:
+        """Return ``(is_first_ca, is_last_ca, is_first_vram, is_last_vram,
+        is_first_guard, is_last_guard)`` for a single tool call.
+
+        Batch positions are read from the pre-scanned index sets (single source of
+        truth — never recomputed by the dispatcher). A single-member batch -> both
+        members True -> byte-identical to the pre-batch behavior; non-batched tools and
+        auto-approved tools (e.g. a shell_cmd not in guard_indices) fall through to the
+        safe True/True default.
+        """
+        if tool_name == 'call_agent':
+            is_first_ca, is_last_ca = self._batch_position(out_idx, ca_indices)
+            return (is_first_ca, is_last_ca, True, True, True, True)
+        if tool_name == 'media_gen':
+            is_first_vram, is_last_vram = self._batch_position(out_idx, mg_indices)
+            return (True, True, is_first_vram, is_last_vram, True, True)
+        if tool_name == 'shell_cmd' and out_idx in guard_indices:
+            is_first_guard, is_last_guard = self._batch_position(out_idx, guard_indices)
+            return (True, True, True, True, is_first_guard, is_last_guard)
+        return (True, True, True, True, True, True)
+
+    def _dispatch_single_tool(self, instance: AgentInstance, inst_name: str, tool_name: str,
+                              tool_args: dict, llm_messages: List[Message], function_id: Optional[str],
+                              ca_indices: set[int], mg_indices: set[int], guard_indices: set[int],
+                              out_idx: int, tel, terminate_active: bool) -> DispatchResult:
+        """Dispatch one detected tool call, telemetry-wrapped, then latch any terminate.
+
+        Wraps ``tool_dispatcher.execute_tool`` in the telemetry span (record start /
+        record end), handles the dispatcher's three failure modes (termination,
+        argument-validation, plumbing crash), caches oversized output, detects
+        string-error results, tracks MCP usage, post-processes the result, and applies
+        the post-dispatch terminate latch. The six batch markers are PER-CALL ("this
+        call ran/reached call_agent / media_gen / guard") — the caller ORs them into the
+        batch-accumulated flags that gate the deferred-restore safety net. Raises
+        ``AgentTerminatedError`` to propagate a stop-check during execution; the
+        enclosing ``_execute_detected_tools`` try/finally still runs the safety net.
+        """
+        # Track tool success/failure — needed for function_id matching and frontend
+        # isToolFailure()
+        _tool_success = True
+        _tool_error = ''
+
+        # Telemetry: record tool call start (non-blocking)
+        if tel is not None:
+            try:
+                tel.record_tool_call_start(inst_name, tool_name)
+            except Exception:
+                pass
+
+        # Bind tool_result before the try: the finally's _postprocess_tool_result call
+        # references it unconditionally, and on the AgentTerminatedError re-raise path
+        # execute_tool never binds it — an UnboundLocalError would mask the real error.
+        tool_result = ''
+        ran_ca = reached_last_ca = ran_mg = reached_last_mg = ran_guard = reached_last_guard = False
+
+        try:
+            # Set current instance name in thread-local for _resolve_path warnings
+            set_current_instance_name(inst_name)
+
+            try:
+                # Delegate to ToolDispatcher. call_agent / media_gen / shell_cmd-guard
+                # batch positions come from the pre-scanned index sets (single source of
+                # truth). Single-member batch -> both flags True -> unchanged; everything
+                # else falls through to the safe True/True default.
+                ran_ca = tool_name == 'call_agent'
+                ran_mg = tool_name == 'media_gen'
+                ran_guard = tool_name == 'shell_cmd' and out_idx in guard_indices
+                (is_first_ca, is_last_ca, is_first_vram, is_last_vram,
+                 is_first_guard, is_last_guard) = self._resolve_dispatch_batch_flags(
+                    tool_name, out_idx, ca_indices, mg_indices, guard_indices)
+                # Control-flow markers (NOT deferral flags): set BEFORE dispatch so they
+                # stand even if execute_tool aborts.
+                reached_last_ca = ran_ca and is_last_ca
+                reached_last_mg = ran_mg and is_last_vram
+                reached_last_guard = ran_guard and is_last_guard
+                tool_result = self.tool_dispatcher.execute_tool(instance,
+                                                                tool_name,
+                                                                tool_args,
+                                                                llm_messages,
+                                                                function_id=function_id,
+                                                                is_first_ca=is_first_ca,
+                                                                is_last_ca=is_last_ca,
+                                                                is_first_vram=is_first_vram,
+                                                                is_last_vram=is_last_vram,
+                                                                is_first_guard=is_first_guard,
+                                                                is_last_guard=is_last_guard)
+            except AgentTerminatedError:
+                # Clean abort from a stop-check during execution. Record the termination in
+                # telemetry (success=False, error='terminated') so the finally's end-event
+                # reflects a failure, not a spurious success, then re-raise for the caller.
+                _tool_success = False
+                _tool_error = 'terminated'
+                raise
+            except ToolArgumentValidationError as e:
+                # Argument-gate rejection (dispatcher arg-gate or a tool's validate_args):
+                # render the self-diagnosing message verbatim as an ERROR result and carry
+                # e.reason as the machine-readable failure. Ordered ahead of `except Exception`.
+                tool_result = f'ERROR: {e}'
+                _tool_success = False
+                _tool_error = e.reason
+            except Exception as e:
+                # R3: present dispatcher/plumbing crashes with the SAME shape as a tool crash
+                # (agent.py:_call_tool) — one compact root-cause line at ERROR, full traceback
+                # demoted to DEBUG and deduped per (root type+msg). The LLM-facing result stays
+                # compact (no multi-frame stack) for consistency with the tool-crash path.
+                tool_result = self._format_tool_dispatch_error(e, tool_name, inst_name)
+                _tool_success = False
+                _tool_error = str(e)
+            # Cache full output (if exceeds threshold)
+            if isinstance(tool_result, str):
+                self._cache_tool_output(inst_name,
+                                        tool_name,
+                                        tool_result,
+                                        threshold=self.pool.settings.cache_threshold_chars)
+
+            # ── Post-execution success detection
+            # ────────────────────────────────
+            # Many tools return an error message as a string instead of raising an
+            # exception. NOTE: first-line heuristics — false positives are possible. Only
+            # affects telemetry metrics and frontend tool status display, not execution flow.
+            if _tool_success and isinstance(tool_result, str):
+                _tool_success, _tool_error = self._detect_tool_result_failure(tool_result)
+
+            # Track MCP tool usage for post-compression unload (see
+            # settings.UNLOAD_UNUSED_TOOLS_POST_COMPRESSION). Tracking is NOT gated by the
+            # knob — it is a GIL-atomic set.add bounded by the deferred-set size, and the
+            # hook (compression handler) decides what to do with it. Only MCP (deferred)
+            # tools are tracked; core tools are never in the unload universe.
+            if _tool_success and MCPManager.is_mcp_tool(tool_name):
+                instance._mcp_tools_used.add(tool_name)
+        finally:
+            # Telemetry: record tool call end (non-blocking, always called)
+            if tel is not None:
+                try:
+                    tel.record_tool_call_end(
+                        inst_name,
+                        tool_name,
+                        success=_tool_success,
+                        result_chars=len(tool_result) if isinstance(tool_result, str) else 0,
+                        error=_tool_error,
+                        is_call_agent=(tool_name == 'call_agent'),
+                    )
+                except Exception:
+                    pass
+
+            # Assemble final tool result with consistent layout of warnings, output, and
+            # truncation (always runs even on exceptions). Only post-process when a
+            # compression handler is configured. tool_result is always bound here (init to
+            # '' before the try), so this is safe on the AgentTerminatedError re-raise path.
+            if self.compression_handler:
+                tool_result = self._postprocess_tool_result(instance, inst_name, tool_name, tool_result)
+
+            # Clear thread-local instance name after draining to prevent stale references
+            # across concurrent calls
+            clear_current_instance_name()
+
+        # ── terminate-tools: overwrite the just-returned result ────────────────
+        # The signal was set DURING this blocking call (the loop head checked and did not
+        # see it). Replace the real tool output with the [TOOL TERMINATED] marker and force
+        # success=False BEFORE the caller builds fn_msg. consume is check-and-clear, so the
+        # caller's post-dispatch path marks the remaining tools.
+        if not terminate_active and self._consume_terminate_tools(inst_name):
+            terminate_active = True
+            tool_result = TOOL_TERMINATED_TEXT.format(inst_name=inst_name)
+            _tool_success = False
+
+        return DispatchResult(
+            tool_result=tool_result,
+            tool_success=_tool_success,
+            terminate_active=terminate_active,
+            ran_ca=ran_ca,
+            reached_last_ca=reached_last_ca,
+            ran_mg=ran_mg,
+            reached_last_mg=reached_last_mg,
+            ran_guard=ran_guard,
+            reached_last_guard=reached_last_guard,
+        )
 
     def _resolve_tool_policy(self, instance: AgentInstance) -> tuple[object, set[str], dict]:
         """Resolve ``(template, disabled_tools, function_map)`` for an instance.
