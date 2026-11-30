@@ -1716,18 +1716,22 @@ class EditFile(BaseTool, PathResolutionMixin):
         # family, would otherwise be written verbatim into the target file (silent corruption,
         # surfacing far from the cause). Reject it loudly instead. Legitimate code edits
         # rarely contain these exact fragments; their presence signals a leaked tag.
-        _FORBIDDEN_FRAGMENTS = ('</new_content>', '</old_content>',
-                                '</new_string>', '</old_string>', '<justification>',
-                                '<parameter=', '</parameter=', '</parameter>',
-                                '</function>', '<function>')
-        for _field_name, _val in (('old_content', old_content), ('new_content', new_content)):
-            if isinstance(_val, str):
-                for _frag in _FORBIDDEN_FRAGMENTS:
-                    if _frag in _val:
-                        return (f"ERROR: {_field_name} contains the forbidden fragment "
-                                f"{_frag!r}, which looks like tool-XML markup that leaked into "
-                                f"the payload. The edit was NOT applied — re-issue it with clean content.")
-
+        # Opt-out: set allow_tool_xml_in_edits=true in pool_settings.json to bypass
+        # this guard (e.g. when editing documentation that quotes tag text).
+        _settings = getattr(self.agent_pool, 'settings', None) if self.agent_pool else None
+        _skip_tag_guard = bool(getattr(_settings, 'allow_tool_xml_in_edits', False))
+        if not _skip_tag_guard:
+            _FORBIDDEN_FRAGMENTS = ('</new_content>', '</old_content>',
+                                    '</new_string>', '</old_string>', '<justification>',
+                                    '<parameter=', '</parameter=', '</parameter>',
+                                    '</function>', '<function>')
+            for _field_name, _val in (('old_content', old_content), ('new_content', new_content)):
+                if isinstance(_val, str):
+                    for _frag in _FORBIDDEN_FRAGMENTS:
+                        if _frag in _val:
+                            return (f"ERROR: {_field_name} contains the forbidden fragment "
+                                    f"{_frag!r}, which looks like tool-XML markup that leaked into "
+                                    f"the payload. The edit was NOT applied — re-issue it with clean content.")
         if match_mode == 'delete_and_insert':
             # An empty new_content is a legitimate delete-only call; jsonschema's
             # additionalProperties:false already rejects a replacement sent under a wrong

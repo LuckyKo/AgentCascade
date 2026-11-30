@@ -1167,6 +1167,13 @@ class PoolSettings:
     # opt in.
     enable_log_index: bool = False
 
+    # When True, edit_file's tool-XML tag guard (_FORBIDDEN_FRAGMENTS) is bypassed,
+    # allowing edits whose content legitimately mentions tool-call tag fragments
+    # (e.g. documentation about the guard itself, bug reports quoting tag text).
+    # Disabled by default; set allow_tool_xml_in_edits to true in pool_settings.json
+    # to opt in.
+    allow_tool_xml_in_edits: bool = False
+
     def to_dict(self) -> dict:
         """Serialize settings to a JSON-safe dictionary.
 

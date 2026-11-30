@@ -40,8 +40,15 @@ class _RecordingOM:
 
 
 class _FakePool:
-    def __init__(self, om):
+    def __init__(self, om, settings=None):
         self.operation_manager = om
+        self.settings = settings
+
+
+class _FakeSettings:
+    """Minimal stand-in for PoolSettings with the opt-out flag."""
+    def __init__(self, allow_tool_xml_in_edits=False):
+        self.allow_tool_xml_in_edits = allow_tool_xml_in_edits
 
 
 def _tool(tool_cls, om):
@@ -147,3 +154,43 @@ def test_edit_file_allows_clean_payload():
     t.call(json.dumps({'path': 'doc.py', 'old_content': 'OLD', 'new_content': clean}))
     assert om.edit is not None, 'a clean payload was wrongly rejected'
     assert om.edit[2] == clean
+
+
+def test_edit_file_optout_bypasses_tag_guard():
+    """When allow_tool_xml_in_edits=True, a payload that mentions a tool-XML tag
+    is no longer rejected — the edit passes through to the filesystem."""
+    from agent_cascade.tools.custom.file_ops import EditFile
+    om = _RecordingOM()
+    settings = _FakeSettings(allow_tool_xml_in_edits=True)
+    t = EditFile(agent_pool=_FakePool(om, settings), agent_name='tester')
+    # Content that would be rejected by the default guard.
+    tag_mention = 'The closing tag </new_content> is forbidden by default.\n'
+    result = t.call(json.dumps({'path': 'doc.md', 'old_content': 'OLD',
+                                'new_content': tag_mention, 'match_mode': 'exact'}))
+    assert om.edit is not None, f'opt-out did not bypass the guard: {result!r}'
+    assert om.edit[2] == tag_mention
+
+
+def test_edit_file_optout_default_still_rejects():
+    """When allow_tool_xml_in_edits is False (default), the guard is still active."""
+    from agent_cascade.tools.custom.file_ops import EditFile
+    om = _RecordingOM()
+    settings = _FakeSettings(allow_tool_xml_in_edits=False)
+    t = EditFile(agent_pool=_FakePool(om, settings), agent_name='tester')
+    bad = '    }, models_dir)</new_string>'
+    result = t.call(json.dumps({'path': 'doc.py', 'old_content': 'OLD',
+                                'new_content': bad, 'match_mode': 'exact'}))
+    assert om.edit is None, 'guard was bypassed with default settings'
+    assert 'ERROR' in result and '</new_string>' in result
+
+
+def test_edit_file_no_settings_attr_still_rejects():
+    """Backward compat: a pool with no settings attribute (None) keeps the guard active."""
+    from agent_cascade.tools.custom.file_ops import EditFile
+    om = _RecordingOM()
+    t = EditFile(agent_pool=_FakePool(om, None), agent_name='tester')
+    bad = 'x <justification>y'
+    result = t.call(json.dumps({'path': 'doc.py', 'old_content': bad,
+                                'new_content': 'NEW', 'match_mode': 'exact'}))
+    assert om.edit is None, 'guard was bypassed when settings is None'
+    assert 'ERROR' in result and '<justification>' in result
