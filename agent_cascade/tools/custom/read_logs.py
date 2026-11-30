@@ -18,6 +18,38 @@ DEFAULT_TAIL_ENTRIES = 20
 _TRUE_STRINGS = frozenset({'1', 'true', 'yes', 'on'})
 _FALSE_STRINGS = frozenset({'0', 'false', 'no', 'off', ''})
 
+#: Corpora the FTS5 index covers, in the order named in the no-match message.
+_KNOWN_SOURCES = ('log', 'memory', 'skill')
+#: How many instance names to show in the "no log instances named X" hint.
+_INSTANCE_LIST_LIMIT = 10
+#: How many to scan when deciding whether the instance is real at all — must exceed
+#: the display limit so a valid instance sorting alphabetically past it is not
+#: misreported as a naming error.
+_INSTANCE_SCAN = 100
+
+
+def _sources_phrase(source) -> str:
+    """Name the corpora searched, for the no-match message.
+
+    ``search_all`` searches no log corpus for a knowledge-only source, so a single
+    known value names just that one; ``None`` / empty means all three."""
+    if source in _KNOWN_SOURCES:
+        return source
+    return ', '.join(_KNOWN_SOURCES) if not source else str(source)
+
+
+def _as_text(value) -> str:
+    """Coerce a snippet / path field to text, decoding bytes as UTF-8.
+
+    SQLite TEXT columns already arrive as ``str`` via the default ``text_factory``,
+    so this is a defensive boundary: if a driver or a non-default ``text_factory``
+    yields ``bytes``, decode as UTF-8 — never the locale's cp-1252 — so non-ASCII
+    snippets don't render as mojibake."""
+    if isinstance(value, bytes):
+        return value.decode('utf-8', 'replace')
+    return '' if value is None else str(value)
+
+
 @register_tool('read_logs', allow_overwrite=True)
 class ReadLogs(BaseTool):
     """Read agent log files with middle-point truncation, optionally filter-matched."""
@@ -459,6 +491,7 @@ class ReadLogs(BaseTool):
             INDEX_DISABLED_MSG,
             SearchError,
             index_path_for,
+            list_instances,
             resolve_skill_root,
             resolve_vault_roots,
             search_all,
@@ -480,13 +513,20 @@ class ReadLogs(BaseTool):
                 skill_root=resolve_skill_root(self.agent_pool),
                 include_knowledge=include_knowledge,
             )
+            db_path = index_path_for(log_dir)
+            # Mirror search._clamp_limit's [1, 200] bound so the "capped" note below
+            # reflects the limit that actually produced these hits.
+            try:
+                limit = max(1, min(int(params.get('limit', 20)), 200))
+            except (TypeError, ValueError):
+                limit = 20
             hits = search_all(
-                index_path_for(log_dir),
+                db_path,
                 search,
                 source=source,
                 instance=params.get('instance'),
                 role=params.get('role'),
-                limit=params.get('limit', 20),
+                limit=limit,
             )
         except SearchError as e:
             return f'Error: search query failed: {e}'
@@ -495,25 +535,68 @@ class ReadLogs(BaseTool):
         except (ImportError, OSError) as e:
             return f'Error: index build failed: {e}'
 
-        lines = [f"OK: Search '{search}' hits {len(hits)}", '```']
-        for h in hits:
-            lines.append(f'[{h.source}] {h.name} {h.timestamp} {h.role.upper()} {h.file_path}:{h.line_no}')
-            lines.append(f'  {h.snippet}')
-        lines.append('```')
+        # An instance filter that matches nothing is usually the class-prefix-vs-
+        # instance-name footgun ('orchestrator' vs 'ACMainDev'). List what is
+        # actually indexed — but only when the name is genuinely absent, so a real
+        # instance with no matching line isn't misreported as a naming error.
+        instance = params.get('instance')
+        instance_hint = None
+        if instance and source in (None, 'log') and not any(h.source == 'log' for h in hits):
+            try:
+                known = list_instances(db_path, limit=_INSTANCE_SCAN)
+            except (sqlite3.Error, OSError) as e:  # noqa: BLE001 — best-effort hint
+                logger.debug('[read_logs] list_instances failed: %s', e)
+                known = []
+            if instance not in known:
+                shown = known[:_INSTANCE_LIST_LIMIT]
+                if shown:
+                    instance_hint = (f"No log instances named '{instance}'; known instances: "
+                                     f'{', '.join(shown)} (show up to {_INSTANCE_LIST_LIMIT}).')
+                else:
+                    instance_hint = f"No log instances named '{instance}'; no instances are indexed yet."
+
+        # Partial-index notes explain an incomplete — possibly empty — result set.
+        notes = []
         if idx_result.get('log_partial'):
-            lines.append('[note] Log index is still building (time budget hit). '
+            notes.append('[note] Log index is still building (time budget hit). '
                          'Results may be incomplete — re-run the search on the next turn for full coverage.')
         if idx_result.get('knowledge_partial'):
-            lines.append('[note] Knowledge index is still building (time budget hit). '
-                        'Results may be incomplete — re-run the search on the next turn for full coverage.')
+            notes.append('[note] Knowledge index is still building (time budget hit). '
+                         'Results may be incomplete — re-run the search on the next turn for full coverage.')
+
+        if not hits:
+            lines = [f"No matches for '{search}' across {_sources_phrase(source)}."]
+            if instance_hint:
+                lines.append(instance_hint)
+            lines.extend(notes)
+            return '\n'.join(lines)
+
+        lines = []
+        if len(search) <= 2 and not search.startswith('"'):
+            lines.append('[warning: short queries may be noisy]')
+        lines.append(f"OK: Search '{search}' hits {len(hits)}")
+        lines.append('```')
+        for h in hits:
+            lines.append(f'[{h.source}] {_as_text(h.name)} {_as_text(h.timestamp)} '
+                         f'{_as_text(h.role).upper()} {_as_text(h.file_path)}:{h.line_no}')
+            lines.append(f'  {_as_text(h.snippet)}')
+        lines.append('```')
+        if len(hits) >= limit:
+            lines.append(f'[note] {len(hits)} results shown (limit); increase limit if more match.')
+        if instance_hint:
+            lines.append(instance_hint)
+        lines.extend(notes)
         return '\n'.join(lines)
 
     def call(self, params: str, **kwargs) -> str:
         params = self._verify_json_format_args(params)
         # Index-search short-circuit BEFORE log_file: a search-only call omits
-        # log_file, so it must be handled ahead of the log_file guard below.
-        search = (params.get('search') or '').strip()
-        if search:
+        # log_file, so it must be handled ahead of the log_file guard below. A
+        # present-but-blank `search` is a user error, not a signal to fall through.
+        if 'search' in params:
+            search = (params.get('search') or '').strip()
+            if not search:
+                return 'Error: search query must be a non-empty string.'
             return self._run_search(search, params)
         log_file = params.get('log_file', '')
         max_chars = params.get('max_chars_per_message', 1000)

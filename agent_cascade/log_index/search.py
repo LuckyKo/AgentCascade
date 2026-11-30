@@ -208,3 +208,22 @@ def search_all(db_path: Path, query: str, *, source: str | None = None,
         if len(merged) >= limit:
             break
     return merged[:limit]
+
+
+def list_instances(db_path: Path, limit: int = 10) -> list[str]:
+    """Distinct ``instance_name`` values in the log index, alphabetically, capped at ``limit``.
+
+    A caller hinting at the class-prefix-vs-instance-name footgun (e.g. filtering on
+    ``'orchestrator'`` when the indexed names are ``'ACMainDev'``) uses this to show what
+    is actually indexed. Returns ``[]`` on a missing / not-yet-built log table (``_run``
+    already maps ``no such table`` to empty). Never raises for a missing DB.
+    """
+    if not Path(db_path).exists():
+        return []
+    try:
+        limit = max(1, int(limit))
+    except (TypeError, ValueError):
+        limit = 10
+    rows = _run(db_path, 'SELECT DISTINCT instance_name FROM log_entries '
+                         'ORDER BY instance_name LIMIT ?', (limit,))
+    return [r[0] for r in rows if r[0]]

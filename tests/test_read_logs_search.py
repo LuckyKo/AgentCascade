@@ -54,6 +54,14 @@ def _write_jsonl(path, lines):
     path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
+def _rebuild(pool, **kwargs):
+    """Build the index synchronously so a tool call takes the fast path."""
+    from agent_cascade.log_index import (update_index, resolve_skill_root,
+                                          resolve_vault_roots)
+    update_index(_log_dir(pool), vault_roots=resolve_vault_roots(pool),
+                 skill_root=resolve_skill_root(pool), sync=True, **kwargs)
+
+
 class TestFlagGate:
 
     def test_disabled_returns_pointer_and_touches_no_disk(self, tmp_path):
@@ -94,10 +102,7 @@ class TestSearchMode:
 
     def _prebuild(self, pool, **kwargs):
         """Build the index synchronously so the tool takes the fast path."""
-        from agent_cascade.log_index import update_index, resolve_skill_root, resolve_vault_roots
-        log_dir = _log_dir(pool)
-        update_index(log_dir, vault_roots=resolve_vault_roots(pool),
-                     skill_root=resolve_skill_root(pool), sync=True, **kwargs)
+        _rebuild(pool, **kwargs)
 
     def test_log_hit_formats_header_and_body(self, pool):
         log_dir = _log_dir(pool)
@@ -125,10 +130,11 @@ class TestSearchMode:
         assert '[memory] test-memory' in result
 
     def test_source_skill_absent_is_empty(self, pool):
-        """No skills dir on the stub pool → skill-only search returns zero hits."""
+        """No skills dir on the stub pool → skill-only search returns the clean
+        no-match line, not an empty code fence (fix #1 empty-result shape)."""
         self._prebuild(pool)
         result = _tool(pool).call({'search': 'quantum', 'source': 'skill'})
-        assert 'hits 0' in result.splitlines()[0]
+        assert result == "No matches for 'quantum' across skill."
 
     def test_bad_syntax_surfaced_as_error(self, pool):
         _log_dir(pool)  # ensure the dir exists so the run reaches the query
@@ -149,3 +155,129 @@ class TestSearchMode:
         result = _tool(pool).call({'search': 'quantum', 'limit': 3})
         hit_lines = [l for l in result.splitlines() if l.startswith('[log]')]
         assert len(hit_lines) == 3
+
+
+class TestEmptyQueryGuard:
+    """Fix #2: a present-but-blank search is a clear error, never the log_file guard."""
+
+    @pytest.mark.parametrize('blank', ['', '   ', '\t\n'])
+    def test_blank_search_returns_query_error(self, tmp_path, blank):
+        pool = _pool(tmp_path, enabled=True)
+        assert _tool(pool).call({'search': blank}) == \
+            'Error: search query must be a non-empty string.'
+
+    def test_blank_search_does_not_fall_through_to_log_file(self, tmp_path):
+        """Even with a log_file present, a blank search is rejected as a query error."""
+        pool = _pool(tmp_path, enabled=True)
+        result = _tool(pool).call({'search': ' ', 'log_file': 'whatever.jsonl'})
+        assert result == 'Error: search query must be a non-empty string.'
+
+    def test_blank_search_rejected_before_index_gate(self, tmp_path):
+        """The guard lives in call(), so a blank query is caught even when disabled."""
+        pool = _pool(tmp_path, enabled=False)
+        assert _tool(pool).call({'search': ''}) == \
+            'Error: search query must be a non-empty string.'
+
+
+class TestEmptyResultShape:
+    """Fix #1: a zero-hit search returns one clean line, not an empty code fence."""
+
+    @pytest.fixture
+    def pool(self, tmp_path):
+        p = _pool(tmp_path, enabled=True)
+        _log_dir(p)   # ensure dir exists so the run reaches the query
+        _rebuild(p)
+        return p
+
+    def test_default_sources_no_fence(self, pool):
+        result = _tool(pool).call({'search': 'nothingmatches'})
+        assert result == "No matches for 'nothingmatches' across log, memory, skill."
+        assert '```' not in result
+        assert 'hits' not in result
+
+    def test_log_only_wording(self, pool):
+        result = _tool(pool).call({'search': 'nothingmatches', 'source': 'log'})
+        assert result == "No matches for 'nothingmatches' across log."
+
+
+class TestInstanceHint:
+    """Fix #3: an instance filter naming no indexed log lists the real instance names."""
+
+    @pytest.fixture
+    def pool(self, tmp_path):
+        p = _pool(tmp_path, enabled=True)
+        _write_jsonl(_log_dir(p) / 'main.jsonl', [
+            '{"metadata": {"instance_name": "ACMainDev"}}',
+            json.dumps({'role': 'user', 'content': 'quantum widget',
+                        'timestamp': '2026-01-01T00:00:00'}),
+        ])
+        _rebuild(p)
+        return p
+
+    def test_bad_instance_name_lists_known(self, pool):
+        # 'orchestrator' is a class prefix, not an instance → the hint names the real one.
+        result = _tool(pool).call({'search': 'quantum', 'instance': 'orchestrator'})
+        assert "No log instances named 'orchestrator'" in result
+        assert 'ACMainDev' in result
+        assert 'show up to 10' in result
+
+    def test_valid_instance_with_no_match_suppresses_hint(self, pool):
+        """ACMainDev is indexed but the query misses its logs: not a naming error,
+        so the footgun hint must NOT mislead the caller."""
+        result = _tool(pool).call({'search': 'zzznomatch', 'instance': 'ACMainDev'})
+        assert 'No log instances named' not in result
+        assert result.startswith("No matches for 'zzznomatch'")
+
+
+class TestSearchNotes:
+    """The capped-results and short-query notes (additional UX improvements)."""
+
+    @pytest.fixture
+    def pool(self, tmp_path):
+        p = _pool(tmp_path, enabled=True)
+        lines = ['{"metadata": {"instance_name": "orch"}}']
+        lines += [json.dumps({'role': 'user', 'content': f'quantum item {i} ab',
+                              'timestamp': f'2026-01-01T00:00:0{i}'}) for i in range(5)]
+        _write_jsonl(_log_dir(p) / 'orch.jsonl', lines)
+        _rebuild(p)
+        return p
+
+    def test_capped_note_when_hits_fill_limit(self, pool):
+        result = _tool(pool).call({'search': 'quantum', 'limit': 3})
+        assert '[note] 3 results shown (limit)' in result
+
+    def test_no_capped_note_below_limit(self, pool):
+        result = _tool(pool).call({'search': 'quantum', 'limit': 20})
+        assert '(limit)' not in result
+
+    def test_short_query_warning(self, pool):
+        # 'ab' is a real 2-char token present in the corpus, so it returns hits.
+        result = _tool(pool).call({'search': 'ab'})
+        assert result.startswith('[warning: short queries may be noisy]')
+
+    def test_quoted_query_no_warning(self, pool):
+        result = _tool(pool).call({'search': '"item 1"'})
+        assert '[warning' not in result
+
+
+def test_list_instances_helper(tmp_path):
+    """The distinct-instance helper backing the hint: sorted, deduped, limit-aware,
+    and safe on a missing DB (fix #3 primitive)."""
+    from agent_cascade.log_index import index_path_for, list_instances
+    p = _pool(tmp_path, enabled=True)
+    log_dir = _log_dir(p)
+    _write_jsonl(log_dir / 'b.jsonl', [
+        '{"metadata": {"instance_name": "beta"}}',
+        json.dumps({'role': 'user', 'content': 'x', 'timestamp': '2026-01-01T00:00:00'}),
+    ])
+    _write_jsonl(log_dir / 'a.jsonl', [
+        '{"metadata": {"instance_name": "alpha"}}',
+        json.dumps({'role': 'user', 'content': 'y', 'timestamp': '2026-01-01T00:00:01'}),
+    ])
+    _rebuild(p)
+    db = index_path_for(log_dir)
+    names = list_instances(db, limit=10)
+    assert set(names) >= {'alpha', 'beta'}
+    assert names == sorted(names)               # alphabetical, distinct
+    assert list_instances(db, limit=1) == names[:1]
+    assert list_instances(db.parent / 'missing.db') == []   # missing DB, never raises
