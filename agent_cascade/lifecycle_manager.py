@@ -1,10 +1,8 @@
 """
-Agent Lifecycle Manager — Phase 4.1 of the AgentCascade Architecture Rewrite.
+Agent Lifecycle Manager.
 
-Manages agent instance lifecycle: creation, reuse logic, settings propagation.
-Extracted from ExecutionEngine to reduce God Object complexity.
-
-See DESIGN_REWRITE.md §4.1 for design rationale.
+Manages agent instance lifecycle: creation, reuse logic, and settings propagation
+across sub-agent spawn/reuse.
 """
 
 import copy
@@ -134,7 +132,7 @@ def _lint_stable_prefix(prefix_block: str, *, tool_names: Optional[Sequence[str]
 def _inject_metadata_into_message(sys_msg: Message, pool: 'AgentPool', instance: AgentInstance) -> None:
     """Inject Session Metadata block into system message if not already present.
 
-    This is the PERSISTING pre-log writer (todo.md:155): it runs before logging so the
+    This is the PERSISTING pre-log writer: it runs before logging so the
     metadata block reaches the JSONL on disk for every instance class. The refresh in
     execution_engine._setup_turn() only updates an already-present block and never
     first-injects — do NOT remove this call assuming _setup_turn covers persistence.
@@ -244,18 +242,16 @@ class AgentLifecycleManager:
     def _prepare_instance_for_reuse(self, inst, caller, nest_depth: int) -> None:
         """Re-point a reused instance's ownership + clear its per-run child/skill/stream state.
 
-        H3 (Security/Compressor instance reuse v2): this block was duplicated verbatim between the
-        sub-agent reuse branch of :meth:`find_or_create_instance` and
-        ``ExecutionEngine._acquire_reusable_system_agent`` — 9 fields including the same
-        old-parent-capture-BEFORE-overwrite subtlety (flagged CRITICAL). Extracted here so both
-        paths stay in lockstep. Thread-safety mirrors the original: _children_lock for reading the
-        old parent, _state_lock for mutating instance state, and _update_child_relationship to drop
-        the stale link from the previous caller's children set.
+        Shared by :meth:`find_or_create_instance` and
+        ``ExecutionEngine._acquire_reusable_system_agent`` so the two reuse paths stay in lockstep.
+        Thread-safety: _children_lock for reading the old parent, _state_lock for mutating instance
+        state, and _update_child_relationship to drop the stale link from the previous caller's
+        children set. The old parent MUST be captured before it is overwritten.
         """
-        # Update _nest_depth to reflect current call chain depth (Fix)
+        # Update _nest_depth to reflect current call chain depth
         inst._nest_depth = nest_depth
 
-        # MAJOR FIX: Reset last_activity when reusing instance so idle timer starts from reuse event
+        # Reset last_activity when reusing instance so the idle timer starts from the reuse event
         inst.last_activity = time.monotonic()
 
         # Clear old child tracking — reused instances start fresh with no children.
@@ -325,12 +321,12 @@ class AgentLifecycleManager:
             else:
                 was_terminated = False
         if was_terminated:
-            # _pool_lock taken alone (never nested inside a per-instance lock — Gotcha 3), matching the
+            # _pool_lock taken alone (never nested inside a per-instance lock), matching the
             # log_file-branch clear below. discard on an absent name is a no-op.
             with self.pool._pool_lock:
                 self.pool.terminated_instances.discard(inst.instance_name)
             logger.info(f"[INSTANCE REUSE] '{inst.instance_name}' cleared stale TERMINATED state "
-                        f"->IDLE before reuse (BUG_0405)")
+                        f"->IDLE before reuse")
 
     def find_or_create_instance(self,
                                 agent_class: str,
@@ -360,7 +356,7 @@ class AgentLifecycleManager:
         instance_name = self.pool._resolve_instance_name(instance_name)
         now = time.monotonic()
         existing = self.pool.instances.get(instance_name)
-        # E1c: the KV birth TS is a STABLE session identity. If a prior instance already exists
+        # The KV birth TS is a STABLE session identity. If a prior instance already exists
         # under this name, this is a restart/reuse of the SAME session, so carry its kv_birth_ts
         # and the KV save key <name>_<birthTS> stays constant (load(key) finds the earlier save).
         # Captured here because the reuse logic below may set `existing` to None (active case).
@@ -380,14 +376,14 @@ class AgentLifecycleManager:
                 inst = existing
                 is_reuse = True
 
-                # Update _nest_depth to reflect current call chain depth (Fix
+                # Update _nest_depth to reflect current call chain depth
                 inst._nest_depth = nest_depth
 
-                # MAJOR FIX: Reset last_activity when reusing instance so idle
-                # timer starts from reuse event
+                # Reset last_activity when reusing instance so the idle timer
+                # starts from the reuse event
                 inst.last_activity = now
 
-                # H3: re-point ownership + clear per-run child/skill/stream state via the shared
+                # Re-point ownership + clear per-run child/skill/stream state via the shared
                 # helper (also used by ExecutionEngine._acquire_reusable_system_agent) so the two
                 # reuse paths cannot drift.
                 self._prepare_instance_for_reuse(inst, caller, nest_depth=nest_depth)
@@ -405,7 +401,7 @@ class AgentLifecycleManager:
                 instance_name=instance_name,
                 agent_class=agent_class,
                 conversation=[],
-                max_turns=None,  # Will be set below via settings propagation (P6)
+                max_turns=None,  # Will be set below via settings propagation
                 parent_instance=caller,
                 created_at=now,
                 last_activity=now,
@@ -439,7 +435,6 @@ class AgentLifecycleManager:
                 logger.warning(f"[NEW INSTANCE] '{instance_name}' ({agent_class}) replacing active instance. "
                                f"Previous instance conversation will be replaced.")
 
-        # FIX
         if not is_reuse:
             self.pool.instances[instance_name] = inst
             # A freshly-created instance is, by definition, not terminated. A prior
@@ -457,21 +452,14 @@ class AgentLifecycleManager:
             logger.debug('[CALL_AGENT_DEBUG] _create_and_run_agent — new instance registered in pool for %s',
                          instance_name)
 
-            # Per-instance child tracking + pool.children sync via helper (thread-safe, deduped)
-            if caller is not None and caller != instance_name:
-                self.pool._update_child_relationship(caller, instance_name, add=True)
-        else:
-            # Reuse path: update per-instance child tracking for the new caller.
-            # NOTE: the "remove from old parent" step is intentionally NOT done here — it is
-            # already handled inside _prepare_instance_for_reuse() (which captures old_parent
-            # under _children_lock before re-pointing ownership and drops the stale link). A
-            # duplicate removal was left behind after that H3 extraction and referenced an
-            # out-of-scope `old_parent` (NameError); it has been removed. Only the add-to-new
-            # parent remains, which the helper dedupes.
-            if caller is not None and caller != instance_name:
-                self.pool._update_child_relationship(caller, instance_name, add=True)
+        # Update per-instance child tracking for this caller on BOTH the reuse and fresh-create
+        # paths (the helper dedupes). The "remove from old parent" step is intentionally NOT done
+        # here — it is already handled inside _prepare_instance_for_reuse(), which captures
+        # old_parent under _children_lock before re-pointing ownership and drops the stale link.
+        if caller is not None and caller != instance_name:
+            self.pool._update_child_relationship(caller, instance_name, add=True)
 
-        # BUG FIX (Bug 2): Load session from log_file if provided
+        # Load session history from log_file if provided
         session_was_loaded = False
         if log_file:
             # Don't dismiss all instances — we're just loading history into an existing instance
@@ -500,10 +488,10 @@ class AgentLifecycleManager:
                 # thread in pool._instance_threads, so their entry is immortal) would make
                 # is_instance_terminated(name) return True and abort the run at core.py before the
                 # first turn. Clear it here — the orchestration decision point ("this call is
-                # resurrecting an instance"). Mirrors the reuse-path flag reset (FIX #4 below).
+                # resurrecting an instance"). Mirrors the reuse-path flag reset.
                 # Only runs on the log_file branch; discard on an absent name is a no-op. Under
                 # _pool_lock (the RLock guarding instances + terminated_instances); taken alone
-                # here — never nested inside a per-instance lock (Gotcha 3).
+                # here — never nested inside a per-instance lock.
                 with self.pool._pool_lock:
                     was_terminated = instance_name in self.pool.terminated_instances
                     self.pool.terminated_instances.discard(instance_name)
@@ -516,8 +504,8 @@ class AgentLifecycleManager:
         # children (registered directly here, not via pool/lifecycle.py:90) silently skip the
         # _last_released_endpoint write + committed-marker cleanup on release. Set UNCONDITIONALLY on the
         # FINAL instance — placed AFTER the session-load block above because load_session_from_log can
-        # reassign `inst` to a fresh instance (line ~279), which would otherwise lose this reference.
-        # Covers all three outcomes: fresh-creation, reuse, and session-restored. Touches no lock (Gotcha 3).
+        # reassign `inst` to a fresh instance, which would otherwise lose this reference.
+        # Covers all three outcomes: fresh-creation, reuse, and session-restored. Touches no lock.
         inst._pool_ref = self.pool
 
         return inst, is_reuse, session_was_loaded
@@ -526,7 +514,7 @@ class AgentLifecycleManager:
         """Build system message for new agent.
 
         Retrieves template and constructs system message with injected instance name.
-        Session metadata injection is handled by P7 in _setup_turn for all agents uniformly.
+        Session metadata injection is handled by _setup_turn for all agents uniformly.
 
         Args:
             agent_class: Template class name
@@ -618,7 +606,7 @@ class AgentLifecycleManager:
 
         return Message(role=USER, content=task_text)
 
-    def initialize_conversation(  # FIX #3 (reviewer): Renamed from initialize_instance_conversation
+    def initialize_conversation(
             self,
             instance: AgentInstance,
             sys_msg: Message,
@@ -647,7 +635,7 @@ class AgentLifecycleManager:
         Returns:
             Conversation list (either preserved or newly created)
         """
-        # Pre-log injection (todo.md:155): ensures the block reaches the JSONL on disk for every
+        # Pre-log injection: ensures the block reaches the JSONL on disk for every
         # instance class. This is the PERSISTING writer. The refresh-only path in _setup_turn()
         # only updates an already-present block and never first-injects — so do NOT remove this
         # call assuming _setup_turn covers persistence.
@@ -669,7 +657,7 @@ class AgentLifecycleManager:
                 logger.error('[PREFIX_STABILITY] stable-class %s conversation[0] drift: %s',
                              instance.instance_name, exc)
 
-        # FIX (todo.md:117): Ensure logger metadata reflects actual supervisor.
+        # Ensure logger metadata reflects the actual supervisor.
         # AgentInstanceLogger defaults to "System" — correct it to the real parent.
         # - New loggers: base_metadata is merged before _initial_save() → correct on disk.
         # - Existing loggers (recall/reuse): patch in-memory via update_supervisor().
@@ -684,21 +672,20 @@ class AgentLifecycleManager:
         except (AttributeError, KeyError, OSError) as e:
             logger.warning(f"Logger supervisor metadata update failed for {instance_name}: {e}")
 
-        # FIX: Initialize before if/else so it's available for both branches
-        # (was only set in else branch)
+        # Initialize before if/else so it's available for both branches.
         is_restored_session = False
 
         if is_reuse:
             # Thread-safe update of instance state for reuse
             with instance._compression_lock:
-                # FIX #3: Reset stale state fields to prepare for new task
+                # Reset stale state fields to prepare for the new task.
                 instance.compression_summary = None
                 instance.latest_marker_index = -1
                 instance._generate_cfg_override = None
                 instance.max_turns = None
                 instance._current_turn = 0
 
-                # FIX #4: Clear is_terminated flag
+                # Clear the is_terminated flag.
                 instance.is_terminated = False
                 # Clear the loop-termination reason so a reused child doesn't
                 # report a stale cause on a later, unrelated termination.
@@ -727,7 +714,7 @@ class AgentLifecycleManager:
                                     context='on reuse',
                                     pool=_reuse_pool)
 
-                # FIX: Preserve & extend conversation
+                # Preserve & extend the conversation.
                 # Update system message in-place (first message is always
                 # system)
                 if instance.conversation and len(instance.conversation) > 0:
@@ -748,46 +735,36 @@ class AgentLifecycleManager:
                             except AttributeError:
                                 pass  # Fallback: generate new timestamp below
 
-                        # FIX
                         if not getattr(sys_msg, 'timestamp', None):
                             sys_msg.timestamp = datetime.datetime.now().isoformat()
 
                         # Update the existing system message with new template
                         # content
                         try:
-                            instance.edit_message_in_place(0, sys_msg)  # PR2: centralized API handles cache sync
+                            instance.edit_message_in_place(0, sys_msg)  # centralized mutation API handles cache sync
                         except SystemPromptFrozenError:
                             logger.warning(
                                 '[SYS_PROMPT_FROZEN] edit_message_in_place(0) blocked on live %s — '
                                 'system prompt preserved', instance.instance_name)
                 else:
                     # Fallback: prepend system message if conversation is empty
-                    instance.insert_message_at_head(sys_msg)  # PR2: centralized API handles cache sync
+                    instance.insert_message_at_head(sys_msg)  # centralized mutation API handles cache sync
 
                 # Get the preserved conversation (will be extended with task
                 # below)
                 conv = instance.conversation
 
-                # FIX
-                # (conv already set above with system message updated in-place)
-            instance.append_message(task_msg)  # PR2: centralized mutation API handles cache sync
+                # conv is already set above with the system message updated in-place.
+            instance.append_message(task_msg)  # centralized mutation API handles cache sync
 
-            # FIX
-            # load_session_from_log(). Just log the new task message directly
-            # instead of
-            # calling update_history() with the trimmed working set (~33 msgs
-            # vs 63+ in log).
-            # The forward-only search in update_history can miss matches
-            # against the full
-            # history, causing buffer insertions → duplicates.
+            # Log the new task message directly instead of calling update_history() with the
+            # trimmed working set: the forward-only search in update_history can miss matches
+            # against the full history, causing buffer insertions → duplicates.
             try:
                 log_inst = self.pool.get_logger(instance_name, agent_class)
                 log_inst.log_message(task_msg)
 
-                # Logged task message to logger for reused instance
-
-                # ── Tail sync check after task logging (design doc §5.2 — D1
-                # fix) ──
+                # ── Tail sync check after task logging ──
                 if getattr(self.pool.settings, 'tail_sync_check_enabled', True):
                     from agent_cascade.logger.tail_sync_check import check_and_log as _check_tail
                     with instance._compression_lock:
@@ -809,7 +786,7 @@ class AgentLifecycleManager:
                 else:
                     # Build conversation: [system, task] for fresh instances
                     conv = [sys_msg, task_msg]
-                    instance.rebuild_conversation(conv)  # PR2: centralized mutation API handles full cache invalidation
+                    instance.rebuild_conversation(conv)  # centralized mutation API handles full cache invalidation
 
                     is_restored_session = False
 
@@ -827,8 +804,7 @@ class AgentLifecycleManager:
                     log_inst.log_message(sys_msg)
                     log_inst.log_message(task_msg)
 
-                # ── Tail sync check after session init logging (design doc
-                # §5.2 — D1 fix) ──
+                # ── Tail sync check after session init logging ──
                 if getattr(self.pool.settings, 'tail_sync_check_enabled', True):
                     from agent_cascade.logger.tail_sync_check import check_and_log as _check_tail
                     with instance._compression_lock:
@@ -868,7 +844,6 @@ class AgentLifecycleManager:
             If target template has no LLM config, max_turns is still set but
             disabled_tools propagation is skipped.
         """
-        # FIX
         if not hasattr(self.pool, 'api_router') or not self.pool.api_router:
             logger.debug('Settings propagation skipped — no api_router on pool')
             return
@@ -954,7 +929,7 @@ class AgentLifecycleManager:
                                f"skipping settings propagation (disabled_tools only)")
                 return
 
-            # FIX: Do NOT bake max_input_tokens into _generate_cfg_override here.
+            # Do NOT bake max_input_tokens into _generate_cfg_override here.
             # Doing so freezes the value at spawn time and short-circuits
             # _resolve_max_tokens() from consulting the API Router for live
             # endpoint values on failover. Per-instance overrides should only
