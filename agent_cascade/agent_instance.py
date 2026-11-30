@@ -1151,9 +1151,9 @@ class PoolSettings:
 
     # SQLite FTS5 log + knowledge index (log_index/). When False (default) no index is
     # built or queried — zero overhead. When True, read_logs' search mode and
-    # /api/logs/search build the index incrementally on first use and query it. Enabled
-    # via pool_settings.json / the settings API (no Settings UI control yet).
-    enable_log_index: bool = False
+    # /api/logs/search build the index incrementally on first use and query it.
+    # Enabled by default; set to False in pool_settings.json to disable.
+    enable_log_index: bool = True
 
     def to_dict(self) -> dict:
         """Serialize settings to a JSON-safe dictionary.

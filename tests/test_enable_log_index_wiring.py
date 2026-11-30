@@ -44,14 +44,14 @@ class TestKeyPresentInEverySurface:
 
 class TestDefault:
 
-    def test_dataclass_default_is_false(self):
-        """Off by default → zero index overhead for every existing deployment."""
-        assert getattr(PoolSettings, KEY, None) is False
-        assert PoolSettings().enable_log_index is False
+    def test_dataclass_default_is_true(self):
+        """On by default — FTS5 index is zero-cost when idle (lazy build on search)."""
+        assert getattr(PoolSettings, KEY, None) is True
+        assert PoolSettings().enable_log_index is True
 
     def test_registry_default_matches_dataclass(self):
         spec = SETTINGS_REGISTRY[KEY]
-        assert spec.default is False
+        assert spec.default is True
 
     def test_field_declared_on_dataclass(self):
         assert KEY in {f.name for f in fields(PoolSettings)}
