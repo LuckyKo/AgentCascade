@@ -7125,6 +7125,12 @@ function sendMessage(inputEl) {
     targetAgent = getActiveAgentName();
   }
 
+  // Clear ephemeral ghost messages for this agent — they should not persist
+  // once the user moves on to a real conversation. (BUG_0437)
+  if (targetAgent && state.ghostMessages[targetAgent]) {
+    state.ghostMessages[targetAgent] = [];
+  }
+
   if (state.generating) {
     // Async injection during generation
     send({ type: 'message', text: messageText, target_agent: targetAgent });
