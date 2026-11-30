@@ -1241,6 +1241,13 @@ def _handle_enable_agent_budgeting(ui_cfg: dict, agent_pool: Optional[Any], agen
         agent_pool.settings.enable_agent_budgeting = val
 
 
+@register_config_handler('enable_log_index')
+def _handle_enable_log_index(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Toggle the FTS5 log + knowledge index (default OFF — zero overhead)."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.enable_log_index = bool(ui_cfg.get('enable_log_index', False))
+
+
 @register_config_handler('effort_level')
 def _handle_effort_level(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Set the effort preset ('low'|'medium'|'high'|'ultra').

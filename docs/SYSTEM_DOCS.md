@@ -1,7 +1,7 @@
 # Agent Cascade — System Documentation
 
-**Version:** 0.18.4 (keep in sync with `agent_cascade.__version__`)
-**Last Updated:** 2026-11-16
+**Version:** 0.42.0 (keep in sync with `agent_cascade.__version__`)
+**Last Updated:** 2026-11-30
 **Architecture:** Unified Single-Instance Model
 
 ---
@@ -23,6 +23,7 @@
 11. [Tool System & MCP Discovery](#11-tool-system--mcp-discovery)
 12. [External CLI Agents (`call_cli_agent`)](#12-external-cli-agents-call_cli_agent)
 13. [Crash Forensics Capture](#13-crash-forensics-capture)
+14. [Log & Knowledge Index (FTS5)](#14-log--knowledge-index-fts5)
 
 ---
 
@@ -2051,3 +2052,20 @@ tool's bug, not the caller's. Tests: `tests/test_tool_arg_dispatch_gate.py`,
 ### Testing & CI
 
 Test selection, capability markers (`requires_docker`, `heavy_concurrency`, `windows_only`, `skip_if_no_local`), pytest plugins, and the CI job matrix are documented in **`docs/ci_testing.md`** — see it rather than duplicating the policy here.
+
+## 14. Log & Knowledge Index (FTS5)
+
+SQLite FTS5 full-text index over session logs (JSONL) and knowledge files (memory vaults + skills). Opt-in via `enable_log_index` (default `False` — zero overhead when off).
+
+**Module:** `agent_cascade/log_index/`
+- `indexer.py` — incremental indexing (inode-gated fast-path for appends; full rescan on compaction/replace). Two FTS5 tables: `log_entries` (instance, timestamp, role, content) and `knowledge_entries` (name, type, description, content).
+- `search.py` — `search_logs()`, `search_knowledge()`, `search_all()` (within-source-rank round-robin interleave). `SearchHit` dataclass, `SearchError` for bad FTS5 syntax.
+
+**Wiring:**
+- `PoolSettings.enable_log_index: bool = False` — persisted via `pool_settings.json`
+- `read_logs` tool: new `search` param (FTS5 query) + `source` filter (`'log'`|`'memory'`|`'skill'`|omit). `log_file` becomes optional when searching.
+- REST: `GET /api/logs/search?q=...&source=...&instance=...&role=...&limit=20` (403 when disabled, 400 bad syntax, 200 results)
+
+**Knowledge scan roots:** Caller builds `vault_roots` via `discover_vaults(operation_manager)` and `skill_root` from the skill manager. The indexer does not discover vaults itself.
+
+**Index DB location:** `<session_log_dir>/log_index.db` (instance-scoped, inherits `AGENT_CASCADE_INSTANCE_ID` isolation).

@@ -1149,6 +1149,12 @@ class PoolSettings:
     # Invalid/unknown values are normalized to "auto" at read time.
     image_caption_mode: str = 'auto'
 
+    # SQLite FTS5 log + knowledge index (log_index/). When False (default) no index is
+    # built or queried — zero overhead. When True, read_logs' search mode and
+    # /api/logs/search build the index incrementally on first use and query it. Enabled
+    # via pool_settings.json / the settings API (no Settings UI control yet).
+    enable_log_index: bool = False
+
     def to_dict(self) -> dict:
         """Serialize settings to a JSON-safe dictionary.
 

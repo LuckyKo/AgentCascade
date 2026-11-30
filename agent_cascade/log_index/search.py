@@ -1,0 +1,198 @@
+"""Read-side queries over the SQLite FTS5 log + knowledge index.
+
+Three entry points, all returning :class:`SearchHit` ranked by bm25 (lower score =
+better match). bm25 values are NOT comparable across the two independent FTS
+tables, so :func:`search_all` merges by *within-source rank* (round-robin), never
+by raw cross-table score.
+"""
+
+from __future__ import annotations
+
+import itertools
+import sqlite3
+from dataclasses import dataclass, asdict  # noqa: F401 — re-exported for API serialization
+from pathlib import Path
+
+from .indexer import is_fts5_available
+
+#: Shown to a caller when the feature flag is off. Honest about how to enable it.
+INDEX_DISABLED_MSG = ('Log index disabled (enable_log_index=False). '
+                      'Set enable_log_index=true in pool_settings.json, then retry.')
+
+#: Shown when the interpreter's SQLite lacks the FTS5 module (probe failed).
+FTS5_UNAVAILABLE_MSG = ('SQLite FTS5 is unavailable in this interpreter; the log '
+                        'index cannot be queried.')
+
+#: Hard bounds applied to any caller-supplied ``limit``.
+_MIN_LIMIT = 1
+_MAX_LIMIT = 200
+
+
+class SearchError(Exception):
+    """Raised when an index query fails (bad MATCH syntax, missing FTS5, etc.)."""
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """One ranked match. Field meaning varies by ``source``.
+
+    * ``source``: ``'log'`` | ``'memory'`` | ``'skill'``.
+    * ``name``: instance name (log) / skill-or-memory name.
+    * ``file_path``: absolute path to the log file or knowledge document.
+    * ``line_no``: physical line number in the log; 0 for knowledge entries.
+    * ``timestamp``: log timestamp; empty string for knowledge entries.
+    * ``role``: log role; empty string for knowledge entries.
+    * ``snippet``: FTS5 snippet with matches bracketed.
+    * ``score``: bm25 (lower = better), exposed as-is.
+    """
+    source: str
+    name: str
+    file_path: str
+    line_no: int
+    timestamp: str
+    role: str
+    snippet: str
+    score: float
+
+
+def _clamp_limit(limit) -> int:
+    """Coerce ``limit`` to an int in ``[1, 200]``; fall back to 20 on garbage."""
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        value = 20
+    return max(_MIN_LIMIT, min(value, _MAX_LIMIT))
+
+
+def _connect_read(db_path: Path) -> sqlite3.Connection:
+    """Open a read connection. Caller closes it. Raises ``sqlite3.Error`` on failure."""
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute('PRAGMA busy_timeout=5000')
+    except sqlite3.Error:
+        con.close()
+        raise
+    return con
+
+
+def _run(db_path: Path, sql: str, params: tuple) -> list[SearchHit]:
+    """Execute a hit-query; translate an OperationalError into a SearchError.
+
+    Empty results are a normal ``[]`` (an index with no matching rows), NOT an
+    error. A missing table / bad MATCH raises ``sqlite3.OperationalError``, which
+    is surfaced as :class:`SearchError` with the FTS5 parser message so the caller
+    can report it as a 400.
+    """
+    con = None
+    try:
+        con = _connect_read(db_path)
+        rows = con.execute(sql, params).fetchall()
+        return rows
+    except sqlite3.Error as e:
+        raise SearchError(str(e)) from e
+    finally:
+        if con is not None:
+            con.close()
+
+
+def search_logs(db_path: Path, query: str, *, instance: str | None = None,
+                role: str | None = None, limit: int = 20) -> list[SearchHit]:
+    """Full-text search the log corpus, optionally filtered by instance / role."""
+    query = (query or '').strip()
+    if not query:
+        return []
+    if not is_fts5_available():
+        raise SearchError(FTS5_UNAVAILABLE_MSG)
+    if not Path(db_path).exists():
+        return []
+    limit = _clamp_limit(limit)
+
+    sql = ('SELECT instance_name, timestamp, role, file_path, line_no, '
+           'bm25(log_entries) AS score, '
+           "snippet(log_entries, 3, '[', ']', ' … ', 16) "
+           'FROM log_entries WHERE log_entries MATCH ?')
+    params: list = [query]
+    if instance:
+        sql += ' AND instance_name = ?'
+        params.append(instance)
+    if role:
+        sql += ' AND role = ?'
+        params.append(role)
+    sql += ' ORDER BY score LIMIT ?'
+    params.append(limit)
+
+    rows = _run(db_path, sql, tuple(params))
+    return [SearchHit(source='log', name=r[0], file_path=r[3], line_no=int(r[4] or 0),
+                      timestamp=r[1] or '', role=r[2] or '', snippet=r[6], score=float(r[5]))
+            for r in rows]
+
+
+def search_knowledge(db_path: Path, query: str, *, source: str | None = None,
+                     limit: int = 20) -> list[SearchHit]:
+    """Full-text search the knowledge corpus, optionally by ``source`` ('memory'|'skill')."""
+    query = (query or '').strip()
+    if not query:
+        return []
+    if not is_fts5_available():
+        raise SearchError(FTS5_UNAVAILABLE_MSG)
+    if not Path(db_path).exists():
+        return []
+    limit = _clamp_limit(limit)
+
+    sql = ('SELECT name, type, path, bm25(knowledge_entries) AS score, '
+           "snippet(knowledge_entries, 3, '[', ']', ' … ', 16) "
+           'FROM knowledge_entries WHERE knowledge_entries MATCH ?')
+    params: list = [query]
+    if source in ('memory', 'skill'):
+        sql += ' AND type = ?'
+        params.append(source)
+    sql += ' ORDER BY score LIMIT ?'
+    params.append(limit)
+
+    rows = _run(db_path, sql, tuple(params))
+    return [SearchHit(source=r[1], name=r[0], file_path=r[2], line_no=0,
+                      timestamp='', role='', snippet=r[4], score=float(r[3]))
+            for r in rows]
+
+
+def search_all(db_path: Path, query: str, *, source: str | None = None,
+               instance: str | None = None, role: str | None = None,
+               limit: int = 20) -> list[SearchHit]:
+    """Unified search across logs and knowledge.
+
+    ``source``: ``'log'`` (logs only), ``'memory'``/``'skill'`` (knowledge only, that
+    type), or ``None`` (logs + knowledge). With both corpora, results interleave by
+    within-source rank (log#1, knowledge#1, log#2, knowledge#2, …) because bm25
+    scores from the two tables are not comparable; the merged list is then clamped
+    to ``limit``.
+    """
+    query = (query or '').strip()
+    if not query:
+        return []
+    if not is_fts5_available():
+        raise SearchError(FTS5_UNAVAILABLE_MSG)
+    limit = _clamp_limit(limit)
+
+    want_logs = source in (None, 'log')
+    want_knowledge = source in (None, 'memory', 'skill')
+
+    logs = (search_logs(db_path, query, instance=instance, role=role, limit=limit)
+            if want_logs else [])
+    know_source = source if source in ('memory', 'skill') else None
+    knowledge = (search_knowledge(db_path, query, source=know_source, limit=limit)
+                 if want_knowledge else [])
+
+    if not want_knowledge:
+        return logs[:limit]
+    if not want_logs:
+        return knowledge[:limit]
+
+    merged: list[SearchHit] = []
+    for a, b in itertools.zip_longest(logs, knowledge):
+        if a is not None:
+            merged.append(a)
+        if b is not None:
+            merged.append(b)
+        if len(merged) >= limit:
+            break
+    return merged[:limit]

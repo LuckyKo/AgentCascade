@@ -55,9 +55,32 @@ class ReadLogs(BaseTool):
             'filter': {
                 'type': 'string',
                 'description': TOOL_METADATA['read_logs']['parameters']['filter']
+            },
+            'search': {
+                'type': 'string',
+                'description': TOOL_METADATA['read_logs']['parameters']['search']
+            },
+            'source': {
+                'type': 'string',
+                'enum': ['log', 'memory', 'skill'],
+                'description': TOOL_METADATA['read_logs']['parameters']['source']
+            },
+            'instance': {
+                'type': 'string',
+                'description': TOOL_METADATA['read_logs']['parameters']['instance']
+            },
+            'role': {
+                'type': 'string',
+                'description': TOOL_METADATA['read_logs']['parameters']['role']
+            },
+            'limit': {
+                'type': 'integer',
+                'minimum': 1,
+                'default': 20,
+                'description': TOOL_METADATA['read_logs']['parameters']['limit']
             }
         },
-        required=['log_file'],
+        required=[],
     )
 
     def __init__(self, cfg=None, **kwargs):
@@ -423,9 +446,61 @@ class ReadLogs(BaseTool):
 
         return header_line, '\n'.join(result_lines[1:]) if len(result_lines) > 1 else None
 
+    def _run_search(self, search: str, params: dict) -> str:
+        """FTS5 index-search mode for ``read_logs``.
+
+        Builds (incrementally) then queries the log + knowledge index. Whole feature
+        is gated on ``PoolSettings.enable_log_index``: when off, returns a one-line
+        pointer and touches no disk. Query syntax errors are surfaced, not swallowed.
+        """
+        from agent_cascade.instance_id import get_session_log_dir
+        from agent_cascade.log_index import (
+            INDEX_DISABLED_MSG,
+            SearchError,
+            index_path_for,
+            resolve_skill_root,
+            resolve_vault_roots,
+            search_all,
+            update_index,
+        )
+
+        enabled = getattr(getattr(self.agent_pool, 'settings', None), 'enable_log_index', False)
+        if not enabled:
+            return INDEX_DISABLED_MSG
+
+        try:
+            log_dir = get_session_log_dir(self.agent_pool)
+            update_index(
+                log_dir,
+                vault_roots=resolve_vault_roots(self.agent_pool),
+                skill_root=resolve_skill_root(self.agent_pool),
+            )
+            hits = search_all(
+                index_path_for(log_dir),
+                search,
+                source=params.get('source'),
+                instance=params.get('instance'),
+                role=params.get('role'),
+                limit=params.get('limit', 20),
+            )
+        except SearchError as e:
+            return f'Error: search failed: {e}'
+
+        lines = [f"OK: Search '{search}' hits {len(hits)}", '```']
+        for h in hits:
+            lines.append(f'[{h.source}] {h.name} {h.timestamp} {h.role.upper()} {h.file_path}:{h.line_no}')
+            lines.append(f'  {h.snippet}')
+        lines.append('```')
+        return '\n'.join(lines)
+
     def call(self, params: str, **kwargs) -> str:
         params = self._verify_json_format_args(params)
-        log_file = params['log_file']
+        # Index-search short-circuit BEFORE log_file: a search-only call omits
+        # log_file, so it must be handled ahead of the log_file guard below.
+        search = (params.get('search') or '').strip()
+        if search:
+            return self._run_search(search, params)
+        log_file = params.get('log_file', '')
         max_chars = params.get('max_chars_per_message', 1000)
         if max_chars <= 0:
             return 'Error: max_chars_per_message must be a positive integer.'

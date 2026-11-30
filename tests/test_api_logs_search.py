@@ -1,0 +1,96 @@
+"""Tests for the ``GET /api/logs/search`` REST endpoint.
+
+Covers the flag gate (403 when disabled), a successful log search (200, ``hits``
+serialized to plain dicts), and a bad MATCH expression surfaced as 400. The pool is a
+duck-typed stub (MagicMock with the real attrs the handler touches); auth is disabled
+by default so the request reaches the handler. Everything runs under ``tmp_path``.
+"""
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from agent_cascade.api_server import create_app
+from agent_cascade.instance_id import get_session_log_dir
+from agent_cascade.log_index import DEFAULT_DB_NAME, INDEX_DISABLED_MSG
+from fastapi.testclient import TestClient
+
+
+class _StubOM:
+    """OperationManager stand-in exposing only what discovery + log-dir need."""
+
+    def __init__(self, base_dir):
+        self.base_dir = Path(base_dir)
+
+
+def _pool(tmp_path, *, enabled):
+    pool = MagicMock()
+    pool.settings = SimpleNamespace(enable_log_index=enabled)
+    pool.operation_manager = _StubOM(tmp_path)
+    pool.agents_dir = tmp_path  # no skills subdir → skill scan skipped
+    return pool
+
+
+def _client(pool):
+    app = create_app(agents=[], agent_pool=pool, config=None)
+    return TestClient(app)
+
+
+def _write_log(pool, name, lines):
+    log_dir = get_session_log_dir(pool)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / name).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+class TestFlagGate:
+
+    def test_disabled_returns_403_with_pointer(self, tmp_path):
+        client = _client(_pool(tmp_path, enabled=False))
+        r = client.get('/api/logs/search', params={'q': 'anything'})
+        assert r.status_code == 403
+        assert r.json()['message'] == INDEX_DISABLED_MSG
+        assert not (get_session_log_dir(_pool(tmp_path, enabled=False)) / DEFAULT_DB_NAME).exists()
+
+
+class TestSearch:
+
+    def test_log_search_returns_serialized_hits(self, tmp_path):
+        pool = _pool(tmp_path, enabled=True)
+        _write_log(pool, 'orch.jsonl', [
+            '{"metadata": {"instance_name": "orch"}}',
+            '{"role": "user", "content": "deploy the quantum widget", "timestamp": "2026-01-01T00:00:00"}',
+        ])
+        r = _client(pool).get('/api/logs/search', params={'q': 'quantum'})
+        assert r.status_code == 200
+        body = r.json()
+        assert body['query'] == 'quantum'
+        assert body['count'] == 1
+        hit = body['hits'][0]
+        assert hit['source'] == 'log'
+        assert hit['name'] == 'orch'
+        assert hit['role'] == 'user'
+        assert '[quantum]' in hit['snippet']
+
+    def test_source_filter_memory_only(self, tmp_path):
+        pool = _pool(tmp_path, enabled=True)
+        vault = pool.operation_manager.base_dir / '.agent_lessons'
+        vault.mkdir(parents=True, exist_ok=True)
+        (vault / 'test-memory.md').write_text('# Flux\nquantum widget memory.\n', encoding='utf-8')
+        r = _client(pool).get('/api/logs/search', params={'q': 'quantum', 'source': 'memory'})
+        assert r.status_code == 200
+        hits = r.json()['hits']
+        assert [h['source'] for h in hits] == ['memory']
+        assert hits[0]['name'] == 'test-memory'
+
+    def test_bad_match_expression_returns_400(self, tmp_path):
+        pool = _pool(tmp_path, enabled=True)
+        _write_log(pool, 'orch.jsonl', ['{"metadata": {"instance_name": "orch"}}'])
+        r = _client(pool).get('/api/logs/search', params={'q': 'AND OR ('})
+        assert r.status_code == 400
+        assert 'search failed' in r.json()['message']
+
+
+if __name__ == '__main__':
+    pytest.main([__file__, '-q'])

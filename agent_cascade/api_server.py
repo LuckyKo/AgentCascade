@@ -2643,6 +2643,41 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         sessions = await asyncio.to_thread(_scan_sessions_sync, log_dir)
         return {'sessions': sessions}
 
+    @app.get('/api/logs/search')
+    async def api_logs_search(q: str, source: str = None, instance: str = None,
+                              role: str = None, limit: int = 20):
+        """FTS5 full-text search across session logs + memory/skill knowledge.
+
+        Gated on ``PoolSettings.enable_log_index`` (403 when off). Builds the index
+        incrementally, then runs the query in a worker thread (blocking SQLite).
+        """
+        from agent_cascade.instance_id import get_session_log_dir
+        from agent_cascade.log_index import (
+            INDEX_DISABLED_MSG, SearchError, index_path_for,
+            resolve_skill_root, resolve_vault_roots, search_all, update_index,
+        )
+
+        if not getattr(getattr(agent_pool, 'settings', None), 'enable_log_index', False):
+            return JSONResponse(status_code=403, content={'message': INDEX_DISABLED_MSG})
+
+        def _run():
+            log_dir = get_session_log_dir(agent_pool)
+            update_index(
+                log_dir,
+                vault_roots=resolve_vault_roots(agent_pool),
+                skill_root=resolve_skill_root(agent_pool),
+            )
+            return [h.__dict__ for h in search_all(
+                index_path_for(log_dir), q, source=source, instance=instance,
+                role=role, limit=limit)]
+
+        try:
+            hits = await asyncio.to_thread(_run)
+        except SearchError as e:
+            return JSONResponse(status_code=400, content={'message': f'search failed: {e}'})
+
+        return {'query': q, 'count': len(hits), 'hits': hits}
+
     @app.get('/api/file')
     async def api_serve_file(path: str):
         # Clean file:/// if present
