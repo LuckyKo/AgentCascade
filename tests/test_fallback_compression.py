@@ -1593,7 +1593,7 @@ class TestFallbackCompressionLoggerSyncAndFitsCheck:
         # Stateful: calls 1&2 → big (exceeds); call 3+ → small (fits).
         slice_calls = [0]
 
-        def stateful_slice(conv):
+        def stateful_slice(conv, spine_toc=None):
             slice_calls[0] += 1
             if slice_calls[0] <= 2:
                 return list(big_set)  # big working set → exceeds next_limit

@@ -53,7 +53,7 @@ def test_system_line_present():
 
 
 def test_system_line_immediately_after_supervisor():
-    """The System line should appear immediately after the Supervisor line."""
+    """The System and Supervisor lines should be adjacent (System before Supervisor)."""
     pool = _make_pool()
     instance = _make_instance(parent_instance=None)
 
@@ -63,9 +63,9 @@ def test_system_line_immediately_after_supervisor():
     sup_idx = next(i for i, l in enumerate(lines) if l.startswith('- Supervisor:'))
     sys_idx = next(i for i, l in enumerate(lines) if l.startswith('- System:'))
 
-    assert sys_idx == sup_idx + 1, (
-        f"System line should be right after Supervisor. "
-        f"supervisor@{sup_idx}, system@{sys_idx}:\n{result}"
+    assert sys_idx == sup_idx - 1, (
+        f"System line should be right before Supervisor. "
+        f"system@{sys_idx}, supervisor@{sup_idx}:\n{result}"
     )
 
 

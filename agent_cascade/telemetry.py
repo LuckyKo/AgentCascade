@@ -1428,14 +1428,14 @@ class TelemetryCollector:
                     )
                     if _call_cost:
                         self._session_stats['session_cost'] += _call_cost
-                    # Attribute the SAME authoritative cost to the per-instance
-                    # accumulator here (not in the broad token block below): reusing
-                    # this _call_cost under the same cache-classified + priced gate
-                    # guarantees get_instance_cost ties out with session_cost — no
-                    # second, conflicting $ figure.
-                    _iu = self._ensure_instance_usage(instance_name)
-                    _iu['priced'] = True
-                    _iu['cost'] += _call_cost
+                        # Attribute the SAME authoritative cost to the per-instance
+                        # accumulator here (not in the broad token block below): reusing
+                        # this _call_cost under the same cache-classified + priced gate
+                        # guarantees get_instance_cost ties out with session_cost — no
+                        # second, conflicting $ figure.
+                        _iu = self._ensure_instance_usage(instance_name)
+                        _iu['priced'] = True
+                        _iu['cost'] += _call_cost
 
             # One greppable debug line per KV-cache miss so
             # unexpected prompt reprocesses can be tracked from console.log. The server's
