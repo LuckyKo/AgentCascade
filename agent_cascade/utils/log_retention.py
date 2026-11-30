@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from agent_cascade.instance_id import make_instance_dir
+from agent_cascade.log import logger
 from agent_cascade.settings import DEFAULT_WORKSPACE
 
 
@@ -152,16 +153,13 @@ def _log_retention_worker(
         try:
             result = archive_old_logs(retention_days=retention_days, archive=archive)
             if result['archived'] + result['deleted'] > 0:
-                from agent_cascade.log import logger
                 logger.info(f"Log retention: archived {result['archived']} files, "
                             f"deleted {result['deleted']} files, "
                             f"freed {result['bytes_freed'] / (1024 * 1024):.1f} MB")
             if result['errors']:
-                from agent_cascade.log import logger
                 for err in result['errors']:
                     logger.warning(f"Log retention error: {err}")
         except Exception as e:
-            from agent_cascade.log import logger
             logger.error(f"Log retention failed: {e}")
 
 
@@ -334,7 +332,6 @@ def archive_old_logs_7z(
     try:
         import py7zr
     except ImportError as e:
-        from agent_cascade.log import logger
         logger.warning(f"logs_archive_7z skipped: py7zr not installed ({e})")
         result['errors'].append(f"py7zr unavailable, sweep skipped: {e}")
         return result
@@ -377,7 +374,6 @@ def archive_old_logs_7z(
                 return result
             os.replace(str(tmp), str(archive_path))  # atomic swap only after the full write
         except Exception as e:  # noqa: BLE001 — must never raise out; keep the live archive intact
-            from agent_cascade.log import logger
             logger.warning(f"logs_archive_7z failed to write {archive_path}: {e}")
             result['errors'].append(f"Failed to write {archive_path}: {e}")
             try:
@@ -407,7 +403,6 @@ def _logs_archive_7z_worker() -> None:
     """
     try:
         result = archive_old_logs_7z()
-        from agent_cascade.log import logger
         if result['packed'] > 0:
             logger.info(f"logs_archive_7z: packed {result['packed']} files, "
                         f"freed {result['bytes_freed'] / (1024 * 1024):.1f} MB, "
@@ -415,7 +410,6 @@ def _logs_archive_7z_worker() -> None:
         for err in result['errors']:
             logger.warning(f"logs_archive_7z error: {err}")
     except Exception as e:
-        from agent_cascade.log import logger
         logger.error(f"logs_archive_7z startup sweep failed (non-critical): {e}")
 
 
