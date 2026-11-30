@@ -598,6 +598,112 @@ def _list_backend_config_stems(section_key: str, default_dir_parts: tuple):
     return _list_sdcpp_configs(cfg_dir)
 
 
+def _resolve_threshold_params(cfg: dict, qp) -> tuple:
+    """Resolve k/min_cap/max_cap for the threshold preview.
+
+    Pure helper extracted from ``api_skill_threshold``: config base values,
+    optional query-param overrides, then clamps identical to the config
+    handlers. Takes ``cfg`` (``agent_pool.llm_cfg`` or ``{}``) and ``qp``
+    (``request.query_params``) only — no ``agent_pool`` / ``Request`` /
+    ``JSONResponse`` (those stay as closure / ``create_app``-locals).
+    Returns ``(k, min_cap, max_cap)``.
+    """
+    # Base values from the server-side config (same defaults as pool/core.py L238-240).
+    try:
+        k = float(cfg.get('skill_active_target_k', 1.0))
+    except (TypeError, ValueError):
+        k = 1.0
+    try:
+        min_cap = int(cfg.get('skill_active_min_cap', 20))
+    except (TypeError, ValueError):
+        min_cap = 20
+    try:
+        max_cap = int(cfg.get('skill_active_max_cap', 200))
+    except (TypeError, ValueError):
+        max_cap = 200
+
+    # Optional unsaved overrides from the input boxes — parse only if present.
+    if 'k' in qp:
+        try:
+            k = float(qp['k'])
+        except (TypeError, ValueError):
+            pass
+    if 'min_cap' in qp:
+        try:
+            min_cap = int(qp['min_cap'])
+        except (TypeError, ValueError):
+            pass
+    if 'max_cap' in qp:
+        try:
+            max_cap = int(qp['max_cap'])
+        except (TypeError, ValueError):
+            pass
+
+    # Clamp identically to config_handlers so out-of-range input matches a real save+pass.
+    k = min(max(0.1, k), 5.0)
+    min_cap = min(max(1, min_cap), 200)
+    max_cap = min(max(min_cap, max_cap), 1000)
+    return k, min_cap, max_cap
+
+
+def _resolve_score_overrides(cfg: dict, qp) -> dict:
+    """Resolve the Phase C scoring constants for the threshold preview.
+
+    Pure helper extracted from ``api_skill_threshold``: returns
+    ``{kwarg: (value, lo, hi)}`` — base values from ``llm_cfg`` (typed via the
+    single source-of-truth ``SKILL_SCORE_SETTINGS`` table), optional query-param
+    overrides, each clamped IDENTICALLY to the Phase E config handlers. Reads
+    module globals ``SKILL_SCORE_SETTINGS`` / ``clamp_skill_setting`` directly;
+    the ``_cfg_float`` / ``_cfg_int`` helpers are local to it.
+    """
+    # Phase C scoring constants: base values from llm_cfg (same keys/defaults as pool/core.py),
+    # optional ?q0=&kq=&... overrides for live preview. Each is clamped IDENTICALLY to the
+    # Phase E config handlers via the single source-of-truth table (settings.SKILL_SCORE_SETTINGS)
+    # so a displayed number always matches what a real save+pass would compute. Out-of-range typed
+    # values are bounded exactly as they would be after saving.
+    def _cfg_float(key: str, default: float) -> float:
+        try:
+            return float(cfg.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    def _cfg_int(key: str, default: int) -> int:
+        try:
+            return int(cfg.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    # (llm_cfg key, formula kwarg name) for the 10 scoring settings — single source of truth.
+    _score_kwarg_names = {
+        'skill_score_q0': 'q0',
+        'skill_score_kq': 'kq',
+        'skill_score_nhalf': 'nhalf',
+        'skill_score_ghalf': 'ghalf',
+        'skill_score_rflood': 'rflood',
+        'skill_score_tau_turns': 'tau_turns',
+        'skill_score_dq': 'dq',
+        'skill_score_nmin': 'nmin',
+        'skill_fair_window_turns': 'fair_window_turns',
+        'skill_max_evictions_per_pass': 'max_evictions_per_pass',
+    }
+    # Base value from llm_cfg (typed via the table), then clamped to [lo, hi] from the table.
+    score_overrides = {}
+    for cfg_key, kwarg in _score_kwarg_names.items():
+        spec = SKILL_SCORE_SETTINGS[cfg_key]
+        val = _cfg_float(cfg_key, spec['default']) if spec['type'] is float else _cfg_int(cfg_key, spec['default'])
+        score_overrides[kwarg] = (clamp_skill_setting(cfg_key, val), spec['lo'], spec['hi'])
+
+    # Optional unsaved overrides from the input boxes — parse only if present + parseable.
+    for key, (val, lo, hi) in score_overrides.items():
+        if key in qp:
+            try:
+                val = float(qp[key]) if '.' in qp[key] else int(qp[key])
+            except (TypeError, ValueError):
+                pass  # keep the cfg value on unparseable input
+        score_overrides[key] = (min(max(lo, val), hi), lo, hi)
+    return score_overrides
+
+
 def build_skills_router(agent_pool) -> 'APIRouter':
     """Build the skill-invalidation route family as a module-level APIRouter.
 
@@ -641,89 +747,10 @@ def build_skills_router(agent_pool) -> 'APIRouter':
         if not sm:
             return JSONResponse(status_code=503, content={'message': 'Skill system unavailable'})
         cfg = (agent_pool.llm_cfg or {}) if hasattr(agent_pool, 'llm_cfg') else {}
-
-        # Base values from the server-side config (same defaults as pool/core.py L238-240).
-        try:
-            k = float(cfg.get('skill_active_target_k', 1.0))
-        except (TypeError, ValueError):
-            k = 1.0
-        try:
-            min_cap = int(cfg.get('skill_active_min_cap', 20))
-        except (TypeError, ValueError):
-            min_cap = 20
-        try:
-            max_cap = int(cfg.get('skill_active_max_cap', 200))
-        except (TypeError, ValueError):
-            max_cap = 200
-
-        # Optional unsaved overrides from the input boxes — parse only if present.
         qp = request.query_params
-        if 'k' in qp:
-            try:
-                k = float(qp['k'])
-            except (TypeError, ValueError):
-                pass
-        if 'min_cap' in qp:
-            try:
-                min_cap = int(qp['min_cap'])
-            except (TypeError, ValueError):
-                pass
-        if 'max_cap' in qp:
-            try:
-                max_cap = int(qp['max_cap'])
-            except (TypeError, ValueError):
-                pass
 
-        # Clamp identically to config_handlers so out-of-range input matches a real save+pass.
-        k = min(max(0.1, k), 5.0)
-        min_cap = min(max(1, min_cap), 200)
-        max_cap = min(max(min_cap, max_cap), 1000)
-
-        # Phase C scoring constants: base values from llm_cfg (same keys/defaults as pool/core.py),
-        # optional ?q0=&kq=&... overrides for live preview. Each is clamped IDENTICALLY to the
-        # Phase E config handlers via the single source-of-truth table (settings.SKILL_SCORE_SETTINGS)
-        # so a displayed number always matches what a real save+pass would compute. Out-of-range typed
-        # values are bounded exactly as they would be after saving.
-        def _cfg_float(key: str, default: float) -> float:
-            try:
-                return float(cfg.get(key, default))
-            except (TypeError, ValueError):
-                return default
-
-        def _cfg_int(key: str, default: int) -> int:
-            try:
-                return int(cfg.get(key, default))
-            except (TypeError, ValueError):
-                return default
-
-        # (llm_cfg key, formula kwarg name) for the 10 scoring settings — single source of truth.
-        _score_kwarg_names = {
-            'skill_score_q0': 'q0',
-            'skill_score_kq': 'kq',
-            'skill_score_nhalf': 'nhalf',
-            'skill_score_ghalf': 'ghalf',
-            'skill_score_rflood': 'rflood',
-            'skill_score_tau_turns': 'tau_turns',
-            'skill_score_dq': 'dq',
-            'skill_score_nmin': 'nmin',
-            'skill_fair_window_turns': 'fair_window_turns',
-            'skill_max_evictions_per_pass': 'max_evictions_per_pass',
-        }
-        # Base value from llm_cfg (typed via the table), then clamped to [lo, hi] from the table.
-        score_overrides = {}
-        for cfg_key, kwarg in _score_kwarg_names.items():
-            spec = SKILL_SCORE_SETTINGS[cfg_key]
-            val = _cfg_float(cfg_key, spec['default']) if spec['type'] is float else _cfg_int(cfg_key, spec['default'])
-            score_overrides[kwarg] = (clamp_skill_setting(cfg_key, val), spec['lo'], spec['hi'])
-
-        # Optional unsaved overrides from the input boxes — parse only if present + parseable.
-        for key, (val, lo, hi) in score_overrides.items():
-            if key in qp:
-                try:
-                    val = float(qp[key]) if '.' in qp[key] else int(qp[key])
-                except (TypeError, ValueError):
-                    pass  # keep the cfg value on unparseable input
-            score_overrides[key] = (min(max(lo, val), hi), lo, hi)
+        k, min_cap, max_cap = _resolve_threshold_params(cfg, qp)
+        score_overrides = _resolve_score_overrides(cfg, qp)
 
         return sm.compute_rebalance_preview(
             k=k, min_cap=min_cap, max_cap=max_cap,
