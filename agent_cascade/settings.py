@@ -670,6 +670,21 @@ LOG_RETENTION_DAYS: int = int(os.getenv('AGENT_CASCADE_LOG_RETENTION_DAYS', 30))
 LOG_RETENTION_INTERVAL_HOURS: int = int(os.getenv('AGENT_CASCADE_LOG_RETENTION_INTERVAL_HOURS', 6))
 # True (default): gzip stale logs into each root's archive/<name>.jsonl.gz. False: delete them outright.
 LOG_RETENTION_ARCHIVE: bool = os.getenv('AGENT_CASCADE_LOG_RETENTION_ARCHIVE', '1').strip().lower() not in ('0', 'false', 'off', 'no')
+# ── 7z log + L2-spine archive (housekeeping; runs alongside the gzip path above, not instead of it) ──
+# Additively packs <workspace>/logs/*.jsonl, <workspace>/logs/**/spine/*.jsonl (L2 spines) and
+# <workspace>/telemetry/*.jsonl older than the cutoff into one 7z, then removes the sources.
+# Inert when py7zr is not installed (logs a warning and no-ops). Env-only knobs (no UI).
+# False = the 7z sweep is fully disabled.
+LOGS_ARCHIVE_7Z: bool = os.getenv('AGENT_CASCADE_LOGS_ARCHIVE_7Z', '1').strip().lower() not in ('0', 'false', 'off', 'no')
+# Logs/spines modified more than this many days ago are eligible to pack. 0 = off (no sweep).
+LOGS_ARCHIVE_RETENTION_DAYS: int = int(os.getenv('AGENT_CASCADE_LOGS_ARCHIVE_RETENTION_DAYS', 7))
+# True (default): run a one-shot sweep on a daemon thread at server startup (non-blocking).
+LOGS_ARCHIVE_ON_STARTUP: bool = os.getenv('AGENT_CASCADE_LOGS_ARCHIVE_ON_STARTUP', '1').strip().lower() not in ('0', 'false', 'off', 'no')
+# Target archive path. Empty = <workspace>/logs/logs_archive.7z (next to the files being packed).
+LOGS_ARCHIVE_PATH: str = os.getenv('AGENT_CASCADE_LOGS_ARCHIVE_PATH', '')
+# Hard floor: the N most-recent files per root are always kept, even if older than the cutoff,
+# so a long absence can never pack an entire root down to zero. 0 disables the floor (pure cutoff).
+LOGS_MIN_KEEP: int = int(os.getenv('AGENT_CASCADE_LOGS_MIN_KEEP', 20))
 AGENT_MAX_AUTO_ROLLBACKS: int = int(os.getenv('AGENT_CASCADE_MAX_AUTO_ROLLBACKS', 5))  # Max loop recovery retries
 # ── Two-tier loop detection ──
 # Tier 1 — exact matcher (exact_loop_detect.py). Rollback still respects auto_rollback_on_loop / max_auto_rollbacks.

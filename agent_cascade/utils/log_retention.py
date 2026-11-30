@@ -16,6 +16,7 @@ lock written by ``telemetry.py``) means another writer may still hold the file o
 """
 
 import gzip
+import os
 import shutil
 import threading
 import time
@@ -194,3 +195,250 @@ def start_log_retention_scheduler(
         return thread
     except Exception as e:
         raise RuntimeError(f"Failed to start log retention scheduler: {e}") from e
+
+
+# ── 7z additive log + L2-spine archive (runs alongside the gzip path above) ──────────
+# The gzip path keeps a per-file <root>/archive/<name>.jsonl.gz; this path instead packs
+# everything into ONE rolling <workspace>/logs/logs_archive.7z and removes the sources.
+# 7z has no safe in-place append, so a pack = copy the live archive to a temp file, append
+# the new entries into the temp, then atomically rename over the target — a crash mid-write
+# leaves the prior archive untouched. Two sweeps (e.g. startup + a future interval caller)
+# are serialized by _7Z_PACK_LOCK.
+
+
+_7Z_PACK_LOCK = threading.Lock()
+
+
+def _default_archive_7z_path() -> Path:
+    """Default 7z target: ``<instance-aware workspace logs root>/logs_archive.7z``.
+
+    Colocated with the swept files (next to ``<workspace>/logs/*.jsonl``). A single-instance
+    deployment gets the plain ``logs/`` root; named instances get ``logs_<id>/``, matching how
+    the writers and :func:`_default_sweep_roots` isolate per-instance data.
+    """
+    base = Path(DEFAULT_WORKSPACE)
+    return Path(make_instance_dir(str(base / 'logs'))) / 'logs_archive.7z'
+
+
+def _7z_arcname(f: Path, root: Path) -> str:
+    """Stable, collision-free archive name for one file: root name + path relative to that root.
+
+    Deterministic across runs (root.name is fixed for a given deployment), and distinct across the
+    separate sweep roots, so the by-arcname dedup guard in :func:`archive_old_logs_7z` is sound.
+    Spine files keep their ``.../spine/`` structure, preserving the drill-in link between a
+    packed L2 spine and the session log it belongs to.
+    A reused log basename could collide and be (conservatively) left un-archived rather than
+    double-packed — log basenames carry instance + timestamp and are effectively unique in practice.
+    """
+    return str(Path(root.name) / f.relative_to(root)).replace('\\', '/')
+
+
+def _collect_root_candidates_7z(root: Path, cutoff: float, min_keep: int, result: dict) -> list:
+    """Collect this root's files that are safe AND old enough to pack, applying the min-keep floor.
+
+    Scans the top level ``*.jsonl`` plus every ``*/spine/*.jsonl`` under the root (recursive, so
+    L2 spines at any depth are covered while ``archive/``/``backups/``/etc. — which contain no
+    ``spine/`` dir — are never matched). A file is skipped when its mtime is at/after ``cutoff``
+    (likely still being written) or a sibling ``<name>.jsonl.lock`` exists (an active writer may
+    still hold it). Per-file ``OSError``s are collected into ``result['errors']`` and never abort.
+
+    After the guards, the survivors (candidates) are the only files age-eligible to pack. The
+    floor keeps the ``min_keep`` most-recent of them (hard floor, regardless of age) and packs the
+    rest oldest-first; ``min_keep == 0`` disables the floor. Accumulates ``skipped_min_keep`` (the
+    number of age-eligible files protected by the floor) into result.
+
+    Returns:
+        List of ``(path, size_bytes)`` pairs in newest-first order (the floor keeps the newest
+        ``min_keep``; the returned tail is the oldest survivors, which is the batch to pack).
+    """
+    candidates = []  # (path, st_mtime, st_size)
+    for f in list(root.glob('*.jsonl')) + list(root.rglob('spine/*.jsonl')):
+        try:
+            if not f.is_file():
+                continue
+            st = f.stat()
+            if st.st_mtime >= cutoff:
+                continue  # fresh file — likely still being written
+            if Path(str(f) + '.lock').exists():
+                continue  # a sibling lock implies a possibly active writer
+            candidates.append((f, st.st_mtime, st.st_size))
+        except OSError as e:
+            result['errors'].append(f"Failed to process {f}: {e}")
+            continue  # one bad file must never abort the whole sweep
+
+    if not candidates:
+        return []
+
+    # Hard floor: never pack the N most-recent survivors, so a long absence can't wipe a root.
+    candidates.sort(key=lambda c: c[1], reverse=True)  # newest first
+    if min_keep > 0:
+        result['skipped_min_keep'] += min(min_keep, len(candidates))
+        candidates = candidates[min_keep:]  # keep the newest N; the tail is oldest
+    return [(f, size) for (f, _mtime, size) in candidates]
+
+
+def archive_old_logs_7z(
+    retention_days: int | None = None,
+    min_keep: int | None = None,
+    archive_path: Path | str | None = None,
+    roots: list[Path | str] | None = None,
+) -> dict:
+    """Additively pack old, inactive ``*.jsonl`` logs + L2 spines into one 7z, then remove sources.
+
+    Sweeps each root (default: workspace logs + telemetry, see :func:`_default_sweep_roots`) for
+    top-level ``*.jsonl`` plus every ``*/spine/*.jsonl``, applying the same active-file guards as
+    the gzip path (mtime cutoff + ``.lock`` sibling) and the ``LOGS_MIN_KEEP`` hard floor per root,
+    then appends the survivors into ``archive_path`` and unlinks them. The archive grows
+    monotonically; files already present (by arcname) are never re-added, so re-running with
+    nothing new is a no-op. The write is atomic (copy live -> append into temp -> rename over),
+    and the whole operation is serialized by :data:`_7Z_PACK_LOCK`.
+
+    Inert by default: if ``LOGS_ARCHIVE_7Z`` is False or ``retention_days <= 0`` it returns a
+    zeroed result without touching py7zr; if ``py7zr`` is not importable it logs a warning and
+    returns a no-op. A failed pack never raises and never corrupts the existing archive — the
+    sources are only removed after the rename has committed.
+
+    Args:
+        retention_days: Days-ago cutoff; files modified older than this are eligible. Defaults to
+            ``settings.LOGS_ARCHIVE_RETENTION_DAYS``. ``<= 0`` disables the sweep (no-op).
+        min_keep: Per-root floor of most-recent files to always keep. Defaults to
+            ``settings.LOGS_MIN_KEEP``. ``0`` disables the floor.
+        archive_path: Target ``.7z``. Defaults to ``settings.LOGS_ARCHIVE_PATH`` if set, else
+            :func:`_default_archive_7z_path`.
+        roots: Directories to sweep. Defaults to :func:`_default_sweep_roots`. A single root can
+            be passed for tests/ad-hoc callers (its top level + its ``spine/`` subtree are swept).
+
+    Returns:
+        Dict with ``'packed'`` (files newly added + removed this call, int), ``'bytes_freed'``
+        (their gross on-disk bytes, int), ``'errors'`` (list of str), and ``'skipped_min_keep'``
+        (age-eligible files protected by the floor, int).
+    """
+    result = {'packed': 0, 'bytes_freed': 0, 'errors': [], 'skipped_min_keep': 0}
+
+    from agent_cascade import settings
+    if not settings.LOGS_ARCHIVE_7Z:
+        return result  # feature disabled — don't even attempt the sweep
+    if retention_days is None:
+        retention_days = settings.LOGS_ARCHIVE_RETENTION_DAYS
+    if retention_days <= 0:
+        return result  # off-state
+    if min_keep is None:
+        min_keep = settings.LOGS_MIN_KEEP
+    if archive_path is None:
+        configured = settings.LOGS_ARCHIVE_PATH
+        archive_path = Path(configured) if configured else _default_archive_7z_path()
+    else:
+        archive_path = Path(archive_path)
+
+    # Inert by default: a missing py7zr must not raise — degrade to a logged no-op.
+    try:
+        import py7zr
+    except ImportError as e:
+        from agent_cascade.log import logger
+        logger.warning(f"logs_archive_7z skipped: py7zr not installed ({e})")
+        result['errors'].append(f"py7zr unavailable, sweep skipped: {e}")
+        return result
+
+    roots = [Path(r) for r in roots] if roots is not None else _default_sweep_roots()
+    cutoff = time.time() - retention_days * 86400
+
+    # Phase 1 — collect age-eligible survivors across all roots (guards + floor). No archive write.
+    to_pack = []  # (path, size, arcname)
+    for root in roots:
+        if not root.exists():
+            continue
+        for f, size in _collect_root_candidates_7z(root, cutoff, min_keep, result):
+            to_pack.append((f, size, _7z_arcname(f, root)))
+    if not to_pack:
+        return result
+
+    added = []  # (path, size) actually committed into the archive this call
+    with _7Z_PACK_LOCK:
+        tmp = archive_path.with_name(archive_path.name + f'.tmp{os.getpid()}')
+        try:
+            existing = set()
+            if archive_path.exists():
+                with py7zr.SevenZipFile(str(archive_path), 'r') as zf:
+                    existing = set(zf.getnames())  # arcnames already in the live archive
+                shutil.copy2(archive_path, tmp)  # work on a copy: the live file is never written
+            with py7zr.SevenZipFile(str(tmp), 'a') as zf:  # mode 'a' creates if tmp is new
+                for f, size, arc in to_pack:
+                    if arc in existing:
+                        continue  # already safely archived — never double-add
+                    zf.write(str(f), arcname=arc)
+                    existing.add(arc)
+                    added.append((f, size))
+            if not added:
+                # Every candidate was already archived — discard the temp, archive untouched.
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                return result
+            os.replace(str(tmp), str(archive_path))  # atomic swap only after the full write
+        except Exception as e:  # noqa: BLE001 — must never raise out; keep the live archive intact
+            from agent_cascade.log import logger
+            logger.warning(f"logs_archive_7z failed to write {archive_path}: {e}")
+            result['errors'].append(f"Failed to write {archive_path}: {e}")
+            try:
+                tmp.unlink()  # discard the half-written temp; the prior archive is untouched
+            except OSError:
+                pass
+            added = []
+            return result
+
+    # Phase 2 — the rename committed; now it is safe to remove the archived sources (best effort).
+    for f, size in added:
+        try:
+            f.unlink()
+            result['packed'] += 1
+            result['bytes_freed'] += size
+        except OSError as e:
+            result['errors'].append(f"Archived but failed to remove {f}: {e}")
+
+    return result
+
+
+def _logs_archive_7z_worker() -> None:
+    """One-shot background body for :func:`start_logs_archive_7z_thread`.
+
+    Runs the sweep immediately (no sleep-first, unlike the interval scheduler). A failure is
+    logged and swallowed — this never raises out of the thread and never blocks server boot.
+    """
+    try:
+        result = archive_old_logs_7z()
+        from agent_cascade.log import logger
+        if result['packed'] > 0:
+            logger.info(f"logs_archive_7z: packed {result['packed']} files, "
+                        f"freed {result['bytes_freed'] / (1024 * 1024):.1f} MB, "
+                        f"kept {result['skipped_min_keep']} under the min-keep floor")
+        for err in result['errors']:
+            logger.warning(f"logs_archive_7z error: {err}")
+    except Exception as e:
+        from agent_cascade.log import logger
+        logger.error(f"logs_archive_7z startup sweep failed (non-critical): {e}")
+
+
+def start_logs_archive_7z_thread() -> threading.Thread:
+    """Launch a one-shot daemon thread that runs :func:`archive_old_logs_7z` immediately.
+
+    Runs in parallel with server startup (non-blocking — the thread does not delay boot). A
+    failure is logged and swallowed inside the thread; a failed sweep is non-critical.
+
+    Returns:
+        The started Thread object (daemon=True).
+
+    Raises:
+        RuntimeError: If the thread cannot be started. The caller treats this as non-critical
+            (a failed archive must never take the server down).
+    """
+    try:
+        thread = threading.Thread(
+            target=_logs_archive_7z_worker,
+            name='logs-archive-7z',
+            daemon=True,
+        )
+        thread.start()
+        return thread
+    except Exception as e:
+        raise RuntimeError(f"Failed to start logs_archive_7z thread: {e}") from e

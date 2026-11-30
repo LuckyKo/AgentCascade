@@ -3549,6 +3549,15 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         except Exception as e:
             logger.warning(f"Log retention scheduler failed to start (non-critical): {e}")
 
+    # Start the 7z log/spine archive sweep (non-critical; one-shot daemon thread, runs in parallel with boot)
+    from agent_cascade.settings import LOGS_ARCHIVE_ON_STARTUP
+    from agent_cascade.utils.log_retention import start_logs_archive_7z_thread
+    if LOGS_ARCHIVE_ON_STARTUP:
+        try:
+            start_logs_archive_7z_thread()
+        except Exception as e:
+            logger.warning(f"logs_archive_7z startup thread failed to start (non-critical): {e}")
+
     return app
 
 
