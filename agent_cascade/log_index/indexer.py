@@ -169,7 +169,8 @@ def _describe_markdown(text: str) -> str:
 
 def update_index(log_dir: Path, *, full: bool = False,
                  vault_roots: list[Path] | None = None,
-                 skill_root: Path | None = None) -> dict[str, int]:
+                 skill_root: Path | None = None,
+                 include_knowledge: bool = True) -> dict[str, int]:
     """Build/update the FTS5 index for ``log_dir`` plus the knowledge corpus.
 
     Args:
@@ -179,6 +180,8 @@ def update_index(log_dir: Path, *, full: bool = False,
             None/empty skips memory scanning.
         skill_root: The resolved ``agents/global/skills`` directory. None or a
             non-existent path skips skill scanning.
+        include_knowledge: When False, skip the knowledge scan entirely (fast
+            path for log-only searches). Default True.
 
     Returns:
         Counts: ``indexed`` (log entries inserted), ``skipped`` (log lines read but
@@ -187,7 +190,8 @@ def update_index(log_dir: Path, *, full: bool = False,
         ``knowledge_indexed`` (knowledge entries inserted), ``knowledge_skipped``
         (knowledge files read but not re-indexed, or unreadable this pass).
     """
-    return LogIndexer(log_dir, vault_roots=vault_roots, skill_root=skill_root).update(full=full)
+    return LogIndexer(log_dir, vault_roots=vault_roots, skill_root=skill_root).update(
+        full=full, include_knowledge=include_knowledge)
 
 
 class LogIndexer:
@@ -221,7 +225,8 @@ class LogIndexer:
             raise
         return con
 
-    def update(self, *, full: bool = False) -> dict[str, int]:
+    def update(self, *, full: bool = False,
+               include_knowledge: bool = True) -> dict[str, int]:
         """Index logs then knowledge. See :func:`update_index`."""
         if not is_fts5_available():
             # No FTS5 module: an honest empty result rather than a partial/missing table.
@@ -236,7 +241,10 @@ class LogIndexer:
                 con.execute('DELETE FROM knowledge_meta')
                 con.commit()
             log_counts = self._index_logs(con)
-            knowledge_counts = self._index_knowledge(con)
+            if include_knowledge:
+                knowledge_counts = self._index_knowledge(con)
+            else:
+                knowledge_counts = {'indexed': 0, 'skipped': 0}
         finally:
             con.close()
 

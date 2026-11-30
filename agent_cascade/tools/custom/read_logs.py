@@ -470,10 +470,14 @@ class ReadLogs(BaseTool):
 
         try:
             log_dir = get_session_log_dir(self.agent_pool)
+            source = params.get('source')
+            # Skip the (potentially large) knowledge scan when only logs are requested.
+            include_knowledge = source != 'log'
             update_index(
                 log_dir,
                 vault_roots=resolve_vault_roots(self.agent_pool),
                 skill_root=resolve_skill_root(self.agent_pool),
+                include_knowledge=include_knowledge,
             )
             hits = search_all(
                 index_path_for(log_dir),
