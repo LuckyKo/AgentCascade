@@ -588,7 +588,7 @@ class SessionIOMixin:
             else:
                 result['messages'].append(item)
         elif isinstance(item, list):
-            filtered = self._filter_dicts(item, '_parse_json_line')
+            filtered = SessionIOMixin._filter_dicts(item, '_parse_json_line')
             result['messages'].extend(filtered)
 
         return result
