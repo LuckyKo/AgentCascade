@@ -361,6 +361,56 @@ def pool_ab(candidates: dict[str, CohortRow], baseline_hash: str
     return sorted(pairs, key=lambda t: t[0].prompt_hash)
 
 
+def _evaluate_gates(candidate: CohortRow, baseline: CohortRow,
+                    thresholds: dict) -> tuple[list[str], bool, str, str, float]:
+    """Gate math G-H1/G-H2/G-C1/G-C2 over an already-poolable baseline (§3).
+
+    Pure math only; the P0/P1/P2 early returns and the final status decision
+    stay in ``run_gate``. Returns ``(failing, gc1_fail, gc1_note, advisory,
+    cost_pct)``:
+      ``failing``  — hard-gate (G-H1/G-H2) failure strings.
+      ``gc1_fail`` / ``gc1_note`` — composite cost/efficiency verdict.
+      ``advisory`` — G-C2 latency note (never changes the status).
+      ``cost_pct`` — surfaced for ``run_gate``'s G-C1 HOLD reasoning text.
+    """
+    failing: list[str] = []
+    # G-H1: loops/retries per task not materially up.
+    loops_pct = _rel_pct(candidate.loops_per_task, baseline.loops_per_task)
+    retries_pct = _rel_pct(candidate.retries_per_task, baseline.retries_per_task)
+    if loops_pct > thresholds['GH1_regres_pct']:
+        failing.append(f'G-H1:loops+{loops_pct:.0f}%')
+    if retries_pct > thresholds['GH1_regres_pct']:
+        failing.append(f'G-H1:retries+{retries_pct:.0f}%')
+
+    # G-H2: quality floor — tool_acc/edit_acc >= -3 pts, cycles/task <= +20%.
+    tool_pts = candidate.tool_acc - baseline.tool_acc
+    edit_pts = candidate.edit_acc - baseline.edit_acc
+    cyc_pct = _rel_pct(candidate.coder_review_per_task, baseline.coder_review_per_task)
+    if tool_pts < thresholds['GH2_tool_acc_floor_pts']:
+        failing.append(f'G-H2:tool_acc{tool_pts:+.1f}pts')
+    if edit_pts < thresholds['GH2_tool_acc_floor_pts']:
+        failing.append(f'G-H2:edit_acc{edit_pts:+.1f}pts')
+    if cyc_pct > thresholds['GH2_cycles_cap_pct']:
+        failing.append(f'G-H2:cycles+{cyc_pct:.0f}%')
+
+    # G-C1 composite: cost/task within +15% OR efficiency pays (>=20% fewer
+    # llm-calls/task or cycles/task). Hard-fail (G-H*) dominates if present.
+    cost_pct = _rel_pct(candidate.cost_per_task, baseline.cost_per_task)
+    llm_pct = _rel_pct(candidate.llm_calls_per_task, baseline.llm_calls_per_task)
+    gc1_release = (llm_pct <= -thresholds['GC1_efficiency_release_pct']
+                   or cyc_pct <= -thresholds['GC1_efficiency_release_pct'])
+    gc1_fail = not (cost_pct <= thresholds['GC1_cost_cap_pct'] or gc1_release)
+    gc1_note = (f'G-C1 cost{cost_pct:+.0f}%'
+                + (', efficiency release' if gc1_release and cost_pct > thresholds['GC1_cost_cap_pct'] else ''))
+
+    # G-C2: latency — advisory only, recorded but never changes the status.
+    latency_pct = _rel_pct(candidate.latency_p50_ms, baseline.latency_p50_ms)
+    advisory = (f'G-C2 latency{latency_pct:+.0f}% (> +{int(thresholds['GC2_latency_cap_pct'])}% advisory)'
+                if latency_pct > thresholds['GC2_latency_cap_pct'] else '')
+
+    return failing, gc1_fail, gc1_note, advisory, cost_pct
+
+
 def run_gate(candidate: CohortRow, baseline: CohortRow | None, thresholds: dict,
              candidate_diff_ready: bool = False, single_variable: bool = False
              ) -> GateDecision:
@@ -410,40 +460,8 @@ def run_gate(candidate: CohortRow, baseline: CohortRow | None, thresholds: dict,
             deltas=deltas,
         )
 
-    failing: list[str] = []
-    # G-H1: loops/retries per task not materially up.
-    loops_pct = _rel_pct(candidate.loops_per_task, baseline.loops_per_task)
-    retries_pct = _rel_pct(candidate.retries_per_task, baseline.retries_per_task)
-    if loops_pct > thresholds['GH1_regres_pct']:
-        failing.append(f'G-H1:loops+{loops_pct:.0f}%')
-    if retries_pct > thresholds['GH1_regres_pct']:
-        failing.append(f'G-H1:retries+{retries_pct:.0f}%')
-
-    # G-H2: quality floor — tool_acc/edit_acc >= -3 pts, cycles/task <= +20%.
-    tool_pts = candidate.tool_acc - baseline.tool_acc
-    edit_pts = candidate.edit_acc - baseline.edit_acc
-    cyc_pct = _rel_pct(candidate.coder_review_per_task, baseline.coder_review_per_task)
-    if tool_pts < thresholds['GH2_tool_acc_floor_pts']:
-        failing.append(f'G-H2:tool_acc{tool_pts:+.1f}pts')
-    if edit_pts < thresholds['GH2_tool_acc_floor_pts']:
-        failing.append(f'G-H2:edit_acc{edit_pts:+.1f}pts')
-    if cyc_pct > thresholds['GH2_cycles_cap_pct']:
-        failing.append(f'G-H2:cycles+{cyc_pct:.0f}%')
-
-    # G-C1 composite: cost/task within +15% OR efficiency pays (>=20% fewer
-    # llm-calls/task or cycles/task). Hard-fail (G-H*) dominates if present.
-    cost_pct = _rel_pct(candidate.cost_per_task, baseline.cost_per_task)
-    llm_pct = _rel_pct(candidate.llm_calls_per_task, baseline.llm_calls_per_task)
-    gc1_release = (llm_pct <= -thresholds['GC1_efficiency_release_pct']
-                   or cyc_pct <= -thresholds['GC1_efficiency_release_pct'])
-    gc1_fail = not (cost_pct <= thresholds['GC1_cost_cap_pct'] or gc1_release)
-    gc1_note = (f'G-C1 cost{cost_pct:+.0f}%'
-                + (', efficiency release' if gc1_release and cost_pct > thresholds['GC1_cost_cap_pct'] else ''))
-
-    # G-C2: latency — advisory only, recorded but never changes the status.
-    latency_pct = _rel_pct(candidate.latency_p50_ms, baseline.latency_p50_ms)
-    advisory = (f'G-C2 latency{latency_pct:+.0f}% (> +{int(thresholds['GC2_latency_cap_pct'])}% advisory)'
-                if latency_pct > thresholds['GC2_latency_cap_pct'] else '')
+    failing, gc1_fail, gc1_note, advisory, cost_pct = _evaluate_gates(
+        candidate, baseline, thresholds)
 
     # Hard gates fail -> HOLD (composite-fail is logged separately below).
     if failing:
