@@ -43,6 +43,7 @@ def _make_instance(name='Maine', nest_depth=0):
     inst.instance_name = name
     inst.agent_class = 'coder'
     inst._nest_depth = nest_depth
+    inst._in_blocking_tool = None
     return inst
 
 
