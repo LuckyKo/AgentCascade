@@ -2024,6 +2024,99 @@ class TelemetryCollector:
                 for k, v in self._session_stats.items()
             }
 
+        d = self._compute_derived_metrics(stats)
+        tool_success_rates = self._compute_tool_success_rates(stats)
+
+        return {
+            'session_id': self.session_id,
+            'total_runs': stats['total_runs'],
+            'total_user_runs': stats['total_user_runs'],
+            'total_llm_calls': stats['total_llm_calls'],
+            'total_tool_calls': stats['total_tool_calls'],
+            'total_input_tokens_est': stats['total_input_tokens_est'],
+            'total_output_tokens_est': stats['total_output_tokens_est'],
+            'total_streamed_output_tokens': stats.get('total_streamed_output_tokens', 0),
+            'total_tokens': d['total_tokens'],
+            'avg_tps': round(d['avg_tps'], 1),
+            'avg_llm_latency_ms': round(d['avg_llm_latency'], 1),
+            'avg_tool_latency_ms': round(d['avg_tool_latency'], 1),
+            'call_agent_count': d['call_agent_count'],
+            'call_agent_latency_ms': stats.get('call_agent_latency_ms', 0),
+            'total_loops_detected': stats['total_loops_detected'],
+            'loops_outer': stats.get('loops_outer', 0),
+            'loops_inner': stats.get('loops_inner', 0),
+            'total_auto_continues': stats.get('total_auto_continues', 0),
+            'total_retries': stats['total_retries'],
+            'total_compressions': stats['total_compressions'],
+            'total_compaction_validation_losses': stats.get('total_compaction_validation_losses', 0),
+            'write_failures': stats.get('write_failures', 0),
+            'agent_instance_calls': stats['agent_instance_calls'],
+            'llm_calls_by_model': dict(stats['llm_calls_by_model']),
+            'tool_effectiveness': tool_success_rates,
+            # Skill Advisor (AUTO Skill Helper — Advanced) session counters.
+            'skill_advisor_calls': stats.get('skill_advisor_calls', 0),
+            'skill_advisor_denials': stats.get('skill_advisor_denials', 0),
+            'skill_advisor_fallbacks': stats.get('skill_advisor_fallbacks', 0),
+            # ── Hint usage ──────────────────────────────────────────
+            # Additive observability of the hint path (no generation change). The
+            # skill-side action-rate is NOT derived here: it comes read-only from
+            # skill_manager.get_metrics() at the API layer (a superset approximation —
+            # total_loads includes init-time loads, so it is not a strict per-hint rate).
+            'total_hints_posted': stats.get('total_hints_posted', 0),
+            'hint_memory_entries': stats.get('hint_memory_entries', 0),
+            'hint_skill_entries': stats.get('hint_skill_entries', 0),
+            'total_hint_chars': stats.get('total_hint_chars', 0),
+            'total_memories_actioned': stats.get('total_memories_actioned', 0),
+            'memory_action_rate': d['memory_action_rate'],
+            # RFC 9211 prompt-cache hit/miss counters + derived hit ratio.
+            'llm_cache_hits': stats.get('llm_cache_hits', 0),
+            'llm_cache_misses': stats.get('llm_cache_misses', 0),
+            'llm_cache_unknown': stats.get('llm_cache_unknown', 0),
+            'llm_cache_hit_ratio': d['llm_cache_hit_ratio'],
+            # Coverage, NOT a hit rate: fraction of ALL LLM calls that were classifiable
+            # (classified/total). Distinct from llm_cache_hit_ratio above, which is
+            # hits/(hits+misses) over only the classified calls.
+            'llm_cache_classified_ratio': d['llm_cache_classified_ratio'],
+            # ── Cache-waste diagnosis ─────────────────────────────────────────────
+            # Wasted prompt tokens + how many misses were detected, provider-agnostic.
+            # llm_wasted_cost ($-only) is surfaced ONLY when MODEL_PRICING is configured;
+            # without pricing the key is absent so consumers see no misleading $-value.
+            'llm_wasted_tokens': stats.get('llm_wasted_tokens', 0),
+            'llm_waste_count': stats.get('llm_waste_count', 0),
+            **({'llm_wasted_cost': round(stats.get('llm_wasted_cost', 0.0), 6)}
+               if MODEL_PRICING else {}),
+            # Session spend ($) across priced calls. Present ONLY when > 0, so a
+            # default-off / unpriced install (no priced endpoint) emits no key
+            # and consumers never render a misleading "$0".
+            **({'session_cost': round(stats.get('session_cost', 0.0), 6)}
+               if stats.get('session_cost', 0.0) > 0 else {}),
+            # ── Raw time totals ──────────────────────────────────────
+            # Exposed so the session cards/tables can be reconciled without re-adding
+            # averages. All are agent-exclusive work sums; with parallel agents they
+            # can exceed real elapsed time.
+            'total_llm_latency_ms': stats.get('total_llm_latency_ms', 0),
+            'total_ttft_ms': stats.get('total_ttft_ms', 0),
+            'total_streaming_time_ms': stats.get('total_streaming_time_ms', 0),
+            'total_tool_latency_ms': stats.get('total_tool_latency_ms', 0),
+            # Sum of turn wall-clock durations (equals the sum of the Agent Class
+            # Usage "Turn Time" column when every turn has a class).
+            'total_turn_time_ms': stats.get('total_turn_time_ms', 0),
+            # Kept for API compatibility. It is *not* wall-clock: it is the sum of
+            # LLM + non-call_agent tool latency, and excludes call_agent wait (nested
+            # child time, already counted under the child's own instance), sleeping,
+            # queue/slot waits and idle time. See total_turn_time_ms for the
+            # turn-duration view.
+            'wallclock_ms': stats.get('total_llm_latency_ms', 0) + stats.get('total_tool_latency_ms', 0),
+        }
+
+    def _compute_derived_metrics(self, stats: Dict) -> Dict:
+        """Compute the derived session-level metrics from a stats snapshot.
+
+        Pure computation over the deep-copied ``stats`` dict. Returns the eight
+        derived keys (total_tokens, avg_tps, avg_llm_latency, avg_tool_latency,
+        call_agent_count, llm_cache_hit_ratio, memory_action_rate,
+        llm_cache_classified_ratio) consumed by get_session_summary.
+        """
         # Calculate derived metrics
         total_tokens = stats['total_input_tokens_est'] + stats['total_output_tokens_est']
         total_streaming_time_sec = stats.get('total_streaming_time_ms', 0) / 1000
@@ -2061,6 +2154,19 @@ class TelemetryCollector:
         _total_llm = stats.get('total_llm_calls', 0)
         llm_cache_classified_ratio = round(_cache_total / _total_llm, 3) if _total_llm > 0 else None
 
+        return {
+            'total_tokens': total_tokens,
+            'avg_tps': avg_tps,
+            'avg_llm_latency': avg_llm_latency,
+            'avg_tool_latency': avg_tool_latency,
+            'call_agent_count': call_agent_count,
+            'llm_cache_hit_ratio': llm_cache_hit_ratio,
+            'memory_action_rate': memory_action_rate,
+            'llm_cache_classified_ratio': llm_cache_classified_ratio,
+        }
+
+    def _compute_tool_success_rates(self, stats: Dict) -> Dict:
+        """Build the per-tool success-rate/latency map from a stats snapshot."""
         # Tool success rates
         tool_success_rates = {}
         for name, count in stats['tool_calls_by_name'].items():
@@ -2071,88 +2177,7 @@ class TelemetryCollector:
                 'success_rate': round((count - failures) / count * 100, 1) if count > 0 else 100.0,
                 'avg_latency_ms': round(stats['tool_latency_by_name'].get(name, 0) / count, 1) if count > 0 else 0,
             }
-
-        return {
-            'session_id': self.session_id,
-            'total_runs': stats['total_runs'],
-            'total_user_runs': stats['total_user_runs'],
-            'total_llm_calls': stats['total_llm_calls'],
-            'total_tool_calls': stats['total_tool_calls'],
-            'total_input_tokens_est': stats['total_input_tokens_est'],
-            'total_output_tokens_est': stats['total_output_tokens_est'],
-            'total_streamed_output_tokens': stats.get('total_streamed_output_tokens', 0),
-            'total_tokens': total_tokens,
-            'avg_tps': round(avg_tps, 1),
-            'avg_llm_latency_ms': round(avg_llm_latency, 1),
-            'avg_tool_latency_ms': round(avg_tool_latency, 1),
-            'call_agent_count': call_agent_count,
-            'call_agent_latency_ms': stats.get('call_agent_latency_ms', 0),
-            'total_loops_detected': stats['total_loops_detected'],
-            'loops_outer': stats.get('loops_outer', 0),
-            'loops_inner': stats.get('loops_inner', 0),
-            'total_auto_continues': stats.get('total_auto_continues', 0),
-            'total_retries': stats['total_retries'],
-            'total_compressions': stats['total_compressions'],
-            'total_compaction_validation_losses': stats.get('total_compaction_validation_losses', 0),
-            'write_failures': stats.get('write_failures', 0),
-            'agent_instance_calls': stats['agent_instance_calls'],
-            'llm_calls_by_model': dict(stats['llm_calls_by_model']),
-            'tool_effectiveness': tool_success_rates,
-            # Skill Advisor (AUTO Skill Helper — Advanced) session counters.
-            'skill_advisor_calls': stats.get('skill_advisor_calls', 0),
-            'skill_advisor_denials': stats.get('skill_advisor_denials', 0),
-            'skill_advisor_fallbacks': stats.get('skill_advisor_fallbacks', 0),
-            # ── Hint usage ──────────────────────────────────────────
-            # Additive observability of the hint path (no generation change). The
-            # skill-side action-rate is NOT derived here: it comes read-only from
-            # skill_manager.get_metrics() at the API layer (a superset approximation —
-            # total_loads includes init-time loads, so it is not a strict per-hint rate).
-            'total_hints_posted': stats.get('total_hints_posted', 0),
-            'hint_memory_entries': stats.get('hint_memory_entries', 0),
-            'hint_skill_entries': stats.get('hint_skill_entries', 0),
-            'total_hint_chars': stats.get('total_hint_chars', 0),
-            'total_memories_actioned': stats.get('total_memories_actioned', 0),
-            'memory_action_rate': memory_action_rate,
-            # RFC 9211 prompt-cache hit/miss counters + derived hit ratio.
-            'llm_cache_hits': stats.get('llm_cache_hits', 0),
-            'llm_cache_misses': stats.get('llm_cache_misses', 0),
-            'llm_cache_unknown': stats.get('llm_cache_unknown', 0),
-            'llm_cache_hit_ratio': llm_cache_hit_ratio,
-            # Coverage, NOT a hit rate: fraction of ALL LLM calls that were classifiable
-            # (classified/total). Distinct from llm_cache_hit_ratio above, which is
-            # hits/(hits+misses) over only the classified calls.
-            'llm_cache_classified_ratio': llm_cache_classified_ratio,
-            # ── Cache-waste diagnosis ─────────────────────────────────────────────
-            # Wasted prompt tokens + how many misses were detected, provider-agnostic.
-            # llm_wasted_cost ($-only) is surfaced ONLY when MODEL_PRICING is configured;
-            # without pricing the key is absent so consumers see no misleading $-value.
-            'llm_wasted_tokens': stats.get('llm_wasted_tokens', 0),
-            'llm_waste_count': stats.get('llm_waste_count', 0),
-            **({'llm_wasted_cost': round(stats.get('llm_wasted_cost', 0.0), 6)}
-               if MODEL_PRICING else {}),
-            # Session spend ($) across priced calls. Present ONLY when > 0, so a
-            # default-off / unpriced install (no priced endpoint) emits no key
-            # and consumers never render a misleading "$0".
-            **({'session_cost': round(stats.get('session_cost', 0.0), 6)}
-               if stats.get('session_cost', 0.0) > 0 else {}),
-            # ── Raw time totals ──────────────────────────────────────
-            # Exposed so the session cards/tables can be reconciled without re-adding
-            # averages. All are agent-exclusive work sums; with parallel agents they
-            # can exceed real elapsed time.
-            'total_llm_latency_ms': stats.get('total_llm_latency_ms', 0),
-            'total_ttft_ms': stats.get('total_ttft_ms', 0),
-            'total_streaming_time_ms': stats.get('total_streaming_time_ms', 0),
-            'total_tool_latency_ms': stats.get('total_tool_latency_ms', 0),
-            # Sum of turn wall-clock durations (equals the sum of the Agent Class
-            # Usage "Turn Time" column when every turn has a class).
-            'total_turn_time_ms': stats.get('total_turn_time_ms', 0),
-            # Kept for API compatibility. It is *not* wall-clock: it is the sum of
-            # LLM + non-call_agent tool latency, and excludes call_agent wait (nested
-            # child time, already counted under the child's own instance), sleeping,
-            # queue/slot waits and idle time. See total_turn_time_ms for the
-            # turn-duration view.
-            'wallclock_ms': stats.get('total_llm_latency_ms', 0) + stats.get('total_tool_latency_ms', 0),
-        }
+        return tool_success_rates
 
     def get_config_comparison(self) -> List[Dict]:
         """Get per-config stats for A/B comparison.
