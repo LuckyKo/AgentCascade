@@ -20,6 +20,8 @@ import pytest
 from agent_cascade.log_index import (
     DEFAULT_DB_NAME,
     index_path_for,
+    search_all,
+    search_knowledge,
     search_logs,
     update_index,
 )
@@ -101,6 +103,43 @@ class TestInitialBuild:
         assert hits[0].name == 'fallback'
 
 
+class TestUnicodeLineSeparators:
+    """Regression for the M1 ``splitlines()`` bug: a raw U+2028/U+2029 inside a JSON
+    string value must NOT split the physical JSONL line. The log writer emits these
+    characters raw (``ensure_ascii=False``); ``splitlines()`` treated them as line
+    breaks, which dropped the record from the index and corrupted the append cursor.
+    """
+
+    def _raw_2028_line(self, content):
+        # ensure_ascii=False keeps U+2028 RAW in the serialized line — exactly what
+        # the real agent logger writes to the JSONL file.
+        return json.dumps({'role': 'user', 'content': content,
+                           'timestamp': '2026-01-01T00:00:00'}, ensure_ascii=False)
+
+    def test_raw_2028_in_content_is_a_single_indexed_row(self, log_dir):
+        line = self._raw_2028_line('before\u2028after quantum')
+        assert '\u2028' in line and '\n' not in line  # sanity: one physical line
+        f = log_dir / 'orch.jsonl'
+        f.write_text('\n'.join([json.dumps(METADATA), line]) + '\n', encoding='utf-8')
+        counts = update_index(log_dir, sync=True)
+        # One record line -> exactly one indexed row (not 0 dropped, not 2 fragments).
+        assert counts['indexed'] == 1
+        assert _row_count(index_path_for(log_dir)) == 1
+        # The token AFTER the U+2028 is searchable, proving the line stayed whole.
+        assert len(search_logs(index_path_for(log_dir), 'quantum')) == 1
+
+    def test_raw_2028_does_not_double_index_on_append(self, log_dir):
+        line = self._raw_2028_line('keep\u2028me alpha')
+        f = log_dir / 'orch.jsonl'
+        f.write_text('\n'.join([json.dumps(METADATA), line]) + '\n', encoding='utf-8')
+        update_index(log_dir, sync=True)
+        _append_log(f, [_entry('user', 'followup beta')])
+        second = update_index(log_dir, sync=True)
+        # Only the new line is indexed; the U+2028 line is not re-indexed (cursor ok).
+        assert second['indexed'] == 1
+        assert _row_count(index_path_for(log_dir)) == 2
+
+
 class TestIncremental:
 
     def test_second_call_with_no_changes_indexes_zero(self, log_dir):
@@ -110,6 +149,7 @@ class TestIncremental:
         update_index(log_dir, sync=True)
         counts = update_index(log_dir, sync=True)
         assert counts == {'indexed': 0, 'skipped': 0, 'rescanned': 0, 'errors': 0,
+                          'log_partial': False,
                           'knowledge_indexed': 0, 'knowledge_skipped': 0,
                           'knowledge_partial': False}
         assert _row_count(index_path_for(log_dir)) == 2
@@ -265,6 +305,24 @@ class TestQuery:
     def test_empty_query_returns_empty(self, db):
         assert search_logs(db, '   ') == []
 
+    def test_missing_knowledge_table_returns_empty(self, db):
+        """M2: a partially built index (knowledge table absent) yields [], not an error.
+
+        ``_run`` maps a 'no such table' OperationalError to an empty result so a
+        log-only search (or a half-built index) is not 400'd. A genuine bad MATCH
+        still raises SearchError, so this must not be confused with swallowing.
+        """
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute('DROP TABLE knowledge_entries')
+            con.commit()
+        finally:
+            con.close()
+        assert search_knowledge(db, 'anything') == []
+        assert search_all(db, 'anything', source='memory') == []
+        # The log corpus is untouched by the drop and still queries.
+        assert len(search_logs(db, 'deploy')) >= 1
+
 
 class TestDbLocation:
 
@@ -276,3 +334,107 @@ class TestDbLocation:
         expected = log_dir / DEFAULT_DB_NAME
         assert index_path_for(log_dir) == expected
         assert expected.exists()
+
+
+class TestByteCursorMigration:
+
+    def test_null_byte_cursor_falls_back_to_full_rescan(self, log_dir):
+        """A meta row with a NULL ``indexed_bytes`` (a DB that predates the column)
+        must still index an append correctly via full re-scan — no under/over-index.
+
+        Guard: without the ``indexed_bytes is not None`` check, the grew path would
+        treat a NULL offset as "seek to 0 / skip N lines", re-indexing the already-
+        stored prefix under shifted line numbers (duplicates). The assertion on the
+        exact row count and per-token count catches that.
+        """
+        f = log_dir / 'orch.jsonl'
+        _write_log(f, [json.dumps(METADATA), _entry('user', 'alpha'), _entry('user', 'beta')])
+        update_index(log_dir, sync=True)
+        db = index_path_for(log_dir)
+        # Simulate a pre-migration row: blank the byte cursor but keep mtime/size/
+        # inode, so the next append still enters the grew branch and must NOT trust
+        # the missing offset.
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute('UPDATE log_index_meta SET indexed_bytes = NULL')
+            con.commit()
+        finally:
+            con.close()
+        _append_log(f, [_entry('user', 'gamma')])
+        update_index(log_dir, sync=True)
+        assert _row_count(db) == 3                       # alpha, beta, gamma — no dup, none missed
+        assert len(search_logs(db, 'alpha')) == 1
+        assert len(search_logs(db, 'beta')) == 1
+        assert len(search_logs(db, 'gamma')) == 1
+
+    def test_zero_byte_cursor_grow_append_indexes_at_correct_line(self, log_dir):
+        """Regression: a file first indexed WHILE EMPTY persists a
+        (indexed_lines=0, indexed_bytes=0) cursor. The next append must seek to
+        byte 0 — not skip the seek. The old ``if base_bytes:`` guard skipped the
+        seek on a zero cursor, but ``readline()`` had already consumed line 1, so
+        the first content line was dropped and every line number shifted by one.
+
+        Asserting the EXACT line_no of the first content entry catches both the
+        drop and the off-by-one. (Buggy: the entry lands at line_no 1; correct: 2,
+        because the metadata wrapper is line 1.)
+        """
+        f = log_dir / 'orch.jsonl'
+        f.write_text('', encoding='utf-8')               # logger-created empty file
+        update_index(log_dir, sync=True)
+        db = index_path_for(log_dir)
+        assert _row_count(db) == 0                       # nothing indexable yet
+        # Cursor is (lines=0, bytes=0); grow the file and re-index.
+        _append_log(f, [json.dumps(METADATA), _entry('user', 'firstline')])
+        update_index(log_dir, sync=True)
+        con = sqlite3.connect(str(db))
+        try:
+            line_nos = [r[0] for r in con.execute(
+                'SELECT line_no FROM log_entries WHERE content LIKE ?',
+                ('%firstline%',)).fetchall()]
+        finally:
+            con.close()
+        assert line_nos == [2]                           # present, at line 2 — no drop, no shift
+
+
+class TestPerFileRollback:
+
+    def test_failed_rescan_restores_old_rows_without_leak(self, log_dir, monkeypatch):
+        """A re-scan that fails AFTER the old rows are DELETEd must roll back only
+        that file (savepoint) — the old rows survive, nothing half-written, and a
+        healthy sibling stays committed.
+
+        Guard: remove the ROLLBACK TO/RELEASE on the failure path and the open
+        savepoint is folded into the pass-level commit, so the bad file's DELETE
+        lands and its rows silently vanish. This test asserts they are still there.
+        """
+        from agent_cascade.log_index import indexer as _ix
+
+        good = log_dir / 'good.jsonl'
+        bad = log_dir / 'bad.jsonl'
+        _write_log(good, [json.dumps(METADATA), _entry('user', 'keep goodline')])
+        _write_log(bad, [json.dumps(METADATA), _entry('user', 'keep badline')])
+        db = index_path_for(log_dir)
+        update_index(log_dir, sync=True)
+        assert _row_count(db) == 2
+
+        # Rewrite the bad file SHORTER (a shrink, same inode) with content whose
+        # message line carries a marker the patched parser turns into a hard error.
+        # Shrink forces the non-append full-rescan path: the old rows are DELETEd,
+        # then the re-index dies on the marker line before inserting anything new.
+        _write_log(bad, [json.dumps(METADATA), _entry('user', 'BOOM')])
+        orig = _ix.LogIndexer._parse_entry_line
+
+        def boom(self, line, instance_default):
+            if 'BOOM' in line:
+                raise RuntimeError('injected parse failure')
+            return orig(self, line, instance_default)
+
+        monkeypatch.setattr(_ix.LogIndexer, '_parse_entry_line', boom)
+        counts = update_index(log_dir, sync=True)
+
+        # Failed re-scan rolled back: old rows restored, new content never committed,
+        # the healthy file unaffected. errors == 1 proves the bad file was attempted.
+        assert counts['errors'] == 1
+        assert len(search_logs(db, 'keep badline')) == 1   # restored by the savepoint
+        assert len(search_logs(db, 'BOOM')) == 0           # never committed
+        assert len(search_logs(db, 'keep goodline')) == 1

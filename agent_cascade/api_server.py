@@ -2670,10 +2670,13 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
         def _run():
             log_dir = get_session_log_dir(agent_pool)
+            # Skip the (potentially large) knowledge scan when only logs are
+            # requested — mirrors the read_logs tool path.
             update_index(
                 log_dir,
                 vault_roots=resolve_vault_roots(agent_pool),
                 skill_root=resolve_skill_root(agent_pool),
+                include_knowledge=(source != 'log'),
             )
             return [asdict(h) for h in search_all(
                 index_path_for(log_dir), q, source=source, instance=instance,

@@ -2,6 +2,7 @@ import glob as _glob
 import json
 import logging
 import re
+import sqlite3
 from pathlib import Path
 
 from agent_cascade.prompts.dna import TOOL_METADATA
@@ -487,7 +488,11 @@ class ReadLogs(BaseTool):
                 role=params.get('role'),
                 limit=params.get('limit', 20),
             )
-        except (SearchError, ImportError, OSError) as e:
+        except SearchError as e:
+            return f'Error: search query failed: {e}'
+        except sqlite3.Error as e:
+            return f'Error: index database error: {e}'
+        except (ImportError, OSError) as e:
             return f'Error: index build failed: {e}'
 
         lines = [f"OK: Search '{search}' hits {len(hits)}", '```']
@@ -495,6 +500,9 @@ class ReadLogs(BaseTool):
             lines.append(f'[{h.source}] {h.name} {h.timestamp} {h.role.upper()} {h.file_path}:{h.line_no}')
             lines.append(f'  {h.snippet}')
         lines.append('```')
+        if idx_result.get('log_partial'):
+            lines.append('[note] Log index is still building (time budget hit). '
+                         'Results may be incomplete — re-run the search on the next turn for full coverage.')
         if idx_result.get('knowledge_partial'):
             lines.append('[note] Knowledge index is still building (time budget hit). '
                         'Results may be incomplete — re-run the search on the next turn for full coverage.')

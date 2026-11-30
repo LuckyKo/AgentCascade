@@ -134,7 +134,10 @@ class TestSearchMode:
         _log_dir(pool)  # ensure the dir exists so the run reaches the query
         self._prebuild(pool)
         result = _tool(pool).call({'search': 'AND OR ('})
-        assert result.startswith('Error: index build failed:')
+        # A bad MATCH is a SearchError from the query step, not an index-build
+        # failure — the tool now names the failing stage explicitly.
+        assert result.startswith('Error: search query failed:')
+        assert 'fts5: syntax error' in result
 
     def test_limit_clamped_in_output(self, pool):
         log_dir = _log_dir(pool)

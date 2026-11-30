@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 from functools import lru_cache
 from pathlib import Path
 
@@ -42,6 +43,12 @@ DEFAULT_DB_NAME = 'log_index.db'
 #: on the same DB without erroring, short enough to fail fast under contention.
 _BUSY_TIMEOUT_MS = 5000
 
+#: Single-writer lock around index builds. WAL lets readers run during a write,
+#: but two concurrent ``update()`` calls could each read a stale ``log_index_meta``
+#: snapshot and make conflicting append/re-scan decisions for the same file. A
+#: process-wide lock serializes builds; read-only searches never take it.
+_INDEX_LOCK = threading.Lock()
+
 # DDL for the log corpus. Regular (contentful) FTS5 so DELETE-by-file works for
 # re-indexing. file_path / line_no are UNINDEXED (stored, not tokenized) so a
 # hit can be located back to a file:line.
@@ -53,18 +60,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS log_entries USING fts5(
 );
 """
 
-# ``indexed_lines`` is a cursor: the number of newline-terminated PHYSICAL lines
-# consumed by the last index pass (including blank / marker lines that were not
-# turned into entries). On an append we skip exactly this many physical lines
-# before indexing the tail. A trailing line without a terminator is an in-progress
-# write, so it is left out of the cursor and re-read once the write completes.
+# ``indexed_lines`` is the number of newline-terminated PHYSICAL lines consumed by
+# the last index pass (including blank / marker lines that were not turned into
+# entries); it anchors the ``line_no`` numbering of appended rows. ``indexed_bytes``
+# is the byte offset (in UTF-8 bytes) through the newline of that last complete
+# line. On an append we seek straight to ``indexed_bytes`` and index only the tail,
+# so reading the already-indexed prefix is O(0), not O(file). A trailing line
+# without a terminator is an in-progress write, so it is left out of both cursors
+# and re-read once the write completes. NULL ``indexed_bytes`` means "unknown"
+# (a row written before this column existed) and forces a full re-scan that heals
+# itself on the next pass.
 _LOG_META_DDL = """
 CREATE TABLE IF NOT EXISTS log_index_meta(
   file_path TEXT PRIMARY KEY,
   mtime_ns INTEGER,
   size INTEGER,
   inode INTEGER,
-  indexed_lines INTEGER
+  indexed_lines INTEGER,
+  indexed_bytes INTEGER
 );
 """
 
@@ -147,7 +160,11 @@ def _describe_markdown(text: str) -> str:
                         return val
             body = text[end + 4:]
         else:
-            body = text
+            # No closing '---': not real frontmatter. Drop the stray '---' header
+            # line so it is not mistaken for the first body line. The only caller
+            # reads files via ``read_text`` (text mode = universal newlines), so
+            # line endings are already '\n' — a '---\r\n' branch would be dead.
+            body = text[4:] if text.startswith('---\n') else text
     else:
         body = text
 
@@ -174,9 +191,10 @@ def update_index(log_dir: Path, *, full: bool = False,
                  sync: bool = False) -> dict[str, int]:
     """Build/update the FTS5 index for ``log_dir`` plus the knowledge corpus.
 
-    First-time build creates the DB and FTS5 tables (a few seconds); subsequent
-    calls are incremental (typically < 1 s). The knowledge scan is capped at
-    5 s per pass (time budget), so even a full first build stays under ~7 s.
+    First-time build creates the DB and FTS5 tables; subsequent calls are
+    incremental (typically < 1 s). Each corpus scan is capped by a time budget
+    (logs 30 s, knowledge 5 s), so a single pass stays responsive and defers the
+    remaining files to the next call rather than blocking the caller.
 
     Args:
         log_dir: Instance-scoped directory holding ``*.jsonl`` session logs.
@@ -191,7 +209,9 @@ def update_index(log_dir: Path, *, full: bool = False,
 
     Returns:
         Counts: ``indexed``, ``skipped``, ``rescanned``, ``errors``,
-        ``knowledge_indexed``, ``knowledge_skipped``, ``knowledge_partial``.
+        ``log_partial``, ``knowledge_indexed``, ``knowledge_skipped``,
+        ``knowledge_partial``. The ``*_partial`` flags are True when that corpus's
+        time budget was hit and the remaining work is deferred to the next call.
     """
     indexer = LogIndexer(log_dir, vault_roots=vault_roots, skill_root=skill_root)
     return indexer.update(full=full, include_knowledge=include_knowledge)
@@ -221,8 +241,26 @@ class LogIndexer:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         con = sqlite3.connect(str(self.db_path))
         try:
+            # Manual transaction control: a build does an explicit BEGIN, nests a
+            # SAVEPOINT per file, and does one COMMIT at the end, so a bulk pass is
+            # a single fsync and a bad file rolls back its own rows without undoing
+            # the good ones. This write-side connection only; the read side keeps
+            # sqlite3's default (implicit) transaction handling.
+            con.isolation_level = None
             con.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
+            # WAL lets readers query while a writer commits; persistent per-DB, so
+            # re-setting it on every connection is idempotent and safe.
+            con.execute('PRAGMA journal_mode=WAL')
             con.executescript(_LOG_DDL + _LOG_META_DDL + _KNOWLEDGE_DDL + _KNOWLEDGE_META_DDL)
+            # Backfill indexed_bytes on DBs created before the column existed
+            # (CREATE TABLE IF NOT EXISTS leaves an existing table untouched). A
+            # NULL value means the byte cursor is unknown and forces a full
+            # re-scan that rewrites a correct offset. Idempotent: re-running raises
+            # "duplicate column" on a DB that already has it, which we swallow.
+            try:
+                con.execute('ALTER TABLE log_index_meta ADD COLUMN indexed_bytes INTEGER')
+            except sqlite3.OperationalError:
+                pass
         except sqlite3.Error:
             con.close()
             raise
@@ -235,19 +273,36 @@ class LogIndexer:
             # No FTS5 module: an honest empty result rather than a partial/missing table.
             logger.debug('[LOG_INDEX] FTS5 unavailable; skipping index build')
             return {'indexed': 0, 'skipped': 0, 'rescanned': 0, 'errors': 0,
-                    'knowledge_indexed': 0, 'knowledge_skipped': 0}
+                    'log_partial': False,
+                    'knowledge_indexed': 0, 'knowledge_skipped': 0,
+                    'knowledge_partial': False}
 
         con = self._connect()
         try:
-            if full:
-                con.execute('DELETE FROM log_index_meta')
-                con.execute('DELETE FROM knowledge_meta')
-                con.commit()
-            log_counts = self._index_logs(con)
-            if include_knowledge:
-                knowledge_counts = self._index_knowledge(con)
-            else:
-                knowledge_counts = {'indexed': 0, 'skipped': 0, 'partial': False}
+            # Single-writer: serialize meta-snapshot reads and mutations so two
+            # concurrent builds can't both see stale meta and double/miss rows.
+            with _INDEX_LOCK:
+                # One explicit transaction per pass: all inserts/meta-writes from
+                # both corpora are persisted by a single COMMIT at the end, so a
+                # bulk build pays one fsync rather than one per file. Bad files are
+                # rolled back individually (savepoint) inside _index_one_log so a
+                # swallowed per-file error never lands partial rows in the commit.
+                con.execute('BEGIN')
+                try:
+                    if full:
+                        con.execute('DELETE FROM log_index_meta')
+                        con.execute('DELETE FROM knowledge_meta')
+                    log_counts = self._index_logs(con)
+                    if include_knowledge:
+                        knowledge_counts = self._index_knowledge(con)
+                    else:
+                        knowledge_counts = {'indexed': 0, 'skipped': 0, 'partial': False}
+                    con.commit()
+                except Exception:
+                    # Derived index: dropping the whole (uncommitted) pass loses
+                    # nothing — the next call rebuilds the skipped work.
+                    con.rollback()
+                    raise
         finally:
             con.close()
 
@@ -256,6 +311,7 @@ class LogIndexer:
             'skipped': log_counts['skipped'],
             'rescanned': log_counts['rescanned'],
             'errors': log_counts['errors'],
+            'log_partial': log_counts.get('partial', False),
             'knowledge_indexed': knowledge_counts['indexed'],
             'knowledge_skipped': knowledge_counts['skipped'],
             'knowledge_partial': knowledge_counts.get('partial', False),
@@ -263,17 +319,33 @@ class LogIndexer:
 
     # ── Log corpus ──────────────────────────────────────────────────────────
 
-    def _index_logs(self, con: sqlite3.Connection) -> dict[str, int]:
-        """Scan ``log_dir/*.jsonl`` and update ``log_entries``. Returns log counts."""
-        counts = {'indexed': 0, 'skipped': 0, 'rescanned': 0, 'errors': 0}
+    #: Time budget (seconds) for the log scan per pass. A first-time build over a
+    #: large log dir must not freeze the caller; remaining files are picked up on
+    #: the next pass. Generous vs. the knowledge budget because the log corpus is
+    #: the larger, append-heavy one.
+    _LOG_TIME_BUDGET_S = 30.0
+
+    def _index_logs(self, con: sqlite3.Connection) -> dict[str, int | bool]:
+        """Scan ``log_dir/*.jsonl`` and update ``log_entries``. Returns log counts.
+
+        ``partial`` is True when the time budget was hit and the remaining files
+        are deferred to the next pass.
+        """
+        import time as _time
+        counts: dict[str, int | bool] = {'indexed': 0, 'skipped': 0,
+                                         'rescanned': 0, 'errors': 0, 'partial': False}
         if not self.log_dir.is_dir():
             return counts
 
-        meta = {row[0]: (row[1], row[2], row[3], row[4]) for row in
-                con.execute('SELECT file_path, mtime_ns, size, inode, indexed_lines '
-                            'FROM log_index_meta')}
+        meta = {row[0]: (row[1], row[2], row[3], row[4], row[5]) for row in
+                con.execute('SELECT file_path, mtime_ns, size, inode, indexed_lines, '
+                            'indexed_bytes FROM log_index_meta')}
 
+        deadline = _time.monotonic() + self._LOG_TIME_BUDGET_S
         for file_path in sorted(self.log_dir.glob('*.jsonl')):
+            if _time.monotonic() > deadline:
+                counts['partial'] = True
+                break  # defer remaining files to the next pass
             if not file_path.is_file():
                 continue
             key = str(file_path)
@@ -293,10 +365,18 @@ class LogIndexer:
                        old) -> dict[str, int]:
         """Index one log file. ``old`` is the stored meta tuple or None.
 
-        The fast path (unchanged) consumes zero lines. The append path reuses the
-        ``indexed_lines`` cursor. Otherwise (first sight / shrink / inode change /
-        full) the file is DELETEd and fully re-indexed — this is what makes
-        compaction (atomic temp + ``os.replace`` → new inode) correct.
+        Fast path (unchanged mtime/size/inode) consumes zero work. Append path
+        (same inode, strictly larger size, known byte cursor) seeks straight to
+        the stored ``indexed_bytes`` offset and indexes only the new tail, so the
+        already-indexed prefix is never read, decoded, split, or looped again.
+        Otherwise (first sight / shrink / inode change / full / a NULL cursor
+        from a DB that predates ``indexed_bytes``) the file is DELETEd and fully
+        re-indexed — this is what makes compaction (atomic temp + ``os.replace``
+        → new inode) correct. All writes run inside a SAVEPOINT so a mid-file
+        failure rolls back just this file (the caller swallows the error and the
+        next pass retries it); the enclosing pass does the single COMMIT.
+
+        ``old`` layout: (mtime_ns, size, inode, indexed_lines, indexed_bytes).
         """
         st = os.stat(file_path)
         mtime_ns, size, inode = st.st_mtime_ns, st.st_size, st.st_ino
@@ -304,54 +384,86 @@ class LogIndexer:
         if old is not None and (old[0], old[1], old[2]) == (mtime_ns, size, inode):
             return {'indexed': 0, 'skipped': 0, 'rescanned': 0}
 
-        grew = old is not None and size > old[1] and inode == old[2]
-        if grew:
-            cursor = old[3]
-            rescanned = 0
-        else:
-            cursor = 0
-            rescanned = 1 if old is not None else 0
-            con.execute('DELETE FROM log_entries WHERE file_path = ?', (key,))
+        # Append is only safe when the file grew at the same inode AND we have a
+        # known byte cursor. A NULL indexed_bytes (a row from before the column
+        # existed) cannot seek, so it falls through to the full re-scan below.
+        can_append = (old is not None and size > old[1] and inode == old[2]
+                      and old[4] is not None)
 
-        text = file_path.read_text(encoding='utf-8', errors='replace')
-        lines = text.splitlines()
-        instance_default = self._instance_name_from_head(lines, file_path)
+        con.execute('SAVEPOINT fp')
+        try:
+            if can_append:
+                rescanned = 0
+                base_lines, base_bytes = old[3], old[4]
+                with file_path.open('rb') as fh:
+                    head = fh.readline()          # line 1: instance_name (tiny read)
+                    # Seek unconditionally. base_bytes == 0 (a file first indexed
+                    # while empty) must still rewind to byte 0 here: readline() has
+                    # already consumed line 1, so skipping the seek would drop it and
+                    # shift every line number by one.
+                    fh.seek(base_bytes)
+                    tail = fh.read()
+            else:
+                rescanned = 1 if old is not None else 0
+                base_lines, base_bytes = 0, 0
+                con.execute('DELETE FROM log_entries WHERE file_path = ?', (key,))
+                raw = file_path.read_bytes()
+                head = raw.split(b'\n', 1)[0] if raw else b''
+                tail = raw
 
-        # A trailing line without a newline is an in-progress write (the writer
-        # has not flushed its terminator yet). Do NOT index it and do NOT count it
-        # in the cursor: store only the newline-terminated line count so the
-        # completed line is re-read (and correctly indexed) on the next pass.
-        consumed = len(lines) if text.endswith('\n') else max(len(lines) - 1, 0)
+            # Split on b'\n' ONLY (not splitlines(), which also breaks on
+            # U+2028/U+2029 that legitimately appear inside JSON string values and
+            # would corrupt both the line count and the JSON object they sit in).
+            # ``parts[-1]`` is the text after the last newline: either b'' (file
+            # ended on a newline) or an in-progress line whose terminator has not
+            # landed yet. Either way the COMPLETE, safe-to-index lines are
+            # parts[:-1], the byte cursor advances only through their newlines, and
+            # the incomplete tail is re-read whole on the next pass. (A Windows
+            # '\r\n' log leaves a trailing '\r' in each chunk, which the downstream
+            # .strip() / json tolerance removes, matching the old text-mode read.)
+            parts = tail.split(b'\n')
+            complete = parts[:-1]
+            new_bytes = base_bytes + (len(tail) - len(parts[-1]))
+            new_lines = base_lines + len(complete)
 
-        indexed = 0
-        skipped = 0
-        rows = []
-        for line_no, line in enumerate(lines, start=1):
-            if line_no > consumed:
-                break  # remainder is the incomplete trailing line — defer it.
-            if line_no <= cursor:
-                continue
-            entry = self._parse_entry_line(line, instance_default)
-            if entry is None:
-                skipped += 1
-                continue
-            inst, ts, role, content, reasoning = entry
-            rows.append((inst, ts, role, content, reasoning, key, line_no))
-            indexed += 1
+            instance_default = self._instance_name_from_head(
+                [head.decode('utf-8', 'replace')], file_path)
 
-        if rows:
-            con.executemany(
-                'INSERT INTO log_entries '
-                '(instance_name, timestamp, role, content, reasoning_content, '
-                'file_path, line_no) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                rows)
-        con.execute(
-            'INSERT INTO log_index_meta (file_path, mtime_ns, size, inode, indexed_lines) '
-            'VALUES (?, ?, ?, ?, ?) '
-            'ON CONFLICT(file_path) DO UPDATE SET mtime_ns=excluded.mtime_ns, '
-            'size=excluded.size, inode=excluded.inode, indexed_lines=excluded.indexed_lines',
-            (key, mtime_ns, size, inode, consumed))
-        con.commit()
+            indexed = 0
+            skipped = 0
+            rows = []
+            for line_no, chunk in enumerate(complete, start=base_lines + 1):
+                entry = self._parse_entry_line(
+                    chunk.decode('utf-8', 'replace'), instance_default)
+                if entry is None:
+                    skipped += 1
+                    continue
+                inst, ts, role, content, reasoning = entry
+                rows.append((inst, ts, role, content, reasoning, key, line_no))
+                indexed += 1
+
+            if rows:
+                con.executemany(
+                    'INSERT INTO log_entries '
+                    '(instance_name, timestamp, role, content, reasoning_content, '
+                    'file_path, line_no) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    rows)
+            con.execute(
+                'INSERT INTO log_index_meta (file_path, mtime_ns, size, inode, '
+                'indexed_lines, indexed_bytes) VALUES (?, ?, ?, ?, ?, ?) '
+                'ON CONFLICT(file_path) DO UPDATE SET mtime_ns=excluded.mtime_ns, '
+                'size=excluded.size, inode=excluded.inode, '
+                'indexed_lines=excluded.indexed_lines, '
+                'indexed_bytes=excluded.indexed_bytes',
+                (key, mtime_ns, size, inode, new_lines, new_bytes))
+            con.execute('RELEASE fp')
+        except Exception:
+            # Undo only this file's rows/meta so the pass-level COMMIT never
+            # persists a half-indexed file; the next pass re-scans it from scratch.
+            con.execute('ROLLBACK TO fp')
+            con.execute('RELEASE fp')
+            raise
+
         return {'indexed': indexed, 'skipped': skipped, 'rescanned': rescanned}
 
     @staticmethod
@@ -461,7 +573,6 @@ class LogIndexer:
                 (key, st.st_mtime_ns, st.st_size))
             counts['indexed'] += 1
 
-        con.commit()
         return counts
 
     def _knowledge_files(self):

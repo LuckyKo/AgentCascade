@@ -68,6 +68,9 @@ def _connect_read(db_path: Path) -> sqlite3.Connection:
     con = sqlite3.connect(str(db_path))
     try:
         con.execute('PRAGMA busy_timeout=5000')
+        # WAL lets readers run concurrently with a writer. Persistent per-DB, so
+        # setting it here is idempotent and matches the writer.
+        con.execute('PRAGMA journal_mode=WAL')
     except sqlite3.Error:
         con.close()
         raise
@@ -83,12 +86,20 @@ def _run(db_path: Path, sql: str, params: tuple) -> list[tuple]:
     error. A missing table / bad MATCH raises ``sqlite3.OperationalError``, which
     is surfaced as :class:`SearchError` with the FTS5 parser message so the caller
     can report it as a 400.
+
+    A ``no such table`` error is treated as an empty result, not a failure: a
+    partially built index (or one where only the other corpus was scanned) may be
+    missing this table; querying it should yield nothing rather than 400 the caller.
     """
     con = None
     try:
         con = _connect_read(db_path)
         rows = con.execute(sql, params).fetchall()
         return rows
+    except sqlite3.OperationalError as e:
+        if 'no such table' in str(e).lower():
+            return []
+        raise SearchError(str(e)) from e
     except sqlite3.Error as e:
         raise SearchError(str(e)) from e
     finally:
