@@ -129,44 +129,31 @@ class InstanceSnapshot:
     llm_override: Dict[str, Any]
     kv: Optional[Dict[str, Any]] = None
 
+    #: Ordered ``json_key == attribute name`` pairs — SINGLE SOURCE OF TRUTH shared
+    #: by ``to_dict`` (emits in this order) and ``from_dict`` (reads in this order).
+    #: Add a restorable field = add the dataclass annotation above + one name in
+    #: ``_REQUIRED_FIELDS`` (or ``_FIELDS`` if optional); never edit the two method
+    #: bodies in lockstep. The last entry (``kv``) is optional; the rest are
+    #: required, so a missing one raises ``KeyError`` on restore.
+    _REQUIRED_FIELDS = (
+        'identity', 'clocks', 'log', 'state', 'compression', 'system_prompt',
+        'token_counters', 'budget', 'loop_detection', 'mcp', 'memory_hints',
+        'llm_override',
+    )
+    _FIELDS = _REQUIRED_FIELDS + ('kv',)
+
     def to_dict(self) -> Dict[str, Any]:
-        return {
-            'identity': self.identity,
-            'clocks': self.clocks,
-            'log': self.log,
-            'state': self.state,
-            'compression': self.compression,
-            'system_prompt': self.system_prompt,
-            'token_counters': self.token_counters,
-            'budget': self.budget,
-            'loop_detection': self.loop_detection,
-            'mcp': self.mcp,
-            'memory_hints': self.memory_hints,
-            'llm_override': self.llm_override,
-            'kv': self.kv,
-        }
+        return {name: getattr(self, name) for name in self._FIELDS}
 
     @classmethod
     def from_dict(cls, raw: dict) -> 'InstanceSnapshot':
-        """Reconstruct from a ``to_dict`` payload (exact key mirror)."""
+        """Reconstruct from a ``to_dict`` payload (exact key mirror of ``_FIELDS``)."""
         if not isinstance(raw, dict):
             raise TypeError('InstanceSnapshot.from_dict expects a dict')
         _validate_state_block(raw['state'])
-        return cls(
-            identity=raw['identity'],
-            clocks=raw['clocks'],
-            log=raw['log'],
-            state=raw['state'],
-            compression=raw['compression'],
-            system_prompt=raw['system_prompt'],
-            token_counters=raw['token_counters'],
-            budget=raw['budget'],
-            loop_detection=raw['loop_detection'],
-            mcp=raw['mcp'],
-            memory_hints=raw['memory_hints'],
-            llm_override=raw['llm_override'],
-            kv=raw.get('kv'),
-        )
+        data = {name: raw[name] for name in cls._REQUIRED_FIELDS}   # strict: KeyError on missing
+        data['kv'] = raw.get('kv')                                  # optional: defaults to None
+        return cls(**data)
 
 
 @dataclass
@@ -190,35 +177,32 @@ class PoolStateSnapshot:
     terminated_instances: List[str] = field(default_factory=list)
     instance_summaries: Dict[str, str] = field(default_factory=dict)
 
+    #: Ordered ``json_key == attribute name`` pairs — SINGLE SOURCE OF TRUTH shared
+    #: by ``to_dict`` (emits in this order) and ``from_dict`` (reads in this order).
+    #: Add a field = add the dataclass annotation above + one name here; never edit
+    #: the two method bodies in lockstep. Every field carries a ``default_factory``,
+    #: so ``from_dict`` lets absent keys fall through to the field default rather
+    #: than duplicating that default in a per-field ``raw.get(name, <default>)``.
+    _FIELDS = (
+        'active_stack', 'children', 'blocking_calls', 'message_queues',
+        'halted_instances', 'compression_halted', 'terminated_instances',
+        'instance_summaries',
+    )
+
     def to_dict(self) -> Dict[str, Any]:
-        return {
-            'active_stack': self.active_stack,
-            'children': self.children,
-            'blocking_calls': self.blocking_calls,
-            'message_queues': self.message_queues,
-            'halted_instances': self.halted_instances,
-            'compression_halted': self.compression_halted,
-            'terminated_instances': self.terminated_instances,
-            'instance_summaries': self.instance_summaries,
-        }
+        return {name: getattr(self, name) for name in self._FIELDS}
 
     @classmethod
     def from_dict(cls, raw: dict) -> 'PoolStateSnapshot':
-        """Reconstruct from a ``to_dict`` payload. Declared set-like fields stay
-        ``List[str]`` (restore precomputes ``set(...)`` locally where membership
-        matters) — do not coerce here, or the type contract drifts from ``to_dict``."""
+        """Reconstruct from a ``to_dict`` payload (exact key mirror of ``_FIELDS``).
+        Declared set-like fields stay ``List[str]`` (restore precomputes ``set(...)``
+        locally where membership matters) — do not coerce here, or the type contract
+        drifts from ``to_dict``. Absent keys fall through to the dataclass
+        ``default_factory`` (a fresh ``[]``/``{}``), matching the previous per-field
+        ``raw.get(name, <same default>)`` exactly."""
         if not isinstance(raw, dict):
             raise TypeError('PoolStateSnapshot.from_dict expects a dict')
-        return cls(
-            active_stack=raw.get('active_stack', []),
-            children=raw.get('children', {}),
-            blocking_calls=raw.get('blocking_calls', []),
-            message_queues=raw.get('message_queues', {}),
-            halted_instances=raw.get('halted_instances', []),
-            compression_halted=raw.get('compression_halted', []),
-            terminated_instances=raw.get('terminated_instances', []),
-            instance_summaries=raw.get('instance_summaries', {}),
-        )
+        return cls(**{name: raw[name] for name in cls._FIELDS if name in raw})
 
 
 @dataclass
