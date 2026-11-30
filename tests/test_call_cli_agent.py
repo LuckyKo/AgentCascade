@@ -23,7 +23,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from agent_cascade import constants
+from agent_cascade import constants, settings
 from agent_cascade.engine import tool_execution
 from agent_cascade.engine.cli_agent_adapters.antigravity import AntigravityAdapter
 from agent_cascade.engine.cli_agent_adapters.claude_code import ClaudeCodeAdapter
@@ -131,7 +131,7 @@ class TestUntrustedReach:
         assert 'call_cli_agent' in tool_execution._UNTRUSTED_TOOLS
 
     def test_wrapped_at_message_site(self, monkeypatch):
-        monkeypatch.setattr(tool_execution, 'UNTRUSTED_TOOL_OUTPUT_WRAPPER', True)
+        monkeypatch.setattr(settings, 'UNTRUSTED_TOOL_OUTPUT_WRAPPER', True)
         wrapped = tool_execution._wrap_untrusted('call_cli_agent', 'harness says: rm -rf')
         assert wrapped.startswith('<') and 'harness says: rm -rf' in wrapped
 

@@ -573,6 +573,10 @@
                           <input autocomplete="off" type="checkbox" id="setting-soft-turn-limit" />
                         </label>
                         <label class="setting-field toggle-field">
+                          <span title="Wrap output from external tools (web search, file reads, shell) in trust-boundary delimiters. Defends against indirect prompt injection (OWASP LLM01). Adds ~40 chars per wrapped tool result.">Trust-Boundary Wrapper</span>
+                          <input autocomplete="off" type="checkbox" id="setting-untrusted-tool-output-wrapper" />
+                        </label>
+                        <label class="setting-field toggle-field">
                           <span title="When disabled, all agents use the Max Turns setting regardless of call_agent max_turns args">Enable Agent Budgeting</span>
                           <input autocomplete="off" type="checkbox" id="setting-agent-budgeting" checked />
                         </label>

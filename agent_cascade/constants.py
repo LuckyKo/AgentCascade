@@ -281,6 +281,7 @@ NON_LLM_KEYS: tuple[str, ...] = (
     'effort_level',  # Coarse turn/nesting/budgeting preset, execution control only, must NOT leak to LLM API
     'allow_parallel_agents',
     'state_kv_save_enabled',
+    'untrusted_tool_output_wrapper',  # Trust-boundary wrapper (OWASP LLM01): execution control, must NOT leak to LLM API
     'unload_unused_tools_post_compression',
     'safe_mode_auto_ram_floor_mb',
     'safe_mode_auto_vram_floor_mb',

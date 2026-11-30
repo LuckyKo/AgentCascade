@@ -1005,6 +1005,12 @@ class PoolSettings:
     # Soft turn limit: allow the run to continue past max_turns (with periodic wrap-up
     # warnings) up to settings.SOFT_TURN_LIMIT_ABSOLUTE_MAX. Default OFF = hard stop.
     soft_turn_limit: bool = SOFT_TURN_LIMIT
+    # Trust-boundary wrapper (OWASP LLM01): when True, tool output from the
+    # _UNTRUSTED_TOOLS allowlist is wrapped in <untrusted> delimiters and a standing
+    # trust-boundary line is injected into conv[0]. Default OFF. The env var
+    # AGENT_CASCADE_UNTRUSTED_TOOL_OUTPUT overrides this (env wins if set) for
+    # deployments that don't use the WebUI. Runtime read/writer: engine/turn_setup.py.
+    untrusted_tool_output_wrapper: bool = False
     # Cost/token-budget Slice 2: pool-default token budget (generated tokens), a
     # SECOND budget alongside the turn limit. 0 = disabled (default OFF) so the
     # turns path stays byte-identical. Per-instance token_budget (call_agent) takes

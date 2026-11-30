@@ -167,6 +167,7 @@ const POOL_SETTINGS_MAP = [
   // Core agent settings
   { id: '#setting-max-turns', prop: 'value', key: 'max_turns' },
   { id: '#setting-soft-turn-limit', prop: 'checked', key: 'soft_turn_limit' },
+  { id: '#setting-untrusted-tool-output-wrapper', prop: 'checked', key: 'untrusted_tool_output_wrapper' },
   { id: '#setting-max-rollbacks', prop: 'value', key: 'max_auto_rollbacks' },
   { id: '#setting-auto-rollback', prop: 'checked', key: 'auto_rollback_on_loop' },
   { id: '#setting-agent-budgeting', prop: 'checked', key: 'enable_agent_budgeting' },
@@ -1566,6 +1567,7 @@ function saveSettings(sendToServer) {
 
   if ($('#setting-max-turns')) s['max-turns'] = $('#setting-max-turns').value;
   if ($('#setting-soft-turn-limit')) s['soft_turn_limit'] = $('#setting-soft-turn-limit').checked;
+  if ($('#setting-untrusted-tool-output-wrapper')) s['untrusted_tool_output_wrapper'] = $('#setting-untrusted-tool-output-wrapper').checked;
   if ($('#setting-auto-continue')) s['auto-continue'] = $('#setting-auto-continue').checked;
   if ($('#setting-completion-classifier')) s['completion-classifier'] = $('#setting-completion-classifier').checked;
   if ($('#setting-enable-skills')) s['enable-skills'] = $('#setting-enable-skills').checked;
@@ -6891,6 +6893,7 @@ function getGenerateCfg() {
 
   if ($('#setting-max-turns')) cfg.max_turns = parseInt($('#setting-max-turns').value) || 50;
   if ($('#setting-soft-turn-limit')) cfg.soft_turn_limit = $('#setting-soft-turn-limit').checked;
+  if ($('#setting-untrusted-tool-output-wrapper')) cfg.untrusted_tool_output_wrapper = $('#setting-untrusted-tool-output-wrapper').checked;
   if ($('#setting-agent-budgeting')) cfg.enable_agent_budgeting = $('#setting-agent-budgeting').checked;
   if ($('#setting-allow-parallel')) cfg.allow_parallel_agents = $('#setting-allow-parallel').checked;
   if ($('#setting-unload-unused-mcp')) cfg.unload_unused_tools_post_compression = $('#setting-unload-unused-mcp').checked;

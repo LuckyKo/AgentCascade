@@ -24,6 +24,7 @@ from agent_cascade.async_shell_pkg.tracker import AsyncShellTracker
 from agent_cascade.engine.tool_execution import _is_pause_exempt_control_call
 from agent_cascade.tool_dispatcher import ToolDispatcher
 from agent_cascade.engine import tool_execution
+from agent_cascade import settings
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -153,7 +154,7 @@ def _drive_completion(tracker, monkeypatch):
 
 
 def test_completion_message_trust_wrapped_on(monkeypatch):
-    monkeypatch.setattr(tool_execution, 'UNTRUSTED_TOOL_OUTPUT_WRAPPER', True)
+    monkeypatch.setattr(settings, 'UNTRUSTED_TOOL_OUTPUT_WRAPPER', True)
     from agent_cascade.engine.tool_execution import UNTRUSTED_TOOL_OUTPUT_TAG as TAG
     pool = _RecordingPool()
     tracker = CliAgentTracker(pool=pool)
@@ -167,7 +168,7 @@ def test_completion_message_trust_wrapped_on(monkeypatch):
 
 
 def test_completion_message_unwrapped_when_flag_off(monkeypatch):
-    monkeypatch.setattr(tool_execution, 'UNTRUSTED_TOOL_OUTPUT_WRAPPER', False)
+    monkeypatch.setattr(settings, 'UNTRUSTED_TOOL_OUTPUT_WRAPPER', False)
     from agent_cascade.engine.tool_execution import UNTRUSTED_TOOL_OUTPUT_TAG as TAG
     pool = _RecordingPool()
     tracker = CliAgentTracker(pool=pool)
@@ -359,7 +360,7 @@ def test_semaphore_released_on_spawn_error():
 
 
 def test_spawn_error_route_wrapped(monkeypatch):
-    monkeypatch.setattr(tool_execution, 'UNTRUSTED_TOOL_OUTPUT_WRAPPER', True)
+    monkeypatch.setattr(settings, 'UNTRUSTED_TOOL_OUTPUT_WRAPPER', True)
     from agent_cascade.engine.tool_execution import UNTRUSTED_TOOL_OUTPUT_TAG as TAG
     pool = _RecordingPool()
     tracker = CliAgentTracker(pool=pool)

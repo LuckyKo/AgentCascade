@@ -614,6 +614,18 @@ def _handle_soft_turn_limit(ui_cfg: dict, agent_pool: Optional[Any], agents: lis
         agent_pool.settings.soft_turn_limit = bool(ui_cfg.get('soft_turn_limit', False))
 
 
+@register_config_handler('untrusted_tool_output_wrapper')
+def _handle_untrusted_tool_output_wrapper(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Toggle the trust-boundary wrapper for untrusted tool output (OWASP LLM01).
+
+    Writes the persisted per-pool setting only; engine/turn_setup.py mirrors it into
+    the runtime settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER global at each turn, so the
+    change takes effect on the next turn without a restart.
+    """
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.untrusted_tool_output_wrapper = bool(ui_cfg.get('untrusted_tool_output_wrapper', False))
+
+
 @register_config_handler('token_budget')
 def _handle_token_budget(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Set the pool-default token budget (generated tokens). 0 = disabled (default OFF)."""

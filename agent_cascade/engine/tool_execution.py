@@ -27,7 +27,7 @@ from agent_cascade import settings as _ac_settings
 # other imports are lazy), which the line above already loaded — no import cycle.
 from agent_cascade.snapshot import TOOL_TERMINATED_TEXT
 from agent_cascade.settings import (DEFAULT_TOOL_RESULT_MAX_CHARS, DEFAULT_WILD_READ_TRUNCATION_CHARS,
-                                    UNTRUSTED_TOOL_OUTPUT_TAG, UNTRUSTED_TOOL_OUTPUT_WRAPPER)
+                                    UNTRUSTED_TOOL_OUTPUT_TAG)
 from agent_cascade.tools.mcp_manager import MCPManager
 from agent_cascade.utils.pool_validation import validate_message_pool
 
@@ -115,10 +115,12 @@ def _wrap_untrusted(tool_name: str, result):
     """Wrap a tool result in trust-boundary delimiters for the LLM-facing function
     message (OWASP LLM01). Returns result unchanged when the feature flag is off, the
     tool is not in the untrusted allowlist, or the result is not a string (multimodal
-    / structured output). Reads UNTRUSTED_TOOL_OUTPUT_WRAPPER as a module global so
-    tests can toggle it via monkeypatch on this module.
+    / structured output). Reads the live ``settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER``
+    module global (single source of truth at runtime, written by
+    engine/turn_setup.py each turn), so tests toggle it via monkeypatch on the
+    ``agent_cascade.settings`` module.
     """
-    if not UNTRUSTED_TOOL_OUTPUT_WRAPPER:
+    if not _ac_settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER:
         return result
     if tool_name not in _UNTRUSTED_TOOLS:
         return result

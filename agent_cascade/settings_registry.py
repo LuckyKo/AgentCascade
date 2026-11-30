@@ -87,7 +87,7 @@ _POOL_KEYS: Tuple[str, ...] = (
     'soft_turn_limit', 'state_kv_save_enabled', 'stream_max_silence_seconds', 'stream_max_total_seconds',
     'system_agent_idle_timeout_seconds', 'tail_sync_check_enabled', 'telegram_bridge_enabled',
     'tool_loop_detection_enabled', 'tool_loop_fuzzy_rollback_enabled', 'tool_result_max_chars',
-    'unload_unused_tools_post_compression',
+    'unload_unused_tools_post_compression', 'untrusted_tool_output_wrapper',
     'user_message_log_enabled', 'wild_read_truncation_chars', 'work_access_folders_ro', 'work_access_folders_rw',
     'token_budget',
 )
@@ -550,7 +550,7 @@ def spec(key: str) -> SettingSpec:
 
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
-_POOL_SETTINGS_KEY_COUNT: int = 119
+_POOL_SETTINGS_KEY_COUNT: int = 120
 _EXTRA_PERSIST_KEY_COUNT: int = 5
 
 
