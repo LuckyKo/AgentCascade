@@ -1384,7 +1384,7 @@ function onSessionAction(action, stackId, snapshotId) {
   } else if (action === 'delete') {
     if (!confirm('Delete this saved session? This cannot be undone.')) return;
     state.sessionBusy = true;
-    send({ type: 'stacks_delete', stack_id: stackId, snapshot_id: snapshotId });
+    send({ type: 'stacks_delete', stack_id: stackId });
   }
 }
 

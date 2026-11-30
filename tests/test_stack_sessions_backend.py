@@ -869,6 +869,59 @@ def test_swap_repoints_session_name(tmp_path, monkeypatch):
     assert h.session['session_name'] == 'target_a'
 
 
+def _parked_snaps(tmp_path, monkeypatch, stack, n):
+    """Register ``n`` real snapshots for parked ``stack`` on disk + in-memory registry.
+
+    ``get_snapshot_dir`` is repointed at a temp dir and the pool is marked warm, so the
+    handler's ``delete_*`` (registry=None -> ensure_registry_loaded) operates on THIS
+    in-memory view without a disk re-glob. Returns ``[(snapshot_id, path), ...]``.
+    """
+    snap_dir = _snap_dir(tmp_path, monkeypatch)
+    p = PoolDouble(log_dir=tmp_path)
+    reg = snapshot._ensure_registry(p)
+    reg.set_active(ROOT)                       # active must differ from the parked target
+    out = []
+    for _ in range(n):
+        env, _ = _capture_env(tmp_path, root=stack, log_name=f'{stack}.jsonl')
+        path = write_snapshot_to_disk(env, snap_dir)
+        reg.add_snapshot(stack, env.snapshot_id, str(path))
+        out.append((env.snapshot_id, path))
+    p._swap_registry_loaded = True
+    return p, out
+
+
+def test_delete_whole_stack_via_handler_removes_every_snapshot(tmp_path, monkeypatch):
+    """BUG_0452: a stack holding >=2 snapshots, deleted the way the sessions panel now
+    does (handle_stacks_delete with NO snapshot_id), must be gone entirely from
+    list_stacks with every file removed. Under the panel's previous per-snapshot delete
+    only one envelope went and the survivor re-promoted (Delete looked like a no-op)."""
+    p, snaps = _parked_snaps(tmp_path, monkeypatch, 'ParkedA', 2)
+    h, _b = _make_handler(p)
+
+    asyncio.run(h.handle_stacks_delete({'stack_id': 'ParkedA'}))  # fixed UI: no snapshot_id
+
+    stacks = list_stacks(p)
+    assert 'ParkedA' not in stacks['stacks']
+    assert all(not path.exists() for _, path in snaps)
+
+
+def test_delete_single_snapshot_via_handler_leaves_stack(tmp_path, monkeypatch):
+    """Control for BUG_0452: when handle_stacks_delete DOES receive a snapshot_id it
+    removes exactly ONE snapshot and the stack key survives — precisely the symptom that
+    made the panel's Delete appear to do nothing. Guards that the fix (stop sending
+    snapshot_id) is what changed, not a blanket "delete always removes all"."""
+    p, snaps = _parked_snaps(tmp_path, monkeypatch, 'Parked', 2)
+    h, _b = _make_handler(p)
+
+    asyncio.run(h.handle_stacks_delete({'stack_id': 'Parked', 'snapshot_id': snaps[0][0]}))
+
+    stacks = list_stacks(p)
+    assert 'Parked' in stacks['stacks']                    # stack survives (old "no-op")
+    assert stacks['stacks']['Parked'] == [snaps[1][0]]     # only the targeted one removed
+    assert not snaps[0][1].exists()
+    assert snaps[1][1].exists()
+
+
 def test_new_session_uses_name_and_numeric_suffix(tmp_path, monkeypatch):
     """name='Alpha' -> Alpha; a second New Session with the same name -> Alpha_2;
     empty -> Maine (DEFAULT_SESSION_NAME)."""
