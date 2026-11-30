@@ -174,10 +174,9 @@ def update_index(log_dir: Path, *, full: bool = False,
                  sync: bool = False) -> dict[str, int]:
     """Build/update the FTS5 index for ``log_dir`` plus the knowledge corpus.
 
-    First-time build (no DB file yet) is deferred to a background daemon
-    thread so the calling tool returns immediately. Subsequent calls take
-    the fast incremental path. Pass ``sync=True`` to force a synchronous
-    build (used by tests and the REST endpoint which runs in a thread).
+    First-time build creates the DB and FTS5 tables (a few seconds); subsequent
+    calls are incremental (typically < 1 s). The knowledge scan is capped at
+    5 s per pass (time budget), so even a full first build stays under ~7 s.
 
     Args:
         log_dir: Instance-scoped directory holding ``*.jsonl`` session logs.
@@ -188,37 +187,14 @@ def update_index(log_dir: Path, *, full: bool = False,
             non-existent path skips skill scanning.
         include_knowledge: When False, skip the knowledge scan entirely (fast
             path for log-only searches). Default True.
-        sync: When True, always build synchronously (no background thread).
+        sync: Accepted for API compatibility; builds are always synchronous.
 
     Returns:
         Counts: ``indexed``, ``skipped``, ``rescanned``, ``errors``,
         ``knowledge_indexed``, ``knowledge_skipped``, ``knowledge_partial``.
-        On a first-time background build, returns ``{'background': True}``
-        immediately.
     """
     indexer = LogIndexer(log_dir, vault_roots=vault_roots, skill_root=skill_root)
-
-    # Fast path: DB already exists → incremental update (typically < 1 s).
-    if indexer.db_path.exists() and not full:
-        return indexer.update(include_knowledge=include_knowledge)
-
-    # Synchronous build (tests, REST, or forced).
-    if sync:
-        return indexer.update(full=full, include_knowledge=include_knowledge)
-
-    # Slow path: first build (or forced full rebuild) → background thread.
-    import threading
-
-    def _build():
-        try:
-            indexer.update(full=full, include_knowledge=include_knowledge)
-            logger.info('[LOG_INDEX] Background index build complete: %s', indexer.db_path)
-        except Exception:
-            logger.exception('[LOG_INDEX] Background index build failed')
-
-    t = threading.Thread(target=_build, daemon=True, name='log-index-build')
-    t.start()
-    return {'background': True}
+    return indexer.update(full=full, include_knowledge=include_knowledge)
 
 
 class LogIndexer:
