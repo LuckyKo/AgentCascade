@@ -92,12 +92,20 @@ class TestSearchMode:
     def pool(self, tmp_path):
         return _pool(tmp_path, enabled=True)
 
+    def _prebuild(self, pool, **kwargs):
+        """Build the index synchronously so the tool takes the fast path."""
+        from agent_cascade.log_index import update_index, resolve_skill_root, resolve_vault_roots
+        log_dir = _log_dir(pool)
+        update_index(log_dir, vault_roots=resolve_vault_roots(pool),
+                     skill_root=resolve_skill_root(pool), sync=True, **kwargs)
+
     def test_log_hit_formats_header_and_body(self, pool):
         log_dir = _log_dir(pool)
         _write_jsonl(log_dir / 'orch.jsonl', [
             '{"metadata": {"instance_name": "orch"}}',
             '{"role": "user", "content": "deploy the quantum widget", "timestamp": "2026-01-01T00:00:00"}',
         ])
+        self._prebuild(pool)
         result = _tool(pool).call({'search': 'quantum'})
         assert result.startswith('OK: Search')
         assert 'hits 1' in result.splitlines()[0]
@@ -111,17 +119,20 @@ class TestSearchMode:
         vault.mkdir(parents=True, exist_ok=True)
         (vault / 'test-memory.md').write_text(
             '# Flux Notes\n\nquantum widget research in memory.\n', encoding='utf-8')
+        self._prebuild(pool)
         result = _tool(pool).call({'search': 'quantum', 'source': 'memory'})
         assert 'hits 1' in result.splitlines()[0]
         assert '[memory] test-memory' in result
 
     def test_source_skill_absent_is_empty(self, pool):
         """No skills dir on the stub pool → skill-only search returns zero hits."""
+        self._prebuild(pool)
         result = _tool(pool).call({'search': 'quantum', 'source': 'skill'})
         assert 'hits 0' in result.splitlines()[0]
 
     def test_bad_syntax_surfaced_as_error(self, pool):
         _log_dir(pool)  # ensure the dir exists so the run reaches the query
+        self._prebuild(pool)
         result = _tool(pool).call({'search': 'AND OR ('})
         assert result.startswith('Error: index build failed:')
 
@@ -131,6 +142,7 @@ class TestSearchMode:
         lines += [json.dumps({'role': 'user', 'content': f'quantum item {i}',
                               'timestamp': f'2026-01-01T00:00:0{i}'}) for i in range(10)]
         _write_jsonl(log_dir / 'orch.jsonl', lines)
+        self._prebuild(pool)
         result = _tool(pool).call({'search': 'quantum', 'limit': 3})
         hit_lines = [l for l in result.splitlines() if l.startswith('[log]')]
         assert len(hit_lines) == 3

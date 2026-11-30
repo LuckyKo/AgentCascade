@@ -74,7 +74,7 @@ class TestInitialBuild:
             _entry('tool', '{"ok": true}'),
         ])
 
-        counts = update_index(log_dir)
+        counts = update_index(log_dir, sync=True)
         assert counts['indexed'] == 3
         assert counts['rescanned'] == 0
         assert counts['errors'] == 0
@@ -86,7 +86,7 @@ class TestInitialBuild:
         """instance_name is the wrapper's value, not the file stem."""
         f = log_dir / 'some_other_stem.jsonl'
         _write_log(f, [json.dumps(METADATA), _entry('user', 'hello there')])
-        update_index(log_dir)
+        update_index(log_dir, sync=True)
         hits = search_logs(index_path_for(log_dir), 'hello', instance='orch')
         assert len(hits) == 1
         assert hits[0].name == 'orch'
@@ -96,7 +96,7 @@ class TestInitialBuild:
         f = log_dir / 'fallback.jsonl'
         _write_log(f, [json.dumps({'metadata': {'agent_class': 'x'}}),
                        _entry('user', 'hello there')])
-        update_index(log_dir)
+        update_index(log_dir, sync=True)
         hits = search_logs(index_path_for(log_dir), 'hello')
         assert hits[0].name == 'fallback'
 
@@ -107,8 +107,8 @@ class TestIncremental:
         """An unchanged file is skipped entirely (stat equality fast path)."""
         f = log_dir / 'orch.jsonl'
         _write_log(f, [json.dumps(METADATA), _entry('user', 'one'), _entry('user', 'two')])
-        update_index(log_dir)
-        counts = update_index(log_dir)
+        update_index(log_dir, sync=True)
+        counts = update_index(log_dir, sync=True)
         assert counts == {'indexed': 0, 'skipped': 0, 'rescanned': 0, 'errors': 0,
                           'knowledge_indexed': 0, 'knowledge_skipped': 0,
                           'knowledge_partial': False}
@@ -118,9 +118,9 @@ class TestIncremental:
         """Appending appends exactly one row; earlier entries are never re-indexed."""
         f = log_dir / 'orch.jsonl'
         _write_log(f, [json.dumps(METADATA), _entry('user', 'alpha'), _entry('user', 'beta')])
-        update_index(log_dir)
+        update_index(log_dir, sync=True)
         _append_log(f, [_entry('user', 'gamma')])
-        counts = update_index(log_dir)
+        counts = update_index(log_dir, sync=True)
         assert counts['indexed'] == 1
         assert counts['rescanned'] == 0
         assert _row_count(index_path_for(log_dir)) == 3
@@ -139,7 +139,7 @@ class TestIncremental:
             json.dumps(METADATA) + '\n' + _entry('user', 'completealpha') + '\n'
             + _entry('user', 'partialbeta'),   # in-progress: no terminator
             encoding='utf-8')
-        update_index(log_dir)
+        update_index(log_dir, sync=True)
         db = index_path_for(log_dir)
         # Only the two terminated lines are consumed; the partial beta is deferred.
         assert len(search_logs(db, 'completealpha')) == 1
@@ -148,7 +148,7 @@ class TestIncremental:
         # The write completes: beta gets its newline and a new gamma line follows.
         with f.open('a', encoding='utf-8') as fh:
             fh.write('\n' + _entry('user', 'followupgamma') + '\n')
-        second = update_index(log_dir)
+        second = update_index(log_dir, sync=True)
         # beta is now indexed exactly once (not skipped, not doubled), gamma too.
         assert len(search_logs(db, 'partialbeta')) == 1
         assert len(search_logs(db, 'followupgamma')) == 1
@@ -173,11 +173,11 @@ class TestIncremental:
             json.dumps({'event': 'y'}),
             _entry('user', 'keepme two'),
         ])  # 7 physical lines, 2 entries
-        first = update_index(log_dir)
+        first = update_index(log_dir, sync=True)
         assert first['indexed'] == 2
         assert first['skipped'] == 5
         _append_log(f, [_entry('user', 'brand new')])
-        second = update_index(log_dir)
+        second = update_index(log_dir, sync=True)
         assert second['indexed'] == 1
         assert second['skipped'] == 0
         total = _row_count(index_path_for(log_dir))
@@ -194,10 +194,10 @@ class TestIncremental:
         f = log_dir / 'orch.jsonl'
         _write_log(f, [json.dumps(METADATA), _entry('user', 'obsolete apple'),
                        _entry('user', 'obsolete pear')])
-        update_index(log_dir)
+        update_index(log_dir, sync=True)
         # Rewrite with fewer, different lines (new inode + shrink).
         _write_log(f, [json.dumps(METADATA), _entry('user', 'fresh grape')])
-        counts = update_index(log_dir)
+        counts = update_index(log_dir, sync=True)
         assert counts['rescanned'] >= 1
         assert counts['indexed'] == 1
         assert len(search_logs(index_path_for(log_dir), 'apple')) == 0
@@ -216,7 +216,7 @@ class TestQuery:
             _entry('assistant', 'widget deploy complete'),
             _entry('tool', '{"status": "ok", "detail": "apple banana cherry"}'),
         ])
-        update_index(log_dir)
+        update_index(log_dir, sync=True)
         return index_path_for(log_dir)
 
     def test_snippet_brackets_the_match(self, db):
@@ -251,7 +251,7 @@ class TestQuery:
             _entry('user', 'quantum'),
             _entry('assistant', 'quantum and many filler words that dilute the signal here'),
         ])
-        update_index(log_dir)
+        update_index(log_dir, sync=True)
         hits = search_logs(index_path_for(log_dir), 'quantum')
         assert len(hits) == 2
         # bm25 is lower (better) for the terse doc; line 2 is the terse one.
@@ -272,7 +272,7 @@ class TestDbLocation:
         """The DB path is ``<log_dir>/log_index.db`` (inherits instance-dir isolation)."""
         f = log_dir / 'orch.jsonl'
         _write_log(f, [json.dumps(METADATA), _entry('user', 'hi')])
-        update_index(log_dir)
+        update_index(log_dir, sync=True)
         expected = log_dir / DEFAULT_DB_NAME
         assert index_path_for(log_dir) == expected
         assert expected.exists()

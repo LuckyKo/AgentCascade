@@ -479,6 +479,9 @@ class ReadLogs(BaseTool):
                 skill_root=resolve_skill_root(self.agent_pool),
                 include_knowledge=include_knowledge,
             )
+            if idx_result.get('background'):
+                return ('Index is building in the background (first run). '
+                        'Try the search again in ~30 seconds.')
             hits = search_all(
                 index_path_for(log_dir),
                 search,

@@ -58,7 +58,7 @@ class TestCorpusSelection:
         vault = _memory(tmp_path, 'm1', '# M\nquantum note')
         skill_root = _skill(tmp_path, 's1', '---\ndescription: d\n---\nquantum body')
         log_dir = _log(tmp_path, 'hi')
-        counts = update_index(log_dir, vault_roots=None, skill_root=skill_root)
+        counts = update_index(log_dir, vault_roots=None, skill_root=skill_root, sync=True)
         assert counts['knowledge_indexed'] == 1  # skill only
         db = index_path_for(log_dir)
         assert search_knowledge(db, 'quantum', source='memory') == []
@@ -66,13 +66,13 @@ class TestCorpusSelection:
     def test_empty_vault_roots_skips_memories(self, tmp_path):
         _memory(tmp_path, 'm1', '# M\nquantum note')
         log_dir = _log(tmp_path, 'hi')
-        counts = update_index(log_dir, vault_roots=[], skill_root=None)
+        counts = update_index(log_dir, vault_roots=[], skill_root=None, sync=True)
         assert counts['knowledge_indexed'] == 0
 
     def test_missing_skill_root_skips_skills(self, tmp_path):
         vault = _memory(tmp_path, 'm1', '# M\nquantum note')
         log_dir = _log(tmp_path, 'hi')
-        counts = update_index(log_dir, vault_roots=[vault], skill_root=tmp_path / 'nope')
+        counts = update_index(log_dir, vault_roots=[vault], skill_root=tmp_path / 'nope', sync=True)
         assert counts['knowledge_indexed'] == 1  # memory only
         db = index_path_for(log_dir)
         assert search_knowledge(db, 'quantum', source='skill') == []
@@ -86,7 +86,7 @@ class TestContentAndType:
             tmp_path, 'test-skill',
             '---\nname: test-skill\ndescription: A skill about flux.\n---\n# Body\nflux body.')
         log_dir = _log(tmp_path, 'hi')
-        update_index(log_dir, vault_roots=[vault], skill_root=skill_root)
+        update_index(log_dir, vault_roots=[vault], skill_root=skill_root, sync=True)
         db = index_path_for(log_dir)
         by_src = {h.source: h for h in search_knowledge(db, 'flux')}
         assert set(by_src) == {'memory', 'skill'}
@@ -96,7 +96,7 @@ class TestContentAndType:
     def test_description_from_skill_frontmatter(self, tmp_path):
         skill_root = _skill(tmp_path, 's', '---\ndescription: exact skill blurb\n---\nbody')
         log_dir = _log(tmp_path, 'hi')
-        update_index(log_dir, vault_roots=None, skill_root=skill_root)
+        update_index(log_dir, vault_roots=None, skill_root=skill_root, sync=True)
         db = index_path_for(log_dir)
         con = sqlite3.connect(str(db))
         try:
@@ -108,7 +108,7 @@ class TestContentAndType:
     def test_memory_description_from_line_after_header(self, tmp_path):
         vault = _memory(tmp_path, 'm', '# Heading\n\n  first descriptive line here\nsecond line')
         log_dir = _log(tmp_path, 'hi')
-        update_index(log_dir, vault_roots=[vault], skill_root=None)
+        update_index(log_dir, vault_roots=[vault], skill_root=None, sync=True)
         db = index_path_for(log_dir)
         con = sqlite3.connect(str(db))
         try:
@@ -123,7 +123,7 @@ class TestContentAndType:
         (vault / 'a.md').write_text('# A\nquantum alpha', encoding='utf-8')
         (vault / 'sub' / 'b.md').write_text('# B\nquantum beta', encoding='utf-8')
         log_dir = _log(tmp_path, 'hi')
-        counts = update_index(log_dir, vault_roots=[vault], skill_root=None)
+        counts = update_index(log_dir, vault_roots=[vault], skill_root=None, sync=True)
         assert counts['knowledge_indexed'] == 2
 
 
@@ -133,18 +133,18 @@ class TestIncremental:
         vault = _memory(tmp_path, 'm1', '# M\nquantum note')
         skill_root = _skill(tmp_path, 's1', '---\ndescription: d\n---\nquantum body')
         log_dir = _log(tmp_path, 'hi')
-        update_index(log_dir, vault_roots=[vault], skill_root=skill_root)
-        counts = update_index(log_dir, vault_roots=[vault], skill_root=skill_root)
+        update_index(log_dir, vault_roots=[vault], skill_root=skill_root, sync=True)
+        counts = update_index(log_dir, vault_roots=[vault], skill_root=skill_root, sync=True)
         assert counts['knowledge_indexed'] == 0
 
     def test_changed_file_reindexes_without_duplication(self, tmp_path):
         vault = _memory(tmp_path, 'm1', '# M\nquantum old')
         log_dir = _log(tmp_path, 'hi')
-        update_index(log_dir, vault_roots=[vault], skill_root=None)
+        update_index(log_dir, vault_roots=[vault], skill_root=None, sync=True)
         db = index_path_for(log_dir)
         # Mutate the file (new size/mtime).
         (vault / 'm1.md').write_text('# M\nquantum new revision', encoding='utf-8')
-        counts = update_index(log_dir, vault_roots=[vault], skill_root=None)
+        counts = update_index(log_dir, vault_roots=[vault], skill_root=None, sync=True)
         assert counts['knowledge_indexed'] == 1
         # Exactly one row for that path (DELETE-before-insert, no duplicate).
         assert _row_count(db, 'knowledge_entries', vault / 'm1.md') == 1
@@ -159,7 +159,7 @@ class TestSourceFilterAndInterleave:
         skill_root = _skill(tmp_path, 'flux-skill',
                             '---\ndescription: d\n---\nquantum flux in skill text')
         log_dir = _log(tmp_path, 'quantum flux in log text')
-        update_index(log_dir, vault_roots=[vault], skill_root=skill_root)
+        update_index(log_dir, vault_roots=[vault], skill_root=skill_root, sync=True)
         return index_path_for(log_dir)
 
     def test_source_memory(self, db):
@@ -198,7 +198,7 @@ class TestSourceFilterAndInterleave:
         (vault / 'm1.md').write_text('# M1\nflux in memory one', encoding='utf-8')
         (vault / 'm2.md').write_text('# M2\nflux in memory two', encoding='utf-8')
 
-        update_index(log_dir, vault_roots=[vault], skill_root=None)
+        update_index(log_dir, vault_roots=[vault], skill_root=None, sync=True)
         db = index_path_for(log_dir)
 
         sources = [h.source for h in search_all(db, 'flux')]
@@ -210,5 +210,5 @@ class TestSourceFilterAndInterleave:
 
     def test_skill_only_when_skill_dir_absent_is_empty_no_crash(self, tmp_path):
         log_dir = _log(tmp_path, 'flux')
-        update_index(log_dir, vault_roots=None, skill_root=tmp_path / 'missing')
+        update_index(log_dir, vault_roots=None, skill_root=tmp_path / 'missing', sync=True)
         assert search_knowledge(index_path_for(log_dir), 'flux', source='skill') == []
