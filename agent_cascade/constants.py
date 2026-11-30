@@ -164,13 +164,12 @@ ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS: frozenset[str] = frozenset({
     'call_agent',         # Delegate tasks to specialized agent instances
 })
 
-# Read-only floor for the Reviewer class (SEC-03): mirrors the Admin read-only
-# floor plus the __all_mcp_tools__ sentinel (block all dynamic MCP tools).
-# Defined as a superset of ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS so the two stay in
-# lock-step (DRY) — a Reviewer, like an Admin, is read-only oversight and must not
-# mutate the host/filesystem, run shell/code, spawn sub-agents, or reach MCP tools.
-REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS: frozenset[str] = (
-    ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS | frozenset({'__all_mcp_tools__'}))
+# Read-only floor for the Reviewer class: REMOVED (BUG_0448 policy reversal).
+# Reviewer now follows its UI/pool settings like any other agent class.
+# The constant is retained (empty) for import compatibility with existing
+# gate code in helpers.py, system_agent.py, and tool_execution.py.
+# Admin read-only floor (ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS) is unchanged.
+REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS: frozenset[str] = frozenset()
 
 # Tools kept ENABLED by default for dynamically loaded agents:
 # - call_agent, dismiss_agent — essential for agent coordination

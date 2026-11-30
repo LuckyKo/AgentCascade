@@ -281,26 +281,29 @@ def test_admin_use_time_floor_includes_call_agent(known_registry):
     assert set(_FLOOR) <= disabled_tools, 'Admin floor tools not all denied at use-time'
 
 
-def test_use_time_denial_for_reviewer(known_registry):
-    """The use-time gate denies the FULL Reviewer floor (Admin floor + __all_mcp_tools__) for a
-    reviewer whose override LACKS the floor. The floor union is applied AFTER the resolver's
-    use-time registry filter, so even the __all_mcp_tools__ sentinel lands in disabled_tools."""
-    template = _Template(name='Reviewer', agent_type='', func_map=_reviewer_func_map())
+def test_reviewer_not_forced_read_only(known_registry):
+    """BUG_0448 policy reversal: Reviewer is NOT read-only-enforced. Exec tools (shell_cmd,
+    write_file, edit_file, call_agent) are offered to a reviewer whose override lacks them,
+    and __all_mcp_tools__ is not force-disabled."""
+    _EXEC_TOOLS = ('shell_cmd', 'write_file', 'edit_file', 'call_agent', '__all_mcp_tools__')
+    template = _Template(name='Reviewer', agent_type='reviewer',
+                         func_map={n: _Tool(n) for n in (*_EXEC_TOOLS, *_KEEP)})
     harness = _PolicyHarness(_TemplatePool(template))
     instance = _Instance('reviewer_child', agent_class='reviewer',
                          cfg_override={'disabled_tools': [_UI_DISABLED]}, exclusive=False)
 
     _, disabled_tools, _ = harness._resolve_tool_policy(instance)
-    for name in sorted(REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS):
-        assert name in disabled_tools, f"{name!r} (Reviewer floor) not denied at use-time"
+    for name in _EXEC_TOOLS:
+        assert name not in disabled_tools, f"{name!r} must NOT be force-disabled for reviewer"
 
 
 def test_use_time_control_non_floor_classes(known_registry):
-    """Control: neither floor is applied to non-floor classes — they keep shell/write/call_agent
-    and are NOT forced to disable __all_mcp_tools__."""
+    """Control: no floor is applied to non-floor classes — they keep shell/write/call_agent
+    and are NOT forced to disable __all_mcp_tools__. Reviewer is included (BUG_0448 reversal)."""
     _NOT_FORCED = ('shell_cmd', 'write_file', 'call_agent', '__all_mcp_tools__')
-    for cls in ('coder', 'generalist'):
-        template = _Template(name=cls.title(), agent_type=cls, func_map=_reviewer_func_map())
+    for cls in ('coder', 'generalist', 'reviewer'):
+        template = _Template(name=cls.title(), agent_type=cls,
+                             func_map={n: _Tool(n) for n in (*_NOT_FORCED, *_KEEP)})
         harness = _PolicyHarness(_TemplatePool(template))
         inst = _Instance(f'{cls}_child', agent_class=cls,
                          cfg_override={'disabled_tools': [_UI_DISABLED]}, exclusive=False)
@@ -310,26 +313,16 @@ def test_use_time_control_non_floor_classes(known_registry):
             assert name not in disabled_tools, f"{name!r} floor-forced onto non-floor class {cls!r}"
 
 
-def test_reviewer_floor_offered_independent_of_override(known_registry):
-    """The Reviewer floor strips every named floor tool from the OFFERED schema even when the
-    override lacks it — mirroring test_admin_floor_offered_independent_of_override."""
-    template = _Template(name='Reviewer', agent_type='reviewer', func_map=_reviewer_func_map())
+def test_reviewer_offered_includes_exec_tools(known_registry):
+    """BUG_0448 policy reversal: the offered schema for a reviewer includes exec tools
+    (shell_cmd, write_file) — they are no longer stripped by a class-scoped floor."""
+    _EXEC_TOOLS = ('shell_cmd', 'write_file', 'edit_file', 'call_agent')
+    template = _Template(name='Reviewer', agent_type='reviewer',
+                         func_map={n: _Tool(n) for n in (*_EXEC_TOOLS, *_KEEP)})
     instance = _Instance('reviewer_child', agent_class='reviewer',
                          cfg_override={'disabled_tools': [_UI_DISABLED]}, exclusive=False)
 
-    offered = _offered_names(template, instance, None)  # pool=None isolates the floor from the UI union
-    for name in _REVIEWER_FLOOR_NAMED:
-        assert name not in offered, f"{name!r} (Reviewer floor) was still offered to a reviewer"
+    offered = _offered_names(template, instance, None)
+    for name in _EXEC_TOOLS:
+        assert name in offered, f"{name!r} must be offered to reviewer (no read-only floor)"
     assert set(_KEEP) <= offered, 'control read-only tools were wrongly disabled'
-
-
-def test_reviewer_floor_not_widened_to_non_reviewer(known_registry):
-    """Control: the additive Reviewer floor is class-scoped — a coder keeps the floor tools
-    offered (not weakened), confirming no other class is affected."""
-    coder_template = _Template(name='Coder', agent_type='coder', func_map=_reviewer_func_map())
-    coder = _Instance('coder_child', agent_class='coder',
-                      cfg_override={'disabled_tools': [_UI_DISABLED]}, exclusive=False)
-
-    offered = _offered_names(coder_template, coder, None)
-    for name in ('shell_cmd', 'call_agent'):
-        assert name in offered, f"Reviewer floor must NOT apply to non-reviewer class (got {name!r} denied)"
