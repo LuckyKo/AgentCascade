@@ -12,6 +12,7 @@ Covers the slice contract:
 
 import asyncio
 import json
+import logging
 import threading
 from types import SimpleNamespace
 
@@ -52,6 +53,37 @@ class TestFlagOff:
         inst = lifecycle_pool.create_instance('Maine', 'orchestrator')
         assert inst.instance_name == 'Maine'
         assert inst.display_name == 'Maine'
+
+    def test_legacy_same_name_overwrite_is_observed(self, lifecycle_pool, monkeypatch, caplog):
+        """Legacy mode skips root disambiguation, so a second same-name root resolves to
+        the live key and overwrites it — that overwrite must emit an actionable WARNING.
+
+        Complements the flag-ON coverage in TestFlagOn (``test_second_root_gets_numeric_suffix``),
+        which locks the suffixed path against the real ``create_instance``; this locks the
+        un-suffixed legacy path's observability. Fails if the warning is removed or if the
+        overwrite stops landing on a single shared key.
+        """
+        monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
+
+        def overwrite_warnings():
+            return [r for r in caplog.records
+                    if r.levelno == logging.WARNING
+                    and 'replacing an existing instance' in r.getMessage()]
+
+        with caplog.at_level(logging.WARNING):
+            first = lifecycle_pool.create_instance('Maine', 'orchestrator')
+            assert overwrite_warnings() == []  # nothing to replace on a clean create
+            second = lifecycle_pool.create_instance('Maine', 'orchestrator')
+
+        # Both resolve to the SAME key (no suffix in legacy mode) and the second
+        # clobbers the first's pool slot rather than silently orphaning it.
+        assert first.instance_name == second.instance_name == 'Maine'
+        assert len(lifecycle_pool.instances) == 1
+        assert lifecycle_pool.instances['Maine'] is second
+
+        # The overwrite is observable, and exactly once.
+        assert len(overwrite_warnings()) == 1
+        assert 'legacy mode' in overwrite_warnings()[0].getMessage()
 
     def test_session_scan_has_no_new_keys(self, tmp_path, monkeypatch):
         import agent_cascade.api_server as api_server

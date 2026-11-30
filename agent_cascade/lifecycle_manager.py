@@ -365,6 +365,10 @@ class AgentLifecycleManager:
             getattr(existing, 'kv_birth_ts', None) if existing is not None else None)
         is_reuse = False
         inst = None  # Initialize to ensure it's always defined
+        # Set when an ACTIVE same-named instance is about to be replaced by a fresh create.
+        # The reuse branch nulls `existing` below, so without this the overwrite would be
+        # silent on the non-force_fresh active path. Drives the warning further down.
+        replacing_active = False
 
         # Skip reuse logic if force_fresh=True (for Security/Compressor agents)
         if not force_fresh and existing is not None:
@@ -393,6 +397,7 @@ class AgentLifecycleManager:
             else:
                 # Existing instance is still active
                 # (RUNNING/SLEEPING/COMPLETING), fall through to create new one
+                replacing_active = True
                 existing = None  # Clear so we don't incorrectly log about reusing an active instance
 
         if inst is None or not is_reuse:
@@ -430,7 +435,7 @@ class AgentLifecycleManager:
             # be a wiring bug worth failing loud on, not a silent degrade-to-None.
             inst._soul_body_hash = self.pool._compute_template_hash(agent_class)
 
-            if existing is not None:
+            if existing is not None or replacing_active:
                 # Warn about overwriting an active instance
                 logger.warning(f"[NEW INSTANCE] '{instance_name}' ({agent_class}) replacing active instance. "
                                f"Previous instance conversation will be replaced.")

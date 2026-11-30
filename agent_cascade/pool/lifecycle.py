@@ -105,6 +105,13 @@ class LifecycleMixin:
             proposed_display = (proposed_name.strip() if isinstance(proposed_name, str) else proposed_name)
 
         instance_name = self._resolve_instance_name(proposed_name)
+        if not settings.ENABLE_STACK_SWAP and instance_name in self.instances:
+            # Legacy mode skips root disambiguation, so a colliding name resolves to the
+            # live key and the registration below silently drops the previous instance.
+            logger.warning(f"[NEW INSTANCE] '{instance_name}' ({agent_class}) replacing an "
+                           f"existing instance — legacy mode (ENABLE_STACK_SWAP=false) skips "
+                           f"name disambiguation, so this overwrites the previous session's "
+                           f"pool entry. Enable stack swap to auto-suffix colliding names.")
         now = time.monotonic()
         instance = AgentInstance(
             instance_name=instance_name,

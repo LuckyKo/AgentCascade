@@ -55,6 +55,17 @@ def _next_unique_timestamp() -> str:
     return ts.isoformat()
 
 
+def _next_unique_filename_stamp() -> str:
+    """Filename-safe timestamp guaranteed distinct from any sibling minted in the same second.
+
+    Reuses ``_next_unique_timestamp``'s monotonic microsecond guarantee, then formats to the
+    on-disk log filename pattern. Including microseconds keeps two loggers for the same
+    ``(agent_class, instance_name)`` started in the same second from colliding on the path.
+    """
+    ts = datetime.datetime.fromisoformat(_next_unique_timestamp())
+    return ts.strftime('%Y%m%d_%H%M%S%f')
+
+
 class AgentInstanceLogger:
     """Handles persistent logging for an agent instance.
 
@@ -78,7 +89,9 @@ class AgentInstanceLogger:
         if log_path:
             self.log_path = log_path
         else:
-            timestamp = self.start_time.strftime('%Y%m%d_%H%M%S')
+            # Unique even within the same second (legacy same-name roots would otherwise
+            # share a file). start_time stays the human-facing timestamp in metadata.
+            timestamp = _next_unique_filename_stamp()
             filename = f"{self.agent_class}_{instance_name}_{timestamp}.jsonl"
             self.log_path = os.path.join(log_dir, filename)
 
