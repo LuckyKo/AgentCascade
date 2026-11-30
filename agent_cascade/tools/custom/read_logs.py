@@ -473,7 +473,7 @@ class ReadLogs(BaseTool):
             source = params.get('source')
             # Skip the (potentially large) knowledge scan when only logs are requested.
             include_knowledge = source != 'log'
-            update_index(
+            idx_result = update_index(
                 log_dir,
                 vault_roots=resolve_vault_roots(self.agent_pool),
                 skill_root=resolve_skill_root(self.agent_pool),
@@ -482,7 +482,7 @@ class ReadLogs(BaseTool):
             hits = search_all(
                 index_path_for(log_dir),
                 search,
-                source=params.get('source'),
+                source=source,
                 instance=params.get('instance'),
                 role=params.get('role'),
                 limit=params.get('limit', 20),
@@ -495,6 +495,9 @@ class ReadLogs(BaseTool):
             lines.append(f'[{h.source}] {h.name} {h.timestamp} {h.role.upper()} {h.file_path}:{h.line_no}')
             lines.append(f'  {h.snippet}')
         lines.append('```')
+        if idx_result.get('knowledge_partial'):
+            lines.append('[note] Knowledge index is still building (time budget hit). '
+                        'Results may be incomplete — re-run the search on the next turn for full coverage.')
         return '\n'.join(lines)
 
     def call(self, params: str, **kwargs) -> str:

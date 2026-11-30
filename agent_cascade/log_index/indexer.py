@@ -244,7 +244,7 @@ class LogIndexer:
             if include_knowledge:
                 knowledge_counts = self._index_knowledge(con)
             else:
-                knowledge_counts = {'indexed': 0, 'skipped': 0}
+                knowledge_counts = {'indexed': 0, 'skipped': 0, 'partial': False}
         finally:
             con.close()
 
@@ -255,6 +255,7 @@ class LogIndexer:
             'errors': log_counts['errors'],
             'knowledge_indexed': knowledge_counts['indexed'],
             'knowledge_skipped': knowledge_counts['skipped'],
+            'knowledge_partial': knowledge_counts.get('partial', False),
         }
 
     # ── Log corpus ──────────────────────────────────────────────────────────
@@ -413,16 +414,21 @@ class LogIndexer:
     #: tool call responsive; remaining files are picked up on the next search.
     _KNOWLEDGE_TIME_BUDGET_S = 5.0
 
-    def _index_knowledge(self, con: sqlite3.Connection) -> dict[str, int]:
-        """Index memory-vault Markdown and global SKILL.md files. Returns counts."""
+    def _index_knowledge(self, con: sqlite3.Connection) -> dict[str, int | bool]:
+        """Index memory-vault Markdown and global SKILL.md files. Returns counts.
+
+        ``partial`` is True when the time budget was hit and remaining files
+        are deferred to the next pass.
+        """
         import time as _time
-        counts = {'indexed': 0, 'skipped': 0}
+        counts: dict[str, int | bool] = {'indexed': 0, 'skipped': 0, 'partial': False}
         meta = {row[0]: (row[1], row[2]) for row in
                 con.execute('SELECT path, mtime_ns, size FROM knowledge_meta')}
         deadline = _time.monotonic() + self._KNOWLEDGE_TIME_BUDGET_S
 
         for file_path, kind, name in self._knowledge_files():
             if _time.monotonic() > deadline:
+                counts['partial'] = True
                 break  # defer remaining files to the next pass
             key = str(file_path)
             try:

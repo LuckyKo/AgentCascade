@@ -110,7 +110,8 @@ class TestIncremental:
         update_index(log_dir)
         counts = update_index(log_dir)
         assert counts == {'indexed': 0, 'skipped': 0, 'rescanned': 0, 'errors': 0,
-                          'knowledge_indexed': 0, 'knowledge_skipped': 0}
+                          'knowledge_indexed': 0, 'knowledge_skipped': 0,
+                          'knowledge_partial': False}
         assert _row_count(index_path_for(log_dir)) == 2
 
     def test_append_indexes_only_the_new_line(self, log_dir):
