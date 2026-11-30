@@ -290,7 +290,7 @@ def _terminate(proc) -> None:
 
 
 @contextmanager
-def _kobold_tts_server(argv, log_path, port, ready_timeout):
+def _kobold_tts_server(argv, log_path, port, ready_timeout, pool=None, inst_name=''):
     """Context manager: spawn → wait-ready → yield base_url; ALWAYS tears down.
 
     Child stdout/stderr go to a real FILE (``log_path``), never ``subprocess.PIPE`` — PIPE
@@ -298,23 +298,48 @@ def _kobold_tts_server(argv, log_path, port, ready_timeout):
     (kill + bounded wait) runs on success AND every failure/timeout path via the ``finally``,
     and completes before ``media_gen`` restores VRAM. The log file is unlinked in the same
     ``finally`` (one cleanup point, every path).
+
+    When ``pool`` + ``inst_name`` are supplied (BUG_0457), the spawned Popen is registered
+    with the instance's foreground-process registry so a "Terminate tools" request can
+    OS-tree-kill the server mid-generation (and the in-flight ``httpx`` POST then errors,
+    which media_gen turns into the [TOOL TERMINATED] marker). The handle is always
+    unregistered in ``finally``, and registration/unregister are best-effort. The child is
+    started as its OWN process/session group leader on every platform — the shared terminate
+    tree-killer uses ``os.killpg`` on POSIX, so a non-leader child would resolve to
+    AgentCascade's own group and SIGKILL the parent.
     """
     base_url = f"http://127.0.0.1:{port}"
     proc = None
-    # CREATE_NEW_PROCESS_GROUP puts the server in its own process group so teardown
-    # can kill the whole tree (taskkill /T) if koboldcpp spawned worker children.
-    creationflags = 0
+    registered = False
+    # Own-group isolation: CREATE_NEW_PROCESS_GROUP on Windows, start_new_session on POSIX.
+    # Teardown (and the terminate-button path) relies on this to kill only this child's tree.
+    spawn_extra = {}
     if _platform() == 'nt':
         creationflags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+    else:
+        spawn_extra['start_new_session'] = True
+        creationflags = 0
     try:
         with open(log_path, 'wb', buffering=0) as lf:
             proc = subprocess.Popen(
-                argv, stdout=lf, stderr=subprocess.STDOUT, creationflags=creationflags
+                argv, stdout=lf, stderr=subprocess.STDOUT,
+                creationflags=creationflags, **spawn_extra
             )
+            if pool is not None and inst_name:
+                try:
+                    pool.register_foreground_process(inst_name, proc)
+                    registered = True
+                except Exception as e:  # noqa: BLE001 — registration must never break generation
+                    logger.debug('koboldcpp foreground register failed (non-critical): %s', e)
             _wait_until_ready(base_url, port, ready_timeout, log_path)
             yield base_url
     finally:
         if proc is not None:
+            if registered:
+                try:
+                    pool.unregister_foreground_process(inst_name, proc)
+                except Exception as e:  # noqa: BLE001 — unregister is cleanup, never fatal
+                    logger.debug('koboldcpp foreground unregister failed (non-critical): %s', e)
             # Teardown must NEVER mask the real error from the with-body, and a teardown
             # failure must not skip the log unlink. _terminate is defensive internally, but
             # guard it here too so any unexpected raise is logged, not propagated.
@@ -468,7 +493,12 @@ class KoboldTTSBackend(MediaBackend):
 
         start = time.monotonic()
         # The context manager owns spawn→ready→teardown; teardown runs on every path.
-        with _kobold_tts_server(argv, log_path, port, ready_timeout) as base_url:
+        # Register the server Popen with this instance's foreground registry so a
+        # "Terminate tools" request can OS-tree-kill it mid-generation (BUG_0457).
+        with _kobold_tts_server(
+            argv, log_path, port, ready_timeout,
+            pool=req.agent_pool, inst_name=req.agent_instance_name,
+        ) as base_url:
             # Single budget: the POST gets the remainder, not a fresh full timeout.
             remaining = total - (time.monotonic() - start)
             if remaining <= 0:

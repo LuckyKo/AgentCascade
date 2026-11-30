@@ -224,16 +224,25 @@ from agent_cascade.pool.slots import SlotsMixin
 from agent_cascade.engine.tool_execution import ToolExecMixin
 from agent_cascade.llm.schema import FUNCTION
 
+import os
+import subprocess
+import sys
+
+from agent_cascade.tools.media_backends.base import (
+    MediaRequest, run_registered_subprocess,
+)
+
 
 class _SignalPool(SlotsMixin):
     """Minimal host for SlotsMixin's terminate-tools methods (no full AgentPool ctor).
 
     ``operation_manager._terminate_shell_process`` is a recording stub so the foreground
     kill path is exercised without touching real processes. ``kill_ok=False`` makes the
-    tree-kill raise, to prove a kill failure never breaks the signal.
+    tree-kill raise, to prove a kill failure never breaks the signal. ``async_registry``
+    is an optional recording stand-in for the pending-async-tool registry (item 1).
     """
 
-    def __init__(self, kill_ok=True):
+    def __init__(self, kill_ok=True, async_registry=None):
         self._terminate_tools_requested = set()
         self._terminate_tools_lock = threading.Lock()
         self._foreground_processes = {}
@@ -241,11 +250,28 @@ class _SignalPool(SlotsMixin):
         self.kill_calls = []
         self._kill_ok = kill_ok
         self.operation_manager = SimpleNamespace(_terminate_shell_process=self._fake_term)
+        if async_registry is not None:
+            self._async_registry = async_registry
 
     def _fake_term(self, proc):
         self.kill_calls.append(proc)
         if not self._kill_ok:
             raise RuntimeError('tree-kill failed')
+
+
+class _RecordingRegistry:
+    """Stand-in for ``pool._async_registry``: records ``clear_pending`` calls, optionally raises."""
+
+    def __init__(self, cleared=0, raises=False):
+        self.calls = []
+        self._cleared = cleared
+        self._raises = raises
+
+    def clear_pending(self, instance_name):
+        self.calls.append(instance_name)
+        if self._raises:
+            raise RuntimeError('clear_pending failed')
+        return self._cleared
 
 
 class TestTerminateSignal:
@@ -278,6 +304,56 @@ class TestTerminateSignal:
         p.register_foreground_process('X', _FakePopen())
         p.request_terminate_tools('X')  # must not raise
         assert p.has_terminate_tools_requested('X') is True
+
+    def test_pending_async_futures_cleared_for_instance(self):
+        """Item 1: terminate cancels the instance's pending async-tool futures via
+        pool._async_registry.clear_pending (same primitive as the dismiss path)."""
+        reg = _RecordingRegistry(cleared=2)
+        p = _SignalPool(async_registry=reg)
+        p.request_terminate_tools('X')
+        assert reg.calls == ['X']
+
+    def test_no_async_registry_is_a_safe_noop(self):
+        """Item 1: an instance with no async registry must not raise — the getattr guard
+        keeps terminate correct for a host that never builds one."""
+        p = _SignalPool()  # no _async_registry attribute at all
+        p.request_terminate_tools('X')
+        assert p.has_terminate_tools_requested('X') is True
+
+    def test_clear_pending_failure_does_not_break_signal(self):
+        """Item 1: a raising clear_pending must be swallowed (best-effort) — the signal
+        is authoritative and the marker path still stands."""
+        reg = _RecordingRegistry(raises=True)
+        p = _SignalPool(async_registry=reg)
+        p.request_terminate_tools('X')  # must not raise
+        assert reg.calls == ['X']
+        assert p.has_terminate_tools_requested('X') is True
+
+    def test_kernel_cleanup_called_for_instance(self):
+        """Item 2: terminate kills this instance's code_interpreter kernels via the
+        per-session cleanup_kernels_for_session, keyed by the instance name."""
+        p = _SignalPool()
+        with patch('agent_cascade.pool.slots.cleanup_kernels_for_session') as cleanup:
+            cleanup.return_value = 1
+            p.request_terminate_tools('X')
+            cleanup.assert_called_once_with('X')
+
+    def test_kernel_cleanup_none_symbol_is_a_safe_noop(self):
+        """Item 2: when the optional code_interpreter import failed (symbol is None),
+        terminate must skip the kernel step cleanly."""
+        p = _SignalPool()
+        with patch('agent_cascade.pool.slots.cleanup_kernels_for_session', None):
+            p.request_terminate_tools('X')  # must not raise
+            assert p.has_terminate_tools_requested('X') is True
+
+    def test_kernel_cleanup_failure_does_not_break_signal(self):
+        """Item 2: a raising kernel cleanup must be swallowed (best-effort) — the signal
+        still stands and the earlier foreground/async kills already happened."""
+        p = _SignalPool()
+        with patch('agent_cascade.pool.slots.cleanup_kernels_for_session',
+                   side_effect=RuntimeError('docker kill failed')):
+            p.request_terminate_tools('X')  # must not raise
+            assert p.has_terminate_tools_requested('X') is True
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -524,3 +600,175 @@ class TestTerminateMarkers:
         assert ToolExecMixin._consume_terminate_tools(bare, 'x') is False
         mocked = SimpleNamespace(pool=MagicMock())
         assert ToolExecMixin._consume_terminate_tools(mocked, 'x') is False
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# media_gen foreground-handle registration layer (item 3) — run_registered_subprocess
+# ────────────────────────────────────────────────────────────────────────────
+
+
+class _RecordingForegroundPool:
+    """Stand-in for the agent pool: records foreground register/unregister calls."""
+
+    def __init__(self):
+        self.registered = []   # [(instance_name, proc)]
+        self.unregistered = []  # [(instance_name, proc)]
+
+    def register_foreground_process(self, instance_name, proc):
+        self.registered.append((instance_name, proc))
+
+    def unregister_foreground_process(self, instance_name, proc):
+        self.unregistered.append((instance_name, proc))
+
+
+class _FakePopenForHelper:
+    """Fake Popen for the group-isolation kwargs test — no real process is spawned."""
+
+    def __init__(self, *args, **kwargs):
+        self.kwargs = kwargs
+        self.returncode = 0
+
+    def communicate(self, timeout=None):
+        return (b'', None)
+
+    def poll(self):
+        return 0
+
+
+class TestRunRegisteredSubprocess:
+
+    def test_registers_and_unregisters_real_child(self):
+        """A real short-lived child is registered before the wait and unregistered after,
+        both keyed by the instance name; subprocess.run's CompletedProcess is returned."""
+        pool = _RecordingForegroundPool()
+        req = MediaRequest(agent_pool=pool, agent_instance_name='coder')
+        cp = run_registered_subprocess(
+            [sys.executable, '-c', 'print("hi")'], req, timeout=15, capture_output=True)
+        assert cp.returncode == 0
+        assert cp.stdout.strip() == b'hi'   # platform-agnostic (Windows emits \r\n)
+        assert [i for i, _ in pool.registered] == ['coder']
+        assert [i for i, _ in pool.unregistered] == ['coder']
+        assert len(pool.registered) == 1 and len(pool.unregistered) == 1
+        # Same handle registered and unregistered.
+        assert pool.registered[0][1] is pool.unregistered[0][1]
+
+    def test_no_pool_is_a_safe_noop(self):
+        """Without a pool/instance the helper behaves exactly like subprocess.run: the
+        child runs, the result is returned, and there is nothing to register."""
+        req = MediaRequest()  # agent_pool None, agent_instance_name None
+        cp = run_registered_subprocess(
+            [sys.executable, '-c', 'import sys; sys.exit(0)'], req, timeout=15)
+        assert cp.returncode == 0
+
+    def test_child_is_started_as_group_leader(self):
+        """SECURITY invariant: the child MUST be its own session/process-group leader,
+        else the terminate path's POSIX ``os.killpg(getpgid(pid))`` reaches
+        AgentCascade's OWN group. Verifies the isolation flag without spawning."""
+        seen = {}
+
+        def _fake_popen(argv, **kwargs):
+            seen.update(kwargs)
+            return _FakePopenForHelper(argv, **kwargs)
+
+        pool = _RecordingForegroundPool()
+        req = MediaRequest(agent_pool=pool, agent_instance_name='coder')
+        with patch('agent_cascade.tools.media_backends.base.subprocess.Popen',
+                   _fake_popen):
+            cp = run_registered_subprocess(['anything'], req, timeout=5)
+        assert cp.returncode == 0
+        if os.name == 'nt':
+            assert seen['creationflags'] & getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+        else:
+            assert seen.get('start_new_session') is True
+        # And it was registered for the instance despite the fake Popen.
+        assert [i for i, _ in pool.registered] == ['coder']
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# media_gen foreground-handle registration layer (item 3) — kobold_tts per-backend
+# ────────────────────────────────────────────────────────────────────────────
+
+import tempfile
+
+from agent_cascade.tools.media_backends import kobold_tts as _kobold_tts
+
+
+def _drive_tts_spawn(pool, body_exc=None):
+    """Drive ``_kobold_tts_server`` with Popen/_wait_until_ready/_terminate faked, so ONLY
+    the spawn kwargs + register/unregister + finally logic runs (no real server, network,
+    or process tree is touched). Returns the kwargs the spawned ``Popen`` received.
+
+    ``body_exc`` is raised inside the ``with`` body (and swallowed here) to exercise the
+    failure path — the finally-block unregister must still fire regardless.
+    """
+    seen = {}
+
+    def _fake_popen(argv, **kwargs):
+        seen.update(kwargs)
+        return MagicMock(name='tts_server_proc')
+
+    fd, log_path = tempfile.mkstemp(suffix='.log')
+    os.close(fd)
+    try:
+        with patch('agent_cascade.tools.media_backends.kobold_tts.subprocess.Popen', _fake_popen), \
+                patch('agent_cascade.tools.media_backends.kobold_tts._wait_until_ready'), \
+                patch('agent_cascade.tools.media_backends.kobold_tts._terminate'):
+            try:
+                with _kobold_tts._kobold_tts_server(
+                        ['koboldcpp'], log_path, 5150, 1, pool, 'coder') as base_url:
+                    assert base_url == 'http://127.0.0.1:5150'  # reached the yield
+                    if body_exc is not None:
+                        raise body_exc
+            except RuntimeError:
+                pass  # body-failure path; the finally (unregister) must still have run
+    finally:
+        # Normal path already unlinked via the context manager's finally; this is the
+        # safety net so a raised assertion never leaves a stray temp log behind.
+        try:
+            os.unlink(log_path)
+        except OSError:
+            pass
+    return seen
+
+
+class TestKoboldTtsForegroundRegistration:
+    """kobold_tts is the one media backend that does NOT route through the central
+    ``run_registered_subprocess`` helper — ``_kobold_tts_server`` owns its own Popen and its
+    own copy of the POSIX ``start_new_session`` / Windows ``CREATE_NEW_PROCESS_GROUP``
+    isolation-flag logic. These are the per-backend twins of the helper's group-leader test;
+    they fail if the isolation flag is dropped from kobold_tts.py."""
+
+    def test_spawns_as_group_leader_and_registers(self):
+        """The server child must be its OWN session/group leader AND registered for the
+        instance, then unregistered exactly once. SECURITY invariant: the terminate path's
+        POSIX ``os.killpg(getpgid(pid))`` only works on a group-leader child — a non-leader
+        child would resolve to AgentCascade's own group and SIGKILL the parent. The flag is
+        gated on the live platform (not skipped) so the host's branch is always enforced."""
+        pool = _RecordingForegroundPool()
+        seen = _drive_tts_spawn(pool)
+        # Isolation flag — mechanism is platform-specific, so assert the live one.
+        if os.name == 'nt':
+            assert seen['creationflags'] & getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+        else:
+            assert seen.get('start_new_session') is True
+        # Registered once before the wait and unregistered after, both keyed by the
+        # instance name, and the SAME handle both times (a different unregister target
+        # would leave the real process registered and un-killable by terminate).
+        assert [i for i, _ in pool.registered] == ['coder']
+        assert [i for i, _ in pool.unregistered] == ['coder']
+        assert len(pool.registered) == 1 and len(pool.unregistered) == 1
+        assert pool.registered[0][1] is pool.unregistered[0][1]
+
+    def test_unregister_runs_even_when_body_raises(self):
+        """``unregister_foreground_process`` is wired in the ``finally``, not at the tail of
+        the ``with`` body: a generation failure (exception inside the body) must STILL
+        unregister the registered handle, otherwise a crashed call leaks a foreground-process
+        entry that never gets cleared and blocks re-registration on the next call."""
+        pool = _RecordingForegroundPool()
+        _drive_tts_spawn(pool, body_exc=RuntimeError('simulated generation failure'))
+        # Registration happened before the body ran, and the finally still unregistered
+        # exactly once — the exception is what proves the unregister sits in finally.
+        assert [i for i, _ in pool.registered] == ['coder']
+        assert len(pool.registered) == 1
+        assert [i for i, _ in pool.unregistered] == ['coder']
+        assert len(pool.unregistered) == 1

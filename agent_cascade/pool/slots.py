@@ -10,6 +10,15 @@ from typing import Callable, Optional
 from agent_cascade.log import logger
 from agent_cascade.slot_queue import QUEUE_WAIT_TIMEOUT, SLOT_QUEUE_HARD_CAP_DEFAULT
 
+# Per-instance code_interpreter kernel teardown (BUG_0457): cleanup_kernels_for_session
+# is session-scoped (keyed by instance name) and pop-scoped, so it is idempotent and a
+# strict no-op when an instance owns no kernels. Imported defensively (zmq is optional,
+# mirrors pool/core.py and pool/lifecycle.py) so the pool still loads without it.
+try:
+    from agent_cascade.tools.code_interpreter import cleanup_kernels_for_session
+except ImportError:  # pragma: no cover — zmq optional
+    cleanup_kernels_for_session = None
+
 # Dead-man's-switch hard-cap derivation (see _queue_limits): the cap is not a second
 # knob but is derived from the activity window so the invalid state cap <= window is
 # unrepresentable. The multiplier hits the design target (300s window -> 1800s cap)
@@ -300,20 +309,60 @@ class SlotsMixin:
         """Signal the instance's in-flight tool batch to crash out with markers.
 
         Sets the one-shot signal FIRST (so the engine's loop-head/post-dispatch checks
-        observe it), then best-effort OS-tree-kills the foreground processes currently
-        blocking the engine thread (sync shell_cmd and any sync child exposing a Popen)
-        so the blocking call unblocks immediately. The kill is best-effort: a failure
-        here NEVER prevents the signal — the engine-side result overwrite still yields
-        the [TOOL TERMINATED] marker even if the process cannot be killed. Background
-        runners are torn down separately by the caller (``kill_instance_tools``).
+        observe it), then best-effort tears down every killable OS surface for the
+        instance, each isolated so one failure never aborts the others nor the signal
+        above (the engine-side [TOOL TERMINATED] marker stands regardless of kill
+        outcome):
+
+          1. Foreground OS-tree-kill of the handles currently blocking the engine
+             thread (sync shell_cmd, media_gen's registered local-subprocess backends,
+             and any other sync child exposing a Popen) so a blocking call unblocks
+             immediately.
+          2. Cancel/discard pending async-tool futures (``call_agent`` background
+             tools). ``Future.cancel()`` only stops not-yet-started work — a running
+             thread still finishes, but its result is dropped with the pending list.
+          3. Kill this instance's ``code_interpreter`` Jupyter kernel containers via the
+             per-session ``cleanup_kernels_for_session`` — NOT the global atexit/SIGTERM
+             handler, which would tear down every session's kernels.
+
+        Background shell/CLI runners are torn down separately by the caller
+        (``kill_instance_tools``). The in-flight LLM HTTP request and pure sync
+        blocking-I/O tools (grep/read_file/web_*) expose no killable handle and can only
+        get the marker swap — that is the honest ceiling of this signal.
         """
         instance_name = instance_name.strip()
         with self._terminate_tools_lock:
             self._terminate_tools_requested.add(instance_name)
+        # (1) Foreground OS handles currently blocking the engine thread.
         try:
             self.kill_foreground_process_trees(instance_name)
         except Exception as e:  # best-effort; the signal above already stands
             logger.debug(f'request_terminate_tools foreground kill failed for {instance_name}: {e}')
+        # (2) Pending async-tool futures: cancel not-yet-started work and drop results.
+        # Mirrors the dismiss path (pool/lifecycle.py) — same primitive, same best-effort
+        # posture. No-op when there is no registry or nothing is pending.
+        try:
+            registry = getattr(self, '_async_registry', None)
+            if registry is not None:
+                cleared = registry.clear_pending(instance_name)
+                if cleared:
+                    logger.debug(
+                        f'request_terminate_tools cleared {cleared} pending async tool(s) '
+                        f'for {instance_name}')
+        except Exception as e:  # noqa: BLE001 — best-effort; signal already stands
+            logger.debug(f'request_terminate_tools async clear_pending failed for {instance_name}: {e}')
+        # (3) Per-instance code_interpreter kernel containers. cleanup_kernels_for_session
+        # pops _AGENT_KERNELS[instance_name] atomically, so it is idempotent and safe to
+        # call concurrently with the dismiss path. No-op when the instance owns no kernels.
+        if cleanup_kernels_for_session is not None:
+            try:
+                cleaned = cleanup_kernels_for_session(instance_name)
+                if cleaned:
+                    logger.debug(
+                        f'request_terminate_tools cleaned {cleaned} code_interpreter kernel(s) '
+                        f'for {instance_name}')
+            except Exception as e:  # noqa: BLE001 — best-effort; signal already stands
+                logger.debug(f'request_terminate_tools code_interpreter kill failed for {instance_name}: {e}')
 
     def consume_terminate_tools(self, instance_name: str) -> bool:
         """Atomically check-and-clear the terminate signal for an instance.

@@ -38,6 +38,7 @@ from pathlib import Path
 from .base import (
     MediaBackend, MediaRequest, MediaResult, resolve_media_timeout,
     _project_root, resolve_block_dir, list_voice_samples, is_wav_bytes,
+    run_registered_subprocess,
 )
 from .manifest import BackendManifest, FieldSpec
 
@@ -283,8 +284,10 @@ class AudiocppTTSBackend(MediaBackend):
         try:
             with open(log_path, 'ab') as lf:
                 try:
-                    proc = subprocess.run(argv, stdout=lf, stderr=subprocess.STDOUT,
-                                          timeout=timeout)
+                    # Registered Popen (group leader) so "Terminate tools" can OS-kill it
+                    # mid-synthesis; subprocess.run's return/raise contract is preserved.
+                    proc = run_registered_subprocess(argv, req, timeout=timeout,
+                                                     stdout=lf, stderr=subprocess.STDOUT)
                 except subprocess.TimeoutExpired:
                     raise TimeoutError(
                         f"audiocpp_tts generation timed out after {timeout}s (log: {log_path})"

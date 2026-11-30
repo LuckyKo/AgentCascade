@@ -39,7 +39,7 @@ from pathlib import Path
 
 from .base import (
     MediaBackend, MediaRequest, MediaResult, resolve_media_timeout,
-    _project_root, AUDIO_EXTS,
+    _project_root, AUDIO_EXTS, run_registered_subprocess,
 )
 from .manifest import BackendManifest, FieldSpec
 
@@ -276,8 +276,10 @@ class VoiceToTextBackend(MediaBackend):
                         f"transcription (log: {log_path})"
                     )
                 try:
-                    proc = subprocess.run(argv, stdout=lf, stderr=subprocess.STDOUT,
-                                          timeout=remaining)
+                    # Registered Popen (group leader) so "Terminate tools" can OS-kill the
+                    # ASR mid-transcription; subprocess.run's return/raise contract preserved.
+                    proc = run_registered_subprocess(argv, req, timeout=remaining,
+                                                     stdout=lf, stderr=subprocess.STDOUT)
                 except subprocess.TimeoutExpired:
                     raise TimeoutError(
                         f"voice_to_text ASR timed out after {timeout}s (log: {log_path})"

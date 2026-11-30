@@ -33,6 +33,11 @@ from pathlib import Path
 from typing import Optional
 
 import json
+import logging
+import os
+import subprocess
+
+logger = logging.getLogger(__name__)
 
 # Canonical media-type vocabulary. Exactly three types.
 MEDIA_TYPES = ('image', 'video', 'audio')
@@ -227,6 +232,11 @@ class MediaRequest:
     extra: dict = None                   # escape hatch for backend-specific inputs
     prepared: dict = None                # backend-populated after preflight()
     agent_pool: Optional[object] = None  # agent pool, for resolve_tool_path (reference_file)
+    # Calling agent's instance name. Populated by the media_gen dispatcher (from the tool
+    # kwargs) so a subprocess spawned by run() can register itself with the pool's
+    # foreground-process registry — letting a "Terminate tools" request OS-kill it. None ⇒
+    # registration is skipped (plain subprocess behaviour). See run_registered_subprocess.
+    agent_instance_name: Optional[str] = None
 
     def as_dict(self) -> dict:
         """Return a plain dict of the request (for logging / debugging)."""
@@ -256,6 +266,70 @@ class MediaResult:
     text: str = ''
     meta: dict = None
     elapsed: float = 0.0
+
+
+def run_registered_subprocess(argv, req: 'MediaRequest', *, timeout, **popen_kwargs):
+    """``subprocess.run(...)`` replacement that registers the spawned child with the
+    calling instance's foreground-process registry so a "Terminate tools" request can
+    OS-tree-kill it and unblock the blocking call immediately (BUG_0457).
+
+    Faithful to ``subprocess.run``'s contract: returns a ``CompletedProcess`` and raises
+    ``subprocess.TimeoutExpired`` (after killing and reaping the child) on timeout, so a
+    backend's existing ``result.stdout`` / ``result.returncode`` / ``except TimeoutExpired``
+    logic is unchanged.
+
+    The child is ALWAYS started as its own session / process-group leader
+    (``start_new_session=True`` on POSIX, ``CREATE_NEW_PROCESS_GROUP`` on Windows). This is
+    a SECURITY-CRITICAL invariant, not an optimisation: the terminate path's shared
+    tree-killer (``OperationManager._terminate_shell_process``) reaches grandchildren via
+    ``os.killpg(os.getpgid(pid))`` on POSIX. A child that is NOT a group leader resolves to
+    AgentCascade's OWN process group, so the kill would SIGKILL the parent process. Group
+    isolation guarantees ``killpg`` only ever reaches this child's tree. Callers must not
+    override these two flags.
+
+    Registration is strictly best-effort: a missing pool, missing instance name, or a
+    registration failure leaves generation intact — behaviour is byte-identical to a plain
+    ``subprocess.run``. The handle is always unregistered in ``finally`` (covers success,
+    timeout, and terminate-induced death) so the registry never holds a stale handle.
+    """
+    pool = getattr(req, 'agent_pool', None)
+    inst_name = getattr(req, 'agent_instance_name', None)
+    # subprocess.run's capture_output kwarg does NOT exist on Popen — translate it to the
+    # PIPE pair so the helper is a faithful drop-in (e.g. chatterbox reads result.stdout).
+    if popen_kwargs.pop('capture_output', False):
+        popen_kwargs.setdefault('stdout', subprocess.PIPE)
+        popen_kwargs.setdefault('stderr', subprocess.PIPE)
+    # Force group leadership regardless of caller kwargs (setdefault never overrides an
+    # explicit value, so pin by assignment for the two isolation flags).
+    if os.name == 'nt':
+        popen_kwargs['creationflags'] = (
+            popen_kwargs.get('creationflags', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
+    else:
+        popen_kwargs['start_new_session'] = True
+    proc = subprocess.Popen(argv, **popen_kwargs)
+
+    registered = False
+    if pool is not None and inst_name:
+        try:
+            pool.register_foreground_process(inst_name, proc)
+            registered = True
+        except Exception as e:  # noqa: BLE001 — registration must never break generation
+            logger.debug(f'media backend foreground register failed (non-critical): {e}')
+    try:
+        # subprocess.run always drives communicate(); with file-redirected std streams it
+        # just performs the timed wait. Same code path covers capture_output and file logs.
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        raise
+    finally:
+        if registered:
+            try:
+                pool.unregister_foreground_process(inst_name, proc)
+            except Exception as e:  # noqa: BLE001 — unregister is cleanup, never fatal
+                logger.debug(f'media backend foreground unregister failed (non-critical): {e}')
+    return subprocess.CompletedProcess(argv, proc.poll(), stdout, stderr)
 
 
 class MediaBackend(ABC):

@@ -45,7 +45,7 @@ from pathlib import Path
 from .base import (
     MediaBackend, MediaRequest, MediaResult, resolve_media_timeout,
     _project_root, resolve_tts_config_json, is_wav_bytes,
-    resolve_block_dir, list_voice_samples,
+    resolve_block_dir, list_voice_samples, run_registered_subprocess,
 )
 from .manifest import BackendManifest, FieldSpec
 
@@ -287,10 +287,13 @@ class ChatterboxBackend(MediaBackend):
         try:
             # .get(): env/cwd are optional in ``prepared`` (hand-built test fixtures
             # and any older prepared payload may omit them; None ⇒ inherit as before).
-            result = subprocess.run(argv, shell=False, capture_output=True,
-                                    timeout=timeout,
-                                    env=req.prepared.get('env'),
-                                    cwd=req.prepared.get('cwd'))
+            # Registered variant: the child is a group-leader Popen keyed in the pool's
+            # foreground registry, so "Terminate tools" can OS-kill it mid-generation.
+            result = run_registered_subprocess(argv, req,
+                                               timeout=timeout,
+                                               shell=False, capture_output=True,
+                                               env=req.prepared.get('env'),
+                                               cwd=req.prepared.get('cwd'))
         except subprocess.TimeoutExpired:
             raise TimeoutError(f"Chatterbox TTS generation timed out after {timeout}s")
         if result.returncode != 0:

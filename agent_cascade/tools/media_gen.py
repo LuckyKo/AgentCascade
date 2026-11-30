@@ -468,6 +468,15 @@ class MediaGen(BaseTool):
             return [ContentItem(text=f"ERROR: {e}")]
 
         instance = self._get_instance(kwargs)
+        # Canonical instance name for foreground-handle registration (BUG_0457): the same
+        # resolution order as _get_instance, kept as a plain string so a backend's run() can
+        # key the Popen in the pool's foreground-process registry. '' when unresolved.
+        inst_name = (
+            kwargs.get('agent_instance_name')
+            or kwargs.get('agent_name')
+            or getattr(self, 'agent_name', None)
+            or ''
+        )
         # Parallel-media_gen batch flags (threaded per-call by the dispatch loop, single source of truth
         # there — never recomputed here). Defaults True so a single call is byte-identical to today: only the
         # FIRST call of a batch does the save/unload prologue, only the LAST does the restore.
@@ -479,7 +488,7 @@ class MediaGen(BaseTool):
             try:
                 backend, req = self._prepare_item(
                     {'prompt': prompt, 'seed': None, 'take': 1, 'takes': 1}, params,
-                    _get_media_gen_config())
+                    _get_media_gen_config(), inst_name)
             except (RuntimeError, ValueError, OSError) as e:
                 # audit defect 6: _load_workflow raises FileNotFoundError/OSError; resolve_tool_path
                 # raises ValueError. None of these touch VRAM.
@@ -499,7 +508,7 @@ class MediaGen(BaseTool):
             # work. A bad item fails the whole call with zero VRAM churn and zero GPU time.
             for item_idx, item in enumerate(batch_items):
                 try:
-                    backend, req = self._prepare_item(item, params, _get_media_gen_config())
+                    backend, req = self._prepare_item(item, params, _get_media_gen_config(), inst_name)
                 except (RuntimeError, ValueError, OSError) as e:
                     preflight_errors.append((item_idx, item, f"ERROR: {e}"))
                     continue
@@ -677,12 +686,16 @@ class MediaGen(BaseTool):
             return f'Batch: {ok}/{total} generated, {total - ok} failed{suffix}'
         return f'Batch: {ok}/{total} generated{suffix}'
 
-    def _prepare_item(self, item: dict, params: dict, config: dict):
+    def _prepare_item(self, item: dict, params: dict, config: dict,
+                      agent_instance_name: str = ''):
         """Build one batch item's MediaRequest, then resolve_backend + preflight — both
         strictly PRE-VRAM (the same V1 gate the single path had inline). Shared params
         (backend/config/negative_prompt/media_size/reference_file/overrides) come from
         the call; only prompt and the resolved seed are per-item, and the overrides dict
         is copied before the seed is set so items cannot contaminate each other.
+
+        ``agent_instance_name`` is stashed on the request so a local-subprocess backend's
+        ``run()`` can register its child with the pool's foreground registry (BUG_0457).
 
         Raises RuntimeError/ValueError/OSError (the existing pre-VRAM error class).
         Returns (backend, req)."""
@@ -700,6 +713,7 @@ class MediaGen(BaseTool):
             overrides=overrides,
             config=config,
             agent_pool=self.agent_pool,
+            agent_instance_name=agent_instance_name or '',
         )
         backend = resolve_backend(req)
         backend.preflight(req)
