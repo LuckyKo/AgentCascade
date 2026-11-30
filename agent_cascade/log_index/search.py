@@ -15,9 +15,8 @@ from pathlib import Path
 
 from .indexer import is_fts5_available
 
-#: Shown to a caller when the feature flag is off. Honest about how to enable it.
-INDEX_DISABLED_MSG = ('Log index disabled (enable_log_index=False). '
-                      'Set enable_log_index=true in pool_settings.json, then retry.')
+#: Shown to a caller when the feature flag is off.
+INDEX_DISABLED_MSG = 'FTS5 log index disabled. Enable enable_log_index to use search.'
 
 #: Shown when the interpreter's SQLite lacks the FTS5 module (probe failed).
 FTS5_UNAVAILABLE_MSG = ('SQLite FTS5 is unavailable in this interpreter; the log '
