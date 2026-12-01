@@ -332,6 +332,7 @@ class WsMessageHandler:
     _UI_COMMANDS: ClassVar[list] = [
         ('/help', 'Show this list of WebUI chat commands.', '_ui_cmd_help'),
         ('/models', 'List configured model endpoints.', '_ui_cmd_models'),
+        ('/quick', 'Trigger a quick job, e.g. /quick low whats 9+10.', '_ui_cmd_quick'),
     ]
 
     # ── Dispatch table ────────────────────────────────────────────────────
@@ -859,25 +860,34 @@ class WsMessageHandler:
         """Return the reply text for a registered UI-only command, else ``None``.
 
         Only the leading token is matched (case-insensitive) so trailing args don't
-        change routing. Pure: makes no network/IO calls and touches no agent state, so
-        it is safe to call before any enqueue and easy to unit-test. The caller must
-        emit the result as a ``ghost_message`` frame — this method never persists.
+        change routing; the remainder of the string is handed to the builder as a
+        single ``args`` string (empty when the command was typed bare). Pure: the
+        router itself makes no network/IO calls, so it is safe to call before any
+        enqueue and easy to unit-test. The caller must emit the result as a
+        ``ghost_message`` frame — this method never persists.
         """
-        token = text.split(maxsplit=1)[0].lower()
+        parts = text.split(maxsplit=1)
+        token = parts[0].lower()
+        args = parts[1] if len(parts) > 1 else ''
         for command, _desc, builder_name in self._UI_COMMANDS:
             if token == command.lower():
-                return getattr(self, builder_name)()
+                return getattr(self, builder_name)(args)
         return None
 
-    def _ui_cmd_help(self) -> str:
-        """Build the `/help` reply — the command list itself is the registry."""
+    def _ui_cmd_help(self, args: str = '') -> str:
+        """Build the `/help` reply — the command list itself is the registry.
+
+        ``args`` is accepted for signature uniformity with the other builders and
+        is unused: the help text has no arguments.
+        """
         lines = ['WebUI chat commands:']
         lines.extend(f'  {cmd} — {desc}' for cmd, desc, _ in self._UI_COMMANDS)
         return '\n'.join(lines)
 
-    def _ui_cmd_models(self) -> str:
+    def _ui_cmd_models(self, args: str = '') -> str:
         """Build the `/models` reply — configured endpoint name + model per line.
 
+        ``args`` is accepted for signature uniformity and is unused.
         Function-level import matches this file's idiom for state_builder helpers;
         ``_safe_get_api_router_state`` tolerates a missing/None pool and never raises,
         returning ``{'endpoints': []}`` when there is nothing configured.
@@ -895,6 +905,56 @@ class WsMessageHandler:
             suffix = f' @ {base}' if base else ''
             lines.append(f'  {name}: {model} ({state}){suffix}')
         return '\n'.join(lines)
+
+    def _ui_cmd_quick(self, args: str = '') -> str:
+        """Build the `/quick` reply — stack a quick-job trigger and report immediately.
+
+        Fire-and-forget with no extra thread: ``trigger_job`` is itself non-blocking —
+        it only validates the job and pushes onto the pool's serial worker deque, then
+        returns; the job runs later on that worker. So calling it inline is safe and,
+        crucially, lets the ``JobNotFound`` / ``JobStackFull`` rejections be caught
+        right here (they raise synchronously, not from the worker thread). The reply
+        never touches ``conversation``: the caller emits it as a ``ghost_message``.
+
+        An optional leading effort notch (low/medium/high/ultra) overrides the job's
+        configured effort for this run. Matching the Telegram ``/quick`` parser, the
+        notch only applies when text follows it — a single-word message such as
+        ``/quick low`` is treated as the text, not the notch. Gated on
+        ``settings.ENABLE_STACK_SWAP`` (read live) because a job parks and restores the
+        live stack, so the feature is meaningless with swap off, exactly as the REST job
+        surfaces gate. (The Telegram bridge deliberately does NOT gate locally — it is a
+        separate process and trusts the AC server to answer 501.)
+        """
+        raw = args.strip()
+        if not raw:
+            return 'Usage: /quick [low|medium|high|ultra] <text>  (e.g. /quick low whats 9+10)'
+        parts = raw.split(maxsplit=1)
+        if len(parts) == 2 and parts[0].lower() in settings.EFFORT_LEVELS:
+            effort = parts[0].lower()
+            text = parts[1].strip()
+        else:
+            effort = None
+            text = raw
+
+        if not settings.ENABLE_STACK_SWAP:
+            return '⚠️ Quick jobs need stack swap (set ENABLE_STACK_SWAP=true).'
+        if self.agent_pool is None:
+            return 'Error: no agent pool available'
+
+        from agent_cascade.job_driver import JobNotFound, JobStackFull, trigger_job
+        from agent_cascade.job_registry import BUILTIN_QUICK_JOB_ID
+        try:
+            trigger_job(self.agent_pool, BUILTIN_QUICK_JOB_ID, {'text': text}, effort=effort)
+        except JobNotFound as e:
+            logger.warning('/quick trigger rejected: %s', e)
+            return f'⚠️ Quick job not available: {e}'
+        except JobStackFull as e:
+            logger.warning('/quick trigger deferred, stack full: %s', e)
+            return '⚠️ Job stack full, try again later'
+        msg = f'⚡ Quick job queued: "{text}"'
+        if effort:
+            msg += f' (effort={effort})'
+        return msg
 
     async def handle_continue(self, data: dict) -> None:
         """Handle 'continue' — send current stack as-is to the LLM."""

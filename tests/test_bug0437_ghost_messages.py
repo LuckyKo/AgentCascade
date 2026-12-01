@@ -15,6 +15,8 @@ All tests are self-contained: no LLM, API server, or network required.
 
 import threading
 
+from unittest.mock import patch
+
 from agent_cascade.ws_handlers import WsMessageHandler, WsEnvelope, MsgType
 
 INSTANCE = 'Maine'
@@ -213,3 +215,145 @@ def test_non_command_is_not_intercepted():
     # Trailing args must still route (only the leading token is matched), case-insensitively.
     assert handler._ui_command_reply('/HELP please') is not None
     assert handler._ui_command_reply('/models') is not None
+
+
+# ──────────────────────────────────────────────
+# Tests — /quick ghost command (trigger a quick job)
+# ──────────────────────────────────────────────
+
+
+def test_quick_is_registered_and_listed_in_help():
+    """The /quick entry must exist, name the real builder, and appear in /help output."""
+    commands = {cmd: builder for cmd, _desc, builder in WsMessageHandler._UI_COMMANDS}
+    assert '/quick' in commands, f"/quick not registered: {commands}"
+    assert commands['/quick'] == '_ui_cmd_quick'
+    # /help renders straight from the registry, so the new command shows automatically.
+    handler, *_ = _make_handler()
+    assert '/quick' in handler._ui_cmd_help('')
+
+
+def test_ui_command_reply_forwards_args_to_builder():
+    """_ui_command_reply must hand everything after the command token to the builder."""
+    handler, *_ = _make_handler()
+    captured = []
+
+    def _spy(args=''):
+        captured.append(args)
+        return 'sentinel'
+
+    handler._ui_cmd_models = _spy  # instance override — builder is called via getattr
+    assert handler._ui_command_reply('/models low whats 9+10') == 'sentinel'
+    assert handler._ui_command_reply('/models') == 'sentinel'
+    # Bare command yields an empty args string; trailing text is passed verbatim.
+    assert captured == ['low whats 9+10', '']
+
+
+def test_ui_cmd_quick_no_args_returns_usage():
+    """Bare /quick (and whitespace-only args) returns usage, never triggers a job."""
+    handler, *_ = _make_handler()
+    with patch('agent_cascade.job_driver.trigger_job') as mock_tj:
+        for raw in ['', '   ']:
+            reply = handler._ui_cmd_quick(raw)
+            assert 'Usage:' in reply, f"expected usage for {raw!r}, got {reply!r}"
+        assert not mock_tj.called
+
+
+def test_ui_cmd_quick_text_triggers_job(monkeypatch):
+    """A plain text payload is stacked with effort=None (the job's own default)."""
+    from agent_cascade.job_registry import BUILTIN_QUICK_JOB_ID
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, pool, *_ = _make_handler()
+    with patch('agent_cascade.job_driver.trigger_job', return_value=1) as mock_tj:
+        reply = handler._ui_cmd_quick('whats 9+10')
+    mock_tj.assert_called_once()
+    pos, kw = mock_tj.call_args
+    assert pos[0] is pool
+    assert pos[1] == BUILTIN_QUICK_JOB_ID
+    assert pos[2] == {'text': 'whats 9+10'}
+    assert kw.get('effort') is None
+    assert 'Quick job queued' in reply and 'whats 9+10' in reply
+
+
+def test_ui_cmd_quick_effort_prefix_is_parsed(monkeypatch):
+    """A leading low|medium|high|ultra notch is stripped from the text and forwarded."""
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, pool, *_ = _make_handler()
+    with patch('agent_cascade.job_driver.trigger_job', return_value=1) as mock_tj:
+        reply = handler._ui_cmd_quick('HIGH write a haiku')
+    pos, kw = mock_tj.call_args
+    assert kw.get('effort') == 'high'
+    assert pos[2] == {'text': 'write a haiku'}
+    assert 'effort=high' in reply
+
+
+def test_ui_cmd_quick_single_word_is_text_not_effort(monkeypatch):
+    """Matching the Telegram parser: /quick low alone is the text, not a notch (no text follows)."""
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, pool, *_ = _make_handler()
+    with patch('agent_cascade.job_driver.trigger_job', return_value=1) as mock_tj:
+        handler._ui_cmd_quick('low')
+    pos, kw = mock_tj.call_args
+    assert pos[2] == {'text': 'low'}
+    assert kw.get('effort') is None
+
+
+def test_ui_cmd_quick_job_not_found(monkeypatch):
+    """trigger_job rejecting an unknown/disabled job surfaces a friendly error, not a crash."""
+    from agent_cascade.job_driver import JobNotFound
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, *_ = _make_handler()
+    with patch('agent_cascade.job_driver.trigger_job',
+               side_effect=JobNotFound("job 'quick' not found or disabled")):
+        reply = handler._ui_cmd_quick('hi')
+    assert 'not available' in reply
+
+
+def test_ui_cmd_quick_stack_full(monkeypatch):
+    """A full trigger stack returns a back-off message instead of raising."""
+    from agent_cascade.job_driver import JobStackFull
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, *_ = _make_handler()
+    with patch('agent_cascade.job_driver.trigger_job',
+               side_effect=JobStackFull('job stack full (depth 8)')):
+        reply = handler._ui_cmd_quick('hi')
+    assert 'full' in reply
+
+
+def test_ui_cmd_quick_swap_disabled_skips_trigger(monkeypatch):
+    """With swap off the command must not reach trigger_job (the gate owns it, like REST)."""
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
+    handler, *_ = _make_handler()
+    with patch('agent_cascade.job_driver.trigger_job') as mock_tj:
+        reply = handler._ui_cmd_quick('hi')
+    assert not mock_tj.called, 'triggered a job with stack swap disabled'
+    assert 'stack swap' in reply.lower()
+
+
+def test_ui_cmd_quick_no_pool(monkeypatch):
+    """A missing pool is reported cleanly rather than triggering a crash."""
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, *_ = _make_handler()
+    handler.agent_pool = None
+    reply = handler._ui_cmd_quick('hi')
+    assert 'no agent pool' in reply.lower()
+
+
+def test_quick_emits_ghost_and_never_persists(monkeypatch):
+    """/quick via handle_message → one ghost frame, no enqueue, no gen thread, conversation intact.
+
+    This pins the load-bearing early-return invariant for the new command: the trigger
+    seam must sit on the ghost path, never on the conversation/enqueue path.
+    """
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, pool, instance, broadcasts, started = _make_handler()
+    with patch('agent_cascade.job_driver.trigger_job', return_value=1):
+        _drive(handler.handle_message({'text': '/quick whats 9+10', 'target_agent': INSTANCE}))
+
+    ghost = _last_ghost(broadcasts)
+    assert ghost[TYPE_KEY] == MsgType.GHOST_MESSAGE == 'ghost_message'
+    assert ghost[INSTANCE_KEY] == INSTANCE
+    assert 'Quick job queued' in ghost[MESSAGE_KEY]
+    # Nothing persisted, nothing generated — the command never reaches the conversation.
+    assert pool.enqueued == []
+    assert started == []
+    assert len(instance.conversation) == 1
