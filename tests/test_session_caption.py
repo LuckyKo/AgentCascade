@@ -193,7 +193,8 @@ class TestApiSessionCaption:
         assert _read_session_caption(path) == ''
 
     def test_truncation_caps_long_user_message(self, tmp_path):
-        from agent_cascade.api_server import _SESSION_CAPTION_MAX_LEN, _read_session_caption
+        from agent_cascade.api_server import _read_session_caption
+        from agent_cascade.session_caption import _SESSION_CAPTION_MAX_LEN
         meta = {'metadata': {'caption': ''}}
         long_text = 'word ' * 100  # far longer than the cap
         user_msg = {'role': 'user', 'content': long_text.strip()}

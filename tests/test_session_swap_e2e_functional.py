@@ -42,13 +42,14 @@ import pytest
 
 from agent_cascade.agent_pool import AgentPool
 from agent_cascade.engine.core import ExecutionEngine
-from agent_cascade.llm.schema import SYSTEM, Message
+from agent_cascade.llm.schema import SYSTEM, FUNCTION, Message
 from agent_cascade.pool.session_io import _build_working_set
 from agent_cascade.snapshot import (
     activate_stack,
     load_snapshot_from_disk,
     park_active_stack,
     _ensure_registry,
+    KILLED_TOOL_RESULT_TEXT,
 )
 
 # Same dead-server LLM config used by the real-pool pattern in
@@ -144,6 +145,20 @@ def _marker_contents(conv):
 def _ws_signature(working_set):
     """Order-preserving ``(role, content)`` signature of a _build_working_set result."""
     return [(m.get('role'), m.get('content')) for m in working_set]
+
+
+def _strip_killed_closes(pairs, inst_name=INSTANCE):
+    """Drop Phase-5f 'killed tool' FUNCTION close(s) from a ``(role, content)`` list.
+
+    ``restore_fleet_snapshot`` Phase 5f (snapshot.py) closes any trailing assistant
+    function_call left dangling by a hard kill — correct behavior, orthogonal to the
+    compression-survival invariant this test pins. The L2 fixture ends in a dangling
+    tool call, so the restored conversation legitimately carries one such close; strip
+    it so the compression state (marker + summary + pre-existing tail) compares
+    byte-for-byte. No-op for the L1 fixture (no dangling call -> no close).
+    """
+    killed = KILLED_TOOL_RESULT_TEXT.format(inst_name=inst_name)
+    return [p for p in pairs if not (p[0] == FUNCTION and p[1] == killed)]
 
 
 @pytest.fixture(autouse=True)
@@ -482,7 +497,11 @@ class TestSwapFunctionalE2E:
         #     message and the last marker), so a regurgitated full-history conversation and a
         #     compressed one yield the SAME working set. (e) is the load-bearing shape check.
         post_ws = _build_working_set(_cleaned_dicts(live.conversation))[0]
-        assert _ws_signature(post_ws) == _ws_signature(pre_ws), (
+        # Phase 5f (snapshot.py) closes the fixture's dangling trailing tool call on
+        # restore, appending one 'killed tool' FUNCTION close — a correct side-effect
+        # orthogonal to compression survival. Strip it (no-op for the L1 fixture) so
+        # the compression state is compared byte-for-byte.
+        assert _strip_killed_closes(_ws_signature(post_ws)) == _ws_signature(pre_ws), (
             'post-swap working set is not byte-consistent with the pre-swap working set')
         # (e) RAW conversation shape — THE anti-regurgitation guard. The in-memory
         #     conversation itself (NOT routed through the normalizing _build_working_set)
@@ -492,10 +511,14 @@ class TestSwapFunctionalE2E:
         #     reorder the tail — both caught here, both invisible to (d).
         #     Scope note: this compares (role, content) pairs — i.e. content/shape, NOT
         #     full Message identity (tool-call/extra metadata are out of scope here).
-        assert len(live.conversation) == len(pre_conv_raw), (
-            f'in-memory conversation length changed across swap: '
-            f'{len(pre_conv_raw)} -> {len(live.conversation)} (silent re-inflation?)')
         post_conv_raw = [(m.role, m.content) for m in live.conversation]
-        assert post_conv_raw == pre_conv_raw, (
+        # Strip the Phase-5f 'killed tool' close (see (d)) so the length/byte guards
+        # target the compression state, not the orthogonal dangling-call close.
+        pre_stripped = _strip_killed_closes(pre_conv_raw)
+        post_stripped = _strip_killed_closes(post_conv_raw)
+        assert len(post_stripped) == len(pre_stripped), (
+            f'in-memory conversation length changed across swap: '
+            f'{len(pre_stripped)} -> {len(post_stripped)} (silent re-inflation?)')
+        assert post_stripped == pre_stripped, (
             'raw post-swap conversation is not byte-identical to pre-swap (compression '
             'shape drifted: marker/tail reordered or summarized history re-inflated)')
