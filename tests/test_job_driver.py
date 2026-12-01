@@ -186,6 +186,7 @@ def test_run_job_skips_when_no_parkable_stack(calls, monkeypatch):
     monkeypatch.setattr(job_driver.snapshot, 'park_active_stack',
                         lambda pool, **kw: None)
     pool = FakePool()
+    pool._pending_swap_event.set()  # simulate park having latched before returning None
     result = job_driver.run_job(pool, JOB, 'hi')
 
     assert result == {'status': 'skipped', 'reason': 'no-parkable-active-stack'}
@@ -195,6 +196,11 @@ def test_run_job_skips_when_no_parkable_stack(calls, monkeypatch):
     assert calls['register'] == []
     assert calls['run'] == []
     assert calls['activate'] == []
+    # BUG: the capture-None path must un-latch the swap event (mirrors swap_stack
+    # abort path, snapshot.py:2059-2061). A leaked latch would strand every
+    # future turn at the boundary.
+    assert not pool._pending_swap_event.is_set(), \
+        'capture-None path must clear _pending_swap_event'
 
 
 def test_run_job_forces_and_restores_effort_notch(monkeypatch, calls):

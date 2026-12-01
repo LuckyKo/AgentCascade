@@ -185,6 +185,12 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_comple
     # 1. Park main. Nothing parkable -> abort before the swap-back finally runs.
     main_env = snapshot.park_active_stack(pool, trigger='job')
     if main_env is None:
+        # park_active_stack latched the turn-boundary swap event before returning
+        # None (capture-None path). Un-latch so the fleet is not stranded — mirrors
+        # swap_stack's abort path (snapshot.py:2059-2061).
+        latch = getattr(pool, '_pending_swap_event', None)
+        if latch is not None:
+            latch.clear()
         logger.debug('[JOB] no parkable active stack; job %r skipped', job_id)
         return {'status': STATUS_SKIPPED, 'reason': 'no-parkable-active-stack'}
 
