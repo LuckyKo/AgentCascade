@@ -743,6 +743,7 @@ def capture_fleet_snapshot(
     kv_saver=None,
     retain_cell: Optional[Iterable[str]] = None,
     only_streaming: bool = False,
+    exclude_halted: Iterable[str] = frozenset(),
 ) -> Optional[SnapshotEnvelope]:
     """Build a versioned fleet-snapshot envelope from the live pool.
 
@@ -771,6 +772,12 @@ def capture_fleet_snapshot(
             fleet is idle — i.e. the agents whose KV the engine actually retains. Sweeping
             the idle/blocked fleet there wrote stale sessions (400/409) and multi-GB files
             on every turn end.
+        exclude_halted: Instance names to drop from the captured ``halted_instances`` /
+            ``compression_halted`` sets. ``park_active_stack`` passes the names it
+            force-halted THIS park (BUG_0377): that halt is transient (the run loop is
+            already stopped at the swap boundary), so capturing it would re-halt the
+            restored instance and reject every new turn. Defaults to empty, so boot /
+            cadence autosave / ``snapshot_stack`` captures are unchanged.
     """
     if not settings.ENABLE_STACK_SWAP:
         logger.debug('[FLEET_SNAPSHOT] requested but ENABLE_STACK_SWAP is off — no-op')
@@ -804,8 +811,13 @@ def capture_fleet_snapshot(
         message_queues = {k: list(v) for k, v in getattr(pool, 'message_queues', {}).items() if v}
     # No single lock guards these sets (see _snapshot_string_set), so best-effort
     # copy with retry — NOT under _children_lock, which protects nothing here.
-    halted_instances = _snapshot_string_set(pool, '_halted_instances')
-    compression_halted = _snapshot_string_set(pool, '_compression_halted')
+    # Subtract exclude_halted (BUG_0377): a park-forced halt is transient and must not
+    # propagate into the restored pool, where it would wedge the restored instance.
+    excluded = frozenset(exclude_halted)
+    halted_instances = [n for n in _snapshot_string_set(pool, '_halted_instances')
+                        if n not in excluded]
+    compression_halted = [n for n in _snapshot_string_set(pool, '_compression_halted')
+                          if n not in excluded]
     # Freeze the KV triple per instance under each instance's own _state_lock
     # (sequentially, NOT nested under _pool_lock — preserves the lock ordering).
     kv_configs = {name: _kv_config_snapshot(inst) for name, inst in instances.items()}
@@ -1661,7 +1673,7 @@ def _inject_killed_tool_result(pool, inst, name: str) -> None:
         logger.debug('[STACK_SWAP] could not log killed-tool result for %s: %s', name, e)
 
 
-def _force_halt_turn(pool, inst, name: str) -> None:
+def _force_halt_turn(pool, inst, name: str) -> Optional[str]:
     """Force-halt + discard one wedged in-flight turn at its last coherent point.
 
     Order is deliberate: kill the instance's background tools FIRST (so nothing still
@@ -1670,9 +1682,16 @@ def _force_halt_turn(pool, inst, name: str) -> None:
     turn boundary — NOT ``TERMINATED``; the instance itself is preserved and rehydrates
     later, and the run-loop identity gate keeps its wedged thread from resuming), then
     inject the paired killed-tool-results to close the partial turn's tool calls.
+
+    Returns ``name`` when THIS call newly added it to ``_halted_instances`` — a
+    transient park-forced halt that ``park_active_stack`` must exclude from the
+    captured snapshot so it is not propagated into the restored pool (BUG_0377).
+    Returns ``None`` when it was ALREADY halted before this call, i.e. a genuine
+    pre-existing (manual/compression) halt the snapshot must preserve.
     """
     _kill_instance_tools(pool, name)
     halted = getattr(pool, '_halted_instances', None)
+    was_already_halted = halted is not None and name in halted  # check BEFORE the add
     if halted is not None and hasattr(halted, 'add'):
         halted.add(name)
     try:
@@ -1690,6 +1709,7 @@ def _force_halt_turn(pool, inst, name: str) -> None:
         except Exception:  # noqa: BLE001 — last-resort direct set, park must proceed
             pass
     _inject_killed_tool_result(pool, inst, name)
+    return None if was_already_halted else name
 
 
 def _release_held_slots(pool, instances: Dict[str, Any]) -> None:
@@ -1815,12 +1835,22 @@ def park_active_stack(
     inflight = _inflight_turn_instances(pool)  # final sweep: who is still wedged?
 
     # 3. Force-halt + discard each still-wedged turn (D-GRACE / D-KILLED).
+    # Only the names THIS park newly added to _halted_instances are transient (the run
+    # loop is already stopped at the swap boundary); propagating them into the snapshot
+    # re-halts the RESTORED instance and rejects every new turn (BUG_0377). A name that
+    # was already halted before this park is a genuine durable halt and must be kept.
+    forced_new = set()
     if inflight:
-        logger.info('[STACK_SWAP] grace window (%.1fs) expired for %d in-flight turn(s), '
-                    'force-halting: %s', grace, len(inflight),
-                    [i.instance_name for i in inflight])
+        logger.warning('[STACK_SWAP] grace window (%.1fs) expired for %d in-flight turn(s), '
+                       'force-halting: %s', grace, len(inflight),
+                       [i.instance_name for i in inflight])
         for inst in inflight:
-            _force_halt_turn(pool, inst, inst.instance_name)
+            n = _force_halt_turn(pool, inst, inst.instance_name)
+            if n:
+                forced_new.add(n)
+        logger.warning('[STACK_SWAP] force-halted %d in-flight instance(s): %s '
+                       '(newly-forced excluded from snapshot: %s)',
+                       len(inflight), [i.instance_name for i in inflight], sorted(forced_new))
 
     # 4. Drain async tasks fleet-wide via the real APIs (M4).
     drained = sorted(set(dict(getattr(pool, 'instances', {})).keys()))
@@ -1828,7 +1858,8 @@ def park_active_stack(
 
     # 5. Capture the snapshot (read-only copy-out) — this is the retained-in-memory
     #    envelope used for rollback if the subsequent activation fails.
-    env = capture_fleet_snapshot(pool, trigger=trigger, stack_id=stack_id, kv_saver=kv_saver)
+    env = capture_fleet_snapshot(pool, trigger=trigger, stack_id=stack_id, kv_saver=kv_saver,
+                                 exclude_halted=forced_new)
     if env is None:
         # capture_fleet_snapshot is itself gated; a flip between our gate check and here
         # (or an empty pool) yields None. The fleet was latched + any wedged turns force-

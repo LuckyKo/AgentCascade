@@ -23,9 +23,11 @@ from agent_cascade.snapshot import (
     SnapshotIntegrityError,
     StackRegistry,
     _ensure_registry,
+    _force_halt_turn,
     park_active_stack,
     swap_stack,
     capture_fleet_snapshot,
+    restore_fleet_snapshot,
     write_snapshot_to_disk,
 )
 from tests._snapshot_fleet_double import (
@@ -544,3 +546,88 @@ def test_swap_aborts_cleanly_when_park_cannot_snapshot(pool, tmp_path, monkeypat
     assert set(p.instances) == snapshot_before
     assert p._pending_swap_event.is_set() is False
     assert reg.active_stack_id == ROOT
+
+
+# ── BUG_0377: transient park force-halt must not wedge the restored stack ──────
+
+def _wedge_main(tmp_path, *, already_halted):
+    """Pool with a single RUNNING 'main' (wedged) stack; a stop-ready park target.
+
+    cfg=None -> non-capable -> kv None, so the restore-time KV seam is not exercised
+    (mirrors _make_target_snapshot). Logs are written before capture so the restore
+    integrity gate re-counts a matching file. When ``already_halted`` is set, the
+    instance is pre-added to _halted_instances to simulate a genuine durable halt.
+    """
+    from unittest.mock import MagicMock
+    p = PoolDouble(log_dir=tmp_path)
+    main = make_instance(ROOT, agent_class='orchestrator', depth=0, cfg=None,
+                         state=AgentState.RUNNING)
+    register(p, main)
+    p.instance_loggers = {ROOT: _logger_for(tmp_path / 'main.jsonl')}
+    write_jsonl(tmp_path / 'main.jsonl', ROOT, 4)
+    if already_halted:
+        p._halted_instances.add(ROOT)   # a genuine durable halt predates the park
+    p._async_shell_tracker = MagicMock()
+    p._cli_agent_tracker = MagicMock()
+    p._async_registry = MagicMock()
+    return p
+
+
+def test_park_running_main_restore_does_not_rehalt(tmp_path):
+    """BUG_0377 repro: park a RUNNING (mid-turn) main -> restore -> main NOT halted."""
+    p = _wedge_main(tmp_path, already_halted=False)
+
+    env = park_active_stack(p, stack_id=ROOT, grace_seconds=0.0, kv_saver=_saver)
+    assert env is not None
+    # Capture-side proof: the transient park-halt is excluded from the envelope.
+    assert ROOT not in env.pool_state.halted_instances
+    # Park empties the live pool's halt set; the restored stack must stay clean.
+    assert ROOT not in p._halted_instances
+
+    restore_fleet_snapshot(p, env)
+    assert ROOT in p.instances                       # instance/conversation restored
+    assert ROOT not in p._halted_instances           # the bug: must not be re-halted
+
+
+def test_park_running_main_already_halted_preserves_halt(tmp_path):
+    """BUG_0377 control: a genuine pre-existing halt survives the park/restore cycle."""
+    p = _wedge_main(tmp_path, already_halted=True)
+
+    env = park_active_stack(p, stack_id=ROOT, grace_seconds=0.0, kv_saver=_saver)
+    assert env is not None
+    # Capture-side proof: the durable halt is NOT excluded -> still captured.
+    assert ROOT in env.pool_state.halted_instances
+
+    restore_fleet_snapshot(p, env)
+    assert ROOT in p._halted_instances               # a manual halt is preserved
+
+
+def test_force_halt_turn_returns_only_newly_halted(tmp_path):
+    """_force_halt_turn returns the name iff this call newly added it; None if not."""
+    from unittest.mock import MagicMock
+    p = PoolDouble(log_dir=tmp_path)
+    inst = make_instance('maine', cfg=None, state=AgentState.RUNNING)
+    register(p, inst)
+    p._async_shell_tracker = MagicMock()
+    p._cli_agent_tracker = MagicMock()
+    p._async_registry = MagicMock()
+
+    assert 'maine' not in p._halted_instances
+    assert _force_halt_turn(p, inst, 'maine') == 'maine'   # newly added -> name
+    assert 'maine' in p._halted_instances
+    assert _force_halt_turn(p, inst, 'maine') is None      # already halted -> None
+
+
+def test_capture_fleet_snapshot_exclude_halted(pool):
+    """exclude_halted drops names from halted_instances/compression_halted only."""
+    register(pool, make_instance('maine', cfg=None))
+    pool._halted_instances = {'maine', 'other'}
+    pool._compression_halted = {'maine'}
+
+    base = capture_fleet_snapshot(pool, kv_saver=_saver)
+    assert set(base.pool_state.halted_instances) == {'maine', 'other'}
+    assert set(base.pool_state.compression_halted) == {'maine'}
+
+    excluded = capture_fleet_snapshot(pool, kv_saver=_saver, exclude_halted={'maine'})
+    assert set(excluded.pool_state.halted_instances) == {'other'}
+    assert set(excluded.pool_state.compression_halted) == set()
