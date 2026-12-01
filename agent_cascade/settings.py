@@ -1053,21 +1053,27 @@ SNAPSHOT_GRACE_SECONDS: int = _parse_snapshot_grace()
 
 
 def _parse_snapshot_retention() -> int:
-    """Defensively parse AGENT_CASCADE_SNAPSHOT_RETENTION_COUNT; fall back to 50.
+    """Defensively parse AGENT_CASCADE_SNAPSHOT_RETENTION_COUNT; fall back to 3.
 
     A non-positive value would mean "prune everything", which is never intended, so
     any parsed value below 1 clamps to 1 (always keep the newest snapshot).
+
+    Default 3 mirrors ``SNAPSHOT_HISTORY_SIZE`` (the rollback window): fleet-snapshot
+    restore is a *recovery* tool (load the newest; keep the other two as backup), not a
+    deep point-in-time rollback, so retaining far more files than the window can reach is
+    dead weight (product decision 2026-12-02).
     """
-    raw = os.getenv('AGENT_CASCADE_SNAPSHOT_RETENTION_COUNT', '50').strip()
+    raw = os.getenv('AGENT_CASCADE_SNAPSHOT_RETENTION_COUNT', '3').strip()
     try:
         value = int(raw)
     except ValueError:
-        return 50
+        return 3
     return value if value >= 1 else 1
 
 
 # Number of most-recent snapshots retained per stack before pruning deletes the
-# oldest ones (OQ1). Only read when ENABLE_STACK_SWAP is on.
+# oldest ones (OQ1). Default 3 = the rollback window (SNAPSHOT_HISTORY_SIZE).
+# Only read when ENABLE_STACK_SWAP is on.
 SNAPSHOT_RETENTION_COUNT: int = _parse_snapshot_retention()
 
 

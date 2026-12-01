@@ -507,11 +507,12 @@ def test_flag_off_delete_snapshot_501(tmp_path, monkeypatch):
     assert len(reg.list_snapshots(TARGET)) == 1         # off-path: nothing removed
 
 
-def test_snapshot_retention_default_is_50(monkeypatch):
-    """SNAPSHOT_RETENTION_COUNT falls back to 50 when AGENT_CASCADE_SNAPSHOT_RETENTION_COUNT
-    is unset (plan §13.2). Re-parsing with the env cleared makes the assertion independent
-    of any ambient value."""
+def test_snapshot_retention_default_is_3(monkeypatch):
+    """SNAPSHOT_RETENTION_COUNT falls back to 3 when AGENT_CASCADE_SNAPSHOT_RETENTION_COUNT
+    is unset (product decision 2026-12-02: on-disk retention matches the 3-snapshot rollback
+    window, SNAPSHOT_HISTORY_SIZE). Re-parsing with the env cleared makes the assertion
+    independent of any ambient value."""
     from agent_cascade import settings
 
     monkeypatch.delenv('AGENT_CASCADE_SNAPSHOT_RETENTION_COUNT', raising=False)
-    assert settings._parse_snapshot_retention() == 50
+    assert settings._parse_snapshot_retention() == 3

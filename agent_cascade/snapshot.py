@@ -2624,6 +2624,11 @@ def rollback_to_snapshot(pool, stack_id: str, *, index: int = -1,
     stack or out-of-range index, and :class:`SnapshotIntegrityError` when the target is
     not safely restorable (e.g. it collides with live instances of the active stack — park
     or swap away first). Returns ``{'stack_id', 'snapshot_id', 'index'}``.
+
+    Note: this is a *control-plane reset + forward catch-up*, not a point-in-time content
+    rollback — the tail-replay reads the log's current EOF, so restoring an older snapshot
+    re-advances to the live count (correct for boot/crash recovery). For a true content
+    rollback, truncate the JSONL tail (remove lines after the target) and reload.
     """
     if not settings.ENABLE_STACK_SWAP:
         raise ValueError('snapshot rollback requires ENABLE_STACK_SWAP')
