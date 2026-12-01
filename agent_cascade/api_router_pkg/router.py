@@ -1469,7 +1469,6 @@ class APIRouter:
                         # rotated_tiers is a permutation of tier_configs, so any such check is a no-op.
                         rotated_tiers = tier_configs[effective_cursor:] + tier_configs[:effective_cursor]
                         endpoint_configs = rotated_tiers + [default_cfg]
-                        logger.debug(f"[APIRouter] Endpoint cursor for '{instance_name}' rotated by {effective_cursor}")
 
         # Validate: no endpoint configured at all
         if not endpoint_configs:
