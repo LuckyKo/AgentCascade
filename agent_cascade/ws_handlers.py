@@ -919,9 +919,10 @@ class WsMessageHandler:
         ``session`` dict has no lock for ``session_name``).
 
         The callback does two things the bare fire-and-forget ``/quick`` reply could not:
-        re-sync ``session['session_name']`` to the restored main instance (so the UI no
-        longer falls back to root after the stack swap), and push the job result so the
-        user sees it finished. It is deliberately exception-safe: a fault here must never
+        re-point ``session['session_name']`` to the restored main stack root **only when
+        the current session target is no longer a live pool instance** (a still-valid
+        child session must never be downgraded), and push the job result so the user
+        sees it finished. It is deliberately exception-safe: a fault here must never
         propagate into the worker.
         """
         def _on_job_done(result: dict) -> None:
@@ -944,10 +945,11 @@ class WsMessageHandler:
                     # the root when the current session_name is no longer a live instance —
                     # a still-valid child must NOT be downgraded to the stack root.
                     cur = self.session.get('session_name')
-                    if not (self.agent_pool is not None
-                            and cur in self.agent_pool.instances):
-                        if main_name and main_name in self.agent_pool.instances:
-                            self.session['session_name'] = main_name
+                    if (self.agent_pool
+                            and cur not in self.agent_pool.instances
+                            and main_name
+                            and main_name in self.agent_pool.instances):
+                        self.session['session_name'] = main_name
                     target = self._resolve_instance_name({})
                     await self.broadcast_fn({
                         WsEnvelope.TYPE: MsgType.GHOST_MESSAGE,
