@@ -18,9 +18,10 @@ Thread-safety: a single :class:`threading.Lock` guards every read-modify-write.
 The store is a ``dict`` of ``job_id -> job_def``; ``job_id`` is also the dict key.
 
 Built-in seeding: the lazy ``_ensure_job_registry`` attach seeds a built-in
-``quick`` job (system prompt ``dna.QUICK_JOB_SYSTEM_PROMPT``) the first time a
-pool is attached, so the fastest path exists out of the box without the user
-having to register anything.
+``quick`` job the first time a pool is attached, so the fastest path exists out
+of the box without the user having to register anything. The builtin carries no
+custom ``system_prompt`` (empty) — a job run with an empty system prompt builds
+the default orchestrator system prompt, so ``/quick`` runs as a full agent.
 """
 
 from __future__ import annotations
@@ -30,7 +31,6 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from agent_cascade.log import logger
-from agent_cascade.prompts.dna import QUICK_JOB_SYSTEM_PROMPT
 from agent_cascade.session_state_store import _read_existing
 from agent_cascade.settings import EFFORT_LEVELS
 from agent_cascade.utils.atomic_json import atomic_write_json
@@ -62,7 +62,10 @@ def build_builtin_quick_job() -> dict:
     """
     return {
         'job_id': BUILTIN_QUICK_JOB_ID,
-        'system_prompt': QUICK_JOB_SYSTEM_PROMPT,
+        # No custom system prompt: an empty prompt makes the engine build the
+        # default orchestrator system prompt, so /quick runs as a full agent
+        # (all tools/skills) instead of a stripped-down quick-answer assistant.
+        'system_prompt': '',
         # The trigger payload for /quick is ``{'text': ...}``; render the raw text
         # rather than a JSON blob of the dict. ``_render_prompt`` expands a dict
         # payload into named fields (so ``{text}`` resolves) plus a ``payload`` JSON

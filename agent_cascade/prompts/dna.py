@@ -102,9 +102,10 @@ XML_MIN_LENGTH: int = 40
 # --- Agent Persona & System Messages ---
 DEFAULT_SYSTEM_MESSAGE: str = 'You are a helpful assistant.'
 
-#: Default system prompt for the built-in `quick` event-job (BUG_0377). An event job
-#: runs one throwaway stack to answer a single prompt while the interactive session is
-#: parked, so it must be terse and self-contained — no tooling narrative, no follow-up.
+#: DEPRECATED: the built-in ``quick`` event-job no longer uses this prompt — it now
+#: carries an empty system prompt so the engine builds the default orchestrator prompt
+#: (full tools/skills). Kept defined for any external callers; the builtin quick job
+#: is not one of them.
 QUICK_JOB_SYSTEM_PROMPT: str = (
     'You are a quick-answer assistant. Answer the request directly, correctly, and as '
     'briefly as is accurate. Do not ask clarifying questions — give your best answer now.'

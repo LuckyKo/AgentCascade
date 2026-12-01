@@ -1,0 +1,190 @@
+"""E2E: double-nested in-flight turn -> /quick job -> park/swap-back restores main usable.
+
+This pins the one thing the unit tests in ``tests/test_job_driver.py`` cannot:
+those mock the snapshot seams, so they prove the call ORDER of ``run_job`` but not
+that a *real* park of a mid-turn fleet + a real restore hands the parked main back
+in a usable state. Here the whole swap runs for real:
+
+    run_job
+      -> snapshot.park_active_stack        (real: force-halts the RUNNING main/child/
+                                            grandchild chain, discards each turn,
+                                            captures the fleet, clears the pool)
+      -> create_main_agent_instance        (mocked mint -- no engine/LLM)
+      -> execute_agent_turn                (mocked run -- no LLM)
+      -> snapshot.park_active_stack        (real: parks the finished job stack)
+      -> snapshot.activate_stack(main_env) (real: rehydrates main's fleet)
+
+The pool is the same realistic ``PoolDouble`` the S3/S4 snapshot suites use, so
+capture/restore (log re-attach, integrity gate, graph re-seed) run their real code
+rather than a hand-rolled stub. Only the two LLM-bearing seams are patched.
+
+Key assertions are non-vacuous side effects, not a return value a degraded path
+would also produce:
+  * main is back in ``pool.instances`` (it was cleared by the park, re-seeded by the
+    restore -- a restore that never ran would leave it absent);
+  * main is NOT in ``pool._halted_instances`` (BUG_0377: the park force-halt is
+    transient and MUST be excluded from the captured snapshot, or the restored main
+    is re-halted and rejects every future turn);
+  * the force-halted turn rehydrated with its history intact (conversation non-empty),
+    and the pool is not stopped, so a fresh message to main would be accepted.
+
+Run serially (single process; mirrors the swap suites):
+    python -m pytest tests/test_job_e2e_nested.py -q -o addopts=""
+"""
+
+import pytest
+from unittest.mock import MagicMock
+
+from agent_cascade import job_driver
+from agent_cascade.agent_instance import AgentState
+from agent_cascade.llm.schema import ASSISTANT, Message
+from tests._snapshot_fleet_double import (
+    ROOT,
+    LoggerDouble,
+    PoolDouble,
+    make_instance,
+    register,
+    write_jsonl,
+)
+
+MAIN = ROOT  # the double's canonical depth-0 root name
+CHILD = 'coder_child'
+GRANDCHILD = 'coder_grandchild'
+
+# The builtin quick job as it ships after the default-orchestrator change: an EMPTY
+# system prompt so the engine builds the default orchestrator prompt.
+QUICK_JOB = {'job_id': 'quick', 'system_prompt': '', 'prompt_template': '{payload}',
+             'max_turns': 8}
+
+MSG_LINES = 4  # messages written to each fleet log; restore must rehydrate all of them
+
+
+class _PoolDouble(PoolDouble):
+    """``PoolDouble`` plus ``get_instance``, which ``run_job``'s harvest path reads.
+
+    The shared double only models capture/restore; the driver also looks the finished
+    job instance up by name to harvest its answer.
+    """
+
+    def get_instance(self, name):
+        return self.instances.get(name)
+
+
+@pytest.fixture(autouse=True)
+def _enable_swap(monkeypatch):
+    """Enable stack swap and zero the grace window.
+
+    Swap is gated OFF by default; the job driver's park/restore needs it on. Zeroing
+    SNAPSHOT_GRACE_SECONDS makes park force-halt the in-flight turns immediately
+    instead of waiting out the 10s window (twice — once for main, once for the job),
+    which keeps the test fast and deterministic (mirrors the swap-suite grace tests).
+    """
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    monkeypatch.setattr('agent_cascade.settings.SNAPSHOT_GRACE_SECONDS', 0)
+
+
+def _nested_fleet(tmp_path):
+    """main -> child -> grandchild, all RUNNING (a live double-nested call chain).
+
+    Logs are written before any capture so the restore-time integrity gate sees the
+    same on-disk state the capture recorded. cfg=None keeps every instance non-streaming
+    so no KV seam is needed (mirrors the swap suites' non-capable double).
+    """
+    p = _PoolDouble(log_dir=tmp_path)
+    main = make_instance(MAIN, agent_class='orchestrator', display='Maine', depth=0, cfg=None)
+    child = make_instance(CHILD, parent=MAIN, depth=1, cfg=None)
+    grandchild = make_instance(GRANDCHILD, parent=CHILD, depth=2, cfg=None)
+    for inst in (main, child, grandchild):
+        inst.state = AgentState.RUNNING  # the whole chain is mid-turn (in-flight)
+        register(p, inst)                # into pool.instances + _execution.active_stack
+
+    p.children = {MAIN: [CHILD], CHILD: [GRANDCHILD]}
+    for name, fname in ((MAIN, 'main.jsonl'), (CHILD, 'child.jsonl'), (GRANDCHILD, 'gc.jsonl')):
+        write_jsonl(tmp_path / fname, name, MSG_LINES)
+    p.instance_loggers = {
+        MAIN: LoggerDouble(str(tmp_path / 'main.jsonl')),
+        CHILD: LoggerDouble(str(tmp_path / 'child.jsonl')),
+        GRANDCHILD: LoggerDouble(str(tmp_path / 'gc.jsonl')),
+    }
+    # Force-halt drains in-flight tools via the real tracker seam; MagicMocks keep that
+    # best-effort kill guarded without touching any real executor.
+    p._async_shell_tracker = MagicMock()
+    p._cli_agent_tracker = MagicMock()
+    p._async_registry = MagicMock()
+    p.stopped = False  # run_job reads/writes pool.stopped for the run window
+    return p
+
+
+def _stub_llm_seams(monkeypatch, pool, tmp_path, recorded):
+    """Patch the two LLM-bearing seams ``run_job`` imports lazily.
+
+    ``create_main_agent_instance`` mints a bare IDLE job instance directly into the
+    (parked, empty) pool with a coherent log so the job's own park-capture in the
+    finally is well-formed; ``execute_agent_turn`` lands an assistant answer and
+    returns an exhausted generator (generator exhaustion == turn done).
+    """
+    import agent_cascade.api_integration as ai
+    import agent_cascade.api_integration_pkg.runner as runner_mod
+
+    def create(pool, instance_name, system_message_content='',
+               conversation=None, max_turns=None):
+        recorded['system_prompts'].append(system_message_content)
+        inst = make_instance(instance_name, agent_class='orchestrator', depth=0, cfg=None)
+        inst.state = AgentState.IDLE
+        logp = tmp_path / f'job-{instance_name}.jsonl'
+        write_jsonl(logp, instance_name, 1)
+        pool.instances[instance_name] = inst
+        pool.instance_loggers[instance_name] = LoggerDouble(str(logp))
+        return inst
+
+    def execute(pool, name, prompt, ui_cfg):
+        recorded['prompts'].append(prompt)
+        pool.instances[name].conversation = [Message(role=ASSISTANT, content='job answer')]
+        return iter([])
+
+    monkeypatch.setattr(ai, 'create_main_agent_instance', create)
+    monkeypatch.setattr(runner_mod, 'execute_agent_turn', execute)
+
+
+def test_run_job_swaps_back_double_nested_main_usable(monkeypatch, tmp_path):
+    pool = _nested_fleet(tmp_path)
+    recorded = {'system_prompts': [], 'prompts': []}
+    _stub_llm_seams(monkeypatch, pool, tmp_path, recorded)
+
+    result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
+
+    assert result['status'] == 'ok', result
+    # Task-1 integration: the job minted with an empty system prompt (no bespoke
+    # quick-answer prompt), i.e. it will build the default orchestrator prompt.
+    assert recorded['system_prompts'] == ['']
+    assert recorded['prompts'] == ['hello']
+
+    # The whole fleet was parked (cleared) then re-seeded by the real restore.
+    for name in (MAIN, CHILD, GRANDCHILD):
+        assert name in pool.instances, f'{name} not restored into pool.instances'
+
+    # BUG_0377 regression guard: the park force-halted each in-flight turn, but that
+    # halt is transient and MUST NOT propagate into the restored pool, or every
+    # instance would be re-halted and reject all future work.
+    for name in (MAIN, CHILD, GRANDCHILD):
+        assert name not in pool._halted_instances, f'{name} wrongly restored as halted'
+        assert name not in pool.terminated_instances
+
+    main = pool.instances[MAIN]
+    assert not main.is_terminated
+
+    # History survived the park/restore round-trip (rehydrated from the log, not wiped).
+    assert len(main.conversation) >= MSG_LINES, \
+        f'history not rehydrated: {[getattr(m, 'role', None) for m in main.conversation]}'
+
+    # Pool not stopped -> the restored main would accept a new message (is_stopped() False).
+    assert pool.stopped is False
+
+
+def test_builtin_quick_job_carries_empty_system_prompt():
+    """The builtin quick job ships an empty system_prompt (not the deprecated
+    QUICK_JOB_SYSTEM_PROMPT). run_job turns an empty prompt into the default
+    orchestrator prompt; this pins the data-side contract that makes it happen."""
+    from agent_cascade.job_registry import build_builtin_quick_job
+
+    assert build_builtin_quick_job()['system_prompt'] == ''

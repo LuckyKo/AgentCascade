@@ -52,9 +52,15 @@ def create_main_agent_instance(
         )
     """
     if not conversation:  # Changed from "is None" to catch empty list edge case too
-        # Build initial conversation with system message
-        sys_msg = Message(role=SYSTEM, content=system_message_content)
-        conversation = [sys_msg]
+        # Build the initial conversation. A non-empty system prompt is prepended as
+        # the system message; an empty/absent one leaves the conversation empty so
+        # the engine's turn setup builds the default orchestrator prompt from the
+        # agent class (used by jobs that carry no bespoke system prompt).
+        if system_message_content:
+            sys_msg = Message(role=SYSTEM, content=system_message_content)
+            conversation = [sys_msg]
+        else:
+            conversation = []
 
     instance = pool.create_instance(
         instance_name=instance_name,
@@ -85,7 +91,9 @@ def create_main_agent_instance(
     # gated on empty history (see below), so an existing log's line 2 is never rewritten.
     try:
         from agent_cascade.lifecycle_manager import _stamp_identity_to_instance_name
-        if isinstance(conversation[0], Message):
+        # An empty conversation (no system message — e.g. a job that lets the engine
+        # build the default orchestrator prompt) has nothing to stamp; skip the index.
+        if conversation and isinstance(conversation[0], Message):
             _stamp_identity_to_instance_name(conversation[0], instance_name)
     except Exception as e:
         logger.warning(f"[IDENTITY] system message identity stamp failed for '{instance_name}': {e}")
@@ -93,12 +101,12 @@ def create_main_agent_instance(
     # FIX (todo.md:155): Inject the Session Metadata block into the root's system message
     # BEFORE it is logged to JSONL. The sub-agent path does this via lifecycle_manager, but the
     # root bypasses that path — so without this, the block never reaches disk (fresh or restored).
-    # conversation[0] is the system Message in both branches; injection is idempotent and safe.
+    # When a system message is present it is conversation[0]; injection is idempotent
+    # and safe. An empty conversation (default-orchestrator job) carries no system message.
     try:
         from agent_cascade.lifecycle_manager import _inject_metadata_into_message
-        sys_msg = conversation[0]
-        if isinstance(sys_msg, Message):
-            _inject_metadata_into_message(sys_msg, pool, instance)
+        if conversation and isinstance(conversation[0], Message):
+            _inject_metadata_into_message(conversation[0], pool, instance)
     except Exception as e:
         logger.warning(f"[METADATA] Session metadata injection failed for main agent '{instance_name}': {e}")
 

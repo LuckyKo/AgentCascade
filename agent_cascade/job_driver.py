@@ -209,10 +209,13 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None) -> dict:
             effort_toggled = True
 
         # 2. Mint the job instance (new-session pattern) and make it foreground.
+        # An empty (or absent) system prompt makes the engine build the default
+        # orchestrator system prompt from the agent class, so a job runs as a full
+        # agent rather than being pinned to a bespoke prompt.
         created = create_main_agent_instance(
             pool=pool,
             instance_name=_job_instance_name(job_id or 'job'),
-            system_message_content=job_def.get('system_prompt', ''),
+            system_message_content=(job_def.get('system_prompt') or ''),
             max_turns=job_def.get('max_turns'),
         )
         if created is None:
