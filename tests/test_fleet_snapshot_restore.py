@@ -871,3 +871,66 @@ def test_restore_normalize_states_overrides_run_states_to_idle(pool, tmp_path, m
     for name in (ROOT, WORKER, PARKED, PLAIN):
         assert pool.instances[name].state == AgentState.IDLE, \
             f'{name} not normalized to IDLE under normalize_states=True'
+
+
+class TestCadenceAutosave:
+    """maybe_autosave_on_cadence: root-agent turn cadence triggers a
+    control-plane-only snapshot (kv=None) every SNAPSHOT_CADENCE_TURNS turns.
+    Gated by ENABLE_STACK_SWAP + SNAPSHOT_AUTOSAVE_ENABLED + cadence > 0.
+    Children are skipped (only the root owns the stack)."""
+
+    def _setup_pool(self, pool, monkeypatch):
+        """Give the pool double a get_instance so the cadence gate works."""
+        from types import SimpleNamespace
+        root_inst = SimpleNamespace(parent_instance=None)
+        child_inst = SimpleNamespace(parent_instance=ROOT)
+        pool.get_instance = lambda name: {ROOT: root_inst, WORKER: child_inst}.get(name)
+
+    def test_cadence_fires_on_root_at_multiple(self, pool, tmp_path, monkeypatch):
+        """At turn == cadence, a snapshot is written (control-plane, kv=None)."""
+        self._setup_pool(pool, monkeypatch)
+        monkeypatch.setattr(settings, 'SNAPSHOT_CADENCE_TURNS', 5)
+        monkeypatch.setattr(settings, 'SNAPSHOT_AUTOSAVE_ENABLED', True)
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+        calls = []
+        monkeypatch.setattr(snapshot, 'snapshot_stack',
+                            lambda p, **kw: calls.append(kw))
+        snapshot.maybe_autosave_on_cadence(pool, ROOT, 5)
+        assert len(calls) == 1
+        assert calls[0]['trigger'] == 'cadence'
+
+    def test_cadence_skips_non_multiple(self, pool, tmp_path, monkeypatch):
+        """turn not a multiple of cadence -> no snapshot."""
+        self._setup_pool(pool, monkeypatch)
+        monkeypatch.setattr(settings, 'SNAPSHOT_CADENCE_TURNS', 5)
+        monkeypatch.setattr(settings, 'SNAPSHOT_AUTOSAVE_ENABLED', True)
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+        calls = []
+        monkeypatch.setattr(snapshot, 'snapshot_stack',
+                            lambda p, **kw: calls.append(kw))
+        snapshot.maybe_autosave_on_cadence(pool, ROOT, 3)
+        assert len(calls) == 0
+
+    def test_cadence_skips_child_instance(self, pool, tmp_path, monkeypatch):
+        """Only the stack root triggers; children are no-ops."""
+        self._setup_pool(pool, monkeypatch)
+        monkeypatch.setattr(settings, 'SNAPSHOT_CADENCE_TURNS', 5)
+        monkeypatch.setattr(settings, 'SNAPSHOT_AUTOSAVE_ENABLED', True)
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+        calls = []
+        monkeypatch.setattr(snapshot, 'snapshot_stack',
+                            lambda p, **kw: calls.append(kw))
+        snapshot.maybe_autosave_on_cadence(pool, WORKER, 5)
+        assert len(calls) == 0
+
+    def test_cadence_noop_when_autosave_disabled(self, pool, tmp_path, monkeypatch):
+        """SNAPSHOT_AUTOSAVE_ENABLED=False -> no snapshot even at cadence."""
+        self._setup_pool(pool, monkeypatch)
+        monkeypatch.setattr(settings, 'SNAPSHOT_CADENCE_TURNS', 5)
+        monkeypatch.setattr(settings, 'SNAPSHOT_AUTOSAVE_ENABLED', False)
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+        calls = []
+        monkeypatch.setattr(snapshot, 'snapshot_stack',
+                            lambda p, **kw: calls.append(kw))
+        snapshot.maybe_autosave_on_cadence(pool, ROOT, 5)
+        assert len(calls) == 0
