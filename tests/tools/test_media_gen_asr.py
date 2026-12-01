@@ -271,7 +271,7 @@ class TestAsrRun:
             with open(argv[i + 1], 'w', encoding='utf-8') as f:
                 f.write('  hello there transcript  ')
             return MagicMock(returncode=1)
-        with patch(f'{_V}.subprocess.run', side_effect=_run):
+        with patch(f'{_V}.run_registered_subprocess', side_effect=_run):
             res = VoiceToTextBackend().run(req)
         assert res.text == 'hello there transcript'  # stripped
         assert res.meta['chars'] == len('hello there transcript')
@@ -285,7 +285,7 @@ class TestAsrRun:
             i = argv.index('--text-out')
             open(argv[i + 1], 'w').close()  # create but leave empty
             return MagicMock(returncode=0)
-        with patch(f'{_V}.subprocess.run', side_effect=_run):
+        with patch(f'{_V}.run_registered_subprocess', side_effect=_run):
             with pytest.raises(RuntimeError) as e:
                 VoiceToTextBackend().run(req)
         assert 'no transcript' in str(e.value)
@@ -296,7 +296,7 @@ class TestAsrRun:
         req = _req(backend_id='voice_to_text')
         req.prepared = _prepared(tmp_path)
         os.remove(req.prepared['text_out_path'])  # _prepared pre-creates it; remove to hit the missing branch
-        with patch(f'{_V}.subprocess.run', return_value=MagicMock(returncode=0)):
+        with patch(f'{_V}.run_registered_subprocess', return_value=MagicMock(returncode=0)):
             with pytest.raises(RuntimeError) as e:
                 VoiceToTextBackend().run(req)
         assert 'no transcript' in str(e.value)
@@ -309,7 +309,7 @@ class TestAsrRun:
             with open(argv[i + 1], 'w', encoding='utf-8') as f:
                 f.write('ok')
             return MagicMock(returncode=1)
-        with patch(f'{_V}.subprocess.run', side_effect=_run) as m_run:
+        with patch(f'{_V}.run_registered_subprocess', side_effect=_run) as m_run:
             VoiceToTextBackend().run(req)
         stdout = m_run.call_args.kwargs['stdout']
         assert stdout is not subprocess.PIPE
@@ -331,7 +331,10 @@ class TestAsrRun:
                     f.write('converted ok')
                 return MagicMock(returncode=1)  # ASR: normal success exit
             return MagicMock(returncode=0)      # ffmpeg conversion: success
-        with patch(f'{_V}.subprocess.run', side_effect=_run):
+        # ffmpeg conversion still runs through subprocess.run; the ASR leg uses
+        # run_registered_subprocess — mock both so the shared _run sees both calls.
+        with patch(f'{_V}.subprocess.run', side_effect=_run), \
+             patch(f'{_V}.run_registered_subprocess', side_effect=_run):
             res = VoiceToTextBackend().run(req)
         assert len(calls) == 2
         assert calls[0][0] == 'C:/ffmpeg/ffmpeg.exe'
@@ -367,7 +370,10 @@ class TestAsrRun:
         def _run(argv, *a, **kw):
             calls.append(list(argv))
             return MagicMock(returncode=0)  # ffmpeg ok; ASR produces no transcript file
-        with patch(f'{_V}.subprocess.run', side_effect=_run):
+        # ffmpeg conversion uses subprocess.run; the ASR leg uses run_registered_subprocess —
+        # mock both so run reaches the no-transcript failure without a real Popen.
+        with patch(f'{_V}.subprocess.run', side_effect=_run), \
+             patch(f'{_V}.run_registered_subprocess', side_effect=_run):
             with pytest.raises(RuntimeError):
                 VoiceToTextBackend().run(req)
         assert not os.path.exists(calls[0][-1])  # temp cleaned on the no-transcript path
@@ -397,7 +403,7 @@ class TestAsrVRAM:
 
         with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg), \
-             patch(f'{_V}.subprocess.run', side_effect=_subprocess_run), \
+             patch(f'{_V}.run_registered_subprocess', side_effect=_subprocess_run), \
              patch('agent_cascade.tools.media_gen.save_media_to_media') as m_save_media, \
              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
              patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
@@ -444,7 +450,7 @@ class TestAsrVRAM:
         with patch(f'{_V}.resolve_tool_path', return_value=_vmod.Path(asr_files.audio)), \
              patch.object(tool, '_get_instance', return_value=_fake_instance()), \
              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=asr_files.cfg), \
-             patch(f'{_V}.subprocess.run', side_effect=_empty_run), \
+             patch(f'{_V}.run_registered_subprocess', side_effect=_empty_run), \
              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
              patch('agent_cascade.state_ops.save_instance_state', return_value=True), \
              patch('agent_cascade.state_ops.unload_all_models', return_value=True), \

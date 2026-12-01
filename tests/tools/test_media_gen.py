@@ -166,7 +166,7 @@ _CHATTERBOX_HF_HOME = _CHATTERBOX_REPO + '/models'
 def _prepared_chatterbox_req():
     """A MediaRequest with ``prepared`` state set, for the ``run()`` tests.
 
-    The four ``test_run_*`` cases differ only in the ``subprocess.run`` payload
+    The ``test_run_*`` cases differ only in the ``run_registered_subprocess`` payload
     they patch, so the request + prepared block is shared here. The block mirrors
     what ``preflight`` guarantees — argv/timeout/ext/config_name PLUS the child-process
     contract (``env``/``cwd``).
@@ -353,7 +353,7 @@ class TestChatterboxBackendWiring:
         assert req.prepared['ext'] == 'mp3'
         assert req.prepared['config_name'] == 'chatterbox_default'
         # Child-process contract (the HF-cache fix): env/cwd are stashed alongside
-        # argv so run() can hand them to subprocess.run. Default cache root is the
+        # argv so run() can hand them to run_registered_subprocess. Default cache root is the
         # CLI script's parent dir + 'models' (mirrors the repo's own launcher).
         assert req.prepared['cwd'] == str(cli.parent)
         env = req.prepared['env']
@@ -480,7 +480,7 @@ class TestChatterboxBackendWiring:
         req = _prepared_chatterbox_req()
         fake = subprocess.CompletedProcess(args=['py', 'cli'], returncode=0,
                                           stdout=b'\xff\xfb' + b'\x00' * 500, stderr=b'')
-        with patch('agent_cascade.tools.media_backends.chatterbox.subprocess.run',
+        with patch('agent_cascade.tools.media_backends.chatterbox.run_registered_subprocess',
                    return_value=fake):
             res = ChatterboxBackend().run(req)
         assert res.data == fake.stdout
@@ -490,7 +490,7 @@ class TestChatterboxBackendWiring:
         req = _prepared_chatterbox_req()
         empty = subprocess.CompletedProcess(args=['py', 'cli'], returncode=0,
                                            stdout=b'', stderr=b'')
-        with patch('agent_cascade.tools.media_backends.chatterbox.subprocess.run',
+        with patch('agent_cascade.tools.media_backends.chatterbox.run_registered_subprocess',
                    return_value=empty):
             with pytest.raises(RuntimeError) as e:
                 ChatterboxBackend().run(req)
@@ -502,31 +502,31 @@ class TestChatterboxBackendWiring:
         req = _prepared_chatterbox_req()
         fail = subprocess.CompletedProcess(args=['py', 'cli'], returncode=7,
                                           stdout=b'', stderr=b'boom')
-        with patch('agent_cascade.tools.media_backends.chatterbox.subprocess.run',
+        with patch('agent_cascade.tools.media_backends.chatterbox.run_registered_subprocess',
                    return_value=fail):
             with pytest.raises(RuntimeError) as e:
                 ChatterboxBackend().run(req)
         assert 'chatterbox TTS failed (exit 7)' in str(e.value)
 
     def test_run_timeout_raises(self):
-        # subprocess.run raising TimeoutExpired must surface as TimeoutError, not
+        # run_registered_subprocess raising TimeoutExpired must surface as TimeoutError, not
         # leak the subprocess exception.
         req = _prepared_chatterbox_req()
-        with patch('agent_cascade.tools.media_backends.chatterbox.subprocess.run',
+        with patch('agent_cascade.tools.media_backends.chatterbox.run_registered_subprocess',
                    side_effect=subprocess.TimeoutExpired(cmd=['py', 'cli'], timeout=600)):
             with pytest.raises(TimeoutError) as e:
                 ChatterboxBackend().run(req)
         assert 'timed out' in str(e.value)
 
     def test_run_forwards_env_and_cwd(self):
-        # The contract must actually reach subprocess.run, not just sit in
+        # The contract must actually reach run_registered_subprocess, not just sit in
         # ``prepared``: a kwargs-capturing fake proves what run() hands over.
         # Value checks live in the preflight test — here we only prove forwarding.
         req = _prepared_chatterbox_req()
         fake = subprocess.CompletedProcess(args=['py', 'cli'], returncode=0,
                                           stdout=b'\xff\xfb' + b'\x00' * 500,
                                           stderr=b'')
-        with patch('agent_cascade.tools.media_backends.chatterbox.subprocess.run',
+        with patch('agent_cascade.tools.media_backends.chatterbox.run_registered_subprocess',
                    side_effect=lambda *a, **kw: fake) as run_mock:
             res = ChatterboxBackend().run(req)
         assert res.data == fake.stdout
@@ -537,7 +537,7 @@ class TestChatterboxBackendWiring:
 
     def test_run_without_contract_keys_still_inherits(self):
         # The .get() fallback: a hand-built/older prepared payload that omits the
-        # contract keys must still run — subprocess.run receives None for both,
+        # contract keys must still run — run_registered_subprocess receives None for both,
         # which is its documented "inherit from the parent" behaviour.
         req = _prepared_chatterbox_req()
         req.prepared.pop('env')
@@ -545,7 +545,7 @@ class TestChatterboxBackendWiring:
         fake = subprocess.CompletedProcess(args=['py', 'cli'], returncode=0,
                                           stdout=b'\xff\xfb' + b'\x00' * 500,
                                           stderr=b'')
-        with patch('agent_cascade.tools.media_backends.chatterbox.subprocess.run',
+        with patch('agent_cascade.tools.media_backends.chatterbox.run_registered_subprocess',
                    side_effect=lambda *a, **kw: fake) as run_mock:
             res = ChatterboxBackend().run(req)
         assert res.data == fake.stdout
