@@ -5,15 +5,14 @@ Every agent (including the "main" orchestrator) is represented as an AgentInstan
 There is no inheritance hierarchy — the orchestrator is simply the first instance
 created in the pool with agent_class="Orchestrator".
 
-See DESIGN_REWRITE.md §2.1 for design rationale.
 """
 
 import datetime
-import json  # NEW: for serializing non-string values in cache preview
+import json  # Serializes non-string values in cache previews
 import logging
 import threading
 import time
-from collections import deque  # NEW: rolling buffer for cache pool
+from collections import deque  # Rolling buffer for cache pool
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any, Callable, List, Optional, Set, Tuple
@@ -249,20 +248,20 @@ class AgentInstance:
     _last_wakeup_log: float = field(default=0.0)  # Last time wakeup message was logged
     _last_waiting_debug_log: float = field(default=0.0)  # Last time waiting debug message was logged (throttle)
 
-    # LLM activity tracking (FIFO head-stall alarm, plan §3.2): written by the
+    # LLM activity tracking (FIFO head-stall alarm): written by the
     # engine's LLM-call generator (start/end + per-chunk stamp). The pool reads
     # them getattr-guarded from the wait loop with _cond released — they are a
     # liveness signal for "is the holder actually making progress?", not part of
     # the state machine.
     _last_llm_activity: float = field(default=0.0)  # time.monotonic() of last LLM stream chunk (or LLM call start)
     _llm_call_active: bool = field(default=False)  # True between LLM call start and end
-    # BUG_0344 (Fix B1): set by _defer_drop_exit_release to the watch_stream reader-thread
+    # Set by _defer_drop_exit_release to the watch_stream reader-thread
     # completion Event of an abandoned run's LLM stream. The deferred drop-exit release WAITS
     # on it, and the reuse gate refuses to reclaim the held permit / reuse the instance while
     # it is unset (the endpoint is BUSY). None = no abandoned in-flight reader (inert).
     _stream_reader_done: Optional[threading.Event] = None
 
-    # Holder-side DMS blocking-tool marker (plan t220 §3.4). Set to a 3-tuple
+    # Holder-side DMS blocking-tool marker. Set to a 3-tuple
     # (tool_name, start_monotonic, bound_seconds) while the instance is inside a
     # legitimately-bounded blocking tool (shell_cmd / media_gen / image_gen); None otherwise.
     # The idle-checker's DMS pass reads it getattr-guarded and excludes the holder from
@@ -274,7 +273,7 @@ class AgentInstance:
     )  # (tool_name, start_monotonic, bound_seconds) while in a bounded blocking tool; None otherwise
 
     # ── Remaining Fields with defaults ──────────────────────────────────
-    is_terminated: bool = False  # Set when terminate_instance() is called on this instance (Fix Bug41)
+    is_terminated: bool = False  # Set when terminate_instance() is called on this instance
     restricted_shell: bool = False  # Set True in _create_system_agent; shell_cmd hard-rejects non-read-only commands (no user approval for system agents)
     max_turns: Optional[int] = None  # Per-instance turn limit (None = use default 50)
     # Cost/token-budget Slice 2: additive per-instance budget on GENERATED
@@ -282,7 +281,7 @@ class AgentInstance:
     # Set by call_agent (gated on enable_agent_budgeting) and read by run_loop tokens mode.
     token_budget: int = 0
     budget_unit: str = 'turns'  # 'turns' | 'tokens'; carried for child budget mode display/intent
-    # Auto effort mode (BUG_0413): per-dispatch effort notch chosen for THIS run, set by
+    # Auto effort mode: per-dispatch effort notch chosen for THIS run, set by
     # effort_estimator.apply_auto_effort on a new call_agent child when the toggle is ON.
     # None = use the pool dial (default; feature inert). effective_effort_level resolves it.
     effort_level_override: Optional[str] = None
@@ -352,7 +351,7 @@ class AgentInstance:
     _auto_skill_task_output: Optional[
         str] = None  # Pre-reflection task output snapshot taken when the in-loop trigger fires (read by extract_instance_output(instance=...))
     _auto_skill_source_task: Optional[
-        str] = None  # Run task that produced this auto-skill reflection (captured at run start); propose_skill screens against it, so Tier-2 self-match cannot be skipped (BUG_0123). Reset with the other auto-skill fields.
+        str] = None  # Run task that produced this auto-skill reflection (captured at run start); propose_skill screens against it, so Tier-2 self-match cannot be skipped. Reset with the other auto-skill fields.
     _auto_skill_orig_max_turns: Optional[
         int] = None  # Pre-trigger max_turns snapshot; run()'s exit finally restores it (R6) so the extended budget never leaks into the next run
     _auto_skill_dirty_stop: bool = field(
@@ -367,12 +366,12 @@ class AgentInstance:
     _tg_final_pushed_phase: Optional[str] = None   # 'pre' or 'post' once that phase's final-answer push succeeded; None = not yet
     _tg_first_pushed_text: Optional[str] = None  # text of this run's successful F1 push (dup guard vs F2)
 
-    # ── System Prompt Initialization Tracking (Bug #41 fix) ────────────────
+    # ── System Prompt Initialization Tracking ────────────────
     _system_prompt_initialized: bool = field(
         default=False
     )  # Track if system prompt has been initialized once. Once set, session metadata and resources are frozen — they won't update even if the environment changes.
 
-    # ── Token Count Cache (Fix #2) ────────────────────────────────────────
+    # ── Token Count Cache ────────────────────────────────────────
     _cached_token_count: int = field(default=0)  # Cached cumulative token count for conversation
     _cached_conversation_tokens: int = field(
         default=0)  # Cached MESSAGE-ONLY token count (tool schemas are added per call)
@@ -433,8 +432,8 @@ class AgentInstance:
     _state_label: Optional[str] = None  # Last saved state label for this instance
     _last_endpoint_config: Optional[
         dict] = None  # Cached endpoint config (api_base, model, state_save_enabled) for state save/restore decisions
-    _boot_kv_restore_pending: bool = False  # BUG_0354: one-shot boot KV restore armed at session-load, consumed at first slot-held turn
-    # BUG_0187: NInfer publishes one retained KV session per catalog cell and reports the
+    _boot_kv_restore_pending: bool = False  # One-shot boot KV restore armed at session-load, consumed at first slot-held turn
+    # NInfer publishes one retained KV session per catalog cell and reports the
     # digest the finished turn was retained under in its final SSE chunk. state_ops sends
     # it with /state/save so the autoloader saves THIS session's cell instead of assuming
     # slot 0 (which under concurrency holds a sibling agent's KV). The endpoint tuple is
@@ -446,13 +445,13 @@ class AgentInstance:
     # state_ops.kv_save_effectively_enabled). Set/cleared by shell_cmd._execute_safe;
     # also cleared on termination below.
     _safe_mode_kv: bool = False
-    # BUG_0455: per-session work folders restored from a session log's metadata dict.
+    # Per-session work folders restored from a session log's metadata dict.
     # {'ro': [...], 'rw': [...]} or None. None = use the live operation_manager folders
     # (a fresh instance). Set only on restored sessions whose log carried folder keys, so
     # old logs and folder-less restores leave it None (a no-op). Consumed by
     # engine.helpers._build_session_metadata (display) and pool.session_io (enforcement).
     _saved_work_folders: Optional[dict] = None
-    # BUG_0456: per-session endpoint fallback lists restored from a session log's metadata
+    # Per-session endpoint fallback lists restored from a session log's metadata
     # dict — {normalized_agent_class: [endpoint_id, ...]} or None. None = resolve against the
     # live global api_router (a fresh instance). Set only on restored sessions whose log
     # carried a non-empty snapshot, so old logs and snapshot-less restores stay a no-op.
@@ -480,7 +479,7 @@ class AgentInstance:
     _suppress_loop_detection_next_turn: bool = field(
         default=False)  # Cooldown flag for loop detection after compression/rollback
     _loop_rollback_count: int = field(default=0)  # Track rollback count to prevent infinite recovery loops
-    # BUG_0205: machine-readable reason recorded when the loop detector exhausts its
+    # Machine-readable reason recorded when the loop detector exhausts its
     # auto-rollback budget and terminates the instance. Survives terminate() (which
     # does not clear it) so the parent can report *why* the child died, and so the
     # re-arm helper (utils/termination_recovery.py) can distinguish a recoverable
@@ -543,7 +542,7 @@ class AgentInstance:
     # but _skill_hint_counts are reset by _reset_memory_hint_state() (L1/L2 compression
     # + session reset). _skill_hint_counts is the exception: it is cleared by
     # reset_conversation() (the true session boundary) AND at the L2-compaction boundary
-    # (compression/core.py _consolidate_markers, BUG_0409) — NOT by _reset_memory_hint_state(),
+    # (compression/core.py _consolidate_markers) — NOT by _reset_memory_hint_state(),
     # which also runs on L1 (which retains a tail where the counts stay valid).
     _memories_read: set = field(default_factory=set)
     # Vault-relative path -> last-hint monotonic timestamp (cooldown guard).
@@ -555,13 +554,13 @@ class AgentInstance:
     _recently_skill_hinted: dict = field(default_factory=dict)
     # Last turn a skill hint was issued (diagnostics; mirrors _last_memory_hint_turn).
     _last_skill_hint_turn: int = field(default=-1)
-    # Count of how many times each skill name has been hinted (BUG_0225: recurrence marker
+    # Count of how many times each skill name has been hinted (recurrence marker
     # on the skill-hint block). Tracks IN-CONTEXT hints: reset by reset_conversation()
     # (session boundary) AND at the L2-compaction boundary (compression/core.py
-    # _consolidate_markers, BUG_0409) — NOT by _reset_memory_hint_state(), which also runs
+    # _consolidate_markers) — NOT by _reset_memory_hint_state(), which also runs
     # on L1 (which retains a tail where the counts stay valid).
     _skill_hint_counts: dict = field(default_factory=dict)
-    # BUG_0382: same-turn delivery completion handle, set by the Phase-3/4 submit hook
+    # Same-turn delivery completion handle, set by the Phase-3/4 submit hook
     # and read by the post-Phase-4 peek. ENGINE-THREAD-ONLY state (read/written on the
     # single run-loop thread per instance), so it needs no lock and is intentionally NOT
     # cleared by _reset_memory_hint_state() — it is transient per-turn state, replaced on
@@ -664,7 +663,7 @@ class AgentInstance:
             if index < len(self._cached_llm_messages):
                 self._cached_llm_messages[index] = new_message
             self._last_token_count_conversation_length = -1
-            # BUG_0439: _cached_llm_messages may hold the transient spine ToC (a synthetic message
+            # _cached_llm_messages may hold the transient spine ToC (a synthetic message
             # that is NOT in `conversation`), so the in-place index edit above can misalign it.
             # Forcing config version=-1 makes can_use_cache False next turn, so the LLM view is
             # rebuilt by the slice chokepoint with the ToC re-inserted (transient-cache staleness is
@@ -740,7 +739,7 @@ class AgentInstance:
             del self._cached_messages[new_len:]
             del self._cached_llm_messages[new_len:]
             self._last_token_count_conversation_length = -1
-            # BUG_0439: the transient spine ToC makes _cached_llm_messages one message longer than
+            # The transient spine ToC makes _cached_llm_messages one message longer than
             # conversation, so the `new_len` tail-delete above is off-by-one when the ToC is present.
             # config version=-1 forces a full re-slice next turn (rebuilds the LLM view with the ToC).
             self._last_config_version = -1
@@ -853,14 +852,14 @@ class AgentInstance:
     def _reset_memory_hint_state(self) -> None:
         """Clear the memory-hint read-set and cooldown state under _compression_lock.
 
-        Called on L1/L2 compression success (plan §5.2) and session reset. Resets
+        Called on L1/L2 compression success and session reset. Resets
         the WHOLE read-set + cooldown map (not a reconstruction of which files were
-        in the compressed window — see plan §5.3), including the skill-hint cooldown
+        in the compressed window), including the skill-hint cooldown
         state (_recently_skill_hinted / _last_skill_hint_turn, feature:
         skills-in-memory-hints). The in-context _skill_hint_counts is deliberately
         EXCLUDED (see NOTE in the reset block below) — it is cleared by
         reset_conversation() (session boundary) AND at the L2-compaction boundary
-        (core.py _consolidate_markers, BUG_0409). Best-effort: never raises.
+        (core.py _consolidate_markers). Best-effort: never raises.
         """
         try:
             with self._compression_lock:
@@ -871,7 +870,7 @@ class AgentInstance:
                 self._last_skill_hint_turn = -1
                 # NOTE: _skill_hint_counts is intentionally NOT reset here. It tracks
                 # in-context hints and is reset at the L2-compaction boundary (core.py
-                # _consolidate_markers, BUG_0409) and by reset_conversation() (session
+                # _consolidate_markers) and by reset_conversation() (session
                 # boundary) — but NOT here, because this method also runs on L1 (which
                 # retains a tail where the counts stay valid).
         except Exception as e:  # noqa: BLE001 — best-effort, never affect the caller
@@ -954,7 +953,7 @@ class AgentInstance:
             self._state_label = None
             self._last_endpoint_config = None
             self._safe_mode_kv = False  # safe-mode KV override must not leak past termination
-            self._boot_kv_restore_pending = False  # BUG_0354: one-shot boot restore must not survive termination
+            self._boot_kv_restore_pending = False  # One-shot boot restore must not survive termination
 
         # Phase 3: Cancel any pending tickets for this agent.
         # This is best-effort — the pool reference may not be available here,
@@ -976,9 +975,9 @@ class PoolSettings:
     idle_timeout_seconds: float = AGENT_IDLE_TIMEOUT  # Auto-dismiss regular agents after this much inactivity
     system_agent_idle_timeout_seconds: float = SYSTEM_AGENT_IDLE_TIMEOUT  # Auto-dismiss Compressor/Security after this much inactivity
     idle_check_interval: float = AGENT_IDLE_CHECK_INTERVAL  # Check every N seconds
-    # Holder-side dead-man's-switch window (plan t220_holder_dms_PLAN §3.4). 0 disables the watchdog.
+    # Holder-side dead-man's-switch window. 0 disables the watchdog.
     holder_dms_window_s: float = HOLDER_DMS_WINDOW_S
-    # Fallback DMS bound for a sync tool that declares no finite dms_bound() (plan t292 §2). The
+    # Fallback DMS bound for a sync tool that declares no finite dms_bound(). The
     # dispatch boundary carries this as the marker bound so an unbounded marker never shields forever.
     holder_dms_max_bound_s: float = HOLDER_DMS_MAX_BOUND_S
     compression_force_threshold: float = COMPRESSION_FORCE_THRESHOLD  # Force compress at X% usage
@@ -1083,7 +1082,7 @@ class PoolSettings:
     cli_agent_agy_auth_volume: str = CLI_AGENT_AGY_AUTH_VOLUME  # Docker volume holding agy's OAuth store ('' / '0' = off)
     cli_agent_rate_limit_seconds: float = CLI_AGENT_RATE_LIMIT_SECONDS  # Min spacing between run starts per harness (0 = off)
 
-    # Tail sync check (design doc §5.2 compliance — D1 fix)
+    # Tail sync check
     tail_sync_check_enabled: bool = True  # Enable lightweight tail-length checks after writes
 
     # Cache pool settings (Feature: USE_CACHED_ENTRY_N)
@@ -1104,7 +1103,7 @@ class PoolSettings:
     user_message_log_enabled: bool = True
     auto_skill_min_turns: int = AUTO_SKILL_MIN_TURNS  # Min turns effectuated before a natural finish triggers auto-skill reflection (strictly-greater gate)
     auto_skill_extra_turns: int = AUTO_SKILL_EXTRA_TURNS  # Fresh turn budget granted at in-loop trigger time for reflection
-    # Skill-hint Thompson-Sampling bandit (BUG_0417): master toggle + blend weight [0,1]. 0.0 = OFF
+    # Skill-hint Thompson-Sampling bandit: master toggle + blend weight [0,1]. 0.0 = OFF
     # (default, byte-identical precision path); >0 enables the rank-only bandit re-rank LIVE via
     # config_handlers.apply_skill_bandit_weight (patches memory_hint.manager.SKILL_BANDIT_WEIGHT).
     skill_bandit_weight: float = SKILL_BANDIT_WEIGHT
