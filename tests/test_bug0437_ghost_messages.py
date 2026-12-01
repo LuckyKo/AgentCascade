@@ -480,6 +480,11 @@ def test_quick_on_complete_keeps_child_session_after_restore(monkeypatch):
     The stack root surfaced by run_job is a FALLBACK routing identity. When the user's
     session survived the swap-back and is still a live instance, re-pointing it to the
     root is a pure downgrade — the guard must leave it untouched.
+
+    UNIT layer: exercises the ``_make_quick_on_complete`` closure in isolation with a
+    fake pool. The E2E twin ``test_run_job_quick_on_complete_keeps_child_session_e2e``
+    (test_job_e2e_nested.py) drives the real ``run_job`` park→restore flow and fires
+    the same callback against the REAL restored ``pool.instances``.
     """
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     handler, pool, instance, broadcasts, _ = _make_handler()
@@ -500,7 +505,12 @@ def test_quick_on_complete_keeps_child_session_after_restore(monkeypatch):
 
 
 def test_quick_on_complete_falls_back_to_root_when_session_gone(monkeypatch):
-    """When session_name is no longer a live pool instance, fall back to the stack root."""
+    """When session_name is no longer a live pool instance, fall back to the stack root.
+
+    UNIT layer: companion to ``test_quick_on_complete_keeps_child_session_after_restore``
+    above. E2E twin: ``test_run_job_quick_on_complete_falls_back_to_root_e2e``
+    (test_job_e2e_nested.py).
+    """
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     handler, pool, instance, broadcasts, _ = _make_handler()
     pool.instances = {'root': instance}

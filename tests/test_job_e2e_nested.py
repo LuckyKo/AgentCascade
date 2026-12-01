@@ -320,6 +320,10 @@ def test_run_job_quick_on_complete_keeps_child_session_e2e(monkeypatch, tmp_path
     Drives the whole ``run_job`` swap for real, then fires the real WS callback. The
     user was viewing CHILD, so after on_complete routing identity must stay CHILD —
     the stack ROOT is only a fallback, never a downgrade of a live session.
+
+    E2E layer: exercises the real ``run_job`` park→restore flow with the real
+    ``pool.instances``. The UNIT twin ``test_quick_on_complete_keeps_child_session_after_restore``
+    (test_bug0437_ghost_messages.py) covers the same guard in isolation with a fake pool.
     """
     pool = _nested_fleet(tmp_path)
     recorded = {'system_prompts': [], 'prompts': []}
@@ -365,6 +369,10 @@ def test_run_job_quick_on_complete_falls_back_to_root_e2e(monkeypatch, tmp_path)
     Same real park/restore, but the user's routing identity is NOT a live instance
     after the swap-back, so the guard must re-point to the stack root — proving the
     RC2 fix made the root a FALLBACK, not removed the fallback.
+
+    E2E layer: companion to ``test_run_job_quick_on_complete_keeps_child_session_e2e``.
+    UNIT twin: ``test_quick_on_complete_falls_back_to_root_when_session_gone``
+    (test_bug0437_ghost_messages.py).
     """
     pool = _nested_fleet(tmp_path)
     recorded = {'system_prompts': [], 'prompts': []}
