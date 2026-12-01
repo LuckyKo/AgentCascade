@@ -65,6 +65,28 @@ def test_upsert_coerces_bad_max_turns(registry):
     assert registry.upsert({'job_id': 'j2', 'max_turns': -1})['max_turns'] == 8
 
 
+def test_effort_defaults_to_low(registry):
+    """A job with no effort key stores the default notch ('low')."""
+    assert registry.upsert({'job_id': 'j'})['effort'] == 'low'
+
+
+def test_effort_accepts_valid_notches(registry):
+    """Each valid EFFORT_LEVELS notch round-trips through upsert unchanged."""
+    for notch in ('low', 'medium', 'high', 'ultra'):
+        assert registry.upsert({'job_id': 'e', 'effort': notch})['effort'] == notch
+
+
+def test_effort_coerces_unknown_to_default(registry):
+    """An unknown notch is coerced to the default, never stored verbatim."""
+    assert registry.upsert({'job_id': 'j', 'effort': 'banana'})['effort'] == 'low'
+
+
+def test_effort_is_case_and_whitespace_tolerant(registry):
+    """Notches are normalized by case and surrounding whitespace."""
+    assert registry.upsert({'job_id': 'j', 'effort': '  HIGH '})['effort'] == 'high'
+
+
+
 def test_remove(registry):
     """remove returns True for an existing id, False otherwise, and drops the record."""
     registry.upsert({'job_id': 'npc'})
@@ -104,6 +126,7 @@ def test_seed_builtins_creates_quick_once(tmp_path):
     assert quick is not None
     assert quick['prompt_template'] == '{payload}'
     assert quick['enabled'] is True
+    assert quick['effort'] == 'low'   # builtin quick runs at the default notch
     # Disk holds it too, and a second seed does not add a duplicate or clobber.
     assert json.loads(path.read_text(encoding='utf-8'))[BUILTIN_QUICK_JOB_ID]
     reg.upsert({'job_id': BUILTIN_QUICK_JOB_ID, 'system_prompt': 'user-owned'})

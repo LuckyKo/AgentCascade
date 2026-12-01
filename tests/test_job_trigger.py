@@ -53,12 +53,38 @@ def test_trigger_queues_and_worker_runs_job(monkeypatch, tmp_path):
     monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
     ran = []
     monkeypatch.setattr(job_driver, 'run_job',
-                        lambda pool, jd, payload, ui_cfg=None: ran.append((jd['job_id'], payload)))
+                        lambda pool, jd, payload, ui_cfg=None, effort=None: ran.append((jd['job_id'], payload)))
 
     pool = SimpleNamespace()
     depth = trigger_job(pool, 'quick', 'hello')
     assert depth == 1
     assert _wait_until(lambda: ran == [('quick', 'hello')]), f'worker did not run job: {ran}'
+    job_driver._ensure_job_worker(pool).stop()
+
+
+def test_trigger_threads_effort_to_run_job(monkeypatch, tmp_path):
+    """A per-trigger effort override is carried through the worker to run_job."""
+    reg = _registry(tmp_path, ('quick',))
+    monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
+    seen = []
+    monkeypatch.setattr(job_driver, 'run_job',
+                        lambda pool, jd, payload, ui_cfg=None, effort=None: seen.append(effort))
+    pool = SimpleNamespace()
+    trigger_job(pool, 'quick', 'hi', effort='high')
+    assert _wait_until(lambda: seen == ['high']), f'worker did not pass effort: {seen}'
+    job_driver._ensure_job_worker(pool).stop()
+
+
+def test_trigger_without_effort_passes_none(monkeypatch, tmp_path):
+    """No override -> run_job sees effort=None, so the job's own default applies."""
+    reg = _registry(tmp_path, ('quick',))
+    monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
+    seen = []
+    monkeypatch.setattr(job_driver, 'run_job',
+                        lambda pool, jd, payload, ui_cfg=None, effort=None: seen.append(effort))
+    pool = SimpleNamespace()
+    trigger_job(pool, 'quick', 'hi')
+    assert _wait_until(lambda: seen == [None]), f'worker passed {seen}'
     job_driver._ensure_job_worker(pool).stop()
 
 
@@ -89,7 +115,7 @@ def test_trigger_overflow_raises_stack_full(monkeypatch, tmp_path):
     gate = threading.Event()
     entered = threading.Event()
 
-    def fake_run_job(pool, jd, payload, ui_cfg=None):
+    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None):
         if payload == 'block':
             entered.set()
             gate.wait(5)
@@ -115,7 +141,7 @@ def test_two_triggers_run_lifo_second_first(monkeypatch, tmp_path):
     gate = threading.Event()
     entered = threading.Event()
 
-    def fake_run_job(pool, jd, payload, ui_cfg=None):
+    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None):
         jid = jd['job_id']
         if jid == 'block':
             entered.set()
@@ -142,7 +168,7 @@ def test_worker_runs_jobs_serially(monkeypatch, tmp_path):
     lock = threading.Lock()
     state = {'running': 0, 'max': 0}
 
-    def fake_run_job(pool, jd, payload, ui_cfg=None):
+    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None):
         with lock:
             state['running'] += 1
             state['max'] = max(state['max'], state['running'])
@@ -209,7 +235,7 @@ def test_rest_upsert_and_list(monkeypatch, tmp_path):
 def test_rest_trigger_queued_returns_202(monkeypatch, tmp_path):
     reg = _registry(tmp_path, ('quick',))
     pool = _pool_with_registry(monkeypatch, reg)
-    monkeypatch.setattr(job_driver, 'trigger_job', lambda pool, jid, payload, ui_cfg=None: 1)
+    monkeypatch.setattr(job_driver, 'trigger_job', lambda pool, jid, payload, ui_cfg=None, effort=None: 1)
     client = _make_app(pool)
 
     r = client.post('/api/jobs/trigger', json={'job_id': 'quick', 'payload': 'hi'})
@@ -221,7 +247,7 @@ def test_rest_trigger_unknown_returns_404(monkeypatch, tmp_path):
     reg = _registry(tmp_path, ('quick',))
     pool = _pool_with_registry(monkeypatch, reg)
 
-    def boom(pool, jid, payload, ui_cfg=None):
+    def boom(pool, jid, payload, ui_cfg=None, effort=None):
         raise JobNotFound(f'job {jid!r} not found or disabled')
 
     monkeypatch.setattr(job_driver, 'trigger_job', boom)
@@ -235,7 +261,7 @@ def test_rest_trigger_full_returns_503(monkeypatch, tmp_path):
     reg = _registry(tmp_path, ('quick',))
     pool = _pool_with_registry(monkeypatch, reg)
 
-    def boom(pool, jid, payload, ui_cfg=None):
+    def boom(pool, jid, payload, ui_cfg=None, effort=None):
         raise JobStackFull('job stack full')
 
     monkeypatch.setattr(job_driver, 'trigger_job', boom)
@@ -251,6 +277,34 @@ def test_rest_trigger_requires_job_id(monkeypatch, tmp_path):
     client = _make_app(pool)
     r = client.post('/api/jobs/trigger', json={'payload': 'hi'})
     assert r.status_code == 400
+
+
+def test_rest_trigger_threads_effort(monkeypatch, tmp_path):
+    """An effort field in the trigger body is forwarded to trigger_job as an override."""
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    seen = {}
+
+    def rec(pool, jid, payload, ui_cfg=None, effort=None):
+        seen.update(jid=jid, effort=effort)
+        return 1
+
+    monkeypatch.setattr(job_driver, 'trigger_job', rec)
+    client = _make_app(pool)
+    r = client.post('/api/jobs/trigger', json={'job_id': 'quick', 'payload': 'hi', 'effort': 'high'})
+    assert r.status_code == 202, r.text
+    assert seen == {'jid': 'quick', 'effort': 'high'}
+
+
+def test_rest_trigger_rejects_bad_effort(monkeypatch, tmp_path):
+    """A non-notch effort value is rejected with 400 before any trigger is queued."""
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    monkeypatch.setattr(job_driver, 'trigger_job',
+                        lambda pool, jid, payload, ui_cfg=None, effort=None: 1)
+    client = _make_app(pool)
+    r = client.post('/api/jobs/trigger', json={'job_id': 'quick', 'payload': 'hi', 'effort': 'banana'})
+    assert r.status_code == 400, r.text
 
 
 def test_rest_jobs_gated_off_returns_501(monkeypatch, tmp_path):

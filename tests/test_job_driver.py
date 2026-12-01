@@ -16,6 +16,7 @@ Run: pytest tests/test_job_driver.py -v
 """
 
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -157,6 +158,94 @@ def test_run_job_skips_when_no_parkable_stack(calls, monkeypatch):
     assert calls['register'] == []
     assert calls['run'] == []
     assert calls['activate'] == []
+
+
+def test_run_job_forces_and_restores_effort_notch(monkeypatch, calls):
+    """The job's effort notch is forced onto pool.settings.effort_level for the run
+    (visible to the engine mid-turn) and restored to the prior value afterwards."""
+    seen = []
+
+    def run_capture(pool, name, prompt, ui_cfg):
+        seen.append(pool.settings.effort_level)   # what the engine sees during the run
+        return iter([])
+
+    monkeypatch.setattr(
+        'agent_cascade.api_integration_pkg.runner.execute_agent_turn', run_capture)
+    pool = FakePool()
+    pool.settings = SimpleNamespace(effort_level='ultra')
+    result = job_driver.run_job(pool, dict(JOB, effort='low'), 'hi')
+
+    assert result['status'] == 'ok'
+    assert seen == ['low']                          # notch forced for the run
+    assert pool.settings.effort_level == 'ultra'    # restored afterwards
+
+
+def test_run_job_effort_override_beats_job_notch(monkeypatch, calls):
+    """A per-trigger effort override wins over the job definition's own notch."""
+    seen = []
+    monkeypatch.setattr(
+        'agent_cascade.api_integration_pkg.runner.execute_agent_turn',
+        lambda pool, name, prompt, ui_cfg: (seen.append(pool.settings.effort_level), iter([]))[1])
+    pool = FakePool()
+    pool.settings = SimpleNamespace(effort_level='medium')
+    job_driver.run_job(pool, dict(JOB, effort='low'), 'hi', effort='high')
+
+    assert seen == ['high']                          # override applied
+    assert pool.settings.effort_level == 'medium'    # restored to the prior value
+
+
+def test_run_job_skips_effort_toggle_without_a_notch(calls):
+    """No job effort and no override -> the dial is left exactly as it was."""
+    pool = FakePool()
+    pool.settings = SimpleNamespace(effort_level='medium')
+    assert job_driver.run_job(pool, dict(JOB), 'hi')['status'] == 'ok'
+    assert pool.settings.effort_level == 'medium'    # never toggled
+
+
+def test_run_job_restores_notch_on_mint_failure(monkeypatch, calls):
+    """Even when instance minting fails, the finally still restores the notch."""
+    seen = []
+
+    def run_capture(pool, name, prompt, ui_cfg):
+        seen.append(pool.settings.effort_level)      # engine's view during the run
+        return iter([])
+
+    monkeypatch.setattr(
+        'agent_cascade.api_integration_pkg.runner.execute_agent_turn', run_capture)
+    # Mint returns None -> run_job reports an error, but the notch must come back.
+    monkeypatch.setattr(
+        'agent_cascade.api_integration.create_main_agent_instance',
+        lambda pool, instance_name, system_message_content, max_turns=None: None)
+    pool = FakePool()
+    pool.settings = SimpleNamespace(effort_level='ultra')
+    result = job_driver.run_job(pool, dict(JOB, effort='high'), 'hi')
+
+    assert result['status'] != 'ok'                  # mint failed
+    assert seen == []                                # never reached the run
+    assert pool.settings.effort_level == 'ultra'     # notch restored despite the failure
+
+
+def test_run_job_handles_missing_prior_effort_level(monkeypatch, calls):
+    """A settings object with no prior effort_level restores to None, not a crash.
+
+    Real pools always carry the dataclass default, but a bare settings stub models the
+    None-restore path; the engine coerces None -> EFFORT_LEVEL_DEFAULT, so it is safe.
+    """
+    seen = []
+
+    def run_capture(pool, name, prompt, ui_cfg):
+        seen.append(pool.settings.effort_level)
+        return iter([])
+
+    monkeypatch.setattr(
+        'agent_cascade.api_integration_pkg.runner.execute_agent_turn', run_capture)
+    pool = FakePool()
+    pool.settings = SimpleNamespace()                 # no effort_level attribute
+    result = job_driver.run_job(pool, dict(JOB, effort='medium'), 'hi')
+
+    assert result['status'] == 'ok'
+    assert seen == ['medium']                         # notch forced for the run
+    assert pool.settings.effort_level is None         # restored to the absent prior value
 
 
 def test_harvest_returns_last_nonempty_assistant():

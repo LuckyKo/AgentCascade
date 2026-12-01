@@ -76,6 +76,20 @@ def test_trigger_job_202_is_success_and_forwards_payload():
     assert calls[0]['json'] == {'job_id': 'quick', 'payload': {'text': 'hi'}}
 
 
+def test_trigger_job_omits_effort_when_unset():
+    """No effort argument -> body is exactly job_id+payload (server keeps job default)."""
+    obj, calls = _client([_Resp(202, {'status': 'queued', 'job_id': 'quick'})])
+    _run(obj.trigger_job('quick', {'text': 'hi'}))
+    assert 'effort' not in calls[0]['json']
+
+
+def test_trigger_job_forwards_effort_when_set():
+    """A given effort is forwarded as a top-level body field."""
+    obj, calls = _client([_Resp(202, {'status': 'queued', 'job_id': 'quick'})])
+    _run(obj.trigger_job('quick', {'text': 'hi'}, effort='high'))
+    assert calls[0]['json'] == {'job_id': 'quick', 'payload': {'text': 'hi'}, 'effort': 'high'}
+
+
 @pytest.mark.parametrize('status_code', [404, 503, 501, 500])
 def test_trigger_job_maps_error_status_to_acerror(status_code):
     """Each non-2xx raises ACError carrying the HTTP status; the code is exposed for mapping."""

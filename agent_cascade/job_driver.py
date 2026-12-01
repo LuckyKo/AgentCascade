@@ -128,7 +128,7 @@ def _job_instance_name(job_id: str) -> str:
     return f'{JOB_INSTANCE_PREFIX}{slug}_{int(time.time() * 1000)}'
 
 
-def run_job(pool, job_def: dict, payload, ui_cfg=None) -> dict:
+def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None) -> dict:
     """Run one job to completion and guarantee main is restored afterwards.
 
     Sequence (main restoration is unconditional once a park succeeds):
@@ -147,12 +147,22 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None) -> dict:
          so a mid-swap flag flip can't silently no-op the restore and leave the pool
          empty. This runs even when steps 2-4 raised.
 
+    The job's ``effort`` notch (per-trigger ``effort`` override if given, else
+    ``job_def['effort']``) is forced onto the live pool setting ``effort_level`` for
+    the run and restored afterwards. The engine reads that setting live
+    (``run_loop._effort_level``), so this reuses the existing effort machinery —
+    turn caps, nesting depth, budgeting — rather than a job-local limit. The toggle
+    is skipped when the pool exposes no settings object or the job defines no notch,
+    leaving the dial exactly as it was.
+
     Args:
         pool: The live ``AgentPool``.
         job_def: A normalized job definition (``system_prompt`` / ``prompt_template``
-            / ``max_turns`` / ``job_id``), from :class:`~agent_cascade.job_registry.JobRegistry`.
+            / ``max_turns`` / ``effort`` / ``job_id``), from :class:`~agent_cascade.job_registry.JobRegistry`.
         payload: The trigger payload; rendered into the prompt by :func:`_render_prompt`.
         ui_cfg: Optional per-run UI config forwarded to ``execute_agent_turn``.
+        effort: Optional per-trigger effort notch override; when ``None`` the job
+            definition's own ``effort`` is used.
 
     Returns:
         dict with ``status`` (``ok`` / ``skipped`` / ``error``); ``ok`` also carries
@@ -170,8 +180,27 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None) -> dict:
         return {'status': STATUS_SKIPPED, 'reason': 'no-parkable-active-stack'}
 
     # From here the pool is parked+cleared; the finally MUST restore main.
+    # Toggle state initialized before the try so the finally can always restore it,
+    # even if the notch-set itself raises. Effort correctness (and the global dial's
+    # process-wide mutation) relies on the seriality invariant: single worker + parked
+    # main means no other engine turn runs during the job window (see module docstring).
+    effort_ps = None
+    prev_effort = None
+    effort_toggled = False
     result = {'status': STATUS_ERROR, 'job_id': job_id}
     try:
+        # Force the job's effort notch for this run; the engine reads effort_level
+        # live (run_loop._effort_level), so this reuses the global effort dial. Done
+        # inside the try so a settings-setter fault cannot strand the parked main.
+        # A per-trigger override wins over the job's configured notch; the toggle is
+        # skipped when the pool has no settings object or no notch is in play.
+        effort_ps = getattr(pool, 'settings', None)
+        effective_effort = effort if effort is not None else job_def.get('effort')
+        if effort_ps is not None and effective_effort is not None:
+            prev_effort = getattr(effort_ps, 'effort_level', None)
+            effort_ps.effort_level = settings.normalize_effort_level(effective_effort)
+            effort_toggled = True
+
         # 2. Mint the job instance (new-session pattern) and make it foreground.
         created = create_main_agent_instance(
             pool=pool,
@@ -221,6 +250,13 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None) -> dict:
             logger.critical(
                 '[JOB] MAIN RESTORE FAILED for job %r — manual recovery required',
                 job_id, exc_info=True)
+        # Restore the effort notch we forced for this run (best-effort, after main is
+        # back so a notch-restoration fault can never mask a main-restore failure).
+        if effort_toggled:
+            try:
+                effort_ps.effort_level = prev_effort
+            except Exception:
+                logger.exception('[JOB] effort notch restore failed for %r', job_id)
 
     return result
 
@@ -261,21 +297,24 @@ class _JobWorker:
     def __init__(self, pool) -> None:
         self._pool = pool
         self._depth = int(getattr(settings, 'JOB_STACK_DEPTH', _DEFAULT_JOB_STACK_DEPTH))
-        self._stack = collections.deque()  # (job_id, payload, ui_cfg); push/pop at the right = LIFO
+        self._stack = collections.deque()  # (job_id, payload, ui_cfg, effort); push/pop at the right = LIFO
         self._cv = threading.Condition()
         self._stop = False
         self._thread = threading.Thread(target=self._run, name='JobWorker', daemon=True)
         self._thread.start()
 
-    def push(self, job_id: str, payload, ui_cfg) -> int:
+    def push(self, job_id: str, payload, ui_cfg, effort=None) -> int:
         """Queue a trigger. Raises :class:`JobStackFull` if the stack is at capacity.
+
+        ``effort`` is an optional per-trigger notch override carried to ``run_job``;
+        ``None`` means "use the job definition's own effort".
 
         Returns the resulting stack depth on success.
         """
         with self._cv:
             if len(self._stack) >= self._depth:
                 raise JobStackFull(f'job stack full (depth {self._depth})')
-            self._stack.append((job_id, payload, ui_cfg))
+            self._stack.append((job_id, payload, ui_cfg, effort))
             self._cv.notify()
             return len(self._stack)
 
@@ -286,13 +325,13 @@ class _JobWorker:
                     self._cv.wait()
                 if self._stop:
                     return  # clean shutdown: drop any pending queue
-                job_id, payload, ui_cfg = self._stack.pop()  # LIFO: most-recent first
+                job_id, payload, ui_cfg, effort = self._stack.pop()  # LIFO: most-recent first
             job_def = _ensure_job_registry(self._pool).get(job_id)
             if job_def is None or not job_def.get('enabled', True):
                 logger.debug('[JOB] queued job %r vanished/disabled; skipped', job_id)
                 continue
             try:
-                run_job(self._pool, job_def, payload, ui_cfg)
+                run_job(self._pool, job_def, payload, ui_cfg, effort=effort)
             except Exception:
                 logger.exception('[JOB] worker run_job failed for %r', job_id)
 
@@ -320,19 +359,20 @@ def _ensure_job_worker(pool) -> _JobWorker:
     return worker
 
 
-def trigger_job(pool, job_id: str, payload, ui_cfg=None) -> int:
+def trigger_job(pool, job_id: str, payload, ui_cfg=None, effort=None) -> int:
     """Validate a job trigger and stack it for serial execution.
 
     Rejects an unknown or disabled job with :class:`JobNotFound` and an at-capacity
     stack with :class:`JobStackFull`. On success the trigger is queued and runs later,
     most-recently-triggered-first, on the worker thread. Returns the resulting stack
     depth. The trigger is non-blocking (it only validates and pushes), so callers never
-    wait on the job itself.
+    wait on the job itself. ``effort`` is an optional per-trigger notch override; when
+    ``None`` the job definition's own effort is used at run time.
     """
     job_def = _ensure_job_registry(pool).get(job_id)
     if job_def is None or not job_def.get('enabled', True):
         raise JobNotFound(f'job {job_id!r} not found or disabled')
-    return _ensure_job_worker(pool).push(job_id, payload, ui_cfg)
+    return _ensure_job_worker(pool).push(job_id, payload, ui_cfg, effort)
 
 
 # ──────────────────────────────────────────────────────────────────────────────

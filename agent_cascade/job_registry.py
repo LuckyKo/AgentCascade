@@ -32,6 +32,7 @@ from typing import Dict, Optional
 from agent_cascade.log import logger
 from agent_cascade.prompts.dna import QUICK_JOB_SYSTEM_PROMPT
 from agent_cascade.session_state_store import _read_existing
+from agent_cascade.settings import EFFORT_LEVELS
 from agent_cascade.utils.atomic_json import atomic_write_json
 
 #: Identifier of the built-in quick-answer job (also its dict key).
@@ -39,6 +40,12 @@ BUILTIN_QUICK_JOB_ID = 'quick'
 
 #: Default per-job turn bound. A job is a one-shot answer, so it stays small.
 DEFAULT_JOB_MAX_TURNS = 8
+
+#: Default effort notch a job forces for its run. One of ``settings.EFFORT_LEVELS``.
+#: 'low' keeps a quick job's turn budget, nesting depth and budgeting tight; the
+#: notch itself is enforced engine-side (see ``job_driver.run_job``), so this field
+#: is only a pointer onto the existing global effort dial.
+DEFAULT_JOB_EFFORT = 'low'
 
 #: Default how-to-deliver mode. 'steer' injects the result into the session the
 #: job was triggered from; 'direct' delivers it to the external trigger caller.
@@ -58,6 +65,7 @@ def build_builtin_quick_job() -> dict:
         'system_prompt': QUICK_JOB_SYSTEM_PROMPT,
         'prompt_template': '{payload}',
         'max_turns': DEFAULT_JOB_MAX_TURNS,
+        'effort': DEFAULT_JOB_EFFORT,
         'delivery_mode': DEFAULT_JOB_DELIVERY_MODE,
         'enabled': True,
     }
@@ -158,7 +166,8 @@ def _normalize_job_def(job_def: dict) -> Optional[dict]:
 
     Returns None when there is no usable ``job_id`` (the only hard requirement).
     Missing optional fields take safe defaults; unknown fields are dropped so the
-    stored record has one shape. ``max_turns`` is coerced to a positive int.
+    stored record has one shape. ``max_turns`` is coerced to a positive int and
+    ``effort`` to a notch in ``settings.EFFORT_LEVELS`` (unknown -> default notch).
     """
     if not isinstance(job_def, dict):
         return None
@@ -169,11 +178,15 @@ def _normalize_job_def(job_def: dict) -> Optional[dict]:
         max_turns = int(job_def.get('max_turns', DEFAULT_JOB_MAX_TURNS))
     except (TypeError, ValueError):
         max_turns = DEFAULT_JOB_MAX_TURNS
+    effort = str(job_def.get('effort', DEFAULT_JOB_EFFORT)).strip().lower()
+    if effort not in EFFORT_LEVELS:
+        effort = DEFAULT_JOB_EFFORT
     return {
         'job_id': job_id.strip(),
         'system_prompt': str(job_def.get('system_prompt', '')),
         'prompt_template': str(job_def.get('prompt_template', '{payload}')),
         'max_turns': max_turns if max_turns > 0 else DEFAULT_JOB_MAX_TURNS,
+        'effort': effort,
         'delivery_mode': str(job_def.get('delivery_mode', DEFAULT_JOB_DELIVERY_MODE)),
         'enabled': bool(job_def.get('enabled', True)),
     }

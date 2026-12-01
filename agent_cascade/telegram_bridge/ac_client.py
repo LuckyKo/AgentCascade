@@ -248,7 +248,8 @@ class ACClient:
             raise ValueError('snapshot_stack requires a non-empty stack_id')
         return await self._token_post(f'/api/stacks/{stack_id}/snapshot', {})
 
-    async def trigger_job(self, job_id: str, payload: Any = None) -> Dict[str, Any]:
+    async def trigger_job(self, job_id: str, payload: Any = None,
+                          effort: Optional[str] = None) -> Dict[str, Any]:
         """POST /api/jobs/trigger (session_token) — queue an event job (BUG_0377).
 
         Unlike :meth:`_token_post`, the trigger endpoint answers **202 Accepted** on
@@ -258,12 +259,18 @@ class ACClient:
         ``status_code`` set, so a caller can map 404 (unknown/disabled job), 503 (job
         stack full) and 501 (swap disabled) to a friendly reply rather than a raw
         error string. Re-handshakes once on 401 like the other token-auth calls.
+
+        ``effort`` is an optional per-trigger notch override forwarded as an ``effort``
+        body field; when ``None`` the key is omitted so the server keeps the job's
+        configured effort.
         """
+        body = {'job_id': job_id, 'payload': payload}
+        if effort is not None:
+            body['effort'] = effort
         for attempt in (1, 2):
             token = (await self.ensure_token())[0]
             resp = await self._request(
-                'POST', '/api/jobs/trigger', params={'token': token},
-                json={'job_id': job_id, 'payload': payload})
+                'POST', '/api/jobs/trigger', params={'token': token}, json=body)
             if resp.status_code == 401 and attempt == 1:
                 logger.warning('AC /api/jobs/trigger 401; re-handshaking and retrying once')
                 self.invalidate_token()

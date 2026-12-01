@@ -945,7 +945,7 @@ def build_jobs_router(agent_pool) -> 'APIRouter':
     Routes:
       POST /api/jobs           register/update a job definition (upsert)
       GET  /api/jobs           list all job definitions
-      POST /api/jobs/trigger   { "job_id": str, "payload": any } -> queue a run
+      POST /api/jobs/trigger   { "job_id": str, "payload": any, "effort"?: str } -> queue a run
                                202 stacked / 404 unknown-or-disabled / 503 stack full
     """
     from fastapi import APIRouter
@@ -991,11 +991,13 @@ def build_jobs_router(agent_pool) -> 'APIRouter':
 
     @router.post('/api/jobs/trigger')
     async def api_trigger_job(data: dict):
-        """Queue an event job. Body: ``{ "job_id": str, "payload": any, "ui_cfg"?: dict }``.
+        """Queue an event job. Body: ``{ "job_id": str, "payload": any, "ui_cfg"?: dict, "effort"?: str }``.
 
         Non-blocking — it validates and stacks the trigger, returning immediately;
         the run happens on the pool's serial worker thread. ``JobNotFound`` (unknown or
         disabled id) -> 404; ``JobStackFull`` -> 503; otherwise 202 Accepted (stacked).
+        ``effort`` is an optional per-trigger notch override (low/medium/high/ultra);
+        when omitted the job's own configured effort is used.
         """
         if not settings.ENABLE_STACK_SWAP:
             return _off()
@@ -1005,10 +1007,16 @@ def build_jobs_router(agent_pool) -> 'APIRouter':
         job_id = body.get('job_id')
         if not job_id or not isinstance(job_id, str):
             return JSONResponse(status_code=400, content={'message': "'job_id' (str) required"})
+        effort = body.get('effort')
+        if effort is not None and (not isinstance(effort, str)
+                                   or effort.strip().lower() not in settings.EFFORT_LEVELS):
+            return JSONResponse(status_code=400, content={
+                'message': f"'effort' must be one of {'|'.join(settings.EFFORT_LEVELS)}"})
         from agent_cascade.job_driver import JobNotFound, JobStackFull, trigger_job
         try:
             depth = await asyncio.to_thread(
-                trigger_job, agent_pool, job_id, body.get('payload'), body.get('ui_cfg'))
+                trigger_job, agent_pool, job_id, body.get('payload'), body.get('ui_cfg'),
+                effort=effort)
         except JobNotFound as e:
             return JSONResponse(status_code=404, content={'message': str(e)})
         except JobStackFull as e:

@@ -55,7 +55,7 @@ def test_trigger_runs_job_once_and_drains_stack(monkeypatch):
     ran = threading.Event()
     calls = []
 
-    def fake_run_job(pool_arg, job_def, payload, ui_cfg=None):
+    def fake_run_job(pool_arg, job_def, payload, ui_cfg=None, effort=None):
         calls.append((pool_arg, job_def, payload, ui_cfg))
         ran.set()
         return {'status': 'ok'}
