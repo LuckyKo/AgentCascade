@@ -1376,6 +1376,12 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     if agent_pool is not None and settings.ENABLE_STACK_SWAP:
         from agent_cascade import snapshot
         snapshot.ensure_registry_loaded(agent_pool)
+        # BUG_0377 (Commit 5): a hard crash while a job stack was foregrounded leaves the
+        # persisted active pointer naming a now-dead `job-*` instance. Reconcile it BEFORE
+        # load_boot_stack so boot resumes the real session (nearest parked main snapshot)
+        # rather than a throwaway job persona. Inert (no-op) when active is not `job-*`.
+        from agent_cascade.job_driver import reconcile_job_boot
+        reconcile_job_boot(agent_pool)
         if settings.STACK_RESTORE_ON_BOOT:
             boot_stack_env = snapshot.load_boot_stack(agent_pool)
 

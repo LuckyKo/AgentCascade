@@ -28,12 +28,14 @@ from __future__ import annotations
 import atexit
 import collections
 import json
+import os
 import threading
 
 from agent_cascade import settings, snapshot
 from agent_cascade.job_registry import _ensure_job_registry
 from agent_cascade.llm.schema import ASSISTANT
 from agent_cascade.log import logger
+from agent_cascade.session_state_store import save_active_stack_id
 
 #: Result status when nothing could be parked (no live fleet, or swap disabled):
 #: the pool is left exactly as it was and no job runs.
@@ -42,6 +44,11 @@ STATUS_SKIPPED = 'skipped'
 STATUS_OK = 'ok'
 #: Result status when the job raised or was otherwise aborted; main is still restored.
 STATUS_ERROR = 'error'
+
+#: Namespace prefix for throwaway job-stack instance names (see :func:`_job_instance_name`).
+#: Boot reconciliation keys on this prefix to tell a session that crashed while a job was
+#: foregrounded from a normal boot — so the name producer and the reconciler share ONE value.
+JOB_INSTANCE_PREFIX = 'job-'
 
 
 def _render_prompt(template: str, payload) -> str:
@@ -99,7 +106,7 @@ def _job_instance_name(job_id: str) -> str:
     import time
 
     slug = ''.join(c if c.isalnum() else '_' for c in job_id)[:32] or 'job'
-    return f'job-{slug}_{int(time.time() * 1000)}'
+    return f'{JOB_INSTANCE_PREFIX}{slug}_{int(time.time() * 1000)}'
 
 
 def run_job(pool, job_def: dict, payload, ui_cfg=None) -> dict:
@@ -307,3 +314,105 @@ def trigger_job(pool, job_id: str, payload, ui_cfg=None) -> int:
     if job_def is None or not job_def.get('enabled', True):
         raise JobNotFound(f'job {job_id!r} not found or disabled')
     return _ensure_job_worker(pool).push(job_id, payload, ui_cfg)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Boot reconciliation (crash-mid-job recovery)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def _nearest_main_stack_id(reg) -> Optional[str]:
+    """Return the id of the most recently parked non-job stack, or None.
+
+    A crash mid-job leaves ``reg.active_stack_id`` pointing at a dead ``job-*``
+    instance. The session we want back is the non-job stack whose newest snapshot
+    was written last — the main stack ``run_job`` parked just before minting the
+    job. Ranking each candidate stack's newest snapshot by mtime is robust across
+    several parked stacks without loading every envelope; the registry only lists
+    snapshots that passed integrity checks, so every resolved path is a readable
+    file. ``job-*`` stacks are job personas, never a restore target, so they are
+    skipped by prefix.
+    """
+    best_sid = None
+    best_mtime = -1.0
+    for stack_id in reg._snapshots:
+        if not stack_id or stack_id.startswith(JOB_INSTANCE_PREFIX):
+            continue
+        path_str = reg.resolve_path(stack_id)          # newest snapshot for this stack
+        if not path_str:
+            continue
+        try:
+            mtime = os.path.getmtime(path_str)
+        except OSError:                                # vanished mid-scan; try the rest
+            continue
+        if mtime > best_mtime:
+            best_mtime, best_sid = mtime, stack_id
+    return best_sid
+
+
+def _reset_job_worker(pool) -> None:
+    """Stop and detach any job worker attached to ``pool`` (boot hygiene).
+
+    The worker is lazily attached on the first trigger, so at a fresh process boot
+    there is none and this is a no-op — the in-memory LIFO stack is inherently
+    empty. It is still cleared explicitly so a pool surviving a restart hook can
+    never carry a stale daemon worker (and its queued jobs) into a new session.
+    """
+    worker = getattr(pool, '_job_worker', None)
+    if worker is not None:
+        try:
+            worker.stop()
+        except Exception:
+            logger.exception('[JOB] failed to stop a stale job worker during boot reconciliation')
+        pool._job_worker = None
+
+
+def reconcile_job_boot(pool) -> dict:
+    """Recover from a crash that left a job stack foregrounded (BUG_0377 Commit 5).
+
+    If the previous process died while a job (not the interactive main stack) was
+    active, the persisted ``active_stack_id`` still names that now-dead ``job-*``
+    instance; booting straight into it would restore a throwaway job persona
+    instead of the user's session. Detect that state and repoint the active pointer
+    to the nearest parked main (non-job) snapshot so the ordinary boot-restore path
+    resumes the session correctly. When no main snapshot exists, clear the pointer
+    to a fresh start. The job worker (in-memory LIFO stack) is reset unconditionally
+    on the reconciled path, and the turn-boundary swap latch is cleared so the
+    resumed session's first run loop is not stopped at a turn boundary.
+
+    Inert by design for a normal boot: when the active stack is not ``job-*`` (or
+    there is no active stack) this returns immediately — no log, no pool mutation,
+    no latch or worker touched. Only the crash case acts, so existing boot paths
+    are byte-identical.
+
+    Returns a result dict: ``{'reconciled': False}`` for a normal (or swap-off) boot;
+    for an actual reconciliation ``{'reconciled': True, 'from', 'to', 'outcome'}``
+    describing the transition (``outcome`` is ``restored-main`` or
+    ``cleared-no-main-snapshot``).
+    """
+    if not settings.ENABLE_STACK_SWAP:
+        return {'reconciled': False, 'reason': 'swap-disabled'}
+    reg = snapshot.ensure_registry_loaded(pool)
+    active = reg.active_stack_id
+    if not isinstance(active, str) or not active.startswith(JOB_INSTANCE_PREFIX):
+        return {'reconciled': False}   # normal boot: nothing to do, no side effects
+
+    main_sid = _nearest_main_stack_id(reg)
+    if main_sid is not None:
+        reg.set_active(main_sid)
+        save_active_stack_id(main_sid)
+        resolved, outcome = main_sid, 'restored-main'
+    else:
+        reg.set_active(None)
+        save_active_stack_id(None)
+        resolved, outcome = None, 'cleared-no-main-snapshot'
+
+    latch = getattr(pool, '_pending_swap_event', None)
+    if latch is not None:
+        latch.clear()
+    _reset_job_worker(pool)
+
+    logger.warning(
+        '[JOB] boot reconciliation: prior session crashed on job stack %r (%s); active now %r',
+        active, outcome, resolved)
+    return {'reconciled': True, 'from': active, 'to': resolved, 'outcome': outcome}
