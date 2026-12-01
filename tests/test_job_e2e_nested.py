@@ -32,12 +32,15 @@ Run serially (single process; mirrors the swap suites):
     python -m pytest tests/test_job_e2e_nested.py -q -o addopts=""
 """
 
+import threading
+
 import pytest
 from unittest.mock import MagicMock
 
 from agent_cascade import job_driver
 from agent_cascade.agent_instance import AgentState
 from agent_cascade.llm.schema import ASSISTANT, Message
+from agent_cascade.ws_handlers import MsgType, WsEnvelope, WsMessageHandler
 from tests._snapshot_fleet_double import (
     ROOT,
     LoggerDouble,
@@ -234,3 +237,154 @@ def test_run_job_on_complete_fires_after_real_restore_with_main_id(monkeypatch, 
     assert seen[0]['main'] == MAIN
     # The callback ran only after the real restore re-seeded the whole parked fleet.
     assert seen[0]['fleet_back'] is True
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# True E2E: /quick WS on_complete over the REAL park/restore (RC2 routing fix)
+# ──────────────────────────────────────────────────────────────────────────────
+# The unit tests in tests/test_bug0437_ghost_messages.py prove the callback's
+# re-sync logic in isolation: they hand-set pool.instances = {'root':…, 'child':…}
+# and invoke the callback directly. What they cannot prove is the load-bearing
+# premise the RC2 guard depends on — that a child genuinely SURVIVES a real
+# park→restore round-trip and is live in the restored pool at on_complete time.
+# These two tests drive the WHOLE ``run_job`` flow (real ``park_active_stack`` +
+# real ``activate_stack``, only the LLM seams stubbed, exactly like the swap-back
+# test above) and hand ``run_job`` the real ``_make_quick_on_complete`` callback,
+# so the staleness guard is evaluated against the REAL restored ``pool.instances``.
+# If the restore ever dropped the child, the positive test would fall back to the
+# root and fail — that is what makes it non-vacuous where the unit test is not.
+#
+# The ``_push`` coroutine is driven manually (no event loop), mirroring
+# ``_capture_scheduled_push`` in test_bug0437_ghost_messages.py: the only awaits
+# are the test's in-process fake ``broadcast_fn`` and the stubbed
+# ``handle_request_state``, both of which return immediately without yielding on a
+# real Future, so a bare coroutine drive is correct and avoids the flaky
+# Windows ProactorEventLoop self-pipe under concurrent-test load.
+def _drive(coro):
+    """Drive an await-only coroutine to completion (no event loop, no sockets).
+
+    INVARIANT: the driven coroutine must await only in-process coroutines that return
+    immediately without yielding a real Future. ``_push`` qualifies — its only awaits are
+    the recording ``broadcast_fn`` and the stubbed ``handle_request_state``. This mirrors
+    the ``_drive`` helper in tests/test_bug0437_ghost_messages.py, which chose a bare drive
+    over ``asyncio.run`` to sidestep the Windows ProactorEventLoop self-pipe (WinError
+    10055) that intermittently fails under concurrent-test load. If a real-Future ``await``
+    is ever added to ``_push``, this raises (StopIteration never fires) and fails loudly.
+    """
+    while True:
+        try:
+            coro.send(None)
+        except StopIteration:
+            return
+
+
+def _quick_handler_setup(monkeypatch, pool, session_name):
+    """Build a WS handler whose real ``_make_quick_on_complete`` will drive ``run_job``.
+
+    Returns ``(handler, scheduled, broadcasts, refreshes)``. ``scheduled`` captures
+    every coroutine the callback hands to ``run_coroutine_threadsafe`` (patched to a
+    recorder) so the caller can drive it after the real restore has already run.
+    """
+    import agent_cascade.ws_handlers as ws_handlers
+
+    broadcasts = []
+    refreshes = []
+    scheduled = []
+
+    async def _record(payload):
+        broadcasts.append(payload)
+
+    async def _fake_refresh(data):
+        refreshes.append(data)
+
+    handler = WsMessageHandler(
+        session={'session_name': session_name},
+        agent_pool=pool,                      # the REAL restored PoolDouble
+        agents=[],
+        send_queue=None,
+        broadcast_fn=_record,
+        build_state_fn=lambda *a, **k: {},
+        start_gen_fn=None,
+        session_lock=threading.Lock(),  # constructor-required only; _push writes session_name unlocked (prod invariant)
+        app=None,
+    )
+    handler.handle_request_state = _fake_refresh
+    monkeypatch.setattr(ws_handlers.asyncio, 'run_coroutine_threadsafe',
+                        lambda coro, loop: scheduled.append(coro))
+    return handler, scheduled, broadcasts, refreshes
+
+
+def test_run_job_quick_on_complete_keeps_child_session_e2e(monkeypatch, tmp_path):
+    """A child session being viewed survives the full park/swap-back on_complete path.
+
+    Drives the whole ``run_job`` swap for real, then fires the real WS callback. The
+    user was viewing CHILD, so after on_complete routing identity must stay CHILD —
+    the stack ROOT is only a fallback, never a downgrade of a live session.
+    """
+    pool = _nested_fleet(tmp_path)
+    recorded = {'system_prompts': [], 'prompts': []}
+    _stub_llm_seams(monkeypatch, pool, tmp_path, recorded)
+    handler, scheduled, broadcasts, refreshes = _quick_handler_setup(
+        monkeypatch, pool, CHILD)
+
+    result = job_driver.run_job(
+        pool, dict(QUICK_JOB), 'hello',
+        on_complete=handler._make_quick_on_complete(loop=object()))
+
+    assert result['status'] == 'ok', result
+    # run_job surfaced the depth-0 ROOT as a candidate fallback — and CHILD must win.
+    assert result['main_stack_root'] == MAIN
+
+    # Exactly one scheduled push, driven after the real restore re-seeded the fleet.
+    assert len(scheduled) == 1, f'expected 1 scheduled push, got {scheduled}'
+    _drive(scheduled[0])
+
+    # RC2: the live child is NOT downgraded to the stack root. This is load-bearing —
+    # the guard saw CHILD in the REAL restored pool.instances, not a hand-built dict.
+    assert handler.session['session_name'] == CHILD
+    ghost = [b for b in broadcasts if b.get(WsEnvelope.TYPE) == MsgType.GHOST_MESSAGE]
+    assert len(ghost) == 1, f'expected exactly 1 ghost frame, got {broadcasts}'
+    assert ghost[0][WsEnvelope.INSTANCE_NAME] == CHILD
+    assert ghost[0][WsEnvelope.MESSAGE] == '✅ Quick job done: job answer'
+    assert refreshes == [{WsEnvelope.INSTANCE: CHILD}]
+
+    # Non-vacuity: the child really is live and usable after the real swap-back — this
+    # is the premise the unit tests fake. All restored instances must be IDLE so the
+    # entry guard accepts the next turn.
+    for name in (MAIN, CHILD, GRANDCHILD):
+        assert name in pool.instances, f'{name} not restored into pool.instances'
+        assert name not in pool._halted_instances
+        assert pool.instances[name].state == AgentState.IDLE
+    child = pool.instances[CHILD]
+    assert child.is_terminated is False
+
+
+def test_run_job_quick_on_complete_falls_back_to_root_e2e(monkeypatch, tmp_path):
+    """Negative twin: a vanished session_name still falls back to the restored ROOT.
+
+    Same real park/restore, but the user's routing identity is NOT a live instance
+    after the swap-back, so the guard must re-point to the stack root — proving the
+    RC2 fix made the root a FALLBACK, not removed the fallback.
+    """
+    pool = _nested_fleet(tmp_path)
+    recorded = {'system_prompts': [], 'prompts': []}
+    _stub_llm_seams(monkeypatch, pool, tmp_path, recorded)
+    handler, scheduled, broadcasts, refreshes = _quick_handler_setup(
+        monkeypatch, pool, 'gone-instance')
+
+    result = job_driver.run_job(
+        pool, dict(QUICK_JOB), 'hello',
+        on_complete=handler._make_quick_on_complete(loop=object()))
+
+    assert result['status'] == 'ok', result
+    assert result['main_stack_root'] == MAIN
+
+    assert len(scheduled) == 1, f'expected 1 scheduled push, got {scheduled}'
+    _drive(scheduled[0])
+
+    # The current target is dead, so the guard re-points to the live root.
+    assert handler.session['session_name'] == MAIN
+    ghost = [b for b in broadcasts if b.get(WsEnvelope.TYPE) == MsgType.GHOST_MESSAGE]
+    assert len(ghost) == 1, f'expected exactly 1 ghost frame, got {broadcasts}'
+    assert ghost[0][WsEnvelope.INSTANCE_NAME] == MAIN
+    assert refreshes == [{WsEnvelope.INSTANCE: MAIN}]
