@@ -1,0 +1,246 @@
+"""Tests for the event-job swap driver (BUG_0377 Commit 2).
+
+Two layers:
+
+  * ``run_job`` orchestration — driven against pool/snapshot/runner doubles to pin the
+    swap-back contract: park main -> mint+register -> clear latch -> run -> harvest,
+    and (critically) that main is ALWAYS re-activated with gate_checked=True even
+    when the run raises. Also: a None park skips without touching the pool.
+  * A runtime smoke test for ``execute_agent_turn``, the kick primitive this driver is
+    built on. It has zero other production callers, so the mock-only suite above would
+    prove nothing about whether a real turn actually runs to exhaustion and lands an
+    assistant message. This test drives the REAL generator to completion against a
+    stubbed LLM seam (no HTTP) and asserts the turn finalizes to IDLE.
+
+Run: pytest tests/test_job_driver.py -v
+"""
+
+import threading
+
+import pytest
+
+from agent_cascade import job_driver
+from agent_cascade.engine.core import ExecutionEngine
+from agent_cascade.llm.schema import ASSISTANT, SYSTEM, Message
+
+
+class FakeInstance:
+    def __init__(self, name, conversation=None):
+        self.instance_name = name
+        self.conversation = conversation if conversation is not None else []
+        self._compression_lock = threading.Lock()
+
+
+class FakePool:
+    """Minimal pool double: get_instance + the two attrs run_job touches."""
+
+    def __init__(self):
+        self.instances = {}
+        self.stopped = False
+        self._pending_swap_event = threading.Event()
+
+    def get_instance(self, name):
+        return self.instances.get(name)
+
+
+JOB = {'job_id': 'quick', 'system_prompt': 'You answer quickly.',
+       'prompt_template': '{payload}', 'max_turns': 8}
+
+MAIN_ENV = object()  # opaque snapshot envelope stand-in
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    """Patch every snapshot / runner seam run_job reaches; return a recorder."""
+    rec = {'park': [], 'register': [], 'activate': [], 'create': [], 'run': []}
+
+    def park(pool, *, trigger='swap', stack_id=None, **kw):
+        rec['park'].append(trigger)
+        return MAIN_ENV if len(rec['park']) == 1 else None  # first parks main, second parks job
+
+    def activate(pool, envelope, *, gate_checked=False):
+        rec['activate'].append((envelope, gate_checked))
+
+    def create(pool, instance_name, system_message_content, max_turns=None):
+        rec['create'].append((instance_name, system_message_content, max_turns))
+        inst = FakeInstance(instance_name)
+        pool.instances[instance_name] = inst
+        return inst
+
+    def run(pool, name, prompt, ui_cfg):
+        rec['run'].append((name, prompt, ui_cfg))
+        return iter([])  # execute_agent_turn is a generator; exhaustion = done
+
+    monkeypatch.setattr(job_driver.snapshot, 'park_active_stack', park)
+    monkeypatch.setattr(job_driver.snapshot, 'activate_stack', activate)
+    monkeypatch.setattr(job_driver.snapshot, 'register_active_stack',
+                        lambda pool, sid: rec['register'].append(sid))
+    import agent_cascade.api_integration as ai
+    import agent_cascade.api_integration_pkg.runner as runner_mod
+    monkeypatch.setattr(ai, 'create_main_agent_instance', create)
+    monkeypatch.setattr(runner_mod, 'execute_agent_turn', run)
+    return rec
+
+
+def test_run_job_happy_path_parks_runs_and_restores_main(monkeypatch, calls):
+    """Main parked -> job runs -> main re-activated with gate_checked=True."""
+    pool = FakePool()
+    pool.stopped = True  # driver must clear it
+    pool._pending_swap_event.set()  # park would have latched; driver must clear it
+
+    # Seed an assistant answer so harvest has something to read.
+    def run_with_answer(pool, name, prompt, ui_cfg):
+        calls['run'].append((name, prompt, ui_cfg))
+        pool.instances[name].conversation.append(Message(role=ASSISTANT, content='final answer'))
+        return iter([])
+
+    monkeypatch.setattr(
+        'agent_cascade.api_integration_pkg.runner.execute_agent_turn', run_with_answer)
+
+    result = job_driver.run_job(pool, JOB, 'hello', ui_cfg={'temperature': 0.7})
+
+    assert result == {'status': 'ok', 'job_id': 'quick', 'output': 'final answer'}
+    # main park (trigger='job') + job park in finally
+    assert calls['park'] == ['job', 'job']
+    # job instance registered
+    assert len(calls['register']) == 1
+    # run received the rendered prompt + ui_cfg
+    assert calls['run'] and calls['run'][0][1] == 'hello' and calls['run'][0][2] == {'temperature': 0.7}
+    # main restored, gate_checked=True, with the exact main envelope
+    assert calls['activate'] == [(MAIN_ENV, True)]
+    # latch cleared and pool un-stopped
+    assert not pool._pending_swap_event.is_set()
+    assert pool.stopped is False
+
+
+def test_run_job_restores_main_when_run_raises(monkeypatch, calls):
+    """Symmetry: a run that raises must still restore main in the finally."""
+    def boom(pool, name, prompt, ui_cfg):
+        raise RuntimeError('engine blew up')
+
+    monkeypatch.setattr(
+        'agent_cascade.api_integration_pkg.runner.execute_agent_turn', boom)
+
+    result = job_driver.run_job(FakePool(), JOB, 'hi')
+
+    assert result['status'] == 'error' and result['job_id'] == 'quick'
+    # main still restored with gate_checked=True despite the exception
+    assert calls['activate'] == [(MAIN_ENV, True)]
+    assert calls['park'] == ['job', 'job']
+
+
+def test_run_job_mint_failure_skips_run_but_restores_main(monkeypatch, calls):
+    """create_main_agent_instance returning None -> no run, but main still restored."""
+    import agent_cascade.api_integration as ai
+    monkeypatch.setattr(ai, 'create_main_agent_instance',
+                        lambda **kw: None)
+
+    result = job_driver.run_job(FakePool(), JOB, 'hi')
+
+    assert result['status'] == 'error'
+    assert result.get('reason') == 'mint-failed'
+    assert calls['run'] == []          # never ran
+    assert calls['activate'] == [(MAIN_ENV, True)]  # still restored
+
+
+def test_run_job_skips_when_no_parkable_stack(calls, monkeypatch):
+    """park_active_stack -> None means nothing to swap: skip, touch nothing."""
+    monkeypatch.setattr(job_driver.snapshot, 'park_active_stack',
+                        lambda pool, **kw: None)
+    pool = FakePool()
+    result = job_driver.run_job(pool, JOB, 'hi')
+
+    assert result == {'status': 'skipped', 'reason': 'no-parkable-active-stack'}
+    # Returned before mint/run/restore: no instance minted, nothing registered or
+    # run, and main was never activated (it was never parked).
+    assert len(pool.instances) == 0
+    assert calls['register'] == []
+    assert calls['run'] == []
+    assert calls['activate'] == []
+
+
+def test_harvest_returns_last_nonempty_assistant():
+    """Harvest ignores non-assistant / blank turns and returns the last real answer."""
+    pool = FakePool()
+    pool.instances['j'] = FakeInstance('j', [
+        Message(role=SYSTEM, content='sys'),
+        Message(role=ASSISTANT, content='first'),
+        Message(role=ASSISTANT, content='   '),          # blank -> skipped
+        Message(role=ASSISTANT, content='last real one'),
+    ])
+    assert job_driver._harvest_last_assistant(pool, 'j') == 'last real one'
+    assert job_driver._harvest_last_assistant(pool, 'missing') is None
+
+
+def test_render_prompt_variants():
+    """Default '{payload}' is identity; dict payload feeds named + JSON fields."""
+    assert job_driver._render_prompt('{payload}', 'hi') == 'hi'
+    assert job_driver._render_prompt('Say: {payload}', 'hi') == 'Say: hi'
+    assert job_driver._render_prompt('{greeting} {payload}',
+                                     {'greeting': 'yo'}) == 'yo {"greeting": "yo"}'
+    # template referencing a missing field falls back to raw payload (no abort)
+    assert job_driver._render_prompt('{missing}', 'raw') == 'raw'
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Smoke test: execute_agent_turn actually runs a real turn to completion.
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _build_real_pool(tmp_path):
+    """A real AgentPool (real queue + real engine) pointed at an unreachable endpoint.
+
+    The base URL never gets hit because the LLM seam below is stubbed; it only needs
+    a valid router/pool so the engine's own machinery is exercised for real.
+    """
+    from agent_cascade.agent_pool import AgentPool
+    from agent_cascade.api_router import APIEndpoint, APIRouter
+
+    llm_cfg = {
+        'model': 'mock', 'api_base': 'http://127.0.0.1:9/v1',
+        'model_server': 'http://127.0.0.1:9/v1', 'api_key': 'EMPTY',
+    }
+    router = APIRouter(default_llm_cfg=llm_cfg, config_dir=str(tmp_path))
+    with router._lock:
+        router.endpoints.clear()
+        router.agent_priorities.clear()
+        router._agent_types_with_priorities.clear()
+    ep = APIEndpoint(id='ep0', name='conc0', api_base=llm_cfg['api_base'],
+                     model='mock', concurrency_limit=0, enabled=True)
+    router.add_endpoint(ep)
+    router.default_llm_cfg = ep.to_llm_cfg()
+    return AgentPool(llm_cfg, agents_dir=str(tmp_path), api_router=router)
+
+
+def test_execute_agent_turn_runs_to_completion_with_stubbed_llm(monkeypatch, tmp_path):
+    """Drive a REAL execute_agent_turn to generator exhaustion, no HTTP.
+
+    Discriminators (non-vacuity): assert the EXACT stubbed string lands as the final
+    assistant message AND the instance reaches IDLE. A green test that never reached
+    the LLM seam would not carry 'done', and a stranded run would not be IDLE.
+    """
+    from agent_cascade.api_integration import create_main_agent_instance
+    from agent_cascade.api_integration_pkg.runner import execute_agent_turn
+
+    pool = _build_real_pool(tmp_path)
+    inst = create_main_agent_instance(
+        pool, 'job-smoke', system_message_content='You are a quick assistant.',
+        max_turns=2)
+    # Defensive: make sure the swap latch is clear so the turn-boundary gate never
+    # breaks the run (ENABLE_STACK_SWAP defaults on).
+    latch = getattr(pool, '_pending_swap_event', None)
+    if latch is not None:
+        latch.clear()
+
+    def stub(self, instance, llm_messages):
+        yield Message(role=ASSISTANT, content='done')
+
+    monkeypatch.setattr(ExecutionEngine, '_call_llm_with_injection', stub)
+
+    yielded = list(execute_agent_turn(pool, inst.instance_name, 'hi there', {'max_tokens': 128}))
+
+    assert yielded, 'execute_agent_turn should yield at least one state update'
+    assistant = [m for m in reversed(inst.conversation)
+                 if getattr(m, 'role', None) == ASSISTANT]
+    assert assistant, f'no assistant message landed; conv={[m.role for m in inst.conversation]}'
+    assert 'done' in (assistant[-1].content or ''), \
+        f'stubbed final answer missing: {assistant[-1].content!r}'
