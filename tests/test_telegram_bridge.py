@@ -1258,7 +1258,9 @@ def test_registry_contains_v1_command_set():
                 # Added by the BUG_0323 S5 stack-swap surface (both gated off-path).
                 'snapshot', 'stack',
                 # Added by BUG_0412 (effort notch from Telegram).
-                'effort'}
+                'effort',
+                # Added by BUG_0377 (job system /quick command).
+                'quick'}
     assert set(COMMANDS) == expected
     # Every handler has a non-empty description (used by /help).
     for name, cmd in COMMANDS.items():

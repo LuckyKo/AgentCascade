@@ -31,6 +31,7 @@ import json
 import os
 import re
 import threading
+from typing import Optional
 
 from agent_cascade import settings, snapshot
 from agent_cascade.job_registry import _ensure_job_registry
