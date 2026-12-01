@@ -1275,7 +1275,7 @@ def _handle_effort_level(ui_cfg: dict, agent_pool: Optional[Any], agents: list) 
 @register_config_handler('auto_effort_enabled')
 def _handle_auto_effort_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Master auto-effort switch. When False the estimator is never invoked and every
-    child uses the pool effort dial (behavior identical to before this feature)."""
+    child uses the pool effort dial."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
         agent_pool.settings.auto_effort_enabled = bool(ui_cfg['auto_effort_enabled'])
 

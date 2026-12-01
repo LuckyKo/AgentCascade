@@ -103,12 +103,12 @@ class RunLoopMixin:
             # down to the notch. The soft ceiling below is bounded by the same notch.
             max_turns = self._effort_max_turns(instance.max_turns, instance)
             turns_available = max_turns
-            # BUG_0140: number of turns available for THIS run, frozen at start. The
+            # Number of turns available for THIS run, frozen at start. The
             # last-turn/turn-limit messages must only fire when the run had > 1 turn
             # available; max_turns is mutable (auto-skill reflection extends it), so
             # it cannot answer that question at injection time.
             initial_turns_available = turns_available
-            # Soft turn limit (todo.md:107): snapshot the pool toggle for this run. When
+            # Soft turn limit: snapshot the pool toggle for this run. When
             # ON, the loop may continue past max_turns while still emitting the normal
             # budget warnings; SOFT_TURN_LIMIT_ABSOLUTE_MAX is the safety ceiling (never
             # below the configured hard cap). Default OFF preserves the hard stop.
@@ -116,8 +116,8 @@ class RunLoopMixin:
             # The effort notch is a hard per-run ceiling ONLY when soft is OFF. When
             # soft_turn_limit is ON the user has explicitly asked to respect the soft limit
             # at ALL effort levels, so the soft ceiling is the absolute max (never notch-
-            # collapsed) — otherwise the notch silently neutralizes the setting (the
-            # BUG_0380 regression that hard-stopped sub-agents at the notch despite soft ON).
+            # collapsed) — otherwise the notch would silently override the user's
+            # soft-limit choice by hard-stopping the run at the notch.
             soft_limit_absolute_cap = soft_ceiling_for_run(
                 initial_turns_available, self._effort_level(instance), soft_turn_limit)
             # Over-limit warning bookkeeping (only used when soft_turn_limit is ON).
