@@ -402,7 +402,7 @@ AFK_ADMIN_PROMPT = (
     'never emit a "stand by / nothing to do" close-out.\n'
     '  1. Agent did not follow procedure / task not complete or not polished -> finish and polish it. (top priority)\n'
     '  2. Recent bugs/issues the agent or its sub-agents discovered -> deal with them.\n'
-    '  3. Tracked project bugs -> check the bug-tracker tickets, triage, and task the next one to fix.\n'
+    '  3. Tracked project bugs -> check the open bug-tracker tickets, triage, and task the next one to fix.\n'
     '  4. Project cleanup and extra polish - skills/memory management/documentation update. '
     'Memory-vault consolidation: load the `memory-vault-consolidation` skill and follow its '
     'procedure — smart-action triage (supersede/merge/archive multi-member clusters), '
