@@ -102,6 +102,14 @@ XML_MIN_LENGTH: int = 40
 # --- Agent Persona & System Messages ---
 DEFAULT_SYSTEM_MESSAGE: str = 'You are a helpful assistant.'
 
+#: Default system prompt for the built-in `quick` event-job (BUG_0377). An event job
+#: runs one throwaway stack to answer a single prompt while the interactive session is
+#: parked, so it must be terse and self-contained — no tooling narrative, no follow-up.
+QUICK_JOB_SYSTEM_PROMPT: str = (
+    'You are a quick-answer assistant. Answer the request directly, correctly, and as '
+    'briefly as is accurate. Do not ask clarifying questions — give your best answer now.'
+)
+
 # --- Loop Detection Feedback ---
 # Injected as a USER message AFTER a rollback (the repeated turns are gone from context).
 # The agent cannot see what it repeated — so the message must tell it to reconstruct

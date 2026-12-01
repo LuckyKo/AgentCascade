@@ -1,0 +1,205 @@
+"""Persistent event-job definitions for event-triggered stack swaps (BUG_0377).
+
+A *job* is a named, reusable template that a game controller (or any external
+trigger source) can fire: it carries a system prompt, a prompt template, and a
+run bound. Firing one parks the interactive session, runs the job on its own
+throwaway stack, and restores the session afterwards — see
+:func:`agent_cascade.job_driver.run_job`.
+
+Jobs are plain JSON records persisted to ``<log_dir>/jobs.json`` — beside the
+``<log_dir>/snapshots`` directory so the two live together and inherit the same
+per-instance isolation rules. Writes go through
+:func:`agent_cascade.utils.atomic_json.atomic_write_json` and reads through the
+tolerant :func:`agent_cascade.session_state_store._read_existing` reader, so a
+reader never observes a half-written file and a missing/corrupt file degrades to
+an empty registry rather than raising at startup.
+
+Thread-safety: a single :class:`threading.Lock` guards every read-modify-write.
+The store is a ``dict`` of ``job_id -> job_def``; ``job_id`` is also the dict key.
+
+Built-in seeding: the lazy ``_ensure_job_registry`` attach seeds a built-in
+``quick`` job (system prompt ``dna.QUICK_JOB_SYSTEM_PROMPT``) the first time a
+pool is attached, so the fastest path exists out of the box without the user
+having to register anything.
+"""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Dict, Optional
+
+from agent_cascade.log import logger
+from agent_cascade.prompts.dna import QUICK_JOB_SYSTEM_PROMPT
+from agent_cascade.session_state_store import _read_existing
+from agent_cascade.utils.atomic_json import atomic_write_json
+
+#: Identifier of the built-in quick-answer job (also its dict key).
+BUILTIN_QUICK_JOB_ID = 'quick'
+
+#: Default per-job turn bound. A job is a one-shot answer, so it stays small.
+DEFAULT_JOB_MAX_TURNS = 8
+
+#: Default how-to-deliver mode. 'steer' injects the result into the session the
+#: job was triggered from; 'direct' delivers it to the external trigger caller.
+#: Delivery is out of scope for v1 (the result is returned synchronously to the
+#: caller); the field is stored so a later commit can route on it.
+DEFAULT_JOB_DELIVERY_MODE = 'steer'
+
+
+def build_builtin_quick_job() -> dict:
+    """Return a fresh copy of the built-in ``quick`` job definition.
+
+    A new copy is returned on every call so callers never share (and mutate) the
+    same dict — the registry stores its own copy on seed.
+    """
+    return {
+        'job_id': BUILTIN_QUICK_JOB_ID,
+        'system_prompt': QUICK_JOB_SYSTEM_PROMPT,
+        'prompt_template': '{payload}',
+        'max_turns': DEFAULT_JOB_MAX_TURNS,
+        'delivery_mode': DEFAULT_JOB_DELIVERY_MODE,
+        'enabled': True,
+    }
+
+
+class JobRegistry:
+    """Persisted ``job_id -> job_def`` store backed by a single JSON file.
+
+    The in-memory map is kept in sync with disk: :meth:`upsert` and
+    :meth:`remove` write through; :meth:`load` (re)reads it. A lone lock makes
+    concurrent ``upsert`` safe. ``load`` is a pure tolerant reader — it never
+    raises and never writes, so callers can probe disk cheaply.
+    """
+
+    def __init__(self, path: Path | str) -> None:
+        self._path = Path(path)
+        self._lock = threading.RLock()
+        self._jobs: Dict[str, dict] = {}
+
+    @property
+    def path(self) -> Path:
+        """Location of the backing JSON file."""
+        return self._path
+
+    def load(self) -> Dict[str, dict]:
+        """Re-read jobs.json into memory and return it (a snapshot copy).
+
+        Never raises: a missing or corrupt file yields an empty store. The
+        returned dict is a shallow copy so callers cannot mutate the registry's
+        live map by accident.
+        """
+        with self._lock:
+            self._jobs = _read_existing(self._path)
+            return dict(self._jobs)
+
+    def get(self, job_id: str) -> Optional[dict]:
+        """Return a copy of ``job_id``'s definition, or None if unknown."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return dict(job) if job is not None else None
+
+    def all(self) -> Dict[str, dict]:
+        """Return all job definitions as a ``job_id -> copy`` snapshot."""
+        with self._lock:
+            return {jid: dict(job) for jid, job in self._jobs.items()}
+
+    def upsert(self, job_def: dict) -> Optional[dict]:
+        """Insert or replace a job definition and persist. Returns a copy or None.
+
+        Rejects (returns None) a definition without a usable ``job_id``. The
+        stored record always carries a non-empty, consistent shape via
+        :func:`_normalize_job_def`.
+        """
+        normalized = _normalize_job_def(job_def)
+        if normalized is None:
+            logger.debug('[jobs] upsert rejected: missing job_id in %r', job_def)
+            return None
+        with self._lock:
+            self._jobs[normalized['job_id']] = normalized
+            self._persist_locked()
+            return dict(normalized)
+
+    def remove(self, job_id: str) -> bool:
+        """Delete ``job_id`` and persist. Returns True when it existed."""
+        with self._lock:
+            existed = self._jobs.pop(job_id, None) is not None
+            if existed:
+                self._persist_locked()
+            return existed
+
+    def seed_builtins(self) -> None:
+        """Ensure the built-in jobs exist (seeding on first use).
+
+        Only writes when a built-in is genuinely absent, so it is cheap to call
+        on every attach and idempotent.
+        """
+        with self._lock:
+            self._jobs = _read_existing(self._path)  # refresh disk state
+            changed = False
+            if BUILTIN_QUICK_JOB_ID not in self._jobs:
+                self._jobs[BUILTIN_QUICK_JOB_ID] = build_builtin_quick_job()
+                changed = True
+            if changed:
+                self._persist_locked()
+
+    def _persist_locked(self) -> None:
+        """Write the current map to disk. Caller must hold ``self._lock``."""
+        try:
+            atomic_write_json(self._path, self._jobs)
+        except OSError as exc:
+            # A failed write must not corrupt the in-memory view; log and keep
+            # serving from memory. disk catches up on the next successful write.
+            logger.warning('[jobs] failed to persist %s: %s', self._path, exc)
+
+
+def _normalize_job_def(job_def: dict) -> Optional[dict]:
+    """Coerce a submitted job definition into the canonical stored shape.
+
+    Returns None when there is no usable ``job_id`` (the only hard requirement).
+    Missing optional fields take safe defaults; unknown fields are dropped so the
+    stored record has one shape. ``max_turns`` is coerced to a positive int.
+    """
+    if not isinstance(job_def, dict):
+        return None
+    job_id = job_def.get('job_id')
+    if not isinstance(job_id, str) or not job_id.strip():
+        return None
+    try:
+        max_turns = int(job_def.get('max_turns', DEFAULT_JOB_MAX_TURNS))
+    except (TypeError, ValueError):
+        max_turns = DEFAULT_JOB_MAX_TURNS
+    return {
+        'job_id': job_id.strip(),
+        'system_prompt': str(job_def.get('system_prompt', '')),
+        'prompt_template': str(job_def.get('prompt_template', '{payload}')),
+        'max_turns': max_turns if max_turns > 0 else DEFAULT_JOB_MAX_TURNS,
+        'delivery_mode': str(job_def.get('delivery_mode', DEFAULT_JOB_DELIVERY_MODE)),
+        'enabled': bool(job_def.get('enabled', True)),
+    }
+
+
+def jobs_json_path(pool) -> Path:
+    """Resolve the instance-scoped jobs file (``<log_dir>/jobs.json``).
+
+    Sits beside ``get_snapshot_dir(pool)`` (the ``snapshots`` dir) so job
+    definitions and the envelopes they park/restore stay co-located and share the
+    existing per-instance isolation.
+    """
+    from agent_cascade.snapshot import get_snapshot_dir
+    return get_snapshot_dir(pool).parent / 'jobs.json'
+
+
+def _ensure_job_registry(pool) -> JobRegistry:
+    """Return the pool's job registry, attaching it on first use.
+
+    Mirrors :func:`agent_cascade.snapshot._ensure_registry`: lazily attached so a
+    pool built before the feature is untouched; once created it persists on the
+    pool. On first attach the built-in jobs are seeded so ``quick`` exists.
+    """
+    reg = getattr(pool, '_job_registry', None)
+    if reg is None:
+        reg = JobRegistry(jobs_json_path(pool))
+        pool._job_registry = reg
+        reg.seed_builtins()
+    return reg
