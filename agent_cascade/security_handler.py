@@ -520,57 +520,23 @@ class SecurityAdvisorHandler:
             logger.debug(f"[SECURITY] Check worker finished for request {rid}")
 
     # ── Core execution (extracted from the ~400-line inline block) ────────
-    def _execute_check(
-        self,
-        ap: dict,
-        sec_inst,
-        rid: str,
-        auto_apply: bool,
-        instance_name: str,
-        caller_agent: str,
-        prompt_template: str,
-        timeout_seconds: float,
-        warning_seconds: float,
-    ) -> None:
-        """Run the full security check lifecycle.
+    def _try_builtin_tool_hint(self, ap: dict, rid: str, auto_apply: bool,
+                               active_checks, checks_lock) -> bool:
+        """Try the deterministic "prefer built-in tool" hint (BUG_0180 follow-up).
 
-        This is the meat of the handler — prompt building, engine creation,
-        streaming execution loop, verdict parsing, auto-apply/reject, and cleanup.
+        A read-only shell command whose primary maps to a built-in tool
+        (Get-Content→read_file, dir→list_dir, Select-String→grep, ...) is
+        auto-approved WITHOUT an LLM review. This runs BEFORE the cache (it is
+        fully deterministic and cache-independent) and acquires no prompt/
+        execution lock, engine, agent, or slot — it returns before any of that,
+        so there is nothing to unwind. Conservative: only fires when the command
+        is structurally read-only; any doubt falls through to the LLM guard.
+
+        Returns True if the request was handled (caller should return), False to
+        fall through.
         """
-        from agent_cascade.api_integration import broadcast_stream_update
-        from agent_cascade.execution_engine import ExecutionEngine
         from agent_cascade.log import logger
-        from agent_cascade.slot_queue import SlotCancelled
 
-        sec_state_key = None
-        sec_instance = None
-        _sec_gen = None  # MUST be pre-bound: assigned inside the try below, but the finally
-                         # closes it — if prompt build / ExecutionEngine raise first, an unbound
-                         # local would raise UnboundLocalError and mask the real error.
-        reuse_name = None  # MUST be pre-bound: assigned inside the try below, but the finally
-                           # dereferences it (release_claim) — if prompt build / ExecutionEngine raise
-                           # first, an unbound local would raise UnboundLocalError and mask the real error.
-        sec_warning_timer = None  # Track for cleanup in finally block
-        _yielded_slot = False  # True if we released the caller's slot → must reacquire in finally
-
-        sec_prompt_lock = _get_security_check_lock(self.app_state)
-        active_checks, checks_lock = _get_active_checks_state(self.app_state)
-
-        # Fix 6 — Import outside lock block to avoid holding lock during import resolution
-        from agent_cascade.constants import NON_LLM_KEYS
-        from agent_cascade.settings import (SECURITY_AGENT_MAX_TURNS, SECURITY_REUSE_ENABLED,
-                                            SECURITY_REUSE_APPROVAL_NAME,
-                                            SECURITY_APPROVAL_CACHE_ENABLED,
-                                            SECURITY_APPROVAL_CACHE_TTL_SECONDS)
-
-        # ── Deterministic "prefer built-in tool" hint (BUG_0180 follow-up) ────
-        # A read-only shell command whose primary maps to a built-in tool
-        # (Get-Content→read_file, dir→list_dir, Select-String→grep, ...) is
-        # auto-approved WITHOUT an LLM review. This runs BEFORE the cache (it is
-        # fully deterministic and cache-independent) and acquires no prompt/
-        # execution lock, engine, agent, or slot — it returns before any of that,
-        # so there is nothing to unwind. Conservative: only fires when the command
-        # is structurally read-only; any doubt falls through to the LLM guard.
         hint_tool = None
         if ap.get('tool_name') == 'shell_cmd':
             command = ap.get('tool_args', {}).get('command', '')
@@ -598,15 +564,27 @@ class SecurityAdvisorHandler:
                 # so release it here even if _handle_verdict raised.
                 with checks_lock:
                     active_checks.discard(rid)
-            return
+            return True
+        return False
 
-        # ── Approval cache fast path (BUG_0180 follow-up) ─────────────────────
-        # Repeated identical tool calls collapse into one guard review: a
-        # within-TTL cached verdict is returned WITHOUT running the LLM guard.
-        # This path acquires no prompt/execution lock, engine, agent, or slot —
-        # it returns before any of that, so there is nothing to unwind. Only
-        # clear [YES]/[NO] verdicts are ever cached (ambiguous/timeout are not),
-        # so the guard stays authoritative for anything the cache does not know.
+    def _try_approval_cache(self, ap: dict, rid: str, auto_apply: bool,
+                            active_checks, checks_lock) -> bool:
+        """Try the approval cache fast path (BUG_0180 follow-up).
+
+        Repeated identical tool calls collapse into one guard review: a
+        within-TTL cached verdict is returned WITHOUT running the LLM guard.
+        This path acquires no prompt/execution lock, engine, agent, or slot —
+        it returns before any of that, so there is nothing to unwind. Only
+        clear [YES]/[NO] verdicts are ever cached (ambiguous/timeout are not),
+        so the guard stays authoritative for anything the cache does not know.
+
+        Returns True if a cache hit handled the request (caller should return),
+        False to fall through.
+        """
+        from agent_cascade.log import logger
+        from agent_cascade.settings import (SECURITY_APPROVAL_CACHE_ENABLED,
+                                            SECURITY_APPROVAL_CACHE_TTL_SECONDS)
+
         if SECURITY_APPROVAL_CACHE_ENABLED:
             sig = _security_approval_signature(ap)
             cached = _get_security_approval_cache(self.app_state).get(
@@ -632,64 +610,96 @@ class SecurityAdvisorHandler:
                     # (mirrors the full path's finally → _cleanup guarantee).
                     with checks_lock:
                         active_checks.discard(rid)
-                return
+                return True
+        return False
 
-        try:
-            # ── Build prompt inside lock to prevent race conditions ────────
-            with sec_prompt_lock:
-                workspace_info = f"Main workspace: {self.agent_pool.operation_manager.base_dir}\n"
-                if self.agent_pool.operation_manager.extra_work_folders_ro:
-                    extra = [str(p) for p in self.agent_pool.operation_manager.extra_work_folders_ro]
-                    workspace_info += f"Additional RO folders: {', '.join(extra)}\n"
-                if self.agent_pool.operation_manager.extra_work_folders_rw:
-                    extra = [str(p) for p in self.agent_pool.operation_manager.extra_work_folders_rw]
-                    workspace_info += f"Additional RW folders: {', '.join(extra)}\n"
+    def _build_prompt_and_engine(self, ap: dict, rid: str, caller_agent: str,
+                                 prompt_template: str,
+                                 warning_seconds: float) -> tuple:
+        """Build the guard prompt, create the engine, acquire and configure the
+        Security agent, and arm the warning timer — all inside the prompt lock.
 
-                prompt = prompt_template.format(
-                    tool_name=ap.get('tool_name', 'unknown'),
-                    description=ap.get('description', ''),
-                    arguments=json.dumps(ap.get('tool_args', {})),
-                    os_info=f"{platform.system()} {platform.release()}",
-                    workspace_info=workspace_info,
-                )
+        Extracted verbatim from ``_execute_check``. The prompt build runs under
+        ``sec_prompt_lock`` to prevent race conditions, and the engine is created
+        inside the same lock to avoid lifecycle collisions.
 
-                # BUG_0429: surface the BUG_0425 dry-run preview to the guard — the same concrete
-                # effect shown to the human approver — so a guard that does most of the approving
-                # judges the real diff, not just the declared args. Naturally config-gated:
-                # ap['preview'] is only non-empty when the preview-attach flag is ON, so with the
-                # feature off nothing is appended and the prompt stays byte-identical.
-                preview = (ap.get('preview') or '').strip()
-                if preview:
-                    prompt += ('\n\n[CONCRETE EFFECT PREVIEW (dry-run; NOT yet committed)]\n'
-                               + preview[:SECURITY_PREVIEW_MAX_CHARS]
-                               + ('\n…(truncated)' if len(preview) > SECURITY_PREVIEW_MAX_CHARS else ''))
+        Returns the bundle ``(engine, sec_instance, sec_state_key, sec_was_reused,
+        reuse_name, sec_warning_timer, sec_start_time)``.
+        """
+        from agent_cascade.constants import NON_LLM_KEYS
+        from agent_cascade.execution_engine import ExecutionEngine
+        from agent_cascade.log import logger
+        from agent_cascade.settings import (SECURITY_AGENT_MAX_TURNS,
+                                            SECURITY_REUSE_ENABLED,
+                                            SECURITY_REUSE_APPROVAL_NAME)
 
-                # Create engine INSIDE the lock (prevents lifecycle collisions)
-                engine = ExecutionEngine(self.agent_pool)
+        sec_prompt_lock = _get_security_check_lock(self.app_state)
+        # Build prompt inside lock to prevent race conditions
+        with sec_prompt_lock:
+            workspace_info = f"Main workspace: {self.agent_pool.operation_manager.base_dir}\n"
+            if self.agent_pool.operation_manager.extra_work_folders_ro:
+                extra = [str(p) for p in self.agent_pool.operation_manager.extra_work_folders_ro]
+                workspace_info += f"Additional RO folders: {', '.join(extra)}\n"
+            if self.agent_pool.operation_manager.extra_work_folders_rw:
+                extra = [str(p) for p in self.agent_pool.operation_manager.extra_work_folders_rw]
+                workspace_info += f"Additional RW folders: {', '.join(extra)}\n"
 
-                # BUG_0029 Phase 3 (Security instance reuse): prefer a warm, fixed-name Security
-                # instance so the LLM prompt prefix stays byte-identical across checks and hits
-                # the server-side KV cache. The claim + eligibility predicate live in the engine;
-                # on any miss (no warm instance / ineligible / claim held) we fall back to today's
-                # untouched per-rid fresh-spawn path. sec_state_key tracks the ACTUAL instance
-                # name so _handle_timeout/_cleanup target the right object (not a string guess).
-                reuse_name = None if not SECURITY_REUSE_ENABLED else SECURITY_REUSE_APPROVAL_NAME
-                # caller=caller_agent attributes this check to the true caller for logging/telemetry
-                # and drives the yield/reacquire slot pattern below. (Security resolves its OWN
-                # endpoint pool — no caller inheritance.) The fallback name is the legacy per-rid one,
-                # byte-for-byte as before; sec_state_key tracks the ACTUAL instance name so
-                # _handle_timeout/_cleanup target the right object (not a string guess).
-                sec_instance, sec_was_reused, sec_instance_name = security_reuse.acquire_security_agent(
-                    engine=engine,
-                    agent_class='Security',
-                    reuse_name=reuse_name,
-                    fallback_name=f'Security_{rid}',  # e.g., 'Security_op_091f048b'
-                    task=prompt,
-                    caller=caller_agent,
-                    rid=rid,
-                )
-                sec_state_key = sec_instance_name
+            prompt = prompt_template.format(
+                tool_name=ap.get('tool_name', 'unknown'),
+                description=ap.get('description', ''),
+                arguments=json.dumps(ap.get('tool_args', {})),
+                os_info=f"{platform.system()} {platform.release()}",
+                workspace_info=workspace_info,
+            )
 
+            # BUG_0429: surface the BUG_0425 dry-run preview to the guard — the same concrete
+            # effect shown to the human approver — so a guard that does most of the approving
+            # judges the real diff, not just the declared args. Naturally config-gated:
+            # ap['preview'] is only non-empty when the preview-attach flag is ON, so with the
+            # feature off nothing is appended and the prompt stays byte-identical.
+            preview = (ap.get('preview') or '').strip()
+            if preview:
+                prompt += ('\n\n[CONCRETE EFFECT PREVIEW (dry-run; NOT yet committed)]\n'
+                           + preview[:SECURITY_PREVIEW_MAX_CHARS]
+                           + ('\n…(truncated)' if len(preview) > SECURITY_PREVIEW_MAX_CHARS else ''))
+
+            # Create engine INSIDE the lock (prevents lifecycle collisions)
+            engine = ExecutionEngine(self.agent_pool)
+
+            # BUG_0029 Phase 3 (Security instance reuse): prefer a warm, fixed-name Security
+            # instance so the LLM prompt prefix stays byte-identical across checks and hits
+            # the server-side KV cache. The claim + eligibility predicate live in the engine;
+            # on any miss (no warm instance / ineligible / claim held) we fall back to today's
+            # untouched per-rid fresh-spawn path. sec_state_key tracks the ACTUAL instance
+            # name so _handle_timeout/_cleanup target the right object (not a string guess).
+            reuse_name = None if not SECURITY_REUSE_ENABLED else SECURITY_REUSE_APPROVAL_NAME
+            # caller=caller_agent attributes this check to the true caller for logging/telemetry
+            # and drives the yield/reacquire slot pattern below. (Security resolves its OWN
+            # endpoint pool — no caller inheritance.) The fallback name is the legacy per-rid one,
+            # byte-for-byte as before; sec_state_key tracks the ACTUAL instance name so
+            # _handle_timeout/_cleanup target the right object (not a string guess).
+            sec_instance, sec_was_reused, sec_instance_name = security_reuse.acquire_security_agent(
+                engine=engine,
+                agent_class='Security',
+                reuse_name=reuse_name,
+                fallback_name=f'Security_{rid}',  # e.g., 'Security_op_091f048b'
+                task=prompt,
+                caller=caller_agent,
+                rid=rid,
+            )
+            sec_state_key = sec_instance_name
+
+            # The warm-Security claim acquired above is held from here onward. Every step
+            # below (max_turns set, config deepcopy/template lookup, warning-timer creation)
+            # can raise. If it does, the tuple-unpack in _execute_check never runs, so the
+            # caller's reuse_name stays None and its outer finally calls release_claim(None, rid)
+            # — a no-op that leaks the claim and wedges Security reuse for the process lifetime
+            # (see [[security-reuse-claim-leak-lesson]]). Release the claim we took here before
+            # re-raising so the failure path performs exactly one release. The release is
+            # best-effort (wrapped in try/except) so a release error never masks the original
+            # build failure. On the success path, the return below hands reuse_name to the caller,
+            # which releases it normally in its finally.
+            try:
                 if sec_was_reused:
                     # Q4 (plan §7.3): a log-line separator in the shared warm Security log file so
                     # each check's output is visually delimited across runs. Log-only — it does NOT
@@ -723,13 +733,6 @@ class SecurityAdvisorHandler:
 
                 logger.info(f"[SECURITY] Created AgentInstance '{sec_state_key}' for request {rid}")
 
-                # Result-tracking flags. sec_timeout_reached is set True when the dead-man's
-                # switch (sliding inactivity window, below) trips: the advisor went silent
-                # past the window and we break out so _handle_result can auto-reject with the
-                # real reason (_dm_reason). Normal completion is governed by the turn budget
-                # (sec_instance.max_turns).
-                sec_timeout_reached = False
-                sec_elapsed_at_timeout = None
                 sec_start_time = time.monotonic()
 
                 # Schedule warning timer (tracked for cleanup)
@@ -746,6 +749,77 @@ class SecurityAdvisorHandler:
                 sec_warning_timer = threading.Timer(warning_seconds, _sec_warning_injector)
                 sec_warning_timer.daemon = True
                 sec_warning_timer.start()
+            except Exception:
+                # Release the warm-Security claim acquired above so the caller's outer
+                # release_claim(None, rid) does NOT leak it. Best-effort: swallow release
+                # errors (debug-log only) so they can't mask the original build failure.
+                if reuse_name:
+                    try:
+                        security_reuse.release_claim(reuse_name, rid)
+                    except Exception as _rel_exc:
+                        logger.debug(
+                            f"[SECURITY] release_claim after build failure raised (ignored): {_rel_exc}"
+                        )
+                raise
+
+        return (engine, sec_instance, sec_state_key, sec_was_reused, reuse_name,
+                sec_warning_timer, sec_start_time)
+
+    def _execute_check(
+        self,
+        ap: dict,
+        sec_inst,
+        rid: str,
+        auto_apply: bool,
+        instance_name: str,
+        caller_agent: str,
+        prompt_template: str,
+        timeout_seconds: float,
+        warning_seconds: float,
+    ) -> None:
+        """Run the full security check lifecycle.
+
+        This is the meat of the handler — prompt building, engine creation,
+        streaming execution loop, verdict parsing, auto-apply/reject, and cleanup.
+        """
+        from agent_cascade.api_integration import broadcast_stream_update
+        from agent_cascade.log import logger
+        from agent_cascade.slot_queue import SlotCancelled
+
+        sec_state_key = None
+        sec_instance = None
+        _sec_gen = None  # MUST be pre-bound: assigned inside the try below, but the finally
+                         # closes it — if prompt build / ExecutionEngine raise first, an unbound
+                         # local would raise UnboundLocalError and mask the real error.
+        reuse_name = None  # MUST be pre-bound: assigned inside the try below, but the finally
+                           # dereferences it (release_claim) — if prompt build / ExecutionEngine raise
+                           # first, an unbound local would raise UnboundLocalError and mask the real error.
+        sec_warning_timer = None  # Track for cleanup in finally block
+        _yielded_slot = False  # True if we released the caller's slot → must reacquire in finally
+
+        active_checks, checks_lock = _get_active_checks_state(self.app_state)
+
+        # Only the cache flag is read directly here (the post-run cache PUT below);
+        # the other constants moved into the extracted helpers alongside their code.
+        from agent_cascade.settings import SECURITY_APPROVAL_CACHE_ENABLED
+
+        if self._try_builtin_tool_hint(ap, rid, auto_apply, active_checks, checks_lock):
+            return
+
+        if self._try_approval_cache(ap, rid, auto_apply, active_checks, checks_lock):
+            return
+
+        try:
+            engine, sec_instance, sec_state_key, sec_was_reused, reuse_name, sec_warning_timer, sec_start_time = \
+                self._build_prompt_and_engine(ap, rid, caller_agent, prompt_template, warning_seconds)
+
+            # Result-tracking flags. sec_timeout_reached is set True when the dead-man's
+            # switch (sliding inactivity window, below) trips: the advisor went silent
+            # past the window and we break out so _handle_result can auto-reject with the
+            # real reason (_dm_reason). Normal completion is governed by the turn budget
+            # (sec_instance.max_turns). sec_start_time comes from the engine build above.
+            sec_timeout_reached = False
+            sec_elapsed_at_timeout = None
 
             # ── Slot yield for Security advisor ────────────────────────────
             # Design: NO slot borrowing — every agent acquires its own slot. Release the
@@ -1098,7 +1172,13 @@ class SecurityAdvisorHandler:
 
             # BUG_0029 Phase 3 (Security instance reuse): release the claim so the next check can
             # take it. release_claim no-ops on a None/empty name AND on a mismatched rid, so this is
-            # safe on every path — including fresh-spawn fallback where reuse_name is None.
+            # safe on every path. Three cases:
+            #  - Success: _build_prompt_and_engine returned, so reuse_name holds the claim's name and
+            #    this releases it normally (the only release for a completed check).
+            #  - Build failure: the helper already released the claim in its own except before
+            #    re-raising, so reuse_name here is still None and this call is a safe no-op — it does
+            #    NOT double-release, and the claim is never leaked to wedge Security reuse.
+            #  - Fresh-spawn fallback: reuse_name is None, so this no-ops (no warm claim was taken).
             security_reuse.release_claim(reuse_name, rid)
 
     def _reacquire_caller_slot(self, engine, caller_inst_sec, caller_agent, defer_kv_restore: bool = False) -> bool:
