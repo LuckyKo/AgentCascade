@@ -2029,7 +2029,7 @@ class WsMessageHandler:
             return
 
         # Apply through the standard delta pipeline (one persist per bucket).
-        applied, rejected, changes_out, revision = await apply_settings_changes(
+        applied, rejected, _changes_out, revision = await apply_settings_changes(
             self.agent_pool, self.agents, missing_keys, session=self.session)
 
         logger.info('[migrate_settings_local] applied %d key(s): %s (revision=%d)',
