@@ -487,6 +487,9 @@ def _capture_instance(
     coherent ``kv_block``. S3 restore must still re-validate that digest against
     the live endpoint (fail-closed backstop), never trust it blind.
     """
+    # NOTE: block/key layout hand-kept in lock-step with _instantiate_instance
+    # (restore side) — add/rename a persisted field in BOTH or keys drift. Guarded by
+    # test_every_captured_field_key_is_read_back_at_restore.
     identity = {
         'instance_name': instance.instance_name,
         'agent_class': instance.agent_class,
@@ -1098,6 +1101,10 @@ def _instantiate_instance(
     (which ``rebuild_conversation`` zeroes), so that counter is deliberately NOT set
     here.
     """
+    # NOTE: this read-back layout is hand-kept in lock-step with _capture_instance
+    # (the capture side) — adding/renaming a persisted field means editing BOTH so the
+    # dict-key spellings stay aligned. Guarded by
+    # test_every_captured_field_key_is_read_back_at_restore (same test as _capture_instance).
     from agent_cascade.agent_instance import AgentInstance, AgentState
 
     created = wall_to_monotonic(
@@ -1121,7 +1128,7 @@ def _instantiate_instance(
     inst._pool_ref = pool
     inst._nest_depth = snap.identity['nest_depth']
     # system_started_at is a wall-clock '%Y-%m-%d %H:%M' string — verbatim, NOT
-    # projected. Capture stores it in the clocks block (snapshot.py:~491-495).
+    # projected. Capture stores it in the clocks block in _capture_instance.
     inst.system_started_at = snap.clocks.get('system_started_at')
     # kv_birth_ts (per-session KV key birth TS) carried VERBATIM — a rehydrated instance is the
     # SAME continuing session, so it must keep the same kv_save_label; __post_init__ already

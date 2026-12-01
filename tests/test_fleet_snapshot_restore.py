@@ -53,6 +53,79 @@ PARKED = 'coder_parked'
 PLAIN = 'coder_plain'
 FLEET = {ROOT, WORKER, PARKED, PLAIN}
 
+# ── Mirror-pair pin for _capture_instance <-> _instantiate_instance ──────────
+# These two functions are a hand-maintained mirror: they enumerate the same
+# persisted field names in two block-structured pass-throughs, kept in lock-step
+# by hand. The constants below pin that mirror so a field renamed/dropped on one
+# side goes RED instead of surfacing as a silent KeyError at restore or a dropped
+# field at capture. (log and kv are passed INTO _capture_instance as arguments and
+# carried through the snapshot verbatim — they are not blocks the capture body
+# builds, so they are deliberately absent from _CAPTURED_SCHEMA.)
+
+# Exact per-block key sets _capture_instance must emit (asserted both directions).
+_CAPTURED_SCHEMA = {
+    'identity': {'instance_name', 'agent_class', 'parent_instance',
+                 'nest_depth', 'display_name', 'birth_stamp'},
+    'clocks': {'created_at', 'last_activity', 'system_started_at', 'kv_birth_ts'},
+    'state': {'state', 'is_terminated', 'terminated_reason', 'restricted_shell',
+              'effort_level_override', 'auto_effort_score'},
+    'compression': {'compression_summary', 'force_compress_count',
+                    'force_compress_fail_streak', 'last_force_compress_time',
+                    'last_force_compress_fail_at'},
+    'system_prompt': {'system_prompt_frozen', 'system_prompt_initialized'},
+    'token_counters': {'last_actual_token_count', 'allocated_max_input_tokens',
+                       'current_turn', 'turn_consumed'},
+    'budget': {'max_turns', 'token_budget', 'budget_unit', 'token_warned_50',
+               'token_warned_90', 'token_final_fired', 'token_last_warn_past'},
+    'loop_detection': {'loop_rollback_count', 'suppress_loop_detection_next_turn',
+                       'fuzzy_warn_armed', 'fuzzy_warn_last_turn',
+                       'fuzzy_escalation_armed'},
+    'mcp': {'discovered_mcp_tools', 'unloaded_mcp_tools', 'mcp_unload_seq'},
+    'memory_hints': {'memories_read', 'skill_hint_counts',
+                     'last_memory_hint_turn', 'last_skill_hint_turn'},
+    'llm_override': {'generate_cfg_override'},
+}
+
+# Captured keys NOT read back by _instantiate_instance — each is consumed by a
+# different restore phase, so a future change that moves it must keep it here or
+# wire the read in _instantiate_instance. key -> where it is consumed.
+_DEFERRED_KEYS = {
+    'identity.birth_stamp':                          'log / display metadata (informational only)',
+    'token_counters.last_actual_token_count':        're-applied by Phase 5a after _reattach_instance_log (rebuild_conversation zeroes it)',
+    'mcp.discovered_mcp_tools':                       'passed to _reattach_instance_log via mcp_block (Phase 5a)',
+    'mcp.unloaded_mcp_tools':                         'passed to _reattach_instance_log via mcp_block (Phase 5a)',
+    'mcp.mcp_unload_seq':                             'passed to _reattach_instance_log via mcp_block (Phase 5a)',
+}
+
+# The block.key set _instantiate_instance actually indexes, derived from its body
+# (every snap.<block>[...]/.get(...) and cm/tc/ld/mh[...] access). Together with
+# _DEFERRED_KEYS this is an exact partition of _CAPTURED_SCHEMA — that equality is
+# the "no silent drop" net.
+_INSTANTIATE_READ_KEYS = {
+    'identity.instance_name', 'identity.agent_class', 'identity.parent_instance',
+    'identity.nest_depth', 'identity.display_name',
+    'clocks.created_at', 'clocks.last_activity', 'clocks.system_started_at',
+    'clocks.kv_birth_ts',
+    'state.state', 'state.is_terminated', 'state.terminated_reason',
+    'state.restricted_shell', 'state.effort_level_override', 'state.auto_effort_score',
+    'compression.compression_summary', 'compression.force_compress_count',
+    'compression.force_compress_fail_streak', 'compression.last_force_compress_time',
+    'compression.last_force_compress_fail_at',
+    'system_prompt.system_prompt_frozen', 'system_prompt.system_prompt_initialized',
+    'token_counters.allocated_max_input_tokens', 'token_counters.current_turn',
+    'token_counters.turn_consumed',
+    'budget.max_turns', 'budget.token_budget', 'budget.budget_unit',
+    'budget.token_warned_50', 'budget.token_warned_90', 'budget.token_final_fired',
+    'budget.token_last_warn_past',
+    'loop_detection.loop_rollback_count', 'loop_detection.suppress_loop_detection_next_turn',
+    'loop_detection.fuzzy_warn_armed', 'loop_detection.fuzzy_warn_last_turn',
+    'loop_detection.fuzzy_escalation_armed',
+    'memory_hints.memories_read', 'memory_hints.skill_hint_counts',
+    'memory_hints.last_memory_hint_turn', 'memory_hints.last_skill_hint_turn',
+    'llm_override.generate_cfg_override',
+}
+
+
 
 @pytest.fixture(autouse=True)
 def _enable_swap(monkeypatch):
@@ -1114,3 +1187,64 @@ class TestCadenceAutosave:
                             lambda p, **kw: calls.append(kw))
         snapshot.maybe_autosave_on_cadence(pool, ROOT, 5)
         assert len(calls) == 0
+
+
+def test_every_captured_field_key_is_read_back_at_restore(pool):
+    """Mirror-pair guard: the hand-maintained _capture_instance <->
+    _instantiate_instance pair must stay in lock-step.
+
+    Independent nets (each one ALONE turns this RED):
+      (a) schema pin     — each capture block's key set equals _CAPTURED_SCHEMA in
+                           BOTH directions (a dropped or renamed capture key fails).
+      (b) read-back      — _instantiate_instance runs on a REAL capture and returns an
+                           AgentInstance without KeyError (a capture-side rename that a
+                           restore still indexes under the old name fires a KeyError).
+      (d) no silent drop — the union of _INSTANTIATE_READ_KEYS and _DEFERRED_KEYS is an
+                           EXACT partition of every captured 'block.key', and the two
+                           sets are disjoint. A new capture key that is neither read
+                           back nor deferred fails this.
+
+    log and kv are passed into _capture_instance as arguments and carried through
+    verbatim; they are not blocks the capture body builds, so they are excluded from
+    _CAPTURED_SCHEMA on purpose.
+    """
+    inst = make_instance(ROOT, agent_class='orchestrator', cfg=None)
+    snap = snapshot._capture_instance(
+        inst,
+        now_wall=1000.0,
+        now_mono=500.0,
+        log_ref={'path': 'x.jsonl', 'message_count': 0},  # manifest entry, not a built block
+        kv_block=None,                                    # non-streaming; not a built block
+        display_name='Maine',
+        birth_stamp='20260101_000000',
+    )
+    assert isinstance(snap, snapshot.InstanceSnapshot)
+
+    # (a) schema pin — exact match per block, both directions.
+    for block, expected_keys in _CAPTURED_SCHEMA.items():
+        live_keys = set(getattr(snap, block).keys())
+        assert live_keys == expected_keys, (
+            f'{block}: missing={sorted(expected_keys - live_keys)} '
+            f'extra={sorted(live_keys - expected_keys)}'
+        )
+
+    # (b) read-back smoke — proves every key _instantiate_instance indexes is present.
+    from agent_cascade.agent_instance import AgentInstance
+    restored = snapshot._instantiate_instance(snap, pool, 1000.0, 500.0)
+    assert isinstance(restored, AgentInstance)
+    assert restored.instance_name == ROOT
+
+    # (d) no silent drop — every captured 'block.key' is read OR deferred.
+    all_captured = {
+        f'{block}.{key}'
+        for block in _CAPTURED_SCHEMA
+        for key in getattr(snap, block)
+    }
+    deferred = set(_DEFERRED_KEYS)
+    assert not (_INSTANTIATE_READ_KEYS & deferred), \
+        'a captured key cannot be both read back and deferred'
+    accounted = _INSTANTIATE_READ_KEYS | deferred
+    assert all_captured == accounted, (
+        f'unaccounted captured keys={sorted(all_captured - accounted)}; '
+        f'stale read/deferred entries={sorted(accounted - all_captured)}'
+    )
