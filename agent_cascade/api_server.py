@@ -47,7 +47,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from agent_cascade import settings
 from agent_cascade.agent_identity import strip_birth_stamp
 from agent_cascade.constants import LLM_CONFIG_KEYS
-from agent_cascade.llm.schema import CONTENT, ROLE, SYSTEM, USER, Message
+from agent_cascade.llm.schema import CONTENT, ROLE, SYSTEM, Message
 from agent_cascade.prompts.dna import COMPRESSION_MARKER  # noqa: F401 (re-export)
 from agent_cascade.session_state_store import DEFAULT_SESSION_NAME
 from agent_cascade.settings import (DEFAULT_WILD_READ_TRUNCATION_CHARS, DEFAULT_WORKSPACE,
@@ -56,7 +56,6 @@ from agent_cascade.settings import (DEFAULT_WILD_READ_TRUNCATION_CHARS, DEFAULT_
                                     normalize_afk_mode)
 from agent_cascade.utils.atomic_json import _json_safe, atomic_write_json
 from agent_cascade.utils.thinking_block import _CONTEXT_SUMMARY_RE  # noqa: F401 (re-export)
-from agent_cascade.utils.utils import extract_text_from_message
 from agent_cascade.operation_manager import OperationManager
 from agent_cascade.runtime_state import state as _runtime_state
 from agent_cascade.log import logger
@@ -208,10 +207,7 @@ def _signal_stop(session: dict) -> None:
 
 
 from agent_cascade.session_caption import (
-    _SESSION_CAPTION_MAX_LEN,
     read_session_caption as _read_session_caption,
-    read_session_caption_uncached as _read_session_caption_uncached,
-    truncate_caption as _truncate_caption,
 )
 
 
@@ -1309,7 +1305,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
     # ── Unified architecture imports (Phase 5) ───────────────────────────
     from agent_cascade.api_integration import (_build_agents_list, _get_approvals, _resolve_max_tokens,
-                                               build_state_from_pool, build_stream_update_from_pool,
+                                               build_state_from_pool,
                                                create_main_agent_instance, serialize_message)
     from agent_cascade.api_integration_pkg.state_builder import build_instance_status_from_pool
     from agent_cascade.run_agent_unified import run_agent_thread_unified
@@ -2953,7 +2949,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         if not candidate_hash:
             return JSONResponse(status_code=400,
                                 content={'message': 'candidate_hash required'})
-        telemetry_dir, workspace_root = _dna_cohort_dirs()
+        _telemetry_dir, workspace_root = _dna_cohort_dirs()
         repo_dir = dna_cohort.package_repo_root()
         # Single source of truth for the artifact layout + git commands (matches
         # exactly what prepare_cut wrote on disk).
