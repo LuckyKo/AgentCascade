@@ -1,0 +1,262 @@
+"""Tests for the event-job trigger layer (BUG_0377 Commit 3).
+
+Two layers:
+
+  * ``trigger_job`` + the LIFO worker (unit): a trigger is validated and queued, the
+    daemon worker pops it and runs it via ``run_job`` (mocked); an unknown/disabled id
+    raises ``JobNotFound`` and an at-capacity stack raises ``JobStackFull``; two rapid
+    triggers run most-recent-first; runs are strictly serial; ``stop()`` joins the thread.
+  * ``/api/jobs`` REST surfaces (status-code mapping): upsert + list, and the trigger
+    codes 202 queued / 404 unknown / 503 full, plus the swap-off 501 gate.
+
+Run: pytest tests/test_job_trigger.py -v
+"""
+
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from agent_cascade import job_driver
+from agent_cascade.api_server import build_jobs_router
+from agent_cascade.job_driver import JobNotFound, JobStackFull, trigger_job
+from agent_cascade.job_registry import JobRegistry
+
+
+@pytest.fixture(autouse=True)
+def _enable_swap(monkeypatch):
+    """Jobs run a stack swap, so every path is gated on ENABLE_STACK_SWAP (on here)."""
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+
+
+def _registry(tmp_path, job_ids=('quick',)):
+    """A real JobRegistry seeded with the requested enabled job ids."""
+    reg = JobRegistry(tmp_path / 'jobs.json')
+    for jid in job_ids:
+        reg.upsert({'job_id': jid, 'system_prompt': f'You are {jid}.'})
+    return reg
+
+
+def _wait_until(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not predicate():
+        time.sleep(0.005)
+    return predicate()
+
+
+def test_trigger_queues_and_worker_runs_job(monkeypatch, tmp_path):
+    """A successful trigger is queued, then the daemon worker pops and runs it."""
+    reg = _registry(tmp_path, ('quick',))
+    monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
+    ran = []
+    monkeypatch.setattr(job_driver, 'run_job',
+                        lambda pool, jd, payload, ui_cfg=None: ran.append((jd['job_id'], payload)))
+
+    pool = SimpleNamespace()
+    depth = trigger_job(pool, 'quick', 'hello')
+    assert depth == 1
+    assert _wait_until(lambda: ran == [('quick', 'hello')]), f'worker did not run job: {ran}'
+    job_driver._ensure_job_worker(pool).stop()
+
+
+def test_trigger_unknown_job_raises_not_found(monkeypatch, tmp_path):
+    """An unknown job id is rejected before any worker is created."""
+    reg = _registry(tmp_path, ('quick',))
+    monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
+
+    with pytest.raises(JobNotFound):
+        trigger_job(SimpleNamespace(), 'nope', 'x')
+
+
+def test_trigger_disabled_job_raises_not_found(monkeypatch, tmp_path):
+    """A registered-but-disabled job is also rejected as not found."""
+    reg = _registry(tmp_path, ('quick',))
+    reg.upsert({'job_id': 'off', 'system_prompt': 'x', 'enabled': False})
+    monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
+
+    with pytest.raises(JobNotFound):
+        trigger_job(SimpleNamespace(), 'off', 'x')
+
+
+def test_trigger_overflow_raises_stack_full(monkeypatch, tmp_path):
+    """Pushing past JOB_STACK_DEPTH raises JobStackFull (worker blocked on a job)."""
+    monkeypatch.setattr(job_driver.settings, 'JOB_STACK_DEPTH', 2)
+    reg = _registry(tmp_path, ('j',))
+    monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def fake_run_job(pool, jd, payload, ui_cfg=None):
+        if payload == 'block':
+            entered.set()
+            gate.wait(5)
+        return {'status': 'ok'}
+
+    monkeypatch.setattr(job_driver, 'run_job', fake_run_job)
+    pool = SimpleNamespace()
+    trigger_job(pool, 'j', 'block')      # worker pops it and blocks (off the stack)
+    assert entered.wait(5), 'worker never entered run_job'
+    assert trigger_job(pool, 'j', 'p1') == 1
+    assert trigger_job(pool, 'j', 'p2') == 2
+    with pytest.raises(JobStackFull):
+        trigger_job(pool, 'j', 'p3')
+    gate.set()
+    job_driver._ensure_job_worker(pool).stop()
+
+
+def test_two_triggers_run_lifo_second_first(monkeypatch, tmp_path):
+    """Two triggers queued while a blocker runs are executed most-recent-first."""
+    reg = _registry(tmp_path, ('block', 'a', 'c'))
+    monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
+    order = []
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def fake_run_job(pool, jd, payload, ui_cfg=None):
+        jid = jd['job_id']
+        if jid == 'block':
+            entered.set()
+            gate.wait(5)
+        else:
+            order.append(jid)
+        return {'status': 'ok'}
+
+    monkeypatch.setattr(job_driver, 'run_job', fake_run_job)
+    pool = SimpleNamespace()
+    trigger_job(pool, 'block', 'block')   # occupy the worker
+    assert entered.wait(5)
+    trigger_job(pool, 'a', 'a')           # stack: [a]
+    trigger_job(pool, 'c', 'c')           # stack: [a, c]  (c pushed last)
+    gate.set()                            # release; worker drains LIFO -> c then a
+    assert _wait_until(lambda: order == ['c', 'a']), f'expected LIFO [c,a], got {order}'
+    job_driver._ensure_job_worker(pool).stop()
+
+
+def test_worker_runs_jobs_serially(monkeypatch, tmp_path):
+    """The single worker never runs two jobs concurrently."""
+    reg = _registry(tmp_path, ('j',))
+    monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
+    lock = threading.Lock()
+    state = {'running': 0, 'max': 0}
+
+    def fake_run_job(pool, jd, payload, ui_cfg=None):
+        with lock:
+            state['running'] += 1
+            state['max'] = max(state['max'], state['running'])
+        time.sleep(0.02)
+        with lock:
+            state['running'] -= 1
+
+    monkeypatch.setattr(job_driver, 'run_job', fake_run_job)
+    pool = SimpleNamespace()
+    for _ in range(3):
+        trigger_job(pool, 'j', 'x')
+    w = job_driver._ensure_job_worker(pool)
+    assert _wait_until(lambda: state['max'] >= 1)  # at least one ran
+    # Poll drain to completion by stopping (join) — stop() waits up to its timeout.
+    w.stop(timeout=3.0)
+    assert state['max'] == 1, f'jobs ran concurrently (max={state['max']})'
+
+
+def test_stop_shuts_down_worker_thread(monkeypatch, tmp_path):
+    """stop() signals shutdown and joins the worker thread."""
+    reg = _registry(tmp_path, ('quick',))
+    monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
+    monkeypatch.setattr(job_driver, 'run_job', lambda *a, **k: None)
+    pool = SimpleNamespace()
+    trigger_job(pool, 'quick', 'x')
+    worker = job_driver._ensure_job_worker(pool)
+    worker.stop(timeout=3.0)
+    assert not worker._thread.is_alive()
+
+
+# ── REST surfaces (status-code mapping) ────────────────────────────────────────
+
+def _make_app(pool):
+    app = FastAPI()
+    app.include_router(build_jobs_router(pool))
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def _pool_with_registry(monkeypatch, reg):
+    """A dummy pool plus a patched _ensure_job_registry returning reg (no disk per call)."""
+    monkeypatch.setattr('agent_cascade.job_registry._ensure_job_registry', lambda pool: reg)
+    return SimpleNamespace()
+
+
+def test_rest_upsert_and_list(monkeypatch, tmp_path):
+    reg = JobRegistry(tmp_path / 'jobs.json')
+    pool = _pool_with_registry(monkeypatch, reg)
+    client = _make_app(pool)
+
+    r = client.post('/api/jobs', json={'job_id': 'npc', 'system_prompt': 'shop', 'max_turns': 3})
+    assert r.status_code == 200, r.text
+    assert r.json()['job']['job_id'] == 'npc'
+
+    r = client.get('/api/jobs')
+    assert r.status_code == 200, r.text
+    assert 'npc' in r.json()
+
+    # No usable job_id -> 400, nothing stored.
+    r = client.post('/api/jobs', json={'system_prompt': 'no id'})
+    assert r.status_code == 400
+    assert 'npc' in client.get('/api/jobs').json()
+
+
+def test_rest_trigger_queued_returns_202(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    monkeypatch.setattr(job_driver, 'trigger_job', lambda pool, jid, payload, ui_cfg=None: 1)
+    client = _make_app(pool)
+
+    r = client.post('/api/jobs/trigger', json={'job_id': 'quick', 'payload': 'hi'})
+    assert r.status_code == 202, r.text
+    assert r.json()['status'] == 'queued'
+
+
+def test_rest_trigger_unknown_returns_404(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+
+    def boom(pool, jid, payload, ui_cfg=None):
+        raise JobNotFound(f'job {jid!r} not found or disabled')
+
+    monkeypatch.setattr(job_driver, 'trigger_job', boom)
+    client = _make_app(pool)
+
+    r = client.post('/api/jobs/trigger', json={'job_id': 'ghost', 'payload': 'hi'})
+    assert r.status_code == 404, r.text
+
+
+def test_rest_trigger_full_returns_503(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+
+    def boom(pool, jid, payload, ui_cfg=None):
+        raise JobStackFull('job stack full')
+
+    monkeypatch.setattr(job_driver, 'trigger_job', boom)
+    client = _make_app(pool)
+
+    r = client.post('/api/jobs/trigger', json={'job_id': 'quick', 'payload': 'hi'})
+    assert r.status_code == 503, r.text
+
+
+def test_rest_trigger_requires_job_id(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    client = _make_app(pool)
+    r = client.post('/api/jobs/trigger', json={'payload': 'hi'})
+    assert r.status_code == 400
+
+
+def test_rest_jobs_gated_off_returns_501(monkeypatch, tmp_path):
+    """With swap disabled every /api/jobs surface is 501 (feature unsafe without swap)."""
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
+    client = _make_app(SimpleNamespace())
+    assert client.get('/api/jobs').status_code == 501
+    assert client.post('/api/jobs', json={'job_id': 'x'}).status_code == 501
+    assert client.post('/api/jobs/trigger', json={'job_id': 'quick'}).status_code == 501

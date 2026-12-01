@@ -932,6 +932,87 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
     return router
 
 
+def build_jobs_router(agent_pool) -> 'APIRouter':
+    """Build the ``/api/jobs`` event-job route family (BUG_0377 v1).
+
+    Mirrors :func:`build_stacks_router`: an ``APIRouter`` closing over only its
+    ``agent_pool`` parameter, with FastAPI bits lazily imported and the job logic
+    living in :mod:`agent_cascade.job_driver` / :mod:`agent_cascade.job_registry` so
+    the REST, WS and Telegram surfaces never drift. ALL routes are gated on
+    ``settings.ENABLE_STACK_SWAP`` — a job parks and restores the live stack, so the
+    feature is meaningless (and unsafe) with swap off, hence 501 Not Implemented.
+
+    Routes:
+      POST /api/jobs           register/update a job definition (upsert)
+      GET  /api/jobs           list all job definitions
+      POST /api/jobs/trigger   { "job_id": str, "payload": any } -> queue a run
+                               202 stacked / 404 unknown-or-disabled / 503 stack full
+    """
+    from fastapi import APIRouter
+    from fastapi.responses import JSONResponse
+
+    router = APIRouter()
+
+    def _off() -> 'JSONResponse':
+        return JSONResponse(status_code=501,
+                            content={'message': 'event jobs disabled (set ENABLE_STACK_SWAP=true)'})
+
+    @router.post('/api/jobs')
+    async def api_upsert_job(data: dict):
+        """Register or replace a job definition. Body is the job_def dict (``job_id`` required)."""
+        if not settings.ENABLE_STACK_SWAP:
+            return _off()
+        if agent_pool is None:
+            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+        from agent_cascade.job_registry import _ensure_job_registry
+        stored = await asyncio.to_thread(
+            lambda: _ensure_job_registry(agent_pool).upsert(data or {}))
+        if stored is None:
+            return JSONResponse(status_code=400, content={'message': "'job_id' (str) required"})
+        return {'status': 'ok', 'job': stored}
+
+    @router.get('/api/jobs')
+    async def api_list_jobs():
+        """List all registered job definitions."""
+        if not settings.ENABLE_STACK_SWAP:
+            return _off()
+        if agent_pool is None:
+            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+        from agent_cascade.job_registry import _ensure_job_registry
+        return await asyncio.to_thread(lambda: _ensure_job_registry(agent_pool).all())
+
+    @router.post('/api/jobs/trigger')
+    async def api_trigger_job(data: dict):
+        """Queue an event job. Body: ``{ "job_id": str, "payload": any, "ui_cfg"?: dict }``.
+
+        Non-blocking — it validates and stacks the trigger, returning immediately;
+        the run happens on the pool's serial worker thread. ``JobNotFound`` (unknown or
+        disabled id) -> 404; ``JobStackFull`` -> 503; otherwise 202 Accepted (stacked).
+        """
+        if not settings.ENABLE_STACK_SWAP:
+            return _off()
+        if agent_pool is None:
+            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+        body = data or {}
+        job_id = body.get('job_id')
+        if not job_id or not isinstance(job_id, str):
+            return JSONResponse(status_code=400, content={'message': "'job_id' (str) required"})
+        from agent_cascade.job_driver import JobNotFound, JobStackFull, trigger_job
+        try:
+            depth = await asyncio.to_thread(
+                trigger_job, agent_pool, job_id, body.get('payload'), body.get('ui_cfg'))
+        except JobNotFound as e:
+            return JSONResponse(status_code=404, content={'message': str(e)})
+        except JobStackFull as e:
+            return JSONResponse(status_code=503, content={'message': str(e)})
+        except Exception as e:  # noqa: BLE001 — surface trigger errors without a 500 traceback body
+            logger.exception('[JOBS] REST trigger of %r failed', job_id)
+            return JSONResponse(status_code=500, content={'message': f'trigger failed: {e}'})
+        return JSONResponse(status_code=202, content={'status': 'queued', 'job_id': job_id, 'stack_depth': depth})
+
+    return router
+
+
 def _cors_kwargs() -> dict:
     """SEC-11: CORS config for the management API.
 
@@ -2316,6 +2397,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
     app.include_router(build_skills_router(agent_pool))
     app.include_router(build_stacks_router(agent_pool))
+    app.include_router(build_jobs_router(agent_pool))
 
     @app.get('/api/state')
     async def api_get_state():

@@ -25,9 +25,13 @@ discipline.
 
 from __future__ import annotations
 
+import atexit
+import collections
 import json
+import threading
 
-from agent_cascade import snapshot
+from agent_cascade import settings, snapshot
+from agent_cascade.job_registry import _ensure_job_registry
 from agent_cascade.llm.schema import ASSISTANT
 from agent_cascade.log import logger
 
@@ -190,3 +194,113 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None) -> dict:
                 job_id, exc_info=True)
 
     return result
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Trigger entry point + bounded LIFO worker queue
+# ──────────────────────────────────────────────────────────────────────────────
+
+#: Default cap on the trigger stack when ``settings.JOB_STACK_DEPTH`` is unavailable.
+_DEFAULT_JOB_STACK_DEPTH = 8
+
+
+class JobTriggerError(Exception):
+    """Base class for a rejected job trigger (unknown/disabled job, or overflow)."""
+
+
+class JobNotFound(JobTriggerError):
+    """The requested job id is unknown or disabled."""
+
+
+class JobStackFull(JobTriggerError):
+    """The LIFO trigger stack is at capacity; the caller should back off (503)."""
+
+
+class _JobWorker:
+    """Serial LIFO executor that drains queued job triggers on a daemon thread.
+
+    Exactly one daemon thread pops the most-recently-pushed job and runs it to
+    completion via :func:`run_job` before touching the next, so a burst of triggers
+    never runs two stack swaps concurrently (seriality is required for the swap
+    primitives — see the module docstring). Pending jobs live in a bounded LIFO
+    ``deque`` (max length ``settings.JOB_STACK_DEPTH``): a push into a full deque
+    raises :class:`JobStackFull` rather than evicting, so a caller can back off
+    instead of silently dropping an event. LIFO ordering matches the game-controller
+    use case (a newer interrupt runs before an older queued one).
+    """
+
+    def __init__(self, pool) -> None:
+        self._pool = pool
+        self._depth = int(getattr(settings, 'JOB_STACK_DEPTH', _DEFAULT_JOB_STACK_DEPTH))
+        self._stack = collections.deque()  # (job_id, payload, ui_cfg); push/pop at the right = LIFO
+        self._cv = threading.Condition()
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, name='JobWorker', daemon=True)
+        self._thread.start()
+
+    def push(self, job_id: str, payload, ui_cfg) -> int:
+        """Queue a trigger. Raises :class:`JobStackFull` if the stack is at capacity.
+
+        Returns the resulting stack depth on success.
+        """
+        with self._cv:
+            if len(self._stack) >= self._depth:
+                raise JobStackFull(f'job stack full (depth {self._depth})')
+            self._stack.append((job_id, payload, ui_cfg))
+            self._cv.notify()
+            return len(self._stack)
+
+    def _run(self) -> None:
+        while True:
+            with self._cv:
+                while not self._stack and not self._stop:
+                    self._cv.wait()
+                if self._stop:
+                    return  # clean shutdown: drop any pending queue
+                job_id, payload, ui_cfg = self._stack.pop()  # LIFO: most-recent first
+            job_def = _ensure_job_registry(self._pool).get(job_id)
+            if job_def is None or not job_def.get('enabled', True):
+                logger.debug('[JOB] queued job %r vanished/disabled; skipped', job_id)
+                continue
+            try:
+                run_job(self._pool, job_def, payload, ui_cfg)
+            except Exception:
+                logger.exception('[JOB] worker run_job failed for %r', job_id)
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Signal shutdown and join the worker thread (best-effort, bounded wait)."""
+        with self._cv:
+            self._stop = True
+            self._cv.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout)
+
+
+def _ensure_job_worker(pool) -> _JobWorker:
+    """Return the pool's job worker, attaching a daemon thread on first use.
+
+    Mirrors :func:`_ensure_job_registry`: lazily attached and persisted on the pool.
+    An ``atexit`` hook requests a clean shutdown so the daemon thread is joined before
+    the interpreter tears down.
+    """
+    worker = getattr(pool, '_job_worker', None)
+    if worker is None:
+        worker = _JobWorker(pool)
+        pool._job_worker = worker
+        atexit.register(worker.stop)
+    return worker
+
+
+def trigger_job(pool, job_id: str, payload, ui_cfg=None) -> int:
+    """Validate a job trigger and stack it for serial execution.
+
+    Rejects an unknown or disabled job with :class:`JobNotFound` and an at-capacity
+    stack with :class:`JobStackFull`. On success the trigger is queued and runs later,
+    most-recently-triggered-first, on the worker thread. Returns the resulting stack
+    depth. The trigger is non-blocking (it only validates and pushes), so callers never
+    wait on the job itself.
+    """
+    job_def = _ensure_job_registry(pool).get(job_id)
+    if job_def is None or not job_def.get('enabled', True):
+        raise JobNotFound(f'job {job_id!r} not found or disabled')
+    return _ensure_job_worker(pool).push(job_id, payload, ui_cfg)

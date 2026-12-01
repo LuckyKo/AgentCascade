@@ -1072,6 +1072,27 @@ def _parse_snapshot_history_size() -> int:
 SNAPSHOT_HISTORY_SIZE: int = _parse_snapshot_history_size()
 
 
+def _parse_job_stack_depth() -> int:
+    """Defensively parse AGENT_CASCADE_JOB_STACK_DEPTH; fall back to 8 on bad values.
+
+    Clamps to >=1 so a malformed override can never create a zero-capacity queue
+    (which would reject every trigger). Only read when ENABLE_STACK_SWAP is on.
+    """
+    raw = os.getenv('AGENT_CASCADE_JOB_STACK_DEPTH', '8').strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 8
+    return value if value >= 1 else 8
+
+
+# Hard cap on the event-job LIFO trigger stack. Overflow (a job triggered while the
+# stack is full) is rejected rather than silently dropped, so an unbounded burst of
+# events can never grow memory without limit. Units: jobs. Default 8. Only read when
+# ENABLE_STACK_SWAP is on.
+JOB_STACK_DEPTH: int = _parse_job_stack_depth()
+
+
 def _parse_stream_tail() -> int:
     """Defensively parse AGENT_CASCADE_STREAM_TAIL; fall back to 1 on bad values.
 
