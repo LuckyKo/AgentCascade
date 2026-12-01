@@ -41,7 +41,7 @@ _EXTENSION_RE = re.compile(
     r'\.(?:py|js|ts|tsx|jsx|md|json|ya?ml|toml|ini|csv|go|java|rs|cpp|cc|h|hpp|c|rb|sh|sql|html|css)\b')
 # Tokens implying multi-file / cross-cutting reach.
 _SCOPE_TOKENS = ('multiple files', 'all ', 'every ', 'refactor', 'migrate', 'across', 'rename')
-# Tokens implying high blast radius / irreversibility (plan §3.2).
+# Tokens implying high blast radius / irreversibility.
 _BLAST_TOKENS = ('delete', 'drop', 'schema', 'migration', 'production', 'deploy', 'security',
                  'auth', 'database', 'api contract', 'rollback')
 
