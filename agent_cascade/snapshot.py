@@ -846,15 +846,15 @@ def capture_fleet_snapshot(
     # Fed as _is_streaming's retain_cell so the capable guard is preserved.
     root_name = _root_instance_name(instances)
     loaded = _loaded_kv_names(active_stack, instances, root_name)
+    # One selected retained-cell set: `finished` (the task-end retain set) on the
+    # streaming path, `loaded` (the active leaf/root) on the explicit path.
+    selected = finished if only_streaming else loaded
     log_refs: Dict[str, Dict[str, Any]] = {}
     kv_blocks: Dict[str, Optional[Dict[str, Any]]] = {}
     for name, inst in instances.items():
         log_refs[name] = _capture_log_reference(_resolve_instance_log_path(pool, name))
         endpoint_cfg = kv_configs[name]['endpoint_cfg']
-        if only_streaming:
-            save_kv = _is_streaming(pool, inst, endpoint_cfg, retain_cell=name in finished)
-        else:
-            save_kv = _is_streaming(pool, inst, endpoint_cfg, retain_cell=name in loaded)
+        save_kv = _is_streaming(pool, inst, endpoint_cfg, retain_cell=name in selected)
         if save_kv:
             kv_blocks[name] = kv_saver(inst, kv_configs[name]) if kv_saver else _save_streaming_kv(inst, kv_configs[name])
         else:
