@@ -279,6 +279,8 @@ NON_LLM_KEYS: tuple[str, ...] = (
     'budget_unit',   # Cost/token-budget Slice 2: 'turns'|'tokens' mode marker, execution control only
     'enable_agent_budgeting',
     'effort_level',  # Coarse turn/nesting/budgeting preset, execution control only, must NOT leak to LLM API
+    'auto_effort_enabled',     # Auto-effort master switch, execution control only
+    'auto_effort_estimator',   # Auto-effort estimator mode ('classifier'|'heuristic'), execution control only
     'allow_parallel_agents',
     'state_kv_save_enabled',
     'untrusted_tool_output_wrapper',  # Trust-boundary wrapper (OWASP LLM01): execution control, must NOT leak to LLM API

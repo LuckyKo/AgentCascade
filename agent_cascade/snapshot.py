@@ -509,6 +509,10 @@ def _capture_instance(
         'is_terminated': bool(_safe_get(instance, 'is_terminated', False)),
         'terminated_reason': _safe_get(instance, '_terminated_reason'),
         'restricted_shell': bool(_safe_get(instance, 'restricted_shell', False)),
+        # Auto effort mode (BUG_0413): per-dispatch notch override + its 0..1 score. None when
+        # the feature was inert for this run; _safe_get keeps older doubles (no fields) clean.
+        'effort_level_override': _safe_get(instance, 'effort_level_override', None),
+        'auto_effort_score': _safe_get(instance, 'auto_effort_score', None),
     }
     compression = {
         'compression_summary': _safe_get(instance, 'compression_summary'),
@@ -1130,6 +1134,10 @@ def _instantiate_instance(
     inst.is_terminated = bool(snap.state['is_terminated'])
     inst._terminated_reason = snap.state['terminated_reason']
     inst.restricted_shell = bool(snap.state['restricted_shell'])
+    # Auto effort mode (BUG_0413): restore override + score. .get (not _safe_get — that is
+    # getattr) so snapshots written before this field existed restore None (feature inert).
+    inst.effort_level_override = snap.state.get('effort_level_override')
+    inst.auto_effort_score = snap.state.get('auto_effort_score')
     # Token counters carried verbatim (ints/bools, no monotonic). _last_actual_token_count
     # is deliberately NOT set here — Phase 5a's rebuild_conversation zeroes it
     # (agent_instance.py:756); it is re-applied after re-attach.
@@ -2522,6 +2530,7 @@ def _repair_snapshot_instance(snap: 'InstanceSnapshot') -> Optional[List[str]]:
         snap.state = {
             'state': 'IDLE', 'is_terminated': False,
             'terminated_reason': None, 'restricted_shell': False,
+            'effort_level_override': None, 'auto_effort_score': None,
         }
         repaired.append('state')
 

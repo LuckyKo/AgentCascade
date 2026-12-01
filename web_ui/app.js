@@ -180,6 +180,8 @@ const POOL_SETTINGS_MAP = [
   // it does NOT gate the manual Save/Load KV buttons — see index.html tooltip.
   { id: '#setting-state-kv-save', prop: 'checked', key: 'state_kv_save_enabled' },
   { id: '#setting-completion-classifier', prop: 'checked', key: 'completion_classifier_enabled' },
+  { id: '#setting-auto-effort-enabled', prop: 'checked', key: 'auto_effort_enabled' },
+  { id: '#setting-auto-effort-estimator', prop: 'value', key: 'auto_effort_estimator' },
   // Inner-loop detection (master toggle)
   { id: '#setting-inner-loop-detect', prop: 'checked', key: 'inner_loop_detect_enabled' },
   // Inner-loop thresholds

@@ -139,6 +139,73 @@ def soft_ceiling_for_run(initial_turns_available: int, effort_level: str,
     return effective_soft_limit_cap(initial_turns_available, effort_level)
 
 
+# ── Auto effort mode (per-dispatch difficulty → effort notch) ──────────────────
+# OPT-IN (default OFF). When enabled, a fresh call_agent child gets its effort notch
+# estimated per dispatch (classifier path, else the zero-cost heuristic) instead of
+# inheriting the flat pool dial. When OFF the feature is fully inert: effort_level_override
+# stays None and effective_effort_level returns the pool notch — byte-identical to the
+# pre-feature engine. See agent_cascade.effort_estimator.
+
+def _env_float(name: str, default: float) -> float:
+    """Env float with a safe fallback; a malformed override never crashes import."""
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# Master switch. False (default) = feature inert; the estimator is never invoked.
+AUTO_EFFORT_ENABLED: bool = os.getenv('AGENT_CASCADE_AUTO_EFFORT', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+# Estimator preference: 'classifier' | 'heuristic'. An unknown value is coerced to
+# 'classifier' here and revalidated (defensively) in the estimator and config handler.
+AUTO_EFFORT_ESTIMATOR: str = (os.getenv('AGENT_CASCADE_AUTO_EFFORT_ESTIMATOR', 'classifier').strip().lower() or 'classifier')
+
+# Score thresholds that map a 0..1 difficulty estimate to a notch; must be strictly
+# increasing (low < medium < high). Shipped defaults are the fallback if an env override
+# breaks monotonicity, because non-monotonic thresholds make notch selection nonsensical.
+_AUTO_EFFORT_LOW_MAX_DEFAULT = 0.40     # score < this -> 'low'
+_AUTO_EFFORT_MEDIUM_MAX_DEFAULT = 0.70  # score < this -> 'medium'
+_AUTO_EFFORT_HIGH_MAX_DEFAULT = 0.95    # score < this -> 'high', else 'ultra'
+AUTO_EFFORT_LOW_MAX: float = _env_float('AGENT_CASCADE_AUTO_EFFORT_LOW_MAX', _AUTO_EFFORT_LOW_MAX_DEFAULT)
+AUTO_EFFORT_MEDIUM_MAX: float = _env_float('AGENT_CASCADE_AUTO_EFFORT_MEDIUM_MAX', _AUTO_EFFORT_MEDIUM_MAX_DEFAULT)
+AUTO_EFFORT_HIGH_MAX: float = _env_float('AGENT_CASCADE_AUTO_EFFORT_HIGH_MAX', _AUTO_EFFORT_HIGH_MAX_DEFAULT)
+
+if not (AUTO_EFFORT_LOW_MAX < AUTO_EFFORT_MEDIUM_MAX < AUTO_EFFORT_HIGH_MAX):
+    from agent_cascade.log import logger as _auto_effort_logger
+    _auto_effort_logger.warning(
+        'auto-effort thresholds not strictly increasing (low=%s medium=%s high=%s); '
+        'falling back to defaults', AUTO_EFFORT_LOW_MAX, AUTO_EFFORT_MEDIUM_MAX, AUTO_EFFORT_HIGH_MAX)
+    AUTO_EFFORT_LOW_MAX = _AUTO_EFFORT_LOW_MAX_DEFAULT
+    AUTO_EFFORT_MEDIUM_MAX = _AUTO_EFFORT_MEDIUM_MAX_DEFAULT
+    AUTO_EFFORT_HIGH_MAX = _AUTO_EFFORT_HIGH_MAX_DEFAULT
+
+# When True (default) the manual effort dial is a CEILING on the auto notch: auto may pick
+# low/medium/high but never above the dial. False -> auto fully overrides the dial.
+AUTO_EFFORT_RESPECT_MANUAL_CEILING: bool = os.getenv('AGENT_CASCADE_AUTO_EFFORT_CEILING', '1').strip().lower() in ('1', 'true', 'yes', 'on')
+
+# Bounded classifier dispatch: single endpoint attempt (latency ceiling) and input truncation.
+AUTO_EFFORT_CLASSIFIER_TIMEOUT_SECONDS: float = _env_float('AGENT_CASCADE_AUTO_EFFORT_CLASSIFIER_TIMEOUT', 3.0)
+AUTO_EFFORT_CLASSIFIER_MAX_CHARS: int = int(_env_float('AGENT_CASCADE_AUTO_EFFORT_CLASSIFIER_MAX_CHARS', 4000))
+
+
+def effective_effort_level(pool_level, instance=None) -> str:
+    """Resolve the effort notch for one agent run — the single source of truth.
+
+    A per-instance auto-effort override (set on a call_agent dispatch) wins when it is a
+    valid notch; otherwise fall back to the pool dial (normalized). Every notch reader
+    (turn clamp / nesting cap / budgeting gate / auto-skill gate) must call this so the
+    four gates never disagree about which notch a run is on.
+
+    Tolerates instance=None (pool-level previews) and an instance lacking the override
+    attribute (legacy doubles). A non-strings override (e.g. a MagicMock auto-attribute)
+    is ignored and the pool dial is used, so mocks and partial objects behave as before.
+    """
+    override = getattr(instance, 'effort_level_override', None) if instance is not None else None
+    if isinstance(override, str) and override.strip().lower() in EFFORT_LEVELS:
+        return override.strip().lower()
+    return normalize_effort_level(pool_level)
+
+
 # ── Token budget (cost/token-budget feature, Slice 2) ─────────────────────────
 # Optional, ADDITIVE per-instance cap on GENERATED tokens (completion-only), a
 # second mode of the turn budget. 0 (default) = disabled: turns-mode stays

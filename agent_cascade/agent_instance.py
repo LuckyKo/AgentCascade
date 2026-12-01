@@ -21,7 +21,7 @@ from typing import Any, Callable, List, Optional, Set, Tuple
 from agent_cascade.llm.schema import SYSTEM, Message
 from agent_cascade.settings import (
     AGENT_IDLE_CHECK_INTERVAL, AGENT_IDLE_TIMEOUT, AGENT_MAX_AUTO_ROLLBACKS, AGENT_MAX_NESTING_DEPTH, AGENT_MAX_WORKERS,
-    AGENT_SLEEPING_TIMEOUT, AGENT_SLEEPING_WAKEUP_INTERVAL, AUTO_SKILL_EXTRA_TURNS, AUTO_SKILL_MIN_TURNS, CACHE_POOL_ENABLED, CACHE_POOL_SIZE, CACHE_THRESHOLD_CHARS, HOLDER_DMS_WINDOW_S, HOLDER_DMS_MAX_BOUND_S,
+    AGENT_SLEEPING_TIMEOUT, AGENT_SLEEPING_WAKEUP_INTERVAL, AUTO_EFFORT_ENABLED, AUTO_EFFORT_ESTIMATOR, AUTO_SKILL_EXTRA_TURNS, AUTO_SKILL_MIN_TURNS, CACHE_POOL_ENABLED, CACHE_POOL_SIZE, CACHE_THRESHOLD_CHARS, HOLDER_DMS_WINDOW_S, HOLDER_DMS_MAX_BOUND_S,
     CI_EXECUTION_TIMEOUT, CI_STALE_CONTAINER_TTL, CI_WATCHDOG_TIMEOUT, CLI_AGENT_AGY_AUTH_VOLUME, CLI_AGENT_RATE_LIMIT_SECONDS, CLI_AGENT_TIMEOUT, CLI_AGENT_PATHS_RO_DEFAULT, COMPRESSION_FORCE_THRESHOLD,
     COMPRESSION_MIN_USAGE_PCT, COMPRESSION_REVIEW_MAX_RETRIES, COMPRESSION_SECURITY_CHECK_TIMEOUT, COMPRESSION_TIMEOUT, COMPRESSION_WARNING_THRESHOLD,
     DEFAULT_AUTO_SKILL_MODE, DEFAULT_COMPRESSION_CONTEXT_RESERVE_TOKENS, DEFAULT_COMPRESSION_COOLDOWN_SECONDS,
@@ -282,6 +282,11 @@ class AgentInstance:
     # Set by call_agent (gated on enable_agent_budgeting) and read by run_loop tokens mode.
     token_budget: int = 0
     budget_unit: str = 'turns'  # 'turns' | 'tokens'; carried for child budget mode display/intent
+    # Auto effort mode (BUG_0413): per-dispatch effort notch chosen for THIS run, set by
+    # effort_estimator.apply_auto_effort on a new call_agent child when the toggle is ON.
+    # None = use the pool dial (default; feature inert). effective_effort_level resolves it.
+    effort_level_override: Optional[str] = None
+    auto_effort_score: Optional[float] = None  # Diagnostics: the 0..1 estimate behind the override
     # Cost/token-budget Slice 2 runtime state: set by run_loop only when token_budget > 0.
     # Declared as fields so AgentInstance's __slots__ accepts them (slotted dataclass);
     # default OFF → turns-mode path is byte-identical when token_budget == 0.
@@ -1121,6 +1126,14 @@ class PoolSettings:
     # budgeting gate (low/med/high force budgeting off at read time; ultra honors the
     # toggle above). 'ultra' imposes no notch cap. See settings.EFFORT_* tables.
     effort_level: str = EFFORT_LEVEL_DEFAULT
+
+    # Auto effort mode: when enabled, a fresh call_agent child's effort notch is estimated
+    # per dispatch (see effort_estimator) instead of inheriting effort_level. Default OFF —
+    # with it off effort_level_override is never set and behavior is byte-identical. The
+    # manual effort_level above is a CEILING on the auto notch when the ceiling flag is on.
+    auto_effort_enabled: bool = AUTO_EFFORT_ENABLED
+    # 'classifier' (bounded decision-model call, heuristic fallback) or 'heuristic' (zero-cost).
+    auto_effort_estimator: str = AUTO_EFFORT_ESTIMATOR
 
     # Master dispatch-mode switch: when False, every call_agent takes the SYNC path
     # regardless of slot-collision analysis (tool_dispatcher.py:397).

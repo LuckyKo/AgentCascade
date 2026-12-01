@@ -487,6 +487,25 @@ AUTO_SKILL_REFLECTION_PROMPT = (
     '### 5. If you noticed any bugs/issues/unnecessary friction with the AgentCascade tooling/helper systems, log them using the established bug tracking methods.\n\n'
     '### Skill creation guide\n\n{skill_creator_body}\n')
 
+# ── Auto-effort difficulty classifier (per-dispatch effort notch) ──────────────
+# Bounded single-call classification of a delegated task's difficulty, feeding the
+# notch chosen for that child run (see agent_cascade.effort_estimator). Coarse on
+# purpose: three categories map to three scores; 'ultra' is reserved for the heuristic.
+AUTO_EFFORT_CLASSIFIER_INSTRUCTIONS = (
+    'Estimate how demanding this task is for a software agent, using ONLY the task and its '
+    'context. Choose exactly one category and prefer the smallest that fits: '
+    "'trivial' for a quick lookup, explanation, or single-line change; "
+    "'standard' for a focused change or investigation spanning a few steps in one area; "
+    "'hard' for a large refactor or migration touching many files, or risky production, "
+    'schema, security, or auth work, or an open-ended investigation.'
+)
+
+AUTO_EFFORT_CLASSIFIER_CRITERIA = {
+    'trivial': 'Quick, low-risk, single-action work: a lookup, explanation, or one-line change.',
+    'standard': 'A focused change or investigation spanning a few steps within one module or area.',
+    'hard': 'Large blast radius: many files, schema/migration/production/security/auth changes, or an open-ended research task.',
+}
+
 # --- Knowledge Base Templates ---
 KNOWLEDGE_TEMPLATE_ZH = """# 知识库
 

@@ -1272,6 +1272,24 @@ def _handle_effort_level(ui_cfg: dict, agent_pool: Optional[Any], agents: list) 
         agent_pool.settings.effort_level = normalize_effort_level(ui_cfg['effort_level'])
 
 
+@register_config_handler('auto_effort_enabled')
+def _handle_auto_effort_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Master auto-effort switch. When False the estimator is never invoked and every
+    child uses the pool effort dial (behavior identical to before this feature)."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.auto_effort_enabled = bool(ui_cfg['auto_effort_enabled'])
+
+
+@register_config_handler('auto_effort_estimator')
+def _handle_auto_effort_estimator(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Set the auto-effort estimator mode: 'classifier' | 'heuristic'. An unknown value
+    keeps the current setting (the dial is never left in an invalid mode)."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        value = str(ui_cfg['auto_effort_estimator']).strip().lower()
+        if value in ('classifier', 'heuristic'):
+            agent_pool.settings.auto_effort_estimator = value
+
+
 @register_config_handler('allow_parallel_agents')
 def _handle_allow_parallel_agents(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     if agent_pool is not None and hasattr(agent_pool, 'settings'):

@@ -17,7 +17,8 @@ from agent_cascade.llm.schema import SYSTEM, USER, Message
 from agent_cascade.exceptions import LogFileNotFoundError
 from agent_cascade.log import logger
 from agent_cascade.settings import (DEFAULT_MAX_TURNS, DEFAULT_TOKEN_BUDGET,
-                                    EFFORT_LEVEL_DEFAULT, effort_budgeting_forced_off)
+                                    EFFORT_LEVEL_DEFAULT, effective_effort_level,
+                                    effort_budgeting_forced_off)
 from agent_cascade.budget_words import budget_allocation_notice
 from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
 
@@ -878,11 +879,29 @@ class AgentLifecycleManager:
             # overrides via call_agent args.
             # Otherwise, all agents use the caller's max_turns limit regardless
             # of call_agent args.
+            # Auto effort mode: on a fresh call_agent child (call_agent_args present), estimate
+            # the task's difficulty and set a per-dispatch effort notch BEFORE the effort gate
+            # below reads it. Gated on the pool toggle, so with auto-effort OFF this block is
+            # skipped entirely and the notch stays the pool dial (byte-identical). System agents
+            # call propagate_settings without call_agent_args, so they never receive an override.
+            if call_agent_args is not None:
+                _ae_ps = getattr(self.pool, 'settings', None)
+                if getattr(_ae_ps, 'auto_effort_enabled', False):
+                    from agent_cascade.effort_estimator import apply_auto_effort
+                    apply_auto_effort(
+                        self.pool, instance,
+                        task=str(call_agent_args.get('task') or ''),
+                        context=str(call_agent_args.get('context') or ''),
+                        agent_class=agent_class,
+                    )
+
             # Effort gate: 'ultra' forces budgeting OFF at READ time (the all-out notch
             # always uses max turns, no per-call token budget) — without overwriting the
             # stored toggle, so switching to a lower notch restores it verbatim.
-            # low/med/high honor the user's Enable Agent Budgeting toggle.
-            _effort = getattr(getattr(self.pool, 'settings', None), 'effort_level', EFFORT_LEVEL_DEFAULT)
+            # low/med/high honor the user's Enable Agent Budgeting toggle. Resolved for the
+            # child being configured so an auto-effort override drives budgeting too.
+            _effort = effective_effort_level(
+                getattr(getattr(self.pool, 'settings', None), 'effort_level', EFFORT_LEVEL_DEFAULT), instance)
             if effort_budgeting_forced_off(_effort):
                 enable_agent_budgeting = False
             else:

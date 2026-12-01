@@ -13,7 +13,7 @@ from agent_cascade.llm.schema import ASSISTANT
 from agent_cascade.log import logger
 from agent_cascade.settings import (AUTO_SKILL_ENABLED, AUTO_SKILL_EXTRA_TURNS, AUTO_SKILL_MIN_TURNS,
                                     DEFAULT_LOAD_SKILL_MODE, EFFORT_LEVEL_DEFAULT, LOAD_SKILL_NONE,
-                                    effort_suppresses_auto_skill)
+                                    effective_effort_level, effort_suppresses_auto_skill)
 from agent_cascade.utils.utils import extract_text_from_message
 
 
@@ -47,7 +47,8 @@ class AutoSkillMixin:
         if skill_manager is None:
             return False
         settings = getattr(self.pool, 'settings', None)
-        if effort_suppresses_auto_skill(getattr(settings, 'effort_level', EFFORT_LEVEL_DEFAULT)):
+        _notch = effective_effort_level(getattr(settings, 'effort_level', EFFORT_LEVEL_DEFAULT), instance)
+        if effort_suppresses_auto_skill(_notch):
             return False
         if not getattr(settings, 'auto_skill_enabled', AUTO_SKILL_ENABLED):
             return False

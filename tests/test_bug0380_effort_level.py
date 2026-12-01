@@ -168,13 +168,13 @@ class _StubLoop:
     def _get_pool_setting(self, key, default=None):
         return self._level if key == 'effort_level' else default
 
-    def _effort_level(self):
+    def _effort_level(self, instance=None):
         from agent_cascade.engine.run_loop import RunLoopMixin
-        return RunLoopMixin._effort_level(self)
+        return RunLoopMixin._effort_level(self, instance)
 
-    def _effort_max_turns(self, requested):
+    def _effort_max_turns(self, requested, instance=None):
         from agent_cascade.engine.run_loop import RunLoopMixin
-        return RunLoopMixin._effort_max_turns(self, requested)
+        return RunLoopMixin._effort_max_turns(self, requested, instance)
 
 
 def test_run_loop_entry_clamp():

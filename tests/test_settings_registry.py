@@ -294,8 +294,8 @@ def test_stack_swap_keys_registry_coverage():
         _POOL_SETTINGS_KEY_COUNT,
     )
 
-    # Counts are pinned: pool is now 120 (untrusted_tool_output_wrapper added, BUG_0450), extra persist is 5.
-    assert _POOL_SETTINGS_KEY_COUNT == 120, 'pool key count must stay 120'
+    # Counts are pinned: pool is now 122 (auto_effort_enabled + auto_effort_estimator pool keys added), extra persist is 5.
+    assert _POOL_SETTINGS_KEY_COUNT == 122, 'pool key count must stay 122'
     assert _EXTRA_PERSIST_KEY_COUNT == 5, 'extra-persist key count must be 5'
 
     for key in ('enable_stack_swap', 'stack_restore_on_boot'):

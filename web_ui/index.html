@@ -612,6 +612,17 @@
                           <input autocomplete="off" type="checkbox" id="setting-completion-classifier" checked />
                         </label>
                         <label class="setting-field toggle-field">
+                          <span title="Auto Effort: on each new sub-agent dispatch, estimate task difficulty and pick that run's effort notch instead of the fixed Effort dial above. The Effort dial remains a ceiling (auto never exceeds it). Off (default) = Effort dial used exactly as before.">Auto Effort</span>
+                          <input autocomplete="off" type="checkbox" id="setting-auto-effort-enabled" />
+                        </label>
+                        <label class="setting-field">
+                          <span title="How Auto Effort estimates difficulty. Classifier = one fast decision-model call per dispatch (falls back to heuristic if the endpoint is down). Heuristic = zero-cost deterministic scoring from task text.">Auto Effort Estimator</span>
+                          <select autocomplete="off" id="setting-auto-effort-estimator">
+                            <option value="classifier" selected>Classifier</option>
+                            <option value="heuristic">Heuristic</option>
+                          </select>
+                        </label>
+                        <label class="setting-field toggle-field">
                           <span>Auto-Rollback on Loop</span>
                           <input autocomplete="off" type="checkbox" id="setting-auto-rollback" checked />
                         </label>
