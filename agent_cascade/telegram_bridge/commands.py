@@ -388,6 +388,49 @@ async def _cmd_stack(ctx: CommandContext) -> str:
     return '⚠️ usage: /stack [list | swap <stack-id>]'
 
 
+def _quick_error_msg(exc: ACError) -> str:
+    """Map a job-trigger ``ACError`` to a user-friendly /quick failure reply.
+
+    The server is the source of truth on swap-enable and job existence, so the
+    distinction lives in its HTTP status (carried on ``ACError.status_code``):
+    404 unknown/disabled job, 503 job stack full, 501 swap disabled. Anything
+    else (or a status-less failure, e.g. a connection drop) falls back to the
+    generic error text so the user still sees what went wrong.
+    """
+    code = getattr(exc, 'status_code', None)
+    if code == 404:
+        return "⚠️ Job 'quick' not found"
+    if code == 503:
+        return '⚠️ Job stack is full, try again later'
+    if code == 501:
+        return '⚠️ Stack swap is disabled in settings'
+    return f'⚠️ /quick failed: {exc}'
+
+
+async def _cmd_quick(ctx: CommandContext) -> str:
+    """Queue a quick event job: /quick <text> (BUG_0377).
+
+    Fire-and-forget. Triggering ``quick`` parks the live interactive session,
+    runs ``<text>`` once on a throwaway job stack, then restores the session with
+    its conversation intact. We only stack the trigger here — the run happens on
+    the pool's serial worker thread — so the reply is immediate and never blocks
+    the bot. We do not short-circuit on ``settings.ENABLE_STACK_SWAP`` locally:
+    the AC server owns the swap flag, so a swap-off server answers 501 and we
+    surface that as a friendly reply rather than trusting a possibly-stale local
+    copy of the setting.
+    """
+    text = ctx.args.strip()
+    if not text:
+        return '⚠️ usage: /quick <text>'
+    try:
+        await ctx.ac.trigger_job('quick', {'text': text})
+    except ACError as exc:
+        logger.warning('/quick trigger failed (status=%s): %s',
+                       getattr(exc, 'status_code', None), exc)
+        return _quick_error_msg(exc)
+    return '✅ Quick job queued'
+
+
 # ---------------------------------------------------------------------------
 # Registry — adding a command is one entry here.
 # ---------------------------------------------------------------------------
@@ -407,6 +450,7 @@ COMMANDS: Dict[str, CommandHandler] = {
         CommandHandler('loadkv', 'Load saved KV state: /loadkv [instance-name]', _cmd_loadkv),
         CommandHandler('snapshot', 'Capture a fleet snapshot: /snapshot [stack-id]', _cmd_snapshot),
         CommandHandler('stack', 'Fleet stacks: /stack list | /stack swap <stack-id>', _cmd_stack),
+        CommandHandler('quick', 'Queue a quick job: /quick <text>', _cmd_quick),
         CommandHandler('effort', 'Show/set effort notch: /effort [low|medium|high|ultra]', _cmd_effort),
         CommandHandler('help', 'List all commands (alias: /?)', _cmd_help),
     ]

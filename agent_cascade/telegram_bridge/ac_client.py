@@ -31,7 +31,17 @@ from agent_cascade.settings import TG_HTTP_REQUEST_TIMEOUT_SEC
 
 
 class ACError(Exception):
-    """Raised when an AC call fails in a way the caller should surface."""
+    """Raised when an AC call fails in a way the caller should surface.
+
+    ``status_code`` carries the HTTP status when the failure came from a REST
+    response, so a caller can branch on it (e.g. map 404/503/501 from a job
+    trigger to a friendly reply). It is ``None`` for non-HTTP failures
+    (connection drops, an exhausted re-handshake retry loop).
+    """
+
+    def __init__(self, message: str, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def encrypt_payload(text: str, target: str, shared_secret: bytes) -> Tuple[str, str]:
@@ -237,6 +247,35 @@ class ACClient:
         if not stack_id:
             raise ValueError('snapshot_stack requires a non-empty stack_id')
         return await self._token_post(f'/api/stacks/{stack_id}/snapshot', {})
+
+    async def trigger_job(self, job_id: str, payload: Any = None) -> Dict[str, Any]:
+        """POST /api/jobs/trigger (session_token) — queue an event job (BUG_0377).
+
+        Unlike :meth:`_token_post`, the trigger endpoint answers **202 Accepted** on
+        success (the run is queued on the pool's serial worker, not completed inline),
+        so 202 is treated as success here. ``payload`` is forwarded verbatim as the
+        job's trigger payload. A non-success status is raised as :class:`ACError` with
+        ``status_code`` set, so a caller can map 404 (unknown/disabled job), 503 (job
+        stack full) and 501 (swap disabled) to a friendly reply rather than a raw
+        error string. Re-handshakes once on 401 like the other token-auth calls.
+        """
+        for attempt in (1, 2):
+            token = (await self.ensure_token())[0]
+            resp = await self._request(
+                'POST', '/api/jobs/trigger', params={'token': token},
+                json={'job_id': job_id, 'payload': payload})
+            if resp.status_code == 401 and attempt == 1:
+                logger.warning('AC /api/jobs/trigger 401; re-handshaking and retrying once')
+                self.invalidate_token()
+                continue
+            if resp.status_code == 202:
+                return resp.json()
+            if resp.status_code >= 400:
+                raise ACError(
+                    f'/api/jobs/trigger failed ({resp.status_code}): {resp.text[:300]}',
+                    status_code=resp.status_code)
+            return resp.json()
+        raise ACError('/api/jobs/trigger retry loop exhausted')
 
     async def approve(self, request_id: str) -> Dict[str, Any]:
         """POST /api/approve/{request_id} (session_token)."""
