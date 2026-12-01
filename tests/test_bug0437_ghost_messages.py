@@ -431,7 +431,7 @@ def test_quick_on_complete_resyncs_pushes_ghost_and_refreshes(monkeypatch):
 
     scheduled, refreshes = _capture_scheduled_push(monkeypatch, handler)
     cb = handler._make_quick_on_complete(loop=object())
-    cb({'status': 'ok', 'output': 'the answer', 'main_instance_name': INSTANCE})
+    cb({'status': 'ok', 'output': 'the answer', 'main_stack_root': INSTANCE})
 
     assert len(scheduled) == 1
     _drive(scheduled[0])
@@ -444,7 +444,7 @@ def test_quick_on_complete_resyncs_pushes_ghost_and_refreshes(monkeypatch):
 
 
 def test_quick_on_complete_error_status_skips_resync(monkeypatch):
-    """An errored job with no main_instance_name leaves session_name untouched."""
+    """An errored job with no main_stack_root leaves session_name untouched."""
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     handler, pool, instance, broadcasts, _ = _make_handler()
     pool.instances = {INSTANCE: instance}
@@ -452,7 +452,7 @@ def test_quick_on_complete_error_status_skips_resync(monkeypatch):
 
     scheduled, _refreshes = _capture_scheduled_push(monkeypatch, handler)
     cb = handler._make_quick_on_complete(loop=object())
-    cb({'status': 'error', 'job_id': 'quick'})  # no main_instance_name, no output
+    cb({'status': 'error', 'job_id': 'quick'})  # no main_stack_root, no output
     _drive(scheduled[0])
 
     assert handler.session['session_name'] == INSTANCE  # nothing to re-sync to
@@ -471,4 +471,48 @@ def test_quick_on_complete_swallows_internal_fault(monkeypatch):
     monkeypatch.setattr(ws_handlers.asyncio, 'run_coroutine_threadsafe', _boom)
 
     cb = handler._make_quick_on_complete(loop=object())
-    cb({'status': 'ok', 'output': 'x', 'main_instance_name': INSTANCE})  # must not raise
+    cb({'status': 'ok', 'output': 'x', 'main_stack_root': INSTANCE})  # must not raise
+
+
+def test_quick_on_complete_keeps_child_session_after_restore(monkeypatch):
+    """A still-valid child session_name must NOT be downgraded to the stack root.
+
+    The stack root surfaced by run_job is a FALLBACK routing identity. When the user's
+    session survived the swap-back and is still a live instance, re-pointing it to the
+    root is a pure downgrade — the guard must leave it untouched.
+    """
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, pool, instance, broadcasts, _ = _make_handler()
+    child_inst = _FakeInstance([])
+    pool.instances = {'root': instance, 'child': child_inst}
+    handler.session['session_name'] = 'child'       # user's session survived restore
+
+    scheduled, refreshes = _capture_scheduled_push(monkeypatch, handler)
+    cb = handler._make_quick_on_complete(loop=object())
+    cb({'status': 'ok', 'output': 'done', 'main_stack_root': 'root'})
+    _drive(scheduled[0])
+
+    # Root is only a fallback: the live child wins, ghost and refresh address the child.
+    assert handler.session['session_name'] == 'child'
+    ghost = _last_ghost(broadcasts)
+    assert ghost[INSTANCE_KEY] == 'child'
+    assert refreshes == [{WsEnvelope.INSTANCE: 'child'}]
+
+
+def test_quick_on_complete_falls_back_to_root_when_session_gone(monkeypatch):
+    """When session_name is no longer a live pool instance, fall back to the stack root."""
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, pool, instance, broadcasts, _ = _make_handler()
+    pool.instances = {'root': instance}
+    handler.session['session_name'] = 'gone-instance'   # vanished from the pool
+
+    scheduled, refreshes = _capture_scheduled_push(monkeypatch, handler)
+    cb = handler._make_quick_on_complete(loop=object())
+    cb({'status': 'ok', 'output': 'done', 'main_stack_root': 'root'})
+    _drive(scheduled[0])
+
+    # The guard re-points to the root exactly because the current target is dead.
+    assert handler.session['session_name'] == 'root'
+    ghost = _last_ghost(broadcasts)
+    assert ghost[INSTANCE_KEY] == 'root'
+    assert refreshes == [{WsEnvelope.INSTANCE: 'root'}]

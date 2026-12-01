@@ -221,7 +221,7 @@ def test_run_job_on_complete_fires_after_real_restore_with_main_id(monkeypatch, 
         # activate_stack re-seeded the fleet, these would be absent/empty.
         seen.append({
             'status': result.get('status'),
-            'main': result.get('main_instance_name'),
+            'main': result.get('main_stack_root'),
             'fleet_back': all(n in pool.instances for n in (MAIN, CHILD, GRANDCHILD)),
         })
 

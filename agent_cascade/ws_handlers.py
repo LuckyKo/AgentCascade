@@ -933,16 +933,21 @@ class WsMessageHandler:
                 else:
                     reason = result.get('reason')
                     text = f'⚠️ Quick job {status}: {reason}' if reason else f'⚠️ Quick job {status}'
-                # ``run_job`` only sets this on a successful main restore, and the
-                # ``in instances`` guard below is the backstop if it ever did not.
-                main_name = result.get('main_instance_name')
+                # ``run_job`` only sets this on a successful main restore. It carries the
+                # restored main stack's depth-0 ROOT (main_env.stack_id) — a FALLBACK
+                # routing identity, not the user's own instance.
+                main_name = result.get('main_stack_root')
 
                 async def _push():
                     # Re-sync routing identity BEFORE pushing so the ghost target and the
-                    # state refresh address the resumed session, not root.
-                    if (main_name and self.agent_pool is not None
-                            and main_name in self.agent_pool.instances):
-                        self.session['session_name'] = main_name
+                    # state refresh address the resumed session, not root. Only fall back to
+                    # the root when the current session_name is no longer a live instance —
+                    # a still-valid child must NOT be downgraded to the stack root.
+                    cur = self.session.get('session_name')
+                    if not (self.agent_pool is not None
+                            and cur in self.agent_pool.instances):
+                        if main_name and main_name in self.agent_pool.instances:
+                            self.session['session_name'] = main_name
                     target = self._resolve_instance_name({})
                     await self.broadcast_fn({
                         WsEnvelope.TYPE: MsgType.GHOST_MESSAGE,

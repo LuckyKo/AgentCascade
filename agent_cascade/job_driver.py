@@ -167,7 +167,7 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_comple
         on_complete: Optional callback invoked ONCE on the worker thread, in the
             ``finally``, after the swap-back has completed (successfully or not), with
             the final result dict as its sole argument. The restored main stack's root
-            id is surfaced to it as ``result['main_instance_name']`` when the restore
+            id is surfaced to it as ``result['main_stack_root']`` when the restore
             succeeded, so a WebUI ``/quick`` caller can re-sync its routing identity to
             the resumed session. It runs off the caller's event loop, so any async work
             must hop back via ``asyncio.run_coroutine_threadsafe``; a raising callback
@@ -279,7 +279,7 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_comple
             # the restoration path.
             _main_sid = getattr(main_env, 'stack_id', None)
             if _main_sid:
-                result['main_instance_name'] = _main_sid
+                result['main_stack_root'] = _main_sid
         except Exception:
             logger.critical(
                 '[JOB] MAIN RESTORE FAILED for job %r — manual recovery required',

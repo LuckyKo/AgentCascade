@@ -393,7 +393,7 @@ def _stub_job_seams(monkeypatch, *, run_impl=None, main_sid='MainMain'):
     """Patch every ``run_job`` seam with a ``stack_id``-bearing main envelope.
 
     Unlike the shared ``calls`` fixture's opaque ``MAIN_ENV``, the envelope here carries
-    ``stack_id`` so the restoration path surfaces ``result['main_instance_name']``.
+    ``stack_id`` so the restoration path surfaces ``result['main_stack_root']``.
     Returns ``(pool, order)``, where ``order`` records activate_stack and any on_complete
     fire the caller appends, so the "callback ran after the restore" invariant is checked.
     """
@@ -435,13 +435,13 @@ def test_run_job_fires_on_complete_after_activate_with_main_id(monkeypatch):
     seen = []
 
     def on_complete(result):
-        order.append(('on_complete', result['status'], result.get('main_instance_name')))
+        order.append(('on_complete', result['status'], result.get('main_stack_root')))
         seen.append(dict(result))
 
     result = job_driver.run_job(pool, dict(JOB), 'hi', on_complete=on_complete)
 
     assert result['status'] == 'ok'
-    assert result['main_instance_name'] == 'MainMain'
+    assert result['main_stack_root'] == 'MainMain'
     # Sequence is load-bearing: the UI re-syncs only after the pool is restored.
     assert [e[0] for e in order] == ['activate', 'on_complete']
     assert order[1] == ('on_complete', 'ok', 'MainMain')
@@ -476,4 +476,4 @@ def test_run_job_survives_raising_on_complete(monkeypatch):
 
     result = job_driver.run_job(pool, dict(JOB), 'hi', on_complete=bad_callback)
     assert result['status'] == 'ok'
-    assert result['main_instance_name'] == 'MainMain'
+    assert result['main_stack_root'] == 'MainMain'
