@@ -309,7 +309,7 @@ class WsMessageHandler:
         self.build_state_fn = build_state_fn
         self._start_gen_fn = start_gen_fn
         self._session_lock = session_lock
-        self.app = app  # Fix 1: store app reference for security handler wiring
+        self.app = app  # Store app reference for security handler wiring
         self.client_id = client_id
 
     # ── High-level command logging ────────────────────────────────────────
@@ -517,6 +517,26 @@ class WsMessageHandler:
                     with sa_inst._compression_lock:
                         conv_snapshot = list(sa_inst.conversation)
                     self.agent_pool.instance_state[name]['messages'] = conv_snapshot
+
+    def _pool_conversation(self, target_name: str) -> list:
+        """Return a snapshot copy of the pool instance's conversation.
+
+        Used by the edit/delete-message handlers to read the working set under the
+        compression lock. Returns ``[]`` when there is no pool or no instance for
+        ``target_name``.
+        """
+        if not self.agent_pool:
+            return []
+        inst = self.agent_pool.get_instance(target_name)
+        if inst is None:
+            return []
+        with inst._compression_lock:
+            return list(inst.conversation)
+
+    def _get_instance_logger(self, target_name: str):
+        """Per-instance logger: ``Orchestrator`` for the main session, ``SubAgent`` otherwise."""
+        role = 'Orchestrator' if target_name == self.session['session_name'] else 'SubAgent'
+        return self.agent_pool.get_logger(target_name, role)
 
     # ── Shared command helpers (used by both WS handlers and REST endpoints) ──
     # These live here (not in api_server.py) so the WebSocket and REST paths share a
@@ -1119,6 +1139,27 @@ class WsMessageHandler:
             from agent_cascade.log import logger
             logger.debug(f"Failed to broadcast stacks: {e}")
 
+    async def _stacks_guard(self, op: str) -> bool:
+        """Shared preamble for the ``stacks_*`` handlers.
+
+        Broadcasts the feature-disabled WARNING or the no-pool ERROR and returns
+        ``False`` when the handler must not proceed; returns ``True`` when it may.
+        ``op`` only parameterizes the ``<op>: no agent pool`` message.
+        """
+        if not settings.ENABLE_STACK_SWAP:
+            await self.broadcast_fn({
+                WsEnvelope.TYPE: MsgType.WARNING,
+                WsEnvelope.MESSAGE: 'stack swap disabled (set ENABLE_STACK_SWAP=true)',
+            })
+            return False
+        if self.agent_pool is None:
+            await self.broadcast_fn({
+                WsEnvelope.TYPE: MsgType.ERROR,
+                WsEnvelope.MESSAGE: f'{op}: no agent pool',
+            })
+            return False
+        return True
+
     async def handle_stacks_list(self, data: dict) -> None:
         """Handle 'stacks_list' — report the active stack and every parked stack's snapshots.
 
@@ -1126,17 +1167,7 @@ class WsMessageHandler:
         ``GET /api/stacks``) so the WS and REST paths cannot drift. Gated on
         ``settings.ENABLE_STACK_SWAP``: returns a WARNING and no payload when off (M1).
         """
-        if not settings.ENABLE_STACK_SWAP:
-            await self.broadcast_fn({
-                WsEnvelope.TYPE: MsgType.WARNING,
-                WsEnvelope.MESSAGE: 'stack swap disabled (set ENABLE_STACK_SWAP=true)',
-            })
-            return
-        if self.agent_pool is None:
-            await self.broadcast_fn({
-                WsEnvelope.TYPE: MsgType.ERROR,
-                WsEnvelope.MESSAGE: 'stacks_list: no agent pool',
-            })
+        if not await self._stacks_guard('stacks_list'):
             return
         from agent_cascade import snapshot
         result = await asyncio.to_thread(snapshot.list_stacks, self.agent_pool)
@@ -1152,17 +1183,7 @@ class WsMessageHandler:
         (no such snapshot) is reported as a bad target; ``SnapshotIntegrityError`` as a
         failed activation. Does not touch the ``generating`` session flag.
         """
-        if not settings.ENABLE_STACK_SWAP:
-            await self.broadcast_fn({
-                WsEnvelope.TYPE: MsgType.WARNING,
-                WsEnvelope.MESSAGE: 'stack swap disabled (set ENABLE_STACK_SWAP=true)',
-            })
-            return
-        if self.agent_pool is None:
-            await self.broadcast_fn({
-                WsEnvelope.TYPE: MsgType.ERROR,
-                WsEnvelope.MESSAGE: 'stacks_swap: no agent pool',
-            })
+        if not await self._stacks_guard('stacks_swap'):
             return
         target = data.get('target_stack_id')
         target_snapshot_id = data.get('target_snapshot_id')
@@ -1208,17 +1229,7 @@ class WsMessageHandler:
         ``stack_id`` is optional — when omitted the capture derives it from the root
         instance. A ``None`` result means there was no live fleet to snapshot.
         """
-        if not settings.ENABLE_STACK_SWAP:
-            await self.broadcast_fn({
-                WsEnvelope.TYPE: MsgType.WARNING,
-                WsEnvelope.MESSAGE: 'stack swap disabled (set ENABLE_STACK_SWAP=true)',
-            })
-            return
-        if self.agent_pool is None:
-            await self.broadcast_fn({
-                WsEnvelope.TYPE: MsgType.ERROR,
-                WsEnvelope.MESSAGE: 'stacks_snapshot: no agent pool',
-            })
+        if not await self._stacks_guard('stacks_snapshot'):
             return
         if self._is_generating() and not (self.agent_pool and self.agent_pool.is_paused()):
             await self.broadcast_fn({
@@ -1240,17 +1251,7 @@ class WsMessageHandler:
 
     async def handle_stacks_delete(self, data: dict) -> None:
         """Handle 'stacks_delete' — delete a single session snapshot or whole stack."""
-        if not settings.ENABLE_STACK_SWAP:
-            await self.broadcast_fn({
-                WsEnvelope.TYPE: MsgType.WARNING,
-                WsEnvelope.MESSAGE: 'stack swap disabled (set ENABLE_STACK_SWAP=true)',
-            })
-            return
-        if self.agent_pool is None:
-            await self.broadcast_fn({
-                WsEnvelope.TYPE: MsgType.ERROR,
-                WsEnvelope.MESSAGE: 'stacks_delete: no agent pool',
-            })
+        if not await self._stacks_guard('stacks_delete'):
             return
         stack_id = data.get('stack_id')
         snapshot_id = data.get('snapshot_id')
@@ -1372,7 +1373,7 @@ class WsMessageHandler:
                 if self.agent_pool:
                     self.agent_pool.stopped = False
 
-                    # ── Fix 3: Restore agent instance conversations from JSONL logs if corrupted ──
+                    # ── Restore agent instance conversations from JSONL logs if corrupted ──
                     from agent_cascade.log import logger as _logger
                     from agent_cascade.utils.pool_validation import validate_message_pool
 
@@ -1928,8 +1929,8 @@ class WsMessageHandler:
                 _apply_ui_config(self.agent_pool, instance_name, filtered_cfg)
 
             # Handle auto_security if present in import data.
-            # Routes through the single writer (pool.set_auto_security) — this is
-            # no longer a separate "third writer"; there is exactly one writer now.
+            # Routes through the single writer (pool.set_auto_security) so there is
+            # exactly one writer.
             if 'auto_security' in settings_json:
                 if self.agent_pool and hasattr(self.agent_pool, 'set_auto_security'):
                     self.agent_pool.set_auto_security(bool(settings_json['auto_security']))
@@ -2159,8 +2160,7 @@ class WsMessageHandler:
         """
         from agent_cascade.security_handler import SecurityAdvisorHandler
 
-        # Fix 2 — pass correct args matching constructor signature:
-        #   __init__(self, agent_pool, session, app_state, send_queue, broadcast_fn)
+        # Constructor arg order: __init__(self, agent_pool, session, app_state, send_queue, broadcast_fn)
         sec = SecurityAdvisorHandler(
             self.agent_pool,
             self.session,
@@ -2276,20 +2276,14 @@ class WsMessageHandler:
         """Handle 'edit_message' — edit a message in conversation history.
 
         Apply the edit by identity to BOTH the trimmed pool and the FULL on-disk
-        history (design §5.2), then rewrite the file from the full list. The old code rewrote
-        the whole file from the trimmed pool, destroying pre-marker raw history.
+        history (design §5.2), then rewrite the file from the full list.
         """
         idx = data.get('index')
         content = data.get('content', '')
         target_name = data.get(WsEnvelope.INSTANCE_NAME) or self.session['session_name']
 
         # Get the conversation from pool instance
-        history = []
-        if self.agent_pool:
-            inst = self.agent_pool.get_instance(target_name)
-            if inst is not None:
-                with inst._compression_lock:
-                    history = list(inst.conversation)
+        history = self._pool_conversation(target_name)
 
         from agent_cascade.api_server import _CONTEXT_SUMMARY_RE, COMPRESSION_MARKER, _parse_multimodal_content
         from agent_cascade.llm.schema import CONTENT
@@ -2328,8 +2322,7 @@ class WsMessageHandler:
                 if inst is not None:
                     inst.rebuild_conversation(history)
 
-                    logger_inst = self.agent_pool.get_logger(
-                        target_name, 'Orchestrator' if target_name == self.session['session_name'] else 'SubAgent')
+                    logger_inst = self._get_instance_logger(target_name)
 
                     # Rewrite the FULL on-disk history with the edit applied by identity, so
                     # pre-marker raw messages are preserved (design §5.2). Shrink guard stays
@@ -2365,7 +2358,7 @@ class WsMessageHandler:
                         # otherwise write the full history with the edit applied in place.
                         logger_inst.rewrite_log_with_history(edited_full if full_history else history, caller='ws_edit')
 
-                # Sync instance_state so build_state() sees the edit
+                    # Sync instance_state so build_state() sees the edit
                     self.agent_pool.instance_state[target_name]['messages'] = list(history)
 
         _clear_caches_safely()
@@ -2383,12 +2376,7 @@ class WsMessageHandler:
         """
         target_name = data.get(WsEnvelope.INSTANCE_NAME) or self.session['session_name']
 
-        history = []
-        if self.agent_pool:
-            inst = self.agent_pool.get_instance(target_name)
-            if inst is not None:
-                with inst._compression_lock:
-                    history = list(inst.conversation)
+        history = self._pool_conversation(target_name)
 
         indices = data.get('indices', [])
 
@@ -2401,8 +2389,7 @@ class WsMessageHandler:
 
         logger_inst = None
         if self.agent_pool:
-            logger_inst = self.agent_pool.get_logger(
-                target_name, 'Orchestrator' if target_name == self.session['session_name'] else 'SubAgent')
+            logger_inst = self._get_instance_logger(target_name)
 
         full_history = logger_inst.get_full_history() if logger_inst is not None else []
 
@@ -2573,11 +2560,10 @@ class WsMessageHandler:
     async def handle_inject(self, data: dict) -> None:
         """Handle 'inject' — enqueue a message into an agent's queue."""
         text = data.get('text', '').strip()
-        target = data.get('target_agent') or self.session.get('session_name', 'Maine')
+        target = data.get('target_agent') or self.session.get('session_name', DEFAULT_SESSION_NAME)
         if text and self.agent_pool:
             # Route through the shared user-message parse path so /goal rewriting
-            # (todo.md:160) and image handling apply here too — this endpoint was a
-            # bypass of _parse_multimodal_content.
+            # and image handling apply here too.
             from agent_cascade.api_server import _parse_multimodal_content
             self.agent_pool.enqueue_message(target, _parse_multimodal_content(text))
 
@@ -2592,7 +2578,7 @@ class WsMessageHandler:
 
         from agent_cascade.log import logger
 
-        instance_name = data.get(WsEnvelope.INSTANCE_NAME) or self.session.get('session_name', 'Maine')
+        instance_name = data.get(WsEnvelope.INSTANCE_NAME) or self.session.get('session_name', DEFAULT_SESSION_NAME)
         try:
             message_index = int(data.get(WsEnvelope.MESSAGE_INDEX, 0))
         except (ValueError, TypeError):
@@ -2602,5 +2588,3 @@ class WsMessageHandler:
         removed = self.agent_pool.dismiss_queue_message(instance_name, message_index)
         if removed:
             await self._broadcast()
-
-    # ── Internal helpers (none needed — SecurityAdvisorHandler handles everything) ──
