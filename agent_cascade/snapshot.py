@@ -1274,6 +1274,18 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
         # Re-apply after rebuild_conversation (5a) zeroed it (agent_instance.py:756).
         inst._last_actual_token_count = snap.token_counters['last_actual_token_count']
 
+    # Phase 5f — close dangling tool calls left by a hard-killed session (data-level; runs
+    # right after 5a rebuilt the conversation, before the state/graph phases). A SIGKILL can
+    # interrupt the engine mid-tool before its orphan handler runs, so the on-disk log ends in
+    # an assistant function_call with no matching FUNCTION result; a restored conversation
+    # carrying that orphan 400s on the next LLM call. Reuses the park path's
+    # _inject_killed_tool_result as the single source of truth: it pairs by function_id,
+    # appends the standard killed close under _compression_lock, and mirrors the close to the
+    # on-disk JSONL. No-op when every trailing call is already answered (the park path already
+    # closed it and 5a replayed that close into the rebuilt conversation).
+    for name in envelope.instances:
+        _inject_killed_tool_result(pool, pool.instances[name], name)
+
     # Phase 5b — resume classification (data-level; state writes under each instance lock).
     for name, snap in envelope.instances.items():
         inst = pool.instances[name]
@@ -1628,6 +1640,10 @@ def _msg_get(msg, key, default=None):
 def _inject_killed_tool_result(pool, inst, name: str) -> None:
     """Close a force-halted turn's dangling tool calls with the standard killed result.
 
+    Called from both the park path (``_force_halt_turn``: a force-halted wedged turn) and the
+    boot/restore path (``restore_fleet_snapshot`` Phase 5f: a log left dangling by a SIGKILL
+    mid-tool). Either way it is a no-op when every trailing call is already answered.
+
     Mirrors ``tool_execution._handle_orphaned_tool_calls`` in SHAPE: for every trailing
     assistant ``function_call`` (this codebase uses the legacy single-call model — the id
     lives in ``extra.function_id``) that has NO matching FUNCTION result yet, append one
@@ -1637,16 +1653,19 @@ def _inject_killed_tool_result(pool, inst, name: str) -> None:
     LLM call. If the turn has no unpaired call, nothing is appended — a lone FUNCTION
     result with no matching call is itself an invalid shape and would 400 on replay.
 
-    This is a best-effort coherence close at park time for a turn whose engine thread is
-    wedged in a blocking tool and may never reach the live orphan handler. The FUNCTION
-    close below is appended under ``inst._compression_lock`` -- the same lock the engine's
-    ``_handle_orphaned_tool_calls`` serializes on -- but that lock only SERIALIZES the two
-    appends against interleaving; it does NOT by itself stop the double-close. What
-    discards a tool that unblocks mid-park is the identity halt: the run-loop turn-boundary
-    gate (engine/run_loop.py) and the engine-side ``_swap_identity_lost`` guard
-    (engine/tool_execution.py) drop the late real result once this instance has been parked
-    out of ``pool.instances``, so exactly one FUNCTION result -- this killed close -- stands
-    per function_id.
+    This is a best-effort coherence close. On the park path it repairs a turn whose engine
+    thread is wedged in a blocking tool and may never reach the live orphan handler; on the
+    boot/restore path it repairs a conversation whose on-disk log was cut off mid-tool by a
+    hard kill. On PARK the FUNCTION close below is appended under ``inst._compression_lock``
+    -- the same lock the engine's ``_handle_orphaned_tool_calls`` serializes on -- but that
+    lock only SERIALIZES the two appends against interleaving; it does NOT by itself stop the
+    double-close. What discards a tool that unblocks mid-park is the identity halt: the run-loop
+    turn-boundary gate (engine/run_loop.py) and the engine-side ``_swap_identity_lost`` guard
+    (engine/tool_execution.py) drop the late real result once this instance has been parked out
+    of ``pool.instances``, so exactly one FUNCTION result -- this killed close -- stands per
+    function_id. On the boot/restore path no run thread exists for the freshly-rebuilt
+    instance, so the lock is uncontended and the ``answered_ids`` scan alone guarantees one
+    close per function_id.
     Best-effort throughout: a double without a list ``conversation`` is skipped silently.
     """
     from agent_cascade.llm.schema import FUNCTION, Message
@@ -1691,20 +1710,31 @@ def _inject_killed_tool_result(pool, inst, name: str) -> None:
                 if fc is None:
                     continue
                 call_name = _msg_get(fc, 'name') or _msg_get(m, 'name')
-                call_id = (_msg_get(m, 'extra') or {}).get('function_id') or ORPHAN_TOOL_CALL_ID
-                if (call_id and call_id in answered_ids) or (call_name and call_name in answered_names):
-                    continue
+                raw_id = (_msg_get(m, 'extra') or {}).get('function_id')
+                if raw_id:
+                    # id-present: the engine stamps function_id on every FUNCTION result (real
+                    # id or the ORPHAN sentinel), so id-pairing is complete. A name match to an
+                    # EARLIER answered call of the same name must NOT suppress this still-open
+                    # trailing call — that is the dominant SIGKILL-mid-tool case (a tool the
+                    # agent used earlier in the conversation).
+                    if raw_id in answered_ids:
+                        continue
+                else:
+                    # id-less: best-effort name fallback; the synthetic close carries the ORPHAN sentinel.
+                    raw_id = ORPHAN_TOOL_CALL_ID
+                    if call_name and call_name in answered_names:
+                        continue
                 fn_msg = Message(
                     role=FUNCTION, name=call_name or 'stack_swap', content=text,
-                    extra={'function_id': call_id, 'tool_success': False},
+                    extra={'function_id': raw_id, 'tool_success': False},
                 )
                 conversation.append(fn_msg)
                 injected.append(fn_msg)
-                answered_ids.add(call_id)
+                answered_ids.add(raw_id)
                 if call_name:
                     answered_names.add(call_name)
     except Exception as e:  # noqa: BLE001 — schema build must never abort the park
-        logger.debug('[STACK_SWAP] could not inject killed-tool result for %s: %s', name, e)
+        logger.debug('[STACK_OPS] could not inject killed-tool result for %s: %s', name, e)
 
     # Mirror the injected closes to the on-disk JSONL so the restored log is coherent.
     # Mirrors only what THIS call appended (``injected``), kept OUTSIDE the compression
@@ -1721,7 +1751,7 @@ def _inject_killed_tool_result(pool, inst, name: str) -> None:
                     'metadata': {'instance_name': name},
                 })
     except Exception as e:  # noqa: BLE001 — logging the discarded turn is non-critical
-        logger.debug('[STACK_SWAP] could not log killed-tool result for %s: %s', name, e)
+        logger.debug('[STACK_OPS] could not log killed-tool result for %s: %s', name, e)
 
 
 def _force_halt_turn(pool, inst, name: str) -> Optional[str]:

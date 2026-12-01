@@ -353,6 +353,186 @@ def test_append_to_captured_log_is_tolerant_and_replays_tail(pool, tmp_path, mon
     assert len(pool.instances[WORKER].conversation) == captured_count + 1
 
 
+# ── boot/restore dangling tool-call closure (Phase 5f) ──────────────────────
+
+def _write_dangling_call_log(path, instance_name):
+    """Write a real JSONL log ending in an assistant function_call with NO matching
+    FUNCTION result — the shape a SIGKILL leaves when the engine dies mid-tool before its
+    orphan handler runs. Returns ``(message_count, function_id)``."""
+    func_id = 'dangling-call-1'
+    messages = [
+        {'role': 'user', 'content': 'please run a command'},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'shell_cmd', 'arguments': '{"command":"sleep 999"}'},
+         'extra': {'function_id': func_id}},
+    ]
+    _write_raw_jsonl(path, instance_name, messages)
+    return len(messages), func_id
+
+
+def _write_answered_call_log(path, instance_name):
+    """Write a well-formed JSONL log: an assistant function_call whose matching FUNCTION
+    result IS present. Phase 5f must treat this as a strict no-op."""
+    func_id = 'answered-call-1'
+    messages = [
+        {'role': 'user', 'content': 'run it'},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'shell_cmd', 'arguments': '{}'},
+         'extra': {'function_id': func_id}},
+        {'role': 'function', 'name': 'shell_cmd', 'content': 'ok',
+         'extra': {'function_id': func_id}},
+    ]
+    _write_raw_jsonl(path, instance_name, messages)
+    return len(messages), func_id
+
+
+def _write_raw_jsonl(path, instance_name, message_dicts):
+    """Write 1 metadata line + the given message-dict lines (raw tail control)."""
+    lines = [json.dumps({'metadata': {'instance_name': instance_name}})]
+    lines.extend(json.dumps(m) for m in message_dicts)
+    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+class _MirrorLogger:
+    """LoggerDouble stand-in that ALSO exposes ``log_message``. Capture still resolves the
+    log path through ``.log_path``; restore Phase 5f's JSONL mirror then appends the injected
+    close here, so the on-disk mirror is observable without a real AgentInstanceLogger."""
+
+    def __init__(self, path):
+        self.log_path = str(path)
+        self.logged = []
+
+    def log_message(self, entry):
+        self.logged.append(entry)
+
+
+def _role(msg):
+    """Read ``role`` off a rebuilt conversation entry (Message object or dict)."""
+    return msg.get('role') if isinstance(msg, dict) else getattr(msg, 'role', None)
+
+
+def _extra(msg):
+    """Read the ``extra`` dict off a rebuilt conversation entry (Message object or dict)."""
+    return (msg.get('extra') if isinstance(msg, dict) else getattr(msg, 'extra', None)) or {}
+
+
+def test_restore_closes_dangling_tool_call_on_boot(pool, tmp_path, monkeypatch):
+    """Boot/restore coherence (Phase 5f): a hard-killed session's log ends in an unpaired
+    assistant function_call (no FUNCTION result). restore_fleet_snapshot must close it with
+    exactly one paired killed FUNCTION result, and mirror that close to the on-disk JSONL, so
+    the rebuilt conversation is valid-to-API."""
+    from agent_cascade.llm.schema import FUNCTION
+
+    make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
+    _write_all(tmp_path, pool, count=2)                  # ROOT/PARKED/PLAIN well-formed
+    n, func_id = _write_dangling_call_log(tmp_path / 'worker.jsonl', WORKER)
+    mirror = _MirrorLogger(tmp_path / 'worker.jsonl')
+    pool.instance_loggers[WORKER] = mirror               # observe Phase 5f's disk mirror
+
+    env = capture_fleet_snapshot(pool)
+    _dismiss(pool)
+    restore_fleet_snapshot(pool, env)
+
+    conv = pool.instances[WORKER].conversation
+    fn = [m for m in conv if _role(m) == FUNCTION]
+    assert len(fn) == 1, 'the dangling call must be closed by exactly one FUNCTION result'
+    ex = _extra(fn[0])
+    assert ex.get('function_id') == func_id, 'close must pair to the dangling call id'
+    assert ex.get('tool_success') is False
+    expected = snapshot.KILLED_TOOL_RESULT_TEXT.format(inst_name=WORKER)
+    content = fn[0].get('content') if isinstance(fn[0], dict) else getattr(fn[0], 'content', None)
+    assert content == expected
+    assert len(conv) == n + 1, 'exactly the restored messages plus the one injected close'
+    # On-disk mirror ran exactly once, mirroring the same close.
+    assert len(mirror.logged) == 1, 'Phase 5f must mirror the injected close to disk once'
+    assert _extra(mirror.logged[0]).get('function_id') == func_id
+
+
+def test_restore_is_noop_on_wellformed_tool_log(pool, tmp_path, monkeypatch):
+    """Strict no-op: a well-formed log where every function_call already has its matching
+    FUNCTION result must be untouched by Phase 5f — no extra result, no disk mirror."""
+    from agent_cascade.llm.schema import FUNCTION
+
+    make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
+    _write_all(tmp_path, pool, count=2)
+    n, _ = _write_answered_call_log(tmp_path / 'worker.jsonl', WORKER)
+    mirror = _MirrorLogger(tmp_path / 'worker.jsonl')
+    pool.instance_loggers[WORKER] = mirror
+
+    env = capture_fleet_snapshot(pool)
+    _dismiss(pool)
+    restore_fleet_snapshot(pool, env)
+
+    conv = pool.instances[WORKER].conversation
+    assert len(conv) == n, 'well-formed log must restore verbatim (no injected close)'
+    assert sum(1 for m in conv if _role(m) == FUNCTION) == 1, "only the log's own result remains"
+    assert mirror.logged == [], 'Phase 5f injects nothing -> nothing mirrored to disk'
+
+
+def _write_repeated_name_dangling_log(path, instance_name):
+    """Write a log with an EARLIER answered ``shell_cmd`` turn (call + matching FUNCTION
+    result, same tool name) followed by a TRAILING dangling ``shell_cmd`` call (different id,
+    no result). The old name-OR pairing predicate masked the trailing call because
+    'shell_cmd' was already in ``answered_names`` from the earlier turn — the dominant
+    SIGKILL-mid-tool case for any tool the agent used earlier. Returns
+    ``(message_count, trailing_function_id, earlier_function_id)``."""
+    earlier_id = 'answered-earlier-1'
+    trailing_id = 'trailing-dangling-2'
+    messages = [
+        {'role': 'user', 'content': 'run ls then sleep'},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'shell_cmd', 'arguments': '{"command":"ls"}'},
+         'extra': {'function_id': earlier_id}},
+        {'role': 'function', 'name': 'shell_cmd', 'content': 'listed',
+         'extra': {'function_id': earlier_id}},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'shell_cmd', 'arguments': '{"command":"sleep 999"}'},
+         'extra': {'function_id': trailing_id}},
+    ]
+    _write_raw_jsonl(path, instance_name, messages)
+    return len(messages), trailing_id, earlier_id
+
+
+def _content(msg):
+    return msg.get('content') if isinstance(msg, dict) else getattr(msg, 'content', None)
+
+
+def test_restore_closes_dangling_call_after_earlier_same_name_answer(pool, tmp_path, monkeypatch):
+    """Reviewer-found regression: a trailing dangling ``shell_cmd`` whose NAME was already
+    answered by an EARLIER turn must still be closed. The old predicate's name-OR suppressed
+    it (same tool name present in ``answered_names`` from the earlier turn) -> it stayed open
+    and the next LLM call 400s. This test goes RED if the name-OR is restored."""
+    from agent_cascade.llm.schema import FUNCTION
+
+    make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
+    _write_all(tmp_path, pool, count=2)
+    n, trailing_id, earlier_id = _write_repeated_name_dangling_log(
+        tmp_path / 'worker.jsonl', WORKER)
+    mirror = _MirrorLogger(tmp_path / 'worker.jsonl')
+    pool.instance_loggers[WORKER] = mirror
+
+    env = capture_fleet_snapshot(pool)
+    _dismiss(pool)
+    restore_fleet_snapshot(pool, env)
+
+    conv = pool.instances[WORKER].conversation
+    fn = [m for m in conv if _role(m) == FUNCTION]
+    assert len(fn) == 2, 'the earlier answered result plus exactly one injected close'
+    # The injected close pairs to the TRAILING call's id (id-pairing, not masked by name).
+    closes = [m for m in fn if _extra(m).get('function_id') == trailing_id]
+    assert len(closes) == 1, 'exactly one close for the trailing dangling call'
+    assert _extra(closes[0]).get('tool_success') is False
+    assert _content(closes[0]) == snapshot.KILLED_TOOL_RESULT_TEXT.format(inst_name=WORKER)
+    # The earlier answered turn is untouched: its own result remains, never re-closed.
+    earlier = [m for m in fn if _extra(m).get('function_id') == earlier_id]
+    assert len(earlier) == 1, 'the earlier answered call must not be re-closed'
+    assert _content(earlier[0]) == 'listed', 'the earlier answered result must be preserved verbatim'
+    assert len(conv) == n + 1, 'restored messages plus the one injected trailing close'
+    # Disk mirror records only the new close.
+    assert len(mirror.logged) == 1, 'Phase 5f mirrors exactly the one injected close'
+    assert _extra(mirror.logged[0]).get('function_id') == trailing_id
+
+
 def test_validate_refuses_same_size_rewritten_prefix(pool, tmp_path, monkeypatch):
     """BUG_0345: a same-size, in-place rewrite of the captured prefix is corruption —
     it is refused by the prefix-hash comparison (size >= offset, so the truncation guard
