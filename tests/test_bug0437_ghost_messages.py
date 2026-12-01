@@ -357,3 +357,118 @@ def test_quick_emits_ghost_and_never_persists(monkeypatch):
     assert pool.enqueued == []
     assert started == []
     assert len(instance.conversation) == 1
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# on_complete wiring (the completion-push path added for the /quick UI notification).
+# The bare-ghost tests above fire with trigger_job mocked and no running loop; these pin
+# the parts that only exist once the callback is real: attaching it under a loop, omitting
+# it off the loop, and the callback body re-syncing the session and pushing the result.
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_ui_cmd_quick_attaches_on_complete_under_running_loop(monkeypatch):
+    """Under a running event loop _ui_cmd_quick hands trigger_job a non-None on_complete."""
+    import asyncio
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, pool, *_ = _make_handler()
+    captured = {}
+
+    def _fake_trigger(pool_, job_id, payload, ui_cfg=None, effort=None, on_complete=None):
+        captured['on_complete'] = on_complete
+        captured['effort'] = effort
+        return 1
+
+    with patch('agent_cascade.job_driver.trigger_job', side_effect=_fake_trigger):
+        async def _run():
+            return handler._ui_cmd_quick('low hi')
+        asyncio.run(_run())
+
+    assert captured['on_complete'] is not None, 'no callback attached despite a running loop'
+    assert captured['effort'] == 'low'
+
+
+def test_ui_cmd_quick_omits_on_complete_without_running_loop(monkeypatch):
+    """Off the loop (plain unit-test drive) it passes on_complete=None and never crashes."""
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, pool, *_ = _make_handler()
+    captured = {}
+
+    def _fake_trigger(pool_, job_id, payload, ui_cfg=None, effort=None, on_complete=None):
+        captured['on_complete'] = on_complete
+        return 1
+
+    with patch('agent_cascade.job_driver.trigger_job', side_effect=_fake_trigger):
+        reply = handler._ui_cmd_quick('hi')  # no running loop here
+    assert captured['on_complete'] is None, 'attached a callback with no loop to push onto'
+    assert 'Quick job queued' in reply
+
+
+def _capture_scheduled_push(monkeypatch, handler):
+    """Swap run_coroutine_threadsafe for a recorder and stub the state refresh.
+
+    Returns (scheduled_coros, refreshes). The push is driven manually by the caller with
+    _drive so the re-sync/ghost/refresh logic runs without a live event loop.
+    """
+    import agent_cascade.ws_handlers as ws_handlers
+    scheduled = []
+    monkeypatch.setattr(ws_handlers.asyncio, 'run_coroutine_threadsafe',
+                        lambda coro, loop: scheduled.append(coro))
+    refreshes = []
+
+    async def _fake_refresh(data):
+        refreshes.append(data)
+    handler.handle_request_state = _fake_refresh
+    return scheduled, refreshes
+
+
+def test_quick_on_complete_resyncs_pushes_ghost_and_refreshes(monkeypatch):
+    """The completion callback re-syncs session_name, broadcasts a ghost, refreshes state."""
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, pool, instance, broadcasts, _ = _make_handler()
+    pool.instances = {INSTANCE: instance}            # restored main is back in the pool
+    handler.session['session_name'] = 'StaleRoot'    # UI had fallen back to root
+
+    scheduled, refreshes = _capture_scheduled_push(monkeypatch, handler)
+    cb = handler._make_quick_on_complete(loop=object())
+    cb({'status': 'ok', 'output': 'the answer', 'main_instance_name': INSTANCE})
+
+    assert len(scheduled) == 1
+    _drive(scheduled[0])
+    # The two user-visible symptoms are both fixed: no root fallback, result is shown.
+    assert handler.session['session_name'] == INSTANCE
+    ghost = _last_ghost(broadcasts)
+    assert ghost[MESSAGE_KEY] == '✅ Quick job done: the answer'
+    assert ghost[INSTANCE_KEY] == INSTANCE
+    assert refreshes == [{WsEnvelope.INSTANCE: INSTANCE}]
+
+
+def test_quick_on_complete_error_status_skips_resync(monkeypatch):
+    """An errored job with no main_instance_name leaves session_name untouched."""
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, pool, instance, broadcasts, _ = _make_handler()
+    pool.instances = {INSTANCE: instance}
+    handler.session['session_name'] = INSTANCE
+
+    scheduled, _refreshes = _capture_scheduled_push(monkeypatch, handler)
+    cb = handler._make_quick_on_complete(loop=object())
+    cb({'status': 'error', 'job_id': 'quick'})  # no main_instance_name, no output
+    _drive(scheduled[0])
+
+    assert handler.session['session_name'] == INSTANCE  # nothing to re-sync to
+    ghost = _last_ghost(broadcasts)
+    assert ghost[MESSAGE_KEY] == '⚠️ Quick job error'
+
+
+def test_quick_on_complete_swallows_internal_fault(monkeypatch):
+    """A callback whose push setup faults must not raise into the job worker."""
+    import agent_cascade.ws_handlers as ws_handlers
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    handler, *_ = _make_handler()
+
+    def _boom(coro, loop):
+        raise RuntimeError('loop gone away')
+    monkeypatch.setattr(ws_handlers.asyncio, 'run_coroutine_threadsafe', _boom)
+
+    cb = handler._make_quick_on_complete(loop=object())
+    cb({'status': 'ok', 'output': 'x', 'main_instance_name': INSTANCE})  # must not raise

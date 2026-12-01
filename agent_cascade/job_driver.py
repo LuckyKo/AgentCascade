@@ -129,7 +129,7 @@ def _job_instance_name(job_id: str) -> str:
     return f'{JOB_INSTANCE_PREFIX}{slug}_{int(time.time() * 1000)}'
 
 
-def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None) -> dict:
+def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_complete=None) -> dict:
     """Run one job to completion and guarantee main is restored afterwards.
 
     Sequence (main restoration is unconditional once a park succeeds):
@@ -164,6 +164,14 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None) -> dict:
         ui_cfg: Optional per-run UI config forwarded to ``execute_agent_turn``.
         effort: Optional per-trigger effort notch override; when ``None`` the job
             definition's own ``effort`` is used.
+        on_complete: Optional callback invoked ONCE on the worker thread, in the
+            ``finally``, after the swap-back has completed (successfully or not), with
+            the final result dict as its sole argument. The restored main stack's root
+            id is surfaced to it as ``result['main_instance_name']`` when the restore
+            succeeded, so a WebUI ``/quick`` caller can re-sync its routing identity to
+            the resumed session. It runs off the caller's event loop, so any async work
+            must hop back via ``asyncio.run_coroutine_threadsafe``; a raising callback
+            is logged and swallowed — it can never corrupt the result or the pool.
 
     Returns:
         dict with ``status`` (``ok`` / ``skipped`` / ``error``); ``ok`` also carries
@@ -258,6 +266,14 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None) -> dict:
             logger.exception('[JOB] job-stack park during swap-back failed for %r', job_id)
         try:
             snapshot.activate_stack(pool, main_env, gate_checked=True)
+            # Surface the restored main stack's root id so an on_complete consumer
+            # (the WebUI /quick path) can re-sync its routing identity to the resumed
+            # session. ``main_env.stack_id`` is exactly the id activate_stack re-pointed
+            # the registry at; getattr-guarded so an opaque test envelope never faults
+            # the restoration path.
+            _main_sid = getattr(main_env, 'stack_id', None)
+            if _main_sid:
+                result['main_instance_name'] = _main_sid
         except Exception:
             logger.critical(
                 '[JOB] MAIN RESTORE FAILED for job %r — manual recovery required',
@@ -275,6 +291,19 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None) -> dict:
         # run un-stopped. Only touched when we actually cleared it.
         if stopped_toggled:
             pool.stopped = _prior_stopped
+        # 6. Notify the caller (if any) that the job finished and the swap-back ran.
+        # This is the LAST step of the finally so it fires regardless of whether the
+        # job itself raised, the job-stack park failed, or main's activation failed —
+        # the one thing every consumer (the WebUI /quick path above all) must be able
+        # to rely on is "the foreground is back, here is what the job produced". It
+        # runs on this worker thread, never the caller's event loop, so a WebUI
+        # consumer hops back via run_coroutine_threadsafe; a raising callback is logged
+        # and swallowed so it can never corrupt the result or the (restored) pool.
+        if on_complete is not None:
+            try:
+                on_complete(result)
+            except Exception:
+                logger.exception('[JOB] on_complete callback failed for %r', job_id)
 
     return result
 
@@ -321,18 +350,21 @@ class _JobWorker:
         self._thread = threading.Thread(target=self._run, name='JobWorker', daemon=True)
         self._thread.start()
 
-    def push(self, job_id: str, payload, ui_cfg, effort=None) -> int:
+    def push(self, job_id: str, payload, ui_cfg, effort=None, on_complete=None) -> int:
         """Queue a trigger. Raises :class:`JobStackFull` if the stack is at capacity.
 
         ``effort`` is an optional per-trigger notch override carried to ``run_job``;
-        ``None`` means "use the job definition's own effort".
+        ``None`` means "use the job definition's own effort". ``on_complete`` is an
+        optional callback forwarded to ``run_job`` and invoked there on the worker
+        thread after the swap-back; ``None`` for REST/Telegram triggers that have no
+        UI to notify.
 
         Returns the resulting stack depth on success.
         """
         with self._cv:
             if len(self._stack) >= self._depth:
                 raise JobStackFull(f'job stack full (depth {self._depth})')
-            self._stack.append((job_id, payload, ui_cfg, effort))
+            self._stack.append((job_id, payload, ui_cfg, effort, on_complete))
             self._cv.notify()
             return len(self._stack)
 
@@ -343,13 +375,13 @@ class _JobWorker:
                     self._cv.wait()
                 if self._stop:
                     return  # clean shutdown: drop any pending queue
-                job_id, payload, ui_cfg, effort = self._stack.pop()  # LIFO: most-recent first
+                job_id, payload, ui_cfg, effort, on_complete = self._stack.pop()  # LIFO: most-recent first
             job_def = _ensure_job_registry(self._pool).get(job_id)
             if job_def is None or not job_def.get('enabled', True):
                 logger.debug('[JOB] queued job %r vanished/disabled; skipped', job_id)
                 continue
             try:
-                run_job(self._pool, job_def, payload, ui_cfg, effort=effort)
+                run_job(self._pool, job_def, payload, ui_cfg, effort=effort, on_complete=on_complete)
             except Exception:
                 logger.exception('[JOB] worker run_job failed for %r', job_id)
 
@@ -390,7 +422,7 @@ def _ensure_job_worker(pool) -> _JobWorker:
     return worker
 
 
-def trigger_job(pool, job_id: str, payload, ui_cfg=None, effort=None) -> int:
+def trigger_job(pool, job_id: str, payload, ui_cfg=None, effort=None, *, on_complete=None) -> int:
     """Validate a job trigger and stack it for serial execution.
 
     Rejects an unknown or disabled job with :class:`JobNotFound` and an at-capacity
@@ -398,12 +430,15 @@ def trigger_job(pool, job_id: str, payload, ui_cfg=None, effort=None) -> int:
     most-recently-triggered-first, on the worker thread. Returns the resulting stack
     depth. The trigger is non-blocking (it only validates and pushes), so callers never
     wait on the job itself. ``effort`` is an optional per-trigger notch override; when
-    ``None`` the job definition's own effort is used at run time.
+    ``None`` the job definition's own effort is used at run time. ``on_complete`` is an
+    optional callback carried to ``run_job`` and invoked there on the worker thread after
+    the swap-back — the WebUI ``/quick`` path uses it to push the result and re-sync the
+    session; REST and Telegram pass nothing (``None``).
     """
     job_def = _ensure_job_registry(pool).get(job_id)
     if job_def is None or not job_def.get('enabled', True):
         raise JobNotFound(f'job {job_id!r} not found or disabled')
-    return _ensure_job_worker(pool).push(job_id, payload, ui_cfg, effort)
+    return _ensure_job_worker(pool).push(job_id, payload, ui_cfg, effort, on_complete)
 
 
 # ──────────────────────────────────────────────────────────────────────────────

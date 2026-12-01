@@ -190,3 +190,38 @@ def test_builtin_quick_job_carries_empty_system_prompt():
     from agent_cascade.job_registry import build_builtin_quick_job
 
     assert build_builtin_quick_job()['system_prompt'] == ''
+
+
+def test_run_job_on_complete_fires_after_real_restore_with_main_id(monkeypatch, tmp_path):
+    """The WS completion callback fires after the REAL restore, with the main root id.
+
+    This is the gap the mocked unit tests above cannot cover: they stub activate_stack, so
+    they prove run_job's call order but not that the WebUI callback path — which re-syncs
+    session_name and pushes the result — runs once the *real* park/restore has handed the
+    parked fleet back. Here the whole swap runs for real; the callback snapshots pool
+    membership AT FIRE TIME, so "ran after the restore" is observed, not assumed.
+    """
+    pool = _nested_fleet(tmp_path)
+    recorded = {'system_prompts': [], 'prompts': []}
+    _stub_llm_seams(monkeypatch, pool, tmp_path, recorded)
+
+    seen = []
+
+    def on_complete(result):
+        # Snapshot the live pool at callback time: if run_job fired the callback before
+        # activate_stack re-seeded the fleet, these would be absent/empty.
+        seen.append({
+            'status': result.get('status'),
+            'main': result.get('main_instance_name'),
+            'fleet_back': all(n in pool.instances for n in (MAIN, CHILD, GRANDCHILD)),
+        })
+
+    result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello', on_complete=on_complete)
+
+    assert result['status'] == 'ok', result
+    assert len(seen) == 1, f'on_complete fired {len(seen)} times, expected exactly once'
+    assert seen[0]['status'] == 'ok'
+    # run_job surfaced the restored main's root id (the double's canonical depth-0 root).
+    assert seen[0]['main'] == MAIN
+    # The callback ran only after the real restore re-seeded the whole parked fleet.
+    assert seen[0]['fleet_back'] is True

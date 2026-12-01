@@ -906,6 +906,65 @@ class WsMessageHandler:
             lines.append(f'  {name}: {model} ({state}){suffix}')
         return '\n'.join(lines)
 
+    def _make_quick_on_complete(self, loop) -> Callable[[dict], None]:
+        """Build the ``/quick`` job-completion callback bound to the UI event loop.
+
+        The returned callback is invoked by ``job_driver.run_job`` on its **worker
+        thread** after the swap-back (in the ``finally``, so even on a failed job). That
+        thread has no event loop of its own, so every UI touch is hopped back onto
+        ``loop`` — the event loop captured here while the command was issued on it —
+        via :func:`asyncio.run_coroutine_threadsafe`. Keeping the session mutation
+        inside the scheduled coroutine means ``session``/UI are only ever written on the
+        loop thread, exactly like every other ``handle_*`` method (the per-connection
+        ``session`` dict has no lock for ``session_name``).
+
+        The callback does two things the bare fire-and-forget ``/quick`` reply could not:
+        re-sync ``session['session_name']`` to the restored main instance (so the UI no
+        longer falls back to root after the stack swap), and push the job result so the
+        user sees it finished. It is deliberately exception-safe: a fault here must never
+        propagate into the worker.
+        """
+        def _on_job_done(result: dict) -> None:
+            try:
+                status = result.get('status') or 'failed'
+                if status == 'ok':
+                    output = result.get('output') or '(no output)'
+                    text = f'✅ Quick job done: {output}'
+                else:
+                    reason = result.get('reason')
+                    text = f'⚠️ Quick job {status}: {reason}' if reason else f'⚠️ Quick job {status}'
+                # ``run_job`` only sets this on a successful main restore, and the
+                # ``in instances`` guard below is the backstop if it ever did not.
+                main_name = result.get('main_instance_name')
+
+                async def _push():
+                    # Re-sync routing identity BEFORE pushing so the ghost target and the
+                    # state refresh address the resumed session, not root.
+                    if (main_name and self.agent_pool is not None
+                            and main_name in self.agent_pool.instances):
+                        self.session['session_name'] = main_name
+                    target = self._resolve_instance_name({})
+                    await self.broadcast_fn({
+                        WsEnvelope.TYPE: MsgType.GHOST_MESSAGE,
+                        WsEnvelope.INSTANCE_NAME: target,
+                        WsEnvelope.MESSAGE: text,
+                    })
+                    # Force-resync the (now-correct) session so its chat re-renders.
+                    await self.handle_request_state({WsEnvelope.INSTANCE: target})
+
+                coro = _push()
+                try:
+                    asyncio.run_coroutine_threadsafe(coro, loop)
+                except Exception:
+                    # run_coroutine_threadsafe raised (loop closed, etc.) — the coroutine
+                    # was created but will never be driven, so close it explicitly rather
+                    # than leaking an un-awaited coroutine to GC (ResourceWarning).
+                    coro.close()
+                    raise
+            except Exception:
+                logger.exception('[JOB] failed to schedule /quick result push to UI')
+        return _on_job_done
+
     def _ui_cmd_quick(self, args: str = '') -> str:
         """Build the `/quick` reply — stack a quick-job trigger and report immediately.
 
@@ -943,8 +1002,20 @@ class WsMessageHandler:
 
         from agent_cascade.job_driver import JobNotFound, JobStackFull, trigger_job
         from agent_cascade.job_registry import BUILTIN_QUICK_JOB_ID
+
+        # The job runs on a worker thread; its completion callback must hop back onto
+        # this handler's event loop to touch the UI. Capture the loop now (we are running
+        # on it, since _ui_command_reply is called from the async handle_message). When
+        # there is none (e.g. a pure coroutine drive in a unit test), skip the callback —
+        # there is no UI loop to push to anyway.
         try:
-            trigger_job(self.agent_pool, BUILTIN_QUICK_JOB_ID, {'text': text}, effort=effort)
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        on_complete = self._make_quick_on_complete(loop) if loop is not None else None
+        try:
+            trigger_job(self.agent_pool, BUILTIN_QUICK_JOB_ID, {'text': text},
+                        effort=effort, on_complete=on_complete)
         except JobNotFound as e:
             logger.warning('/quick trigger rejected: %s', e)
             return f'⚠️ Quick job not available: {e}'

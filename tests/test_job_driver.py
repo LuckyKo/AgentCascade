@@ -373,3 +373,101 @@ def test_execute_agent_turn_runs_to_completion_with_stubbed_llm(monkeypatch, tmp
     from agent_cascade.agent_instance import AgentState
     assert inst.state == AgentState.IDLE, \
         f'turn did not terminate cleanly: state={inst.state}'
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# on_complete callback (the /quick WebUI completion-notification path). These pin the
+# contract the UI depends on: it fires exactly once, in the finally AFTER activate_stack,
+# with the result carrying the restored main's root id — and a raising callback never
+# corrupts the result. ``order`` makes "after restore" observable, not assumed.
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def _stub_job_seams(monkeypatch, *, run_impl=None, main_sid='MainMain'):
+    """Patch every ``run_job`` seam with a ``stack_id``-bearing main envelope.
+
+    Unlike the shared ``calls`` fixture's opaque ``MAIN_ENV``, the envelope here carries
+    ``stack_id`` so the restoration path surfaces ``result['main_instance_name']``.
+    Returns ``(pool, order)``, where ``order`` records activate_stack and any on_complete
+    fire the caller appends, so the "callback ran after the restore" invariant is checked.
+    """
+    env = SimpleNamespace(stack_id=main_sid)
+    order = []
+    parked = []
+
+    def park(pool, *, trigger='swap', stack_id=None, **kw):
+        parked.append(trigger)
+        return env if len(parked) == 1 else None  # first parks main, second parks the job
+
+    def activate(pool, envelope, *, gate_checked=False):
+        order.append(('activate', envelope, gate_checked))
+
+    def create(pool, instance_name, system_message_content, max_turns=None):
+        inst = FakeInstance(instance_name)
+        pool.instances[instance_name] = inst
+        return inst
+
+    def run(pool, name, prompt, ui_cfg):
+        if run_impl is not None:
+            return run_impl(pool, name, prompt, ui_cfg)
+        pool.instances[name].conversation.append(Message(role=ASSISTANT, content='final answer'))
+        return iter([])
+
+    monkeypatch.setattr(job_driver.snapshot, 'park_active_stack', park)
+    monkeypatch.setattr(job_driver.snapshot, 'activate_stack', activate)
+    monkeypatch.setattr(job_driver.snapshot, 'register_active_stack', lambda *a, **k: None)
+    import agent_cascade.api_integration as ai
+    import agent_cascade.api_integration_pkg.runner as runner_mod
+    monkeypatch.setattr(ai, 'create_main_agent_instance', create)
+    monkeypatch.setattr(runner_mod, 'execute_agent_turn', run)
+    return FakePool(), order
+
+
+def test_run_job_fires_on_complete_after_activate_with_main_id(monkeypatch):
+    """on_complete fires exactly once, strictly AFTER activate_stack, with the main id."""
+    pool, order = _stub_job_seams(monkeypatch)
+    seen = []
+
+    def on_complete(result):
+        order.append(('on_complete', result['status'], result.get('main_instance_name')))
+        seen.append(dict(result))
+
+    result = job_driver.run_job(pool, dict(JOB), 'hi', on_complete=on_complete)
+
+    assert result['status'] == 'ok'
+    assert result['main_instance_name'] == 'MainMain'
+    # Sequence is load-bearing: the UI re-syncs only after the pool is restored.
+    assert [e[0] for e in order] == ['activate', 'on_complete']
+    assert order[1] == ('on_complete', 'ok', 'MainMain')
+    assert seen == [result]  # the very result run_job returns
+
+
+def test_run_job_fires_on_complete_when_job_raises(monkeypatch):
+    """Even on job failure the finally runs activate_stack then on_complete exactly once."""
+    def boom(pool, name, prompt, ui_cfg):
+        raise RuntimeError('job blew up')
+
+    pool, order = _stub_job_seams(monkeypatch, run_impl=boom)
+    seen = []
+
+    def on_complete(result):
+        order.append(('on_complete',))
+        seen.append(result)
+
+    result = job_driver.run_job(pool, dict(JOB), 'hi', on_complete=on_complete)
+
+    assert result['status'] == 'error'
+    assert [e[0] for e in order] == ['activate', 'on_complete']
+    assert len(seen) == 1 and seen[0]['status'] == 'error'
+
+
+def test_run_job_survives_raising_on_complete(monkeypatch):
+    """A faulty callback must be swallowed: result is intact and nothing propagates."""
+    pool, _order = _stub_job_seams(monkeypatch)
+
+    def bad_callback(result):
+        raise ValueError('callback is broken')
+
+    result = job_driver.run_job(pool, dict(JOB), 'hi', on_complete=bad_callback)
+    assert result['status'] == 'ok'
+    assert result['main_instance_name'] == 'MainMain'
