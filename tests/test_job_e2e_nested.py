@@ -182,9 +182,11 @@ def test_run_job_swaps_back_double_nested_main_usable(monkeypatch, tmp_path):
 
 
 def test_builtin_quick_job_carries_empty_system_prompt():
-    """The builtin quick job ships an empty system_prompt (not the deprecated
-    QUICK_JOB_SYSTEM_PROMPT). run_job turns an empty prompt into the default
-    orchestrator prompt; this pins the data-side contract that makes it happen."""
+    """The builtin quick job ships an empty system_prompt so run_job lets the engine
+    build the default orchestrator prompt instead of a bespoke one. This pins only the
+    data-side contract (the INPUT); the downstream consequence — the self-augmentation
+    skill block actually landing on the system message — is asserted directly in
+    tests/test_quick_job_skill_injection.py."""
     from agent_cascade.job_registry import build_builtin_quick_job
 
     assert build_builtin_quick_job()['system_prompt'] == ''

@@ -816,6 +816,12 @@ def capture_fleet_snapshot(
     excluded = frozenset(exclude_halted)
     halted_instances = [n for n in _snapshot_string_set(pool, '_halted_instances')
                         if n not in excluded]
+    # Defensive (belt-and-suspenders): an instance force-halted THIS park should already
+    # have been excluded via halted_instances, so this subtraction is a no-op today — a
+    # name can only land in _compression_halted after a COMPRESSION halt, and a name
+    # freshly added to forced_new was not yet in that set (it returns was_already_halted,
+    # hence is filtered upstream). Keep it so a future code path that seeds BOTH sets
+    # with a transient park halt can't leak the halt into the restored pool.
     compression_halted = [n for n in _snapshot_string_set(pool, '_compression_halted')
                           if n not in excluded]
     # Freeze the KV triple per instance under each instance's own _state_lock
@@ -1841,13 +1847,14 @@ def park_active_stack(
     # was already halted before this park is a genuine durable halt and must be kept.
     forced_new = set()
     if inflight:
-        logger.warning('[STACK_SWAP] grace window (%.1fs) expired for %d in-flight turn(s), '
-                       'force-halting: %s', grace, len(inflight),
-                       [i.instance_name for i in inflight])
+        logger.debug('[STACK_SWAP] grace window (%.1fs) expired for %d in-flight turn(s), '
+                     'force-halting: %s', grace, len(inflight),
+                     [i.instance_name for i in inflight])
         for inst in inflight:
             n = _force_halt_turn(pool, inst, inst.instance_name)
             if n:
                 forced_new.add(n)
+        # Single informative report of the force-halt event (pre-loop is DEBUG only).
         logger.warning('[STACK_SWAP] force-halted %d in-flight instance(s): %s '
                        '(newly-forced excluded from snapshot: %s)',
                        len(inflight), [i.instance_name for i in inflight], sorted(forced_new))

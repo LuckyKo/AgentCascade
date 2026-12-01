@@ -53,14 +53,19 @@ def create_main_agent_instance(
     """
     if not conversation:  # Changed from "is None" to catch empty list edge case too
         # Build the initial conversation. A non-empty system prompt is prepended as
-        # the system message; an empty/absent one leaves the conversation empty so
-        # the engine's turn setup builds the default orchestrator prompt from the
-        # agent class (used by jobs that carry no bespoke system prompt).
+        # the system message; an empty/absent one seeds a single EMPTY system message
+        # instead of leaving the conversation empty. A default-orchestrator job (no
+        # bespoke prompt) still needs the self-augmentation skill block and Session
+        # Metadata, and both are written onto conv[0] by the helpers below — those
+        # helpers early-return on an empty conversation, so an empty list here would
+        # silently drop them (BUG_0377 follow-up). The empty SYSTEM message also gives
+        # turn_setup._refresh_system_prompt an existing conv[0] to build the default
+        # orchestrator resources/skills onto.
         if system_message_content:
             sys_msg = Message(role=SYSTEM, content=system_message_content)
             conversation = [sys_msg]
         else:
-            conversation = []
+            conversation = [Message(role=SYSTEM, content='')]
 
     instance = pool.create_instance(
         instance_name=instance_name,
@@ -91,8 +96,8 @@ def create_main_agent_instance(
     # gated on empty history (see below), so an existing log's line 2 is never rewritten.
     try:
         from agent_cascade.lifecycle_manager import _stamp_identity_to_instance_name
-        # An empty conversation (no system message — e.g. a job that lets the engine
-        # build the default orchestrator prompt) has nothing to stamp; skip the index.
+        # The fresh path always has a conversation[0] system message (the empty-prompt
+        # branch now seeds one), so this guard only protects a caller-supplied empty list.
         if conversation and isinstance(conversation[0], Message):
             _stamp_identity_to_instance_name(conversation[0], instance_name)
     except Exception as e:
@@ -101,8 +106,12 @@ def create_main_agent_instance(
     # FIX (todo.md:155): Inject the Session Metadata block into the root's system message
     # BEFORE it is logged to JSONL. The sub-agent path does this via lifecycle_manager, but the
     # root bypasses that path — so without this, the block never reaches disk (fresh or restored).
-    # When a system message is present it is conversation[0]; injection is idempotent
-    # and safe. An empty conversation (default-orchestrator job) carries no system message.
+    # conversation[0] is the system Message; injection is idempotent and safe. The
+    # `conversation and isinstance(...)` guard only protects a caller-supplied empty list.
+    # ORDERING COUPLING: skills are injected in the block above, so on the empty-prompt
+    # path conv[0].content is non-empty by now — which is exactly what lets
+    # _inject_metadata_into_message (it returns early on empty content, see
+    # lifecycle_manager) actually write the block. Do not reorder these blocks.
     try:
         from agent_cascade.lifecycle_manager import _inject_metadata_into_message
         if conversation and isinstance(conversation[0], Message):
