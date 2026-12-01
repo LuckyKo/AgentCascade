@@ -244,3 +244,6 @@ def test_execute_agent_turn_runs_to_completion_with_stubbed_llm(monkeypatch, tmp
     assert assistant, f'no assistant message landed; conv={[m.role for m in inst.conversation]}'
     assert 'done' in (assistant[-1].content or ''), \
         f'stubbed final answer missing: {assistant[-1].content!r}'
+    from agent_cascade.agent_instance import AgentState
+    assert inst.state == AgentState.IDLE, \
+        f'turn did not terminate cleanly: state={inst.state}'

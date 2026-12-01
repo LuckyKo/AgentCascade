@@ -965,8 +965,12 @@ def build_jobs_router(agent_pool) -> 'APIRouter':
         if agent_pool is None:
             return JSONResponse(status_code=500, content={'message': 'No agent pool'})
         from agent_cascade.job_registry import _ensure_job_registry
-        stored = await asyncio.to_thread(
-            lambda: _ensure_job_registry(agent_pool).upsert(data or {}))
+        try:
+            stored = await asyncio.to_thread(
+                lambda: _ensure_job_registry(agent_pool).upsert(data or {}))
+        except Exception as e:  # noqa: BLE001 — clean JSON body instead of a raw 500 traceback
+            logger.exception('[JOBS] REST upsert failed')
+            return JSONResponse(status_code=500, content={'message': f'upsert failed: {e}'})
         if stored is None:
             return JSONResponse(status_code=400, content={'message': "'job_id' (str) required"})
         return {'status': 'ok', 'job': stored}
@@ -979,7 +983,11 @@ def build_jobs_router(agent_pool) -> 'APIRouter':
         if agent_pool is None:
             return JSONResponse(status_code=500, content={'message': 'No agent pool'})
         from agent_cascade.job_registry import _ensure_job_registry
-        return await asyncio.to_thread(lambda: _ensure_job_registry(agent_pool).all())
+        try:
+            return await asyncio.to_thread(lambda: _ensure_job_registry(agent_pool).all())
+        except Exception as e:  # noqa: BLE001 — clean JSON body instead of a raw 500 traceback
+            logger.exception('[JOBS] REST list failed')
+            return JSONResponse(status_code=500, content={'message': f'list failed: {e}'})
 
     @router.post('/api/jobs/trigger')
     async def api_trigger_job(data: dict):

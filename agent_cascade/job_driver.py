@@ -164,6 +164,9 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None) -> dict:
             latch = getattr(pool, '_pending_swap_event', None)
             if latch is not None:
                 latch.clear()
+            # Mirrors the new-session mint path (ws_handlers): a freshly minted
+            # instance must not inherit a stopped pool, else execute_agent_turn
+            # short-circuits. Cleared here so the headless job can run.
             if pool.stopped:
                 pool.stopped = False
 
