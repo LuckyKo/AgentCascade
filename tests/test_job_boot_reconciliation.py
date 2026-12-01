@@ -30,7 +30,11 @@ PROJECT_ROOT = Path(__file__).parent.parent.absolute()
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from agent_cascade import job_driver  # noqa: E402
-from agent_cascade.job_driver import JOB_INSTANCE_PREFIX, reconcile_job_boot  # noqa: E402
+from agent_cascade.job_driver import (  # noqa: E402
+    JOB_INSTANCE_PREFIX,
+    _is_job_stack_id,
+    reconcile_job_boot,
+)
 from agent_cascade.snapshot import StackRegistry  # noqa: E402
 
 
@@ -217,10 +221,60 @@ def test_reconcile_inert_when_swap_disabled(monkeypatch, tmp_path):
 
 # ── Prefix coupling guard: the producer and the reconciler share one prefix ────
 
-def test_instance_name_uses_shared_prefix():
-    """_job_instance_name's prefix MUST equal JOB_INSTANCE_PREFIX that reconcile keys on."""
-    name = job_driver._job_instance_name('quick')
-    assert name.startswith(JOB_INSTANCE_PREFIX)
+def test_is_job_stack_id_shape_discriminator():
+    """Identification keys on the producer shape, not the bare prefix, so a job-prefixed
+    MAIN is never misread as a crashed job persona (the reviewer's MAJOR finding)."""
+    assert _is_job_stack_id('job-quick_1700000000000') is True          # a real job persona
+    assert _is_job_stack_id('job-v1-build-3') is False                  # orchestrator-style main
+    assert _is_job_stack_id('job-v1') is False                          # bare job- prefix main
+    assert _is_job_stack_id('Maine') is False
+    assert _is_job_stack_id('') is False
+    assert _is_job_stack_id(None) is False
+    assert _is_job_stack_id(job_driver._job_instance_name('quick')) is True   # producer shape
+
+
+def test_instance_name_matches_reconcile_discriminator():
+    """_job_instance_name's output MUST satisfy _is_job_stack_id, else reconciliation misses jobs."""
+    assert _is_job_stack_id(job_driver._job_instance_name('quick'))
+
+
+# ── job-prefixed MAIN regression: must NOT be diverted/cleared (must-fix) ──────
+
+def test_reconcile_inert_when_main_name_starts_with_job_prefix(monkeypatch, tmp_path, caplog):
+    """A legit main stack id 'job-v1-build-3' active at boot is NOT a crashed job persona."""
+    monkeypatch.setenv('PYTEST_TMPDIR', str(tmp_path))
+    reg, _ = _seed_registry([('job-v1-build-3', 10.0)])
+    reg.set_active('job-v1-build-3')          # a real main stack whose name starts with job-
+    pool = _make_pool(reg)
+    pool._pending_swap_event.set()           # must STAY set
+    worker = _RecordingWorker()
+    pool._job_worker = worker                # must NOT be stopped
+    saved = []
+    monkeypatch.setattr(job_driver, 'save_active_stack_id',
+                        lambda sid: saved.append(sid) or True)
+
+    with caplog.at_level(logging.WARNING):
+        result = reconcile_job_boot(pool)
+
+    assert result == {'reconciled': False}   # inert — not treated as a job crash
+    assert reg.active_stack_id == 'job-v1-build-3'   # pointer left alone (NOT cleared)
+    assert saved == []
+    assert pool._pending_swap_event.is_set()
+    assert worker.stopped is False
+    assert 'boot reconciliation' not in caplog.text
+
+
+def test_reconcile_restores_to_job_prefixed_main_not_clear(monkeypatch, tmp_path):
+    """With a job persona active and a job-prefixed main parked, restore to that main (don't clear)."""
+    monkeypatch.setenv('PYTEST_TMPDIR', str(tmp_path))
+    reg, job_sid = _seed_registry([('job-v1-build-3', 10.0)])   # main is job-prefixed; job is active
+    pool = _make_pool(reg)
+    monkeypatch.setattr(job_driver, 'save_active_stack_id', lambda sid: True)
+
+    result = reconcile_job_boot(pool)
+    assert result['reconciled'] is True
+    assert result['to'] == 'job-v1-build-3'            # restored to the job-prefixed MAIN
+    assert reg.active_stack_id == 'job-v1-build-3'
 
 
 if __name__ == '__main__':

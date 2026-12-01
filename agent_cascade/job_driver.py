@@ -29,6 +29,7 @@ import atexit
 import collections
 import json
 import os
+import re
 import threading
 
 from agent_cascade import settings, snapshot
@@ -46,9 +47,27 @@ STATUS_OK = 'ok'
 STATUS_ERROR = 'error'
 
 #: Namespace prefix for throwaway job-stack instance names (see :func:`_job_instance_name`).
-#: Boot reconciliation keys on this prefix to tell a session that crashed while a job was
-#: foregrounded from a normal boot — so the name producer and the reconciler share ONE value.
+#: Used only to BUILD a name. Identification must NOT use this bare prefix: a legitimate
+#: main stack's root instance name is free-form and may itself start with ``job-`` (e.g. the
+#: orchestrator's own ``job-v1-build-N`` spawns), so boot reconciliation keys on the full
+#: producer shape below instead.
 JOB_INSTANCE_PREFIX = 'job-'
+
+#: Full shape emitted by :func:`_job_instance_name`: ``job-{slug}_{epoch_ms}``. The trailing
+#: machine-generated ``_{epoch_ms}`` tail is the reliable discriminator between a job persona
+#: and a human/orchestrator-named main stack that merely shares the ``job-`` prefix.
+_JOB_STACK_ID_RE = re.compile(r'^job-.+_\d{13,}$')
+
+
+def _is_job_stack_id(stack_id) -> bool:
+    """True iff ``stack_id`` was minted by :func:`_job_instance_name` (a throwaway job persona).
+
+    Keys on the producer's full shape, not the bare ``job-`` prefix, so a legitimate main
+    stack whose free-form root instance name happens to start with ``job-`` (the deployment
+    names spawns ``job-v1-build-N``) is never mistaken for a crashed job and wiped at boot.
+    Only ids ending in the machine-generated ``_<epoch-ms>`` tail are treated as job personas.
+    """
+    return isinstance(stack_id, str) and bool(_JOB_STACK_ID_RE.match(stack_id))
 
 
 def _render_prompt(template: str, payload) -> str:
@@ -336,7 +355,7 @@ def _nearest_main_stack_id(reg) -> Optional[str]:
     best_sid = None
     best_mtime = -1.0
     for stack_id in reg._snapshots:
-        if not stack_id or stack_id.startswith(JOB_INSTANCE_PREFIX):
+        if _is_job_stack_id(stack_id):     # skip job personas; job-prefixed MAINS are valid targets
             continue
         path_str = reg.resolve_path(stack_id)          # newest snapshot for this stack
         if not path_str:
@@ -394,8 +413,8 @@ def reconcile_job_boot(pool) -> dict:
         return {'reconciled': False, 'reason': 'swap-disabled'}
     reg = snapshot.ensure_registry_loaded(pool)
     active = reg.active_stack_id
-    if not isinstance(active, str) or not active.startswith(JOB_INSTANCE_PREFIX):
-        return {'reconciled': False}   # normal boot: nothing to do, no side effects
+    if not _is_job_stack_id(active):
+        return {'reconciled': False}   # normal boot — incl. a job-prefixed MAIN: inert, no side effects
 
     main_sid = _nearest_main_stack_id(reg)
     if main_sid is not None:
