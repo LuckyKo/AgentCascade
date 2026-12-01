@@ -2338,7 +2338,7 @@ class TelemetryCollector:
         """
         with _telemetry_lock:
             result = []
-            for dna_ver, ds in self._dna_stats.items():
+            for _dna_ver, ds in self._dna_stats.items():
                 if ds.get('llm_calls', 0) == 0:
                     continue
                 total_tokens = ds['input_tokens_est'] + ds['output_tokens_est']
