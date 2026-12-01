@@ -52,6 +52,53 @@ class DispatchResult(NamedTuple):
     reached_last_guard: bool
 
 
+class _CallOutcome(NamedTuple):
+    """Per-call result of ``_execute_one_detected_tool`` (one loop iteration of
+    ``_execute_detected_tools``).
+
+    ``action`` is ``'skip'`` when the message held no tool or a grouped leader already
+    emitted this member's result (nothing further to do this iteration), ``'break'`` on
+    a terminal stop (the caller exits the loop), or ``'continue'`` otherwise (the caller
+    moves to the next message). The caller ORs ``used_any_tool`` and the six batch
+    markers into the batch-accumulated flags and latches ``terminate_active`` from this
+    result, so the deferred-restore safety net in the enclosing ``finally`` sees the
+    batch-wide state. Non-dispatching iterations return all-False markers.
+    """
+    action: str
+    used_any_tool: bool
+    terminate_active: bool
+    ran_ca: bool = False
+    reached_last_ca: bool = False
+    ran_mg: bool = False
+    reached_last_mg: bool = False
+    ran_guard: bool = False
+    reached_last_guard: bool = False
+
+
+class _ToolExecBatchCtx(NamedTuple):
+    """Loop-invariant context for one ``_execute_detected_tools`` batch.
+
+    Built once before the tool-call loop and shared by every call in the batch; nothing
+    here changes mid-loop. Bundling it keeps the per-call helper signature readable. The
+    mutable batch state (``executed_tools``, ``file_groups``, ``already_emitted``,
+    ``closed_idx``, ``terminate_active``) is intentionally NOT here — it is passed to the
+    helper directly because it is mutated across iterations.
+    """
+    instance: AgentInstance
+    inst_name: str
+    turn_output: List[Message]
+    messages: List[Message]
+    llm_messages: List[Message]
+    response: List[Message]
+    primary_template: object
+    primary_disabled_tools: object
+    primary_function_map: object
+    tel: object
+    ca_indices: set[int]
+    mg_indices: set[int]
+    guard_indices: set[int]
+
+
 def _function_id_of(message) -> Optional[str]:
     """Extract ``function_id`` from an assistant message (dict- or object-shaped).
 
@@ -175,6 +222,215 @@ class ToolExecMixin:
                 break  # Terminal stop — exit pause-wait, will break at next _is_stopped check
             self.pool.wait_if_paused(timeout=1.0)
 
+    def _execute_one_detected_tool(self, out, out_idx: int, ctx: '_ToolExecBatchCtx',
+                                   executed_tools: list, file_groups: dict,
+                                   already_emitted: set, closed_idx: set,
+                                   terminate_active: bool) -> '_CallOutcome':
+        """Execute a single detected tool call — the body of one
+        ``_execute_detected_tools`` loop iteration — and report the per-call outcome
+        for the caller to fold into the batch flags.
+
+        The helper does NOT own the enclosing loop's control flow: a ``break``/``continue``
+        in the original body is re-expressed as an ``action`` on the returned
+        ``_CallOutcome`` ('break' for a terminal stop, 'continue' for a normal skip past
+        this tool, 'skip' for no-tool / already-emitted) and the caller acts on it. The
+        AgentTerminatedError raise propagates out unchanged. ``terminate_active`` is
+        returned as its post-call latch value. Mutates ``executed_tools``,
+        ``already_emitted``, and ``closed_idx`` in place (shared batch state).
+        """
+        instance = ctx.instance
+        inst_name = ctx.inst_name
+        use_tool, tool_name, tool_args, _ = self._detect_tool(out)
+        if not use_tool:
+            return _CallOutcome('skip', False, terminate_active)
+
+        # Leader already emitted this member's result via the grouped batch path.
+        if out_idx in already_emitted:
+            return _CallOutcome('skip', False, terminate_active)
+
+        # Cooperatively wait if paused — don't skip tool execution, just wait.
+        # Status/kill/interrupt control verbs for an already-running async task
+        # are exempt (see _wait_until_resumed).
+        self._wait_until_resumed(inst_name, tool_name, tool_args)
+
+        # Stop/halt check BEFORE tool execution (check before setting
+        # used_any_tool)
+        if self._is_terminal_stop(inst_name):
+            return _CallOutcome('break', False, terminate_active)
+        elif self._is_suspended_by_compression(inst_name):
+            # Compression-halt is a suspension, not termination — wait, then retry this tool.
+            logger.debug('tool exec suspended by compression - %s', inst_name)
+            if not self._wait_for_compression_to_clear(inst_name):
+                return _CallOutcome('break', False, terminate_active)  # Terminal stop during wait
+            return _CallOutcome('continue', False, terminate_active)  # Resumed, re-enter tool dispatch loop with current tool
+
+        # Additional check: raise AgentTerminatedError if this instance was terminated.
+        # This allows sync children to propagate the signal up to their parent rather
+        # than completing long-running tools after termination.
+        inst = self.pool.get_instance(inst_name)
+        if inst and inst.is_terminated:
+            raise AgentTerminatedError(inst_name)
+
+        # ── Disabled/Inexistent Tool Auto-Deny
+        # ────────────────────────────
+        # Defense-in-depth: check if tool is disabled BEFORE execution.
+        # Disabled tools are still in function_map (only filtered from
+        # active functions sent to LLM). If an agent generates a call for a
+        # disabled tool, it gets auto-denied here.
+        deny_reason = self._auto_deny_reason(
+            ctx.primary_template, ctx.primary_disabled_tools, ctx.primary_function_map, tool_name)
+        if deny_reason is not None:
+            self._auto_deny_tool_call(
+                instance, inst_name, out, tool_name, deny_reason, ctx.response, executed_tools)
+
+            closed_idx.add(out_idx)  # denial closed this tool call's result
+            return _CallOutcome('continue', True, terminate_active)  # Skip actual tool execution
+
+        # ── terminate-tools: crash out the batch with markers ────────────────
+        # Off-path-safe: _consume_terminate_tools short-circuits when no request
+        # is pending (and degrades to False on mock/bare pools), so a normal run
+        # is unchanged. When the signal is observed — the user pressed Terminate
+        # while THIS batch is running — mark every still-open tool call with a
+        # [TOOL TERMINATED] FUNCTION result and dispatch nothing further. The turn
+        # then COMPLETES normally (no break, no run abort, instance stays RUNNING);
+        # terminate_active latches so the cleared signal need not be read again.
+        if terminate_active:
+            # Already latched (loop-head or post-dispatch). The latch-edge scan
+            # closed every still-open tool call in turn_output — a fixed list that
+            # nothing opens later — so skip dispatch WITHOUT re-scanning. A
+            # per-iteration re-walk of the now-closed batch is O(N^2) for no gain.
+            return _CallOutcome('continue', False, terminate_active)
+        if self._consume_terminate_tools(inst_name):
+            terminate_active = True
+            used = self._terminate_remaining_tools(
+                instance, inst_name, ctx.turn_output, ctx.response,
+                executed_tools, closed_idx) > 0
+            return _CallOutcome('continue', used, terminate_active)
+
+        # ── Multi-edit same-file grouping (engine-level) ────────────
+        # A reducible same-file run collapses to one approval + N serial
+        # edit_file applications (no rollback). Only the LEADER (whose index
+        # is a dict key)
+        # dispatches; it emits exactly N FUNCTION results (successes and any
+        # failures), then continues so the loop never re-runs dispatch for the
+        # members. file_groups empty → _group is None → no-op (single-edit path
+        # unchanged).
+        _group = file_groups.get(out_idx)
+        if _group is not None:
+            try:
+                self._execute_file_mutation_batch(
+                    instance, inst_name, _group, ctx.turn_output,
+                    ctx.response, executed_tools, already_emitted)
+            except Exception as _batch_err:
+                # The batch executor is internally guarded and should never
+                # propagate, but emit an error result for any member it left
+                # un-emitted so no tool_call_id is orphaned (no API 400).
+                for _m in _group:
+                    if _m in already_emitted:
+                        continue
+                    self._emit_synthetic_fn_msg(
+                        instance, ctx.turn_output[_m], _m,
+                        f'Error: edit_file execution failed: {_batch_err}',
+                        executed_tools, already_emitted, ctx.response, inst_name=inst_name)
+            # The batch closed the leader + every member's FUNCTION
+            # result (successes, failures, and the fallback above), so mark them
+            # all closed — terminate markers must skip them.
+            closed_idx.add(out_idx)
+            closed_idx.update(_group)
+            return _CallOutcome('continue', True, terminate_active)
+
+        used = True
+
+        # Extract function_id from the assistant message that had the tool call
+        # BEFORE executing — critical: without it the LLM API can't match the
+        # FUNCTION result to the tool call.
+        function_id = _function_id_of(out)
+
+        # Dispatch the single tool call: the telemetry span (start/end), the
+        # dispatcher call + three failure modes, output caching, string-error
+        # detection, MCP-usage tracking, result post-processing, and the
+        # post-dispatch terminate latch all live in _dispatch_single_tool. The
+        # per-call batch markers come back on the result and are ORed into the
+        # batch-accumulated flags in the caller — those flags gate the deferred-restore
+        # safety net in the enclosing try/finally.
+        res = self._dispatch_single_tool(
+            instance, inst_name, tool_name, tool_args, ctx.llm_messages, function_id,
+            ctx.ca_indices, ctx.mg_indices, ctx.guard_indices, out_idx, ctx.tel, terminate_active)
+        terminate_active = res.terminate_active
+        ran_ca = res.ran_ca
+        reached_last_ca = res.reached_last_ca
+        ran_mg = res.ran_mg
+        reached_last_mg = res.reached_last_mg
+        ran_guard = res.ran_guard
+        reached_last_guard = res.reached_last_guard
+        tool_result = res.tool_result
+        _tool_success = res.tool_success
+
+        # Track compress_context execution and record telemetry
+        if tool_name == 'compress_context':
+            inst = self.pool.get_instance(inst_name)
+            if inst:
+                self._rebuild_working_set(ctx.messages, ctx.llm_messages, inst_name)
+            # Item 10: Validate message pool after agent-triggered
+            # compression
+            conv = self.pool.get_conversation(inst_name)
+            if conv and not validate_message_pool(conv, inst_name):
+                logger.error(
+                    f"[MSG POOL VALIDATION] Pool invalid after agent-triggered compression for '{inst_name}'")
+
+        # Build function result message — include function_id and tool_success per
+        # OpenAI spec.
+        # Trust-boundary wrap (OWASP LLM01): _wrap_untrusted wraps the
+        # already-post-processed result — truncation/warnings are applied first
+        # by _postprocess_tool_result, so the delimiters add ~40 chars over
+        # DEFAULT_TOOL_RESULT_MAX_CHARS. The same fn_msg reaches conv, the JSONL
+        # log, and the UI response stream, so with the flag ON the <tag> markers
+        # are visible to the user by design (explicit data framing).
+        fn_msg = Message(
+            role=FUNCTION,
+            name=tool_name,
+            content=_wrap_untrusted(tool_name, tool_result),
+            extra={
+                'function_id': function_id or ORPHAN_TOOL_CALL_ID,
+                'tool_success': _tool_success,
+            },
+        )
+        # STACK-SWAP late-result guard (D-KILLED, S4). If a swap parked this
+        # instance while its tool was wedged past the grace window, park already
+        # closed the call with the standard killed result
+        # (snapshot._inject_killed_tool_result). Appending the real result now
+        # would give two FUNCTION results sharing one function_id (invalid
+        # replay). The run-loop identity gate stops the turn from resuming, but
+        # the tool can still complete in the window between that check and this
+        # append, so re-check identity here. No-op when identity is intact
+        # (normal operation): the predicate short-circuits on ENABLE_STACK_SWAP.
+        if _swap_identity_lost(self.pool, instance, inst_name):
+            logger.info('[STACK_SWAP] %s discarding late real tool result for '
+                        'function_id=%s (parked/swapped; killed close stands)',
+                        inst_name, function_id or ORPHAN_TOOL_CALL_ID)
+        else:
+            self._append_and_log(instance, fn_msg)
+            ctx.response.append(fn_msg)  # Stream tool result to UI (separate list for streaming)
+
+        # Track executed tool for orphan handling
+        executed_tools.append(tool_name)
+        # This tool call's FUNCTION result is now closed.
+        closed_idx.add(out_idx)
+        # If a terminate fired DURING the blocking call above (post-dispatch latch),
+        # mark every tool still open in this batch now, then let the loop continue
+        # normally — remaining iterations just continue-skip (terminate_active is
+        # latched and everything is closed), so the turn completes with [TOOL
+        # TERMINATED] markers and no run abort. `used` is already True on this path,
+        # so the count only carries the side effect of closing the remaining tools.
+        if terminate_active:
+            self._terminate_remaining_tools(
+                instance, inst_name, ctx.turn_output, ctx.response,
+                executed_tools, closed_idx)
+
+        return _CallOutcome(
+            'continue', used, terminate_active,
+            ran_ca, reached_last_ca, ran_mg, reached_last_mg, ran_guard, reached_last_guard)
+
     def _execute_detected_tools(self, instance: AgentInstance, inst_name: str, turn_output: List[Message],
                                 messages: List[Message], llm_messages: List[Message], response: List[Message]) -> bool:
         """Execute tools detected in turn output.
@@ -257,196 +513,36 @@ class ToolExecMixin:
         # EVERY exit path — including the terminal-stop break and the AgentTerminatedError raise, both
         # of which bypass the orphan-handling block that follows the loop.
         try:
+            # Loop-invariant batch context, built once for the whole batch. Every tool
+            # call in the batch shares these (nothing here changes mid-loop); the
+            # mutable batch state (executed_tools / file_groups / _already_emitted /
+            # closed_idx / terminate_active) is passed to the helper separately.
+            ctx = _ToolExecBatchCtx(
+                instance, inst_name, turn_output, messages, llm_messages, response,
+                _primary_template, _primary_disabled_tools, _primary_function_map,
+                _tel, ca_indices, mg_indices, guard_indices)
             for _out_idx, out in enumerate(turn_output):
-                use_tool, tool_name, tool_args, _ = self._detect_tool(out)
-                if not use_tool:
-                    continue
-
-                # Leader already emitted this member's result via the grouped batch path.
-                if _out_idx in _already_emitted:
-                    continue
-
-                # Cooperatively wait if paused — don't skip tool execution, just wait.
-                # Status/kill/interrupt control verbs for an already-running async task
-                # are exempt (see _wait_until_resumed).
-                self._wait_until_resumed(inst_name, tool_name, tool_args)
-
-                # Stop/halt check BEFORE tool execution (check before setting
-                # used_any_tool)
-                if self._is_terminal_stop(inst_name):
+                # One tool call per iteration; the per-call logic lives in
+                # _execute_one_detected_tool. The helper never breaks/continues the
+                # enclosing loop itself — it reports back an action and the caller
+                # owns the control flow (see the action mapping on _CallOutcome).
+                outcome = self._execute_one_detected_tool(
+                    out, _out_idx, ctx, executed_tools, file_groups, _already_emitted,
+                    closed_idx, terminate_active)
+                # Fold the per-call batch markers into the batch-accumulated flags that
+                # gate the deferred-restore safety net in the finally below. A skipped or
+                # terminal iteration reports all-False markers, so the OR is a no-op.
+                ran_ca = ran_ca or outcome.ran_ca
+                reached_last_ca = reached_last_ca or outcome.reached_last_ca
+                ran_mg = ran_mg or outcome.ran_mg
+                reached_last_mg = reached_last_mg or outcome.reached_last_mg
+                ran_guard = ran_guard or outcome.ran_guard
+                reached_last_guard = reached_last_guard or outcome.reached_last_guard
+                # terminate_active is a one-shot latch: read the helper's value back.
+                terminate_active = outcome.terminate_active
+                used_any_tool = used_any_tool or outcome.used_any_tool
+                if outcome.action == 'break':
                     break
-                elif self._is_suspended_by_compression(inst_name):
-                    # Compression-halt is a suspension, not termination — wait, then retry this tool.
-                    logger.debug('tool exec suspended by compression - %s', inst_name)
-                    if not self._wait_for_compression_to_clear(inst_name):
-                        break  # Terminal stop during wait
-                    continue  # Resumed, re-enter tool dispatch loop with current tool
-
-                # Additional check: raise AgentTerminatedError if this instance was terminated.
-                # This allows sync children to propagate the signal up to their parent rather
-                # than completing long-running tools after termination.
-                inst = self.pool.get_instance(inst_name)
-                if inst and inst.is_terminated:
-                    raise AgentTerminatedError(inst_name)
-
-                # ── Disabled/Inexistent Tool Auto-Deny
-                # ────────────────────────────
-                # Defense-in-depth: check if tool is disabled BEFORE execution.
-                # Disabled tools are still in function_map (only filtered from
-                # active functions sent to LLM). If an agent generates a call for a
-                # disabled tool, it gets auto-denied here.
-                deny_reason = self._auto_deny_reason(
-                    _primary_template, _primary_disabled_tools, _primary_function_map, tool_name)
-                if deny_reason is not None:
-                    self._auto_deny_tool_call(
-                        instance, inst_name, out, tool_name, deny_reason, response, executed_tools)
-
-                    closed_idx.add(_out_idx)  # denial closed this tool call's result
-                    used_any_tool = True
-                    continue  # Skip actual tool execution
-
-                # ── terminate-tools: crash out the batch with markers ────────────────
-                # Off-path-safe: _consume_terminate_tools short-circuits when no request
-                # is pending (and degrades to False on mock/bare pools), so a normal run
-                # is unchanged. When the signal is observed — the user pressed Terminate
-                # while THIS batch is running — mark every still-open tool call with a
-                # [TOOL TERMINATED] FUNCTION result and dispatch nothing further. The turn
-                # then COMPLETES normally (no break, no run abort, instance stays RUNNING);
-                # terminate_active latches so the cleared signal need not be read again.
-                if terminate_active:
-                    # Already latched (loop-head or post-dispatch). The latch-edge scan
-                    # closed every still-open tool call in turn_output — a fixed list that
-                    # nothing opens later — so skip dispatch WITHOUT re-scanning. A
-                    # per-iteration re-walk of the now-closed batch is O(N^2) for no gain.
-                    continue
-                if self._consume_terminate_tools(inst_name):
-                    terminate_active = True
-                    if self._terminate_remaining_tools(
-                            instance, inst_name, turn_output, response,
-                            executed_tools, closed_idx) > 0:
-                        used_any_tool = True
-                    continue
-
-                # ── Multi-edit same-file grouping (engine-level) ────────────
-                # A reducible same-file run collapses to one approval + N serial
-                # edit_file applications (no rollback). Only the LEADER (whose index
-                # is a dict key)
-                # dispatches; it emits exactly N FUNCTION results (successes and any
-                # failures), then continues so the loop never re-runs dispatch for the
-                # members. file_groups empty → _group is None → no-op (single-edit path
-                # unchanged).
-                _group = file_groups.get(_out_idx)
-                if _group is not None:
-                    try:
-                        self._execute_file_mutation_batch(
-                            instance, inst_name, _group, turn_output,
-                            response, executed_tools, _already_emitted)
-                    except Exception as _batch_err:
-                        # The batch executor is internally guarded and should never
-                        # propagate, but emit an error result for any member it left
-                        # un-emitted so no tool_call_id is orphaned (no API 400).
-                        for _m in _group:
-                            if _m in _already_emitted:
-                                continue
-                            self._emit_synthetic_fn_msg(
-                                instance, turn_output[_m], _m,
-                                f'Error: edit_file execution failed: {_batch_err}',
-                                executed_tools, _already_emitted, response, inst_name=inst_name)
-                    # The batch closed the leader + every member's FUNCTION
-                    # result (successes, failures, and the fallback above), so mark them
-                    # all closed — terminate markers must skip them.
-                    closed_idx.add(_out_idx)
-                    closed_idx.update(_group)
-                    used_any_tool = True
-                    continue
-
-                used_any_tool = True
-
-                # Extract function_id from the assistant message that had the tool call
-                # BEFORE executing — critical: without it the LLM API can't match the
-                # FUNCTION result to the tool call.
-                function_id = _function_id_of(out)
-
-                # Dispatch the single tool call: the telemetry span (start/end), the
-                # dispatcher call + three failure modes, output caching, string-error
-                # detection, MCP-usage tracking, result post-processing, and the
-                # post-dispatch terminate latch all live in _dispatch_single_tool. The
-                # per-call batch markers come back on the result and are ORed into the
-                # batch-accumulated flags below — those flags gate the deferred-restore
-                # safety net in the enclosing try/finally.
-                res = self._dispatch_single_tool(
-                    instance, inst_name, tool_name, tool_args, llm_messages, function_id,
-                    ca_indices, mg_indices, guard_indices, _out_idx, _tel, terminate_active)
-                terminate_active = res.terminate_active
-                ran_ca = ran_ca or res.ran_ca
-                reached_last_ca = reached_last_ca or res.reached_last_ca
-                ran_mg = ran_mg or res.ran_mg
-                reached_last_mg = reached_last_mg or res.reached_last_mg
-                ran_guard = ran_guard or res.ran_guard
-                reached_last_guard = reached_last_guard or res.reached_last_guard
-                tool_result = res.tool_result
-                _tool_success = res.tool_success
-
-                # Track compress_context execution and record telemetry
-                if tool_name == 'compress_context':
-                    inst = self.pool.get_instance(inst_name)
-                    if inst:
-                        self._rebuild_working_set(messages, llm_messages, inst_name)
-                    # Item 10: Validate message pool after agent-triggered
-                    # compression
-                    conv = self.pool.get_conversation(inst_name)
-                    if conv and not validate_message_pool(conv, inst_name):
-                        logger.error(
-                            f"[MSG POOL VALIDATION] Pool invalid after agent-triggered compression for '{inst_name}'")
-
-                    # Build function result message — include function_id and
-                    # tool_success per OpenAI spec
-                # function_id was extracted BEFORE _execute_tool call above
-                # Trust-boundary wrap (OWASP LLM01): _wrap_untrusted wraps the
-                # already-post-processed result — truncation/warnings are applied first
-                # by _postprocess_tool_result, so the delimiters add ~40 chars over
-                # DEFAULT_TOOL_RESULT_MAX_CHARS. The same fn_msg reaches conv, the JSONL
-                # log, and the UI response stream, so with the flag ON the <tag> markers
-                # are visible to the user by design (explicit data framing).
-                fn_msg = Message(
-                    role=FUNCTION,
-                    name=tool_name,
-                    content=_wrap_untrusted(tool_name, tool_result),
-                    extra={
-                        'function_id': function_id or ORPHAN_TOOL_CALL_ID,
-                        'tool_success': _tool_success,
-                    },
-                )
-                # STACK-SWAP late-result guard (D-KILLED, S4). If a swap parked this
-                # instance while its tool was wedged past the grace window, park already
-                # closed the call with the standard killed result
-                # (snapshot._inject_killed_tool_result). Appending the real result now
-                # would give two FUNCTION results sharing one function_id (invalid
-                # replay). The run-loop identity gate stops the turn from resuming, but
-                # the tool can still complete in the window between that check and this
-                # append, so re-check identity here. No-op when identity is intact
-                # (normal operation): the predicate short-circuits on ENABLE_STACK_SWAP.
-                if _swap_identity_lost(self.pool, instance, inst_name):
-                    logger.info('[STACK_SWAP] %s discarding late real tool result for '
-                                'function_id=%s (parked/swapped; killed close stands)',
-                                inst_name, function_id or ORPHAN_TOOL_CALL_ID)
-                else:
-                    self._append_and_log(instance, fn_msg)
-                    response.append(fn_msg)  # Stream tool result to UI (separate list for streaming)
-
-                # Track executed tool for orphan handling
-                executed_tools.append(tool_name)
-                # This tool call's FUNCTION result is now closed.
-                closed_idx.add(_out_idx)
-                # If a terminate fired DURING the blocking call above (post-dispatch latch),
-                # mark every tool still open in this batch now, then let the loop continue
-                # normally — remaining iterations just continue-skip (terminate_active is
-                # latched and everything is closed), so the turn completes with [TOOL
-                # TERMINATED] markers and no run abort.
-                if terminate_active and self._terminate_remaining_tools(
-                        instance, inst_name, turn_output, response,
-                        executed_tools, closed_idx) > 0:
-                    used_any_tool = True
 
         finally:
             # Guarantee a still-pending deferred parent/KV restore is NOT lost when the batch
