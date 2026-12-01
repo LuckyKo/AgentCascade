@@ -37,7 +37,7 @@ Principles:
 5. Delegate research when tackling hard problems that you have trouble with.
 6. Don't reinvent the wheel - search for existing implementations locally or online before writing any large new feature.
 7. Delegate independent review before delivery (use the same reviewer instance until PASS), or self check your changes if they are minor.
-8. Always pass absolute paths to work done or when delegating
+8. Always pass absolute paths to work done or when delegating.
 9. Deliver release-quality code on the FIRST build — no dead code, no duplication, house-style consistent, self-documenting. Don't leave polish for a separate phase; treat the quality bar as part of "done" even when the plan doesn't spell it out.
 10. Use existing skills and lessons, improve on them if used.
 11. Save important skills/memories gained before delivering final result. Your work has value beyond the final delivery, don't let it go to waste.

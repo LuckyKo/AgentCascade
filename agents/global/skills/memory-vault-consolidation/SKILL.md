@@ -9,7 +9,7 @@ triggers:
   - "de-index lessons"
   - "vault triage"
   - "consolidation delta audit"
-version: "1.1.0"
+version: 1.2.0
 ---
 
 # Memory Vault Consolidation
@@ -84,17 +84,19 @@ Each leaf gets `hub: <cluster-slug>` in frontmatter (additive; body untouched). 
 
 ### AFK procedure (idempotent, incremental)
 
-**Step 0 — Delta audit (do this FIRST, before any writes; use the scripts' self-reported delta, not manual counts):**
-1. Run the pipeline in **dry-run** to read the delta the scripts report themselves:
-   - `python cluster_vaults.py` — recomputes + **overwrites** `logs/clusters.json` (safe, regeneratable).
+**Step 0 — Delta audit (do this FIRST, before any writes; use the scripts' self-reported counters, NOT mtime):**
+1. Run the pipeline in **dry-run** and read the delta the scripts report themselves:
+   - `python cluster_vaults.py` → regenerates `clusters.json` (safe, regeneratable) + prints the summary.
    - `python generate_hubs.py` (dry) → read **"hubs newly written: N"** (N=0 → no new clusters) and **"leaves got hub: field: M"**.
    - `python triage_superseded.py` (dry) → read **"status: superseded added: K"**.
-2. **If N=0 AND K=0 → no delta, stop** (report "no delta, nothing to do"). A nonzero M with N=0 is just re-tagging existing clusters — not a reason to run.
-3. **Do NOT use an mtime / `LastWriteTime` "modified in the last hour" filter to find new hubs.** `generate_hubs.py` bumps `last_validated` on **every** existing hub, so a time-based glob reports ALL hubs (e.g. 72) as new when only N are genuinely new. The true delta = the script's "hubs newly written" counter, **cross-checked by diffing live `*-hub.md` against the pre-run dated backup** (a hub present live but absent from the backup = new).
+2. **If N=0 AND K=0 → no delta, stop** (report "no delta, nothing to write"). A nonzero M with N=0 is just re-tagging existing clusters.
+3. **Do NOT use an mtime / `LastWriteTime` "modified in the last hour" filter to find new hubs** — `generate_hubs.py` bumps `last_validated` on **every** existing hub, so a time-based glob reports ALL hubs (e.g. 72) as new when only N are genuinely new. The true delta = the script's "hubs newly written" counter, **cross-checked by diffing live `*-hub.md` against the pre-run dated backup** (a hub present live but absent from the backup = new).
 4. If there IS a delta, proceed to Step 1.
 
+**Baseline integrity (gotcha):** the authoritative baseline is ALWAYS a clean `cluster_vaults.py` run. A prior AFK pass can hand-patch `clusters.json` (e.g. force sub-threshold clusters to ≥3), and the next clean run then shows spurious **disappeared** clusters whose leaves are all *below* the ≥3 threshold. Treat those as baseline artifacts, NOT real regressions: let the clean run re-baseline, keep the existing additive hub files (never delete a hub for this reason — invariant: hubs are additive), and do not try to "restore" the hand-forced cluster.
+
 **Step 1 — Execute (only the delta):**
-1. **Snapshot** the vault dir(s) to a dated backup before any write (e.g. `logs/lessons-backup-<YYYYMMDD-HHMM>/<vault>/`).
+1. **Snapshot** the vault dir to a dated backup before any write.
 2. `python cluster_vaults.py` → fresh `clusters.json`.
 3. `python generate_hubs.py --execute` → writes new hubs, refreshes `last_validated` on all hubs, adds `hub:` to untagged leaves.
 4. `python triage_superseded.py --execute` → flips explicitly-declared supersessions (conservative; 0 on a clean tree).
@@ -103,6 +105,7 @@ Each leaf gets `hub: <cluster-slug>` in frontmatter (additive; body untouched). 
 - **Cross-check every `[[leaf]]` ref in each NEW hub against disk:** regex-extract the `[[slug]]` stems from the new hub files and confirm `<vault>/<slug>.md` exists (expect 0 missing). Stronger than spot-checking one hub.
 - Spot-check a tagged leaf: `hub:` field present and matches a real hub file.
 - Confirm the triage target carries `status: superseded` (de-indexed via `vault.py:_is_deindexed()`).
+- **If the triage reports `skipped (missing target): S>0`, fix the malformed `superseded_by:`/`supersedes:` source frontmatter (see the note under `triage_superseded.py` below) and re-run until `skipped: 0`** — a skipped declaration means a de-indexed lesson's link is silently broken.
 - Optionally run 1 memory_hint test to confirm de-indexed files are excluded.
 
 Re-run finds existing hubs, updates only `last_validated`, adds no duplicate links.
@@ -131,11 +134,12 @@ Files with a single unambiguous project tag move to that project's vault. **Fram
 
 ## Scripts (in `AgentWorkspace/scripts/`, stdlib-only, dry-run by default, `--execute` to write)
 
-- `cluster_vaults.py` — recomputes full clustering; **overwrites** `logs/clusters.json`; prints a summary (leaf count, clusters ≥3, files covered, size histogram). Always writes (regeneratable artifact).
-- `generate_hubs.py` — writes new `<slug>-hub.md` for new clusters, refreshes `last_validated` on existing hubs, adds `hub:` to untagged leaves. **Self-reports the delta:** "hubs newly written: N", "hubs already existed (refreshed): P", "leaves got hub: field: M".
-- `triage_superseded.py` — conservative + deterministic: flips a lesson to `status: superseded` ONLY if it EXPLICITLY carries `superseded_by: [[X]]` AND X exists in the vaults; adds the reciprocal `supersedes:` on the survivor. **Self-reports:** "declarations validated: D", "status: superseded added: K". Never infers; idempotent (K=0 on re-run).
-- `relocate_lessons.py` / `add_scope_labels.py` — Feature C (relocation/scope), not needed for a routine consolidation.
+- `cluster_vaults.py` — Feature B: recomputes full clustering, **overwrites** `logs/clusters.json`; prints a summary (leaf count, clusters ≥3, files covered). Always writes (regeneratable artifact).
+- `generate_hubs.py` — Feature B: writes new `<slug>-hub.md` for new clusters, refreshes `last_validated` on existing hubs, adds `hub:` to untagged leaves. **Self-reports the delta:** "hubs newly written: N", "hubs already existed (refreshed): P", "leaves got hub: field: M".
+- `triage_superseded.py` — Feature A smart-action triage (supersede/merge/archive); conservative + deterministic: flips a lesson to `status: superseded` ONLY if it EXPLICITLY carries `superseded_by: [[X]]` AND X exists; adds reciprocal `supersedes:` on the survivor. **Self-reports:** "declarations validated: D", "status: superseded added: K", "skipped (missing target): S". Never infers; idempotent (K=0 on re-run).
+  - **Resolving `skipped (missing target): S>0`:** the source lesson's `superseded_by:`/`supersedes:` value does NOT resolve to a real file — almost always a **malformed wiki-link**: trailing prose captured into the stem (e.g. `superseded_by: [[x]] (FINAL RESOLUTION)` → the stem becomes `x]] (FINAL RESOLUTION)`), a stray `]]`, or a truncated/corrupted value (e.g. `supersedes: [[[s]]]`). The triage is deliberately conservative and will NOT flip such a declaration. **Fix the source frontmatter** so the link resolves (strip the trailing comment, correct the stem to the real sibling slug), then re-run `triage_superseded.py` (dry) to confirm `declarations validated` rises, `skipped` drops to 0, and the reciprocal `supersedes:` is added. This is a net-improvement, additive data-quality step (the file is already `status: superseded`; you are only making its de-indexing link actually resolve).
 - `memory_vault_common.py` — shared VAULTS map (6 vaults: workspace, AgentCascade, llama-autoloader, Strata, llama.cpp, ninfer-all), tolerant frontmatter parser, `list_md`/`read_text`.
+- `relocate_lessons.py` / `add_scope_labels.py` — Feature C (relocation/scope), dry-run by default, `--execute` to write; not needed for a routine consolidation.
 
 ## Invariants
 
