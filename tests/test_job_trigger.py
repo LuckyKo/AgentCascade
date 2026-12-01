@@ -187,6 +187,71 @@ def test_worker_runs_jobs_serially(monkeypatch, tmp_path):
     assert state['max'] == 1, f'jobs ran concurrently (max={state['max']})'
 
 
+def test_concurrent_triggers_spawn_single_worker(monkeypatch, tmp_path):
+    """M1: N racing first-use triggers create exactly ONE worker thread and run all N jobs.
+
+    The lazy pool._job_worker singleton is guarded by _worker_init_lock. Without it two
+    concurrent triggers (e.g. REST requests via asyncio.to_thread) can both read None and
+    each spawn a daemon thread sharing one LIFO stack -> two concurrent run_job swaps,
+    breaking seriality. The test forces the race window open (barrier + construction sleep)
+    so it deterministically fails against the unlocked version.
+    """
+    monkeypatch.setattr(job_driver.settings, 'JOB_STACK_DEPTH', 64)  # > N: no JobStackFull
+    reg = _registry(tmp_path, ('quick',))
+    monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
+
+    processed = []
+    rec_lock = threading.Lock()
+
+    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None):
+        with rec_lock:
+            processed.append(payload)
+        return {'status': 'ok'}
+    monkeypatch.setattr(job_driver, 'run_job', fake_run_job)
+
+    # Widen the create window: delay AFTER the real __init__ (which already started the
+    # daemon thread) but before it returns/assigns, so a pre-lock second caller still
+    # sees pool._job_worker is None and builds its own worker+thread.
+    RealWorker = job_driver._JobWorker
+
+    class _SlowWorker(RealWorker):
+        def __init__(self, pool):
+            super().__init__(pool)
+            time.sleep(0.1)
+    monkeypatch.setattr(job_driver, '_JobWorker', _SlowWorker)
+
+    pool = SimpleNamespace()
+    n = 10
+    # Baseline JobWorker threads (other tests' workers should be stopped/joined, but
+    # snapshot so environmental noise can't affect the count we assert on).
+    before = [t for t in threading.enumerate() if t.name == 'JobWorker']
+
+    barrier = threading.Barrier(n)
+
+    def fire(i):
+        barrier.wait()  # release all n threads into trigger_job simultaneously -> race create
+        trigger_job(pool, 'quick', f'p{i}')
+
+    threads = [threading.Thread(target=fire, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    # The fix guarantees one worker -> exactly one NEW JobWorker daemon thread.
+    now_workers = [t for t in threading.enumerate() if t.name == 'JobWorker']
+    assert len(now_workers) == len(before) + 1, (
+        f'expected exactly one new JobWorker thread; before={len(before)}, '
+        f'after={len(now_workers)} (a duplicate worker means the init race won)')
+
+    # That one LIFO worker drained every queued job exactly once (no job lost or doubled).
+    assert _wait_until(lambda: len(processed) == n, timeout=5.0), f'processed={sorted(processed)}'
+    assert sorted(processed) == sorted(f'p{i}' for i in range(n))
+    assert len(set(processed)) == n  # each run exactly once
+
+    job_driver._ensure_job_worker(pool).stop(timeout=3.0)
+
+
 def test_stop_shuts_down_worker_thread(monkeypatch, tmp_path):
     """stop() signals shutdown and joins the worker thread."""
     reg = _registry(tmp_path, ('quick',))

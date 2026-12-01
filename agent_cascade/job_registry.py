@@ -63,7 +63,11 @@ def build_builtin_quick_job() -> dict:
     return {
         'job_id': BUILTIN_QUICK_JOB_ID,
         'system_prompt': QUICK_JOB_SYSTEM_PROMPT,
-        'prompt_template': '{payload}',
+        # The trigger payload for /quick is ``{'text': ...}``; render the raw text
+        # rather than a JSON blob of the dict. ``_render_prompt`` expands a dict
+        # payload into named fields (so ``{text}`` resolves) plus a ``payload`` JSON
+        # fallback for templates that want the whole object.
+        'prompt_template': '{text}',
         'max_turns': DEFAULT_JOB_MAX_TURNS,
         'effort': DEFAULT_JOB_EFFORT,
         'delivery_mode': DEFAULT_JOB_DELIVERY_MODE,

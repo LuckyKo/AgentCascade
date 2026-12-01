@@ -124,7 +124,7 @@ def test_seed_builtins_creates_quick_once(tmp_path):
     reg.seed_builtins()
     quick = reg.get(BUILTIN_QUICK_JOB_ID)
     assert quick is not None
-    assert quick['prompt_template'] == '{payload}'
+    assert quick['prompt_template'] == '{text}'  # raw text, not a JSON blob of the payload dict
     assert quick['enabled'] is True
     assert quick['effort'] == 'low'   # builtin quick runs at the default notch
     # Disk holds it too, and a second seed does not add a duplicate or clobber.
@@ -139,6 +139,17 @@ def test_build_builtin_quick_job_is_fresh_copy():
     a = build_builtin_quick_job()
     a['system_prompt'] = 'MUTATED'
     assert build_builtin_quick_job()['system_prompt'] != 'MUTATED'
+
+
+def test_builtin_quick_template_renders_raw_text():
+    """The builtin quick template renders a /quick {'text': ...} payload as raw text.
+
+    Regression for M2: the model must receive ``hello``, not the JSON blob
+    ``{"text": "hello"}`` that ``{payload}`` would have produced.
+    """
+    from agent_cascade.job_driver import _render_prompt
+    template = build_builtin_quick_job()['prompt_template']
+    assert _render_prompt(template, {'text': 'hello'}) == 'hello'
 
 
 def test_concurrent_upserts_no_lost_write(tmp_path):

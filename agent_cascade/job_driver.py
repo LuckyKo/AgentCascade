@@ -187,6 +187,12 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None) -> dict:
     effort_ps = None
     prev_effort = None
     effort_toggled = False
+    # The job run needs an un-stopped pool (execute_agent_turn short-circuits on a
+    # stopped pool), so we may clear pool.stopped for the run window. Preserve the
+    # prior value so the finally restores it — otherwise a pool that was stopped
+    # before the job would resume with main silently running un-stopped.
+    _prior_stopped = False
+    stopped_toggled = False
     result = {'status': STATUS_ERROR, 'job_id': job_id}
     try:
         # Force the job's effort notch for this run; the engine reads effort_level
@@ -223,7 +229,9 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None) -> dict:
             # instance must not inherit a stopped pool, else execute_agent_turn
             # short-circuits. Cleared here so the headless job can run.
             if pool.stopped:
+                _prior_stopped = pool.stopped
                 pool.stopped = False
+                stopped_toggled = True
 
             # 3. Headless run — generator exhaustion == engine.run returned == done.
             prompt = _render_prompt(job_def.get('prompt_template', '{payload}'), payload)
@@ -257,6 +265,12 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None) -> dict:
                 effort_ps.effort_level = prev_effort
             except Exception:
                 logger.exception('[JOB] effort notch restore failed for %r', job_id)
+        # Restore the stopped state we cleared for the run window, after main is back
+        # (mirroring the effort-notch restoration above). A pool stopped before the job
+        # must still be stopped afterwards, so the resumed main session does not silently
+        # run un-stopped. Only touched when we actually cleared it.
+        if stopped_toggled:
+            pool.stopped = _prior_stopped
 
     return result
 
@@ -344,18 +358,31 @@ class _JobWorker:
             self._thread.join(timeout)
 
 
+#: Guards lazy creation of ``pool._job_worker`` so two concurrent trigger paths
+#: (e.g. two REST requests dispatched via ``asyncio.to_thread``) cannot both observe a
+#: ``None`` worker and each spawn its own daemon thread. Two workers sharing one LIFO
+#: stack would run two ``run_job`` swaps concurrently, breaking the seriality invariant
+#: the swap primitives depend on (see module docstring). A bare read-check-write is not
+#: enough: the check must be repeated under the lock.
+_worker_init_lock = threading.Lock()
+
+
 def _ensure_job_worker(pool) -> _JobWorker:
     """Return the pool's job worker, attaching a daemon thread on first use.
 
     Mirrors :func:`_ensure_job_registry`: lazily attached and persisted on the pool.
     An ``atexit`` hook requests a clean shutdown so the daemon thread is joined before
-    the interpreter tears down.
+    the interpreter tears down. Double-checked under :data:`_worker_init_lock` so a
+    race between two first-use triggers yields exactly one worker (and one thread).
     """
     worker = getattr(pool, '_job_worker', None)
     if worker is None:
-        worker = _JobWorker(pool)
-        pool._job_worker = worker
-        atexit.register(worker.stop)
+        with _worker_init_lock:
+            worker = getattr(pool, '_job_worker', None)  # re-check under lock
+            if worker is None:
+                worker = _JobWorker(pool)
+                pool._job_worker = worker
+                atexit.register(worker.stop)
     return worker
 
 
@@ -423,6 +450,12 @@ def _reset_job_worker(pool) -> None:
             worker.stop()
         except Exception:
             logger.exception('[JOB] failed to stop a stale job worker during boot reconciliation')
+        # Drop the atexit hook so a later re-init does not stack another handler on a
+        # dead worker. unregister is a no-op when stop() was never registered.
+        try:
+            atexit.unregister(worker.stop)
+        except Exception:
+            logger.exception('[JOB] failed to unregister a stale job worker atexit hook')
         pool._job_worker = None
 
 

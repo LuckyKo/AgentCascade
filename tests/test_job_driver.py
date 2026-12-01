@@ -86,12 +86,15 @@ def calls(monkeypatch):
 def test_run_job_happy_path_parks_runs_and_restores_main(monkeypatch, calls):
     """Main parked -> job runs -> main re-activated with gate_checked=True."""
     pool = FakePool()
-    pool.stopped = True  # driver must clear it
+    pool.stopped = True  # driver clears it for the run window, then restores it
     pool._pending_swap_event.set()  # park would have latched; driver must clear it
+    stopped_during = []
 
-    # Seed an assistant answer so harvest has something to read.
+    # Seed an assistant answer so harvest has something to read; also record that the
+    # driver cleared pool.stopped for the run (a stopped pool short-circuits the turn).
     def run_with_answer(pool, name, prompt, ui_cfg):
         calls['run'].append((name, prompt, ui_cfg))
+        stopped_during.append(pool.stopped)
         pool.instances[name].conversation.append(Message(role=ASSISTANT, content='final answer'))
         return iter([])
 
@@ -109,9 +112,43 @@ def test_run_job_happy_path_parks_runs_and_restores_main(monkeypatch, calls):
     assert calls['run'] and calls['run'][0][1] == 'hello' and calls['run'][0][2] == {'temperature': 0.7}
     # main restored, gate_checked=True, with the exact main envelope
     assert calls['activate'] == [(MAIN_ENV, True)]
-    # latch cleared and pool un-stopped
+    # latch cleared; pool un-stopped for the run window and restored to its prior state
     assert not pool._pending_swap_event.is_set()
+    assert stopped_during == [False]   # driver cleared it so the headless turn could run
+    assert pool.stopped is True        # M3: restored to the prior (stopped) state
+
+
+def test_run_job_restores_stopped_flag_after_job(calls):
+    """M3: a pool stopped before the job is restored to stopped afterwards.
+
+    run_job clears pool.stopped only for the run window; whatever it was before must
+    be what it is after, or a resumed main session silently runs un-stopped.
+    """
+    pool = FakePool()
+    pool.stopped = True
+    assert job_driver.run_job(pool, dict(JOB), 'hi')['status'] == 'ok'
+    assert pool.stopped is True
+
+
+def test_run_job_leaves_unstopped_pool_untouched(calls):
+    """M3: a pool that was not stopped before the job stays not-stopped afterwards."""
+    pool = FakePool()
+    assert job_driver.run_job(pool, dict(JOB), 'hi')['status'] == 'ok'
     assert pool.stopped is False
+
+
+def test_run_job_restores_stopped_flag_when_run_raises(monkeypatch, calls):
+    """M3: the stopped flag is restored in the finally even when the run raises."""
+    monkeypatch.setattr(
+        'agent_cascade.api_integration_pkg.runner.execute_agent_turn',
+        lambda pool, name, prompt, ui_cfg: (_ for _ in ()).throw(RuntimeError('boom')))
+
+    pool = FakePool()
+    pool.stopped = True
+    result = job_driver.run_job(pool, dict(JOB), 'hi')
+
+    assert result['status'] == 'error'
+    assert pool.stopped is True  # restored despite the exception
 
 
 def test_run_job_restores_main_when_run_raises(monkeypatch, calls):

@@ -163,6 +163,39 @@ def test_reconcile_resets_attached_job_worker(monkeypatch, tmp_path):
     assert pool._job_worker is None
 
 
+def test_reset_job_worker_unregisters_atexit_hook(monkeypatch):
+    """M4: _reset_job_worker drops the worker's atexit handler so re-inits don't stack them."""
+    pool = SimpleNamespace()
+    worker = _RecordingWorker()
+    pool._job_worker = worker
+
+    unregistered = []
+    monkeypatch.setattr(job_driver.atexit, 'unregister', lambda func: unregistered.append(func))
+
+    job_driver._reset_job_worker(pool)
+
+    assert worker.stopped is True          # still stopped
+    assert pool._job_worker is None        # still detached
+    assert len(unregistered) == 1
+    assert unregistered[0].__self__ is worker  # unregistered THIS worker's stop()
+
+
+def test_reset_job_worker_survives_unregister_failure(monkeypatch):
+    """M4: an atexit.unregister fault must not leave a stale worker attached (best-effort)."""
+    pool = SimpleNamespace()
+    worker = _RecordingWorker()
+    pool._job_worker = worker
+
+    def boom(func):
+        raise RuntimeError('unregister blew up')
+    monkeypatch.setattr(job_driver.atexit, 'unregister', boom)
+
+    job_driver._reset_job_worker(pool)  # must not propagate
+
+    assert worker.stopped is True
+    assert pool._job_worker is None
+
+
 # ── Inertness: a normal boot must be byte-identical (no side effects) ──────────
 
 def test_reconcile_inert_on_normal_active(monkeypatch, tmp_path, caplog):
