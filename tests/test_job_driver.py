@@ -59,8 +59,8 @@ def calls(monkeypatch):
         rec['park'].append(trigger)
         return MAIN_ENV if len(rec['park']) == 1 else None  # first parks main, second parks job
 
-    def activate(pool, envelope, *, gate_checked=False):
-        rec['activate'].append((envelope, gate_checked))
+    def activate(pool, envelope, *, gate_checked=False, normalize_states=False):
+        rec['activate'].append((envelope, gate_checked, normalize_states))
 
     def create(pool, instance_name, system_message_content, max_turns=None):
         rec['create'].append((instance_name, system_message_content, max_turns))
@@ -111,7 +111,7 @@ def test_run_job_happy_path_parks_runs_and_restores_main(monkeypatch, calls):
     # run received the rendered prompt + ui_cfg
     assert calls['run'] and calls['run'][0][1] == 'hello' and calls['run'][0][2] == {'temperature': 0.7}
     # main restored, gate_checked=True, with the exact main envelope
-    assert calls['activate'] == [(MAIN_ENV, True)]
+    assert calls['activate'] == [(MAIN_ENV, True, True)]
     # latch cleared; pool un-stopped for the run window and restored to its prior state
     assert not pool._pending_swap_event.is_set()
     assert stopped_during == [False]   # driver cleared it so the headless turn could run
@@ -163,7 +163,7 @@ def test_run_job_restores_main_when_run_raises(monkeypatch, calls):
 
     assert result['status'] == 'error' and result['job_id'] == 'quick'
     # main still restored with gate_checked=True despite the exception
-    assert calls['activate'] == [(MAIN_ENV, True)]
+    assert calls['activate'] == [(MAIN_ENV, True, True)]
     assert calls['park'] == ['job', 'job']
 
 
@@ -178,7 +178,7 @@ def test_run_job_mint_failure_skips_run_but_restores_main(monkeypatch, calls):
     assert result['status'] == 'error'
     assert result.get('reason') == 'mint-failed'
     assert calls['run'] == []          # never ran
-    assert calls['activate'] == [(MAIN_ENV, True)]  # still restored
+    assert calls['activate'] == [(MAIN_ENV, True, True)]  # still restored
 
 
 def test_run_job_skips_when_no_parkable_stack(calls, monkeypatch):
@@ -405,8 +405,8 @@ def _stub_job_seams(monkeypatch, *, run_impl=None, main_sid='MainMain'):
         parked.append(trigger)
         return env if len(parked) == 1 else None  # first parks main, second parks the job
 
-    def activate(pool, envelope, *, gate_checked=False):
-        order.append(('activate', envelope, gate_checked))
+    def activate(pool, envelope, *, gate_checked=False, normalize_states=False):
+        order.append(('activate', envelope, gate_checked, normalize_states))
 
     def create(pool, instance_name, system_message_content, max_turns=None):
         inst = FakeInstance(instance_name)

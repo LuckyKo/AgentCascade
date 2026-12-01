@@ -165,10 +165,10 @@ def test_atomic_swap_activation_failure_rollback(pool, tmp_path, monkeypatch):
 
     real_restore = snapshot.restore_fleet_snapshot
 
-    def flaky_restore(target_pool, env):
+    def flaky_restore(target_pool, env, *, normalize_states=False):
         if env.stack_id == TARGET:
             raise RuntimeError('injected activation failure')
-        return real_restore(target_pool, env)
+        return real_restore(target_pool, env, normalize_states=normalize_states)
 
     monkeypatch.setattr(snapshot, 'restore_fleet_snapshot', flaky_restore)
 
@@ -189,13 +189,13 @@ def test_swap_rollback_never_leaves_pool_empty_even_with_partial_state(pool, tmp
 
     real_restore = snapshot.restore_fleet_snapshot
 
-    def partial_then_fail(target_pool, env):
+    def partial_then_fail(target_pool, env, *, normalize_states=False):
         if env.stack_id == TARGET:
             # Simulate a half-completed restore that leaked one instance, then died.
             with target_pool._pool_lock:
                 target_pool.instances['target_a'] = make_instance('target_a', cfg=None)
             raise RuntimeError('partial target restore blew up')
-        return real_restore(target_pool, env)
+        return real_restore(target_pool, env, normalize_states=normalize_states)
 
     monkeypatch.setattr(snapshot, 'restore_fleet_snapshot', partial_then_fail)
 

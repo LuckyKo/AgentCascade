@@ -838,3 +838,36 @@ def test_corrupt_retention_off_when_zero(pool, tmp_path, monkeypatch):
     assert removed == 0
     assert len(list(corrupt.glob('*.json'))) == 5
     assert len(list(corrupt.glob('*.reason.txt'))) == 5
+
+
+# ── job-restore state normalization (normalize_states opt-in) ────────────────
+
+def test_restore_normalize_states_overrides_run_states_to_idle(pool, tmp_path, monkeypatch):
+    """normalize_states=True (Phase 5e) normalizes every restored live-run state to
+    IDLE — including ROOT, which Phase 5d re-blocks to RUNNING (children on the active
+    stack), and PLAIN, which Phase 5b turns COMPLETING->RUNNING. normalize_states=False
+    (default) keeps the 'Never blanket' contract: ROOT stays RUNNING, PLAIN stays RUNNING
+    (from COMPLETING). Without normalization the engine's IDLE->RUNNING guard rejects the
+    first run after a job-interruption restore whose park killed every run thread."""
+    root, worker, parked, plain = make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
+    plain.state = AgentState.COMPLETING       # leaf; no blocking edge -> not re-blocked in 5d
+    _write_all(tmp_path, pool, count=2)
+    env = capture_fleet_snapshot(pool)
+
+    # Default (runtime-swap contract): captured RUNNING kept verbatim (5b), COMPLETING
+    # normalized to RUNNING (5b), and any blocked parent re-blocked to RUNNING (5d). The
+    # 5d re-block is only observable in the normalize_states=True branch below (ROOT is
+    # also captured RUNNING, so 5b's verbatim rule alone would keep it RUNNING here).
+    _dismiss(pool)
+    restore_fleet_snapshot(pool, env)
+    assert pool.instances[ROOT].state == AgentState.RUNNING          # RUNNING verbatim (5b)
+    assert pool.instances[WORKER].state == AgentState.RUNNING        # captured verbatim
+    assert pool.instances[PLAIN].state == AgentState.RUNNING         # COMPLETING -> RUNNING (5b)
+
+    # Job-interruption restore: no live run threads -> all live-run states -> IDLE,
+    # overriding both the 5b COMPLETING->RUNNING and the 5d blocked-parent re-block.
+    _dismiss(pool)
+    restore_fleet_snapshot(pool, env, normalize_states=True)
+    for name in (ROOT, WORKER, PARKED, PLAIN):
+        assert pool.instances[name].state == AgentState.IDLE, \
+            f'{name} not normalized to IDLE under normalize_states=True'

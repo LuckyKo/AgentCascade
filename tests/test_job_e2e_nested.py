@@ -170,6 +170,15 @@ def test_run_job_swaps_back_double_nested_main_usable(monkeypatch, tmp_path):
         assert name not in pool._halted_instances, f'{name} wrongly restored as halted'
         assert name not in pool.terminated_instances
 
+    # The force-halt killed the run threads, so restored instances must be IDLE
+    # (not RUNNING) — the engine's IDLE->RUNNING entry guard requires IDLE to accept
+    # the next turn. MAIN and CHILD were also re-blocked to RUNNING by Phase 5d
+    # (children still on the active stack); run_job's normalize_states=True must win.
+    for name in (MAIN, CHILD, GRANDCHILD):
+        inst = pool.instances[name]
+        assert inst.state == AgentState.IDLE, \
+            f'{name} restored as {inst.state}, expected IDLE (no live thread)'
+
     main = pool.instances[MAIN]
     assert not main.is_terminated
 

@@ -271,7 +271,7 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_comple
         except Exception:
             logger.exception('[JOB] job-stack park during swap-back failed for %r', job_id)
         try:
-            snapshot.activate_stack(pool, main_env, gate_checked=True)
+            snapshot.activate_stack(pool, main_env, gate_checked=True, normalize_states=True)
             # Surface the restored main stack's root id so an on_complete consumer
             # (the WebUI /quick path) can re-sync its routing identity to the resumed
             # session. ``main_env.stack_id`` is exactly the id activate_stack re-pointed

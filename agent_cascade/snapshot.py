@@ -1172,7 +1172,30 @@ def _instantiate_instance(
     return inst
 
 
-def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope) -> None:
+def _normalize_restored_run_states(pool, *, reason: str) -> None:
+    """Normalize stale live-run states to IDLE after a restore with NO live run threads.
+
+    RUNNING/SLEEPING/COMPLETING captured in the snapshot are stale when the run loops
+    that set them were killed (boot, or a job-interruption restore whose park force-
+    halted every in-flight turn); the engine's IDLE->RUNNING entry guard would reject
+    the next turn and strand queued messages. TERMINATED and IDLE are kept verbatim.
+
+    MUST run AFTER restore Phase 5d, which re-blocks parents with children still on the
+    active stack back to RUNNING — normalizing before 5d would be silently undone.
+    ``reason`` only labels the log line (e.g. 'boot-restore', 'job-restore').
+    """
+    from agent_cascade.agent_instance import AgentState
+    for inst in pool.instances.values():
+        with inst._state_lock:
+            if inst.state in (AgentState.RUNNING, AgentState.SLEEPING, AgentState.COMPLETING):
+                prev = inst.state
+                inst.state = AgentState.IDLE
+                logger.info('[FLEET_RESTORE] %s: %s %s -> IDLE (no live run thread)',
+                            reason, inst.instance_name, prev.name)
+
+
+def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
+                           normalize_states: bool = False) -> None:
     """D-CONTINUE rehydration — THE ONLY state-mutating S3 entry point (plan §8 gate).
 
     Phases (fail-closed; nothing touches the pool until Phase 3 passes):
@@ -1183,6 +1206,12 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope) -> None:
     ``_slot_release`` (m2 invariant): the execution graph is re-seeded from captured
     ORDERING only — no live handle, thread, or Future is resurrected. No I/O runs
     under a pool lock and no pool lock is nested.
+
+    ``normalize_states=True`` adds Phase 5e: after the graph is re-seeded, any restored
+    instance left in a live-run state (RUNNING/SLEEPING/COMPLETING) is normalized to
+    IDLE because no live run thread exists to own it (boot-restore or job-interruption
+    restore). Default ``False`` preserves the plan §6 "Never blanket" contract for true
+    runtime stack swaps, where the captured RUNNING is still live.
     """
     # Phase 1 — the ONLY mutation gate (HARD CONSTRAINT 1). Zero mutation off-path.
     if not settings.ENABLE_STACK_SWAP:
@@ -1277,6 +1306,14 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope) -> None:
         inst = pool.instances[parent]
         with inst._state_lock:
             inst.state = AgentState.RUNNING                 # a blocked parent was RUNNING live
+
+    # Phase 5e — job/boot-restore state normalization (opt-in; default OFF). A restore
+    # whose run threads are gone (park force-halted every in-flight turn) leaves captured
+    # RUNNING/SLEEPING stale, and Phase 5d just re-blocked any parent back to RUNNING.
+    # Normalizing HERE (after 5d) is what makes the root accept the next turn; doing it in
+    # 5b would be undone by 5d for any instance that was a blocked parent.
+    if normalize_states:
+        _normalize_restored_run_states(pool, reason='job-restore')
 
     # Phase 6 — KV verify/arm per streaming instance (verify+arm only; plan §5).
     from agent_cascade import state_ops
@@ -1923,17 +1960,11 @@ def normalize_boot_restore_states(pool) -> None:
     runtime swaps (where the live run threads continue) but not for a fresh boot
     (where they do not).
     """
-    from agent_cascade.agent_instance import AgentState
-    for inst in pool.instances.values():
-        with inst._state_lock:
-            if inst.state in (AgentState.RUNNING, AgentState.SLEEPING, AgentState.COMPLETING):
-                prev = inst.state
-                inst.state = AgentState.IDLE
-                logger.info('[FLEET_RESTORE] boot-restore: %s %s -> IDLE (no live run thread)',
-                            inst.instance_name, prev.name)
+    _normalize_restored_run_states(pool, reason='boot-restore')
 
 
-def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = False) -> None:
+def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = False,
+                   normalize_states: bool = False) -> None:
     """Activate a parked stack by rehydrating ``envelope`` into the (empty) pool.
 
     Thin, gated wrapper around :func:`restore_fleet_snapshot` that also re-points the
@@ -1946,12 +1977,17 @@ def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = Fal
     feature is enabled at entry) skips the off-state early-return so a runtime flag flip
     mid-swap can never turn an activation into a silent no-op that leaves the pool empty
     while logging success (M2 "under no condition").
+
+    ``normalize_states=True`` is forwarded to :func:`restore_fleet_snapshot` to normalize
+    restored live-run states to IDLE (Phase 5e). Used by the job-interruption restore
+    (:func:`agent_cascade.job_driver.run_job`), whose park force-halted every run thread;
+    true stack swaps keep it ``False``.
     """
     if not gate_checked and not settings.ENABLE_STACK_SWAP:
         logger.debug('[STACK_SWAP] activate requested but ENABLE_STACK_SWAP is off — no-op')
         return
 
-    restore_fleet_snapshot(pool, envelope)
+    restore_fleet_snapshot(pool, envelope, normalize_states=normalize_states)
 
     reg = _ensure_registry(pool)
     reg.set_active(envelope.stack_id)
