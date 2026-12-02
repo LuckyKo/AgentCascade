@@ -9,7 +9,7 @@ created in the pool with agent_class="Orchestrator".
 
 import datetime
 import json  # Serializes non-string values in cache previews
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import threading
 import time
 from collections import deque  # Rolling buffer for cache pool
@@ -29,6 +29,8 @@ from agent_cascade.settings import (
     STREAM_MAX_TOTAL_SECONDS, SYSTEM_AGENT_IDLE_TIMEOUT, TOOL_LOOP_DETECTION_ENABLED, TOOL_LOOP_SIM_THRESHOLD,
     LOOP_EXACT_ROLLBACK_ENABLED, LOOP_FUZZY_WARNING_ENABLED, TOOL_LOOP_FUZZY_ROLLBACK_ENABLED,
     UNLOAD_UNUSED_TOOLS_POST_COMPRESSION)
+
+logger = _AppLoggerProxy()
 
 
 class AgentState(Enum):
@@ -874,7 +876,7 @@ class AgentInstance:
                 # boundary) — but NOT here, because this method also runs on L1 (which
                 # retains a tail where the counts stay valid).
         except Exception as e:  # noqa: BLE001 — best-effort, never affect the caller
-            logging.getLogger(__name__).debug('[MEMORY_HINT] _reset_memory_hint_state failed: %s', e)
+            logger.debug('[MEMORY_HINT] _reset_memory_hint_state failed: %s', e)
 
     def _transition(self, new_state: AgentState) -> None:
         """Transition to a new state with validation.
@@ -964,7 +966,7 @@ class AgentInstance:
                 pool_ref.api_router.scheduler.terminate_for_agent(self.instance_name)
         except Exception as e:
             # Non-critical — termination itself succeeded.
-            logging.getLogger(__name__).debug(
+            logger.debug(
                 f"[TERMINATION] Failed to clean up queue entries for {self.instance_name}: {e}")
 
 

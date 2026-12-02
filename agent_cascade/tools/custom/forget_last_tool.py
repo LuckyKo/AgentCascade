@@ -1,6 +1,6 @@
 """ForgetLast tool - retroactively truncates previous tool call responses."""
 
-import logging
+from agent_cascade.log import _AppLoggerProxy
 from typing import Union
 
 from agent_cascade.compression import rebuild_working_set
@@ -9,7 +9,7 @@ from agent_cascade.settings import DEFAULT_FORGET_LAST_MIN_CHAR_LIMIT, DEFAULT_F
 from agent_cascade.tools.base import BaseTool, register_tool
 from agent_cascade.tools.schema_common import JUSTIFICATION_PROP, tool_params
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 
 @register_tool('forget_last')

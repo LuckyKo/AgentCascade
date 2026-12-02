@@ -19,13 +19,13 @@ Design constraints (see plans/t154_log_user_messages_PLAN.md):
 """
 
 import json
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Cap on stored content; tool-argument blobs can be megabytes and would bloat the log.
 _MAX_CONTENT_BYTES = 64 * 1024  # 64 KB

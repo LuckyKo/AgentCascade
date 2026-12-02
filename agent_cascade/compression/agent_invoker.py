@@ -4,7 +4,7 @@ Uses engine.run() to invoke the Compression Agent via _create_system_agent().
 This provides full AgentInstance lifecycle (state tracking, WebUI visibility, API points).
 """
 import copy
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import re
 import threading
 import time as _time
@@ -34,7 +34,7 @@ from agent_cascade.utils.utils import (_format_tool_calls_for_text, _msg_field_o
 
 # Lazy import of ExecutionEngine to break circular dependency chain:
 # execution_engine.py → compression/handler.py → core.py → agent_invoker.py (→ ExecutionEngine would loop back)
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Module-level counter for generating unique Compressor instance names.
 # Each compression operation gets a fresh instance name so the logger cache key

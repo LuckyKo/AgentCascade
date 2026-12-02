@@ -5,7 +5,7 @@ Allows agents to discover available skills and their relevance scores for a give
 This is the primary way orchestrators decide which skills to load via call_agent(load_skill=[...]).
 """
 
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import re
 from pathlib import Path
 
@@ -15,7 +15,7 @@ from agent_cascade.tools.base import BaseTool, register_tool
 from agent_cascade.tools.schema_common import tool_params
 from agent_cascade.tools.utils import parse_tool_params
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Max match bullets rendered in query mode. The matcher returns every skill with a
 # non-zero score (hundreds on a broad query — ~45k chars / ~11k tokens per call),

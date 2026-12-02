@@ -8,7 +8,7 @@ All functions return PNG bytes or raise descriptive exceptions.
 """
 
 import io
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import os
 import re
 import subprocess
@@ -16,7 +16,7 @@ import sys
 
 from PIL import Image
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 
 def capture_screen(monitor_index: int | None = None) -> bytes:

@@ -34,7 +34,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
-import logging
+from agent_cascade.log import _AppLoggerProxy
 
 from .base import (
     MediaBackend, MediaRequest, MediaResult, resolve_media_timeout,
@@ -44,7 +44,7 @@ from .manifest import BackendManifest, FieldSpec
 
 from agent_cascade.utils.tool_path_resolver import resolve_tool_path
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # ── Server-lifecycle constants (spec §1/§2/§6) ───────────────────────────────
 DEFAULT_READY_TIMEOUT = 120          # seconds; covers OuteTTS GPU cold-start (~90 s)

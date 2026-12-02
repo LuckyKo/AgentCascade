@@ -1,6 +1,6 @@
 """Unified compress_context() function — the single entry point for all compression."""
 import json
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import os
 import threading
 import time
@@ -28,7 +28,7 @@ from agent_cascade.utils.tokenization_qwen import count_tokens as qwen_count
 from agent_cascade.utils.utils import (estimate_functions_tokens, extract_text_from_message, get_message_stats,
                                        strip_base64_from_images)
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Module-level recursion guard for hierarchical consolidation
 _consolidating_agents: set[str] = set()

@@ -41,7 +41,7 @@ the placeholder: there is no LLM/endpoint here to gate.
 """
 
 import json
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import mimetypes
 import os
 import random
@@ -60,7 +60,7 @@ from agent_cascade.tools.base import BaseTool, register_tool
 from agent_cascade.prompts.dna import TOOL_METADATA
 from agent_cascade.utils.media_utils import save_image_to_media
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # ── Image gen config cache ─────────────────────────────────────────────────────
 # The config lives at <AgentCascade_root>/config/image_gen.json. It is read with a

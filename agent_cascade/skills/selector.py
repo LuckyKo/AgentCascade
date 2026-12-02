@@ -24,7 +24,7 @@ therefore sent on every request (mirrors skill-selection-eval/compare_codiv.py).
 from __future__ import annotations
 
 import json
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import math
 import os
 import threading
@@ -36,7 +36,7 @@ import requests
 if TYPE_CHECKING:  # pragma: no cover - type hints only, avoids a runtime import cycle
     from agent_cascade.api_router_pkg.endpoints import APIEndpoint
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Bounded per-endpoint timeout so an API selector can never stall delegation.
 _API_TIMEOUT_SECONDS: float = 10.0

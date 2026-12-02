@@ -34,9 +34,9 @@ it is usable at the ``chat`` boundary (Message list) and testable directly (dict
 
 from __future__ import annotations
 
-import logging
+from agent_cascade.log import _AppLoggerProxy
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Fallback id used ONLY when a tool-call id is genuinely unavailable. It is a clearly
 # invalid, non-plausible marker -- never a value that could pass for a real call id

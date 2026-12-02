@@ -1,6 +1,6 @@
 """Helper functions for the compression system."""
 import copy
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import re
 from datetime import datetime
 from typing import Any, List, Tuple
@@ -10,7 +10,7 @@ from agent_cascade.prompts.dna import COMPRESSION_BASELINE_TEMPLATE
 from agent_cascade.settings import COMPRESSION_MAX_LAST_TASK_CHARS, COMPRESSION_REVIEW_MAX_RETRIES
 from agent_cascade.utils.utils import extract_text_from_message
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Matches the timestamp interval embedded in compression marker headers, e.g.
 # "2026-09-06 10:14 → 2026-09-07 08:30, 22h 16m" (L1) or "L2, <same>, N summaries consolidated".

@@ -442,7 +442,7 @@ class TestProbeTransientCooldown:
             return _ok_response()
 
         with patch.object(router_mod._get_probe_session(), 'get', side_effect=fake_get), \
-             caplog.at_level(logging.WARNING, logger='agent_cascade'):
+             caplog.at_level(logging.WARNING, logger='agent_cascade_logger'):
             router.call_with_fallback('coder', lambda cfg, *a, **k: 'done')
 
         warn_msgs = [r.message for r in caplog.records if r.levelno >= logging.WARNING]

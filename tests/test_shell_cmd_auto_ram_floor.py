@@ -167,7 +167,7 @@ class TestAutoForcesSafe:
 
         with (
             patch('agent_cascade.state_ops.probe_memory_status', return_value=status) as m_probe,
-            caplog.at_level(logging.INFO, logger='agent_cascade.tools.custom.shell_cmd'),
+            caplog.at_level(logging.INFO, logger='agent_cascade_logger'),
             patch.object(tool, '_execute_safe', side_effect=lambda **k: 'SAFE') as m_safe,
             patch.object(tool, '_execute_sync', side_effect=lambda **k: 'SYNC') as m_sync,
             patch.object(tool, '_launch_async', side_effect=lambda **k: 'ASYNC') as m_async,
@@ -364,7 +364,7 @@ class TestAutoFloorsFromSettings:
 
         with (
             patch('agent_cascade.state_ops.probe_memory_status', return_value=status),
-            caplog.at_level(logging.INFO, logger='agent_cascade.tools.custom.shell_cmd'),
+            caplog.at_level(logging.INFO, logger='agent_cascade_logger'),
             patch.object(tool, '_execute_safe', side_effect=lambda **k: 'SAFE') as m_safe,
             patch.object(tool, '_execute_sync', side_effect=lambda **k: 'SYNC') as m_sync,
         ):
@@ -447,7 +447,7 @@ class TestAutoDefensiveEdges:
 
         with (
             patch('agent_cascade.state_ops.probe_memory_status', return_value=status),
-            caplog.at_level(logging.INFO, logger='agent_cascade.tools.custom.shell_cmd'),
+            caplog.at_level(logging.INFO, logger='agent_cascade_logger'),
             patch.object(tool, '_execute_safe', side_effect=lambda **k: 'SAFE') as m_safe,
             patch.object(tool, '_execute_sync', side_effect=lambda **k: 'SYNC') as m_sync,
         ):

@@ -4,11 +4,11 @@ MessageQueueMixin — per-agent message queues and the active execution stack. M
 
 from __future__ import annotations
 
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import time
 from typing import List, Optional
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 _mq_depth_last_warn: float = 0.0
 

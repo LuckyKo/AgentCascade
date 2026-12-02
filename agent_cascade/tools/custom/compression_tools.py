@@ -5,7 +5,7 @@ calculation, and pool sync logic has been replaced by direct delegation to
 agent_cascade.compression.compress_context(). See core.py for full compression logic.
 """
 import copy
-import logging
+from agent_cascade.log import _AppLoggerProxy
 
 from agent_cascade.compression import compress_context, rebuild_working_set
 from agent_cascade.prompts.dna import TOOL_METADATA
@@ -13,7 +13,7 @@ from agent_cascade.runtime_state import state as _runtime_state
 from agent_cascade.tools.base import BaseTool, register_tool
 from agent_cascade.tools.schema_common import tool_params
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 
 @register_tool('compress_context')

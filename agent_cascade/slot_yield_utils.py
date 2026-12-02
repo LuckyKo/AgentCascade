@@ -13,10 +13,10 @@ KV save/restore is INJECTED, not imported: callers pass a ``save_fn`` callback
 is released. This keeps the module stdlib-only (no state_ops import) while making
 every yield caller eviction-safe by construction.
 """
-import logging
+from agent_cascade.log import _AppLoggerProxy
 from typing import Any, Callable, Optional
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 
 def describe_pool_holders(agent_pool: Any, caller_name: str) -> str:

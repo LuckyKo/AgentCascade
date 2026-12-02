@@ -1,4 +1,4 @@
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import os
 import re
 import time
@@ -18,7 +18,7 @@ from agent_cascade.exceptions import ToolArgumentValidationError
 from agent_cascade.tools.schema_common import tool_params
 from agent_cascade import settings as _ac_settings
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 
 # BUG_0425: advertised ONLY when settings.TOOL_DRY_RUN_ENABLED is on (see the advertisement

@@ -6,9 +6,9 @@ path need. Each tracker is wrapped in try/except so one tracker's absence
 or failure never aborts the other (and never propagates to the caller).
 """
 
-import logging
+from agent_cascade.log import _AppLoggerProxy
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 
 def kill_instance_tools(pool, instance_name: str) -> tuple[int, int]:

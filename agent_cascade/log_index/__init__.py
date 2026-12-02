@@ -6,7 +6,7 @@ from here rather than reaching into the submodules.
 
 from __future__ import annotations
 
-import logging
+from agent_cascade.log import _AppLoggerProxy
 from pathlib import Path
 
 from .indexer import (
@@ -28,7 +28,7 @@ from .search import (
     search_logs,
 )
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 #: ``agents_dir``-relative location of the shared global skill store the indexer scans.
 _GLOBAL_SKILLS_SUBPATH = ('global', 'skills')

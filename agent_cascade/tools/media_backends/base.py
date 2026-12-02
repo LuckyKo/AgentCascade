@@ -33,11 +33,11 @@ from pathlib import Path
 from typing import Optional
 
 import json
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import os
 import subprocess
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Canonical media-type vocabulary. Exactly three types.
 MEDIA_TYPES = ('image', 'video', 'audio')

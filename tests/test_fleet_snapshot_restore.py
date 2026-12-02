@@ -968,7 +968,7 @@ def test_compaction_log_rewrite_retires_snapshots_not_quarantine(pool, tmp_path,
     aggregate INFO — NOT quarantined. Nothing lands in ``_corrupt/`` and the boot scan has
     nothing to false-quarantine.
     """
-    caplog.set_level(logging.INFO, logger='agent_cascade.snapshot')
+    caplog.set_level(logging.INFO, logger='agent_cascade_logger')
     make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
     _write_all(tmp_path, pool, count=4)
     snap_dir = tmp_path / 'snapshots'
@@ -1000,7 +1000,7 @@ def test_multiple_snapshots_for_one_log_all_retired(pool, tmp_path, monkeypatch,
     """BUG_0402: one log pinned by MANY snapshots (the 13x symptom) — retire drops ALL of
     them, not just one. A snapshot that does not reference the rewritten log is left intact.
     """
-    caplog.set_level(logging.INFO, logger='agent_cascade.snapshot')
+    caplog.set_level(logging.INFO, logger='agent_cascade_logger')
     make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
     _write_all(tmp_path, pool, count=4)
     snap_dir = tmp_path / 'snapshots'

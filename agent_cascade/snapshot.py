@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import os
 import threading
 import time
@@ -55,7 +55,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from agent_cascade import settings
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 #: Schema this writer emits and that readers accept.
 CURRENT_SCHEMA_VERSION = '1.0.0'

@@ -7,7 +7,7 @@ task execution. Uses the same skill infrastructure as init-time auto-loading.
 """
 
 import json
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import re
 
 from agent_cascade.prompts.dna import TOOL_METADATA
@@ -15,7 +15,7 @@ from agent_cascade.tools.base import BaseTool, register_tool
 from agent_cascade.tools.schema_common import tool_params
 from agent_cascade.tools.utils import parse_tool_params
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Skill names must start with an alphanumeric char and contain only alphanumerics, hyphens, and
 # underscores. Shared by the degenerate-input pre-filter (BUG_0374) and the per-name load loop.

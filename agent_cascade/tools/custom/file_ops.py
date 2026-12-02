@@ -1,5 +1,5 @@
 import atexit
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import os
 import shutil
 import subprocess
@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 from urllib.parse import urlsplit
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 import io
 import json
 

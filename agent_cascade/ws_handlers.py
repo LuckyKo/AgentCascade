@@ -6,6 +6,7 @@ Each WebSocket message type has its own handler method dispatched via a lookup t
 import asyncio
 import json
 import logging
+from agent_cascade.log import _AppLoggerProxy
 import os
 import threading
 import time
@@ -13,7 +14,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, ClassVar, Dict, Optional
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Re-exports for backward compatibility (Phase 4b refactor)
 from agent_cascade import settings

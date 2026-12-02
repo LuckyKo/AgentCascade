@@ -245,10 +245,11 @@ class TestSendMessageRefactoring:
         # Should not raise any import or instantiation errors
         SendMessage()  # noqa: F841  (side effect: verifies instantiation does not raise)
 
-        # Verify logger is a logging.Logger instance (module-level)
-        import logging
-        assert isinstance(logger, logging.Logger), \
-            f"Expected module-level logger to be logging.Logger, got {type(logger)}"
+        # Verify logger is the canonical app-logger proxy (module-level). BUG_0460 routed
+        # module loggers to _AppLoggerProxy so their records reach console.log.
+        from agent_cascade.log import _AppLoggerProxy
+        assert isinstance(logger, _AppLoggerProxy), \
+            f"Expected module-level logger to be _AppLoggerProxy, got {type(logger)}"
 
     def test_send_message_has_required_attributes(self):
         """SendMessage has the expected tool attributes."""
@@ -537,10 +538,10 @@ class TestForgetLastToolRefactoring:
 
     def test_forget_last_tool_import_no_errors(self):
         """ForgetLast imports and instantiates without errors."""
-        import logging
+        from agent_cascade.log import _AppLoggerProxy
 
         from agent_cascade.tools.custom.forget_last_tool import ForgetLast, logger
-        assert isinstance(logger, logging.Logger)
+        assert isinstance(logger, _AppLoggerProxy)
 
         tool = ForgetLast()
         assert hasattr(tool, 'name')

@@ -39,10 +39,15 @@ from pydantic import BaseModel
 
 from agent_cascade.llm.schema import (ASSISTANT, DEFAULT_SYSTEM_MESSAGE, FUNCTION, ROLE, SYSTEM, USER, ContentItem,
                                       Message)
-from agent_cascade.log import logger
+from agent_cascade.log import _AppLoggerProxy
 from agent_cascade.settings import (CHAT_TEMPLATE_TOKEN_OVERHEAD, IMAGE_MAX_SHORT_SIDE, IMAGE_TOKEN_ESTIMATE,
                                     IMAGE_TOKEN_MIN, IMAGE_TOKEN_PATCH_SIZE)
 from agent_cascade.utils.ssrf_guard import assert_public_url_egress, guarded_get
+
+# Late-bound delegate to the live app logger (see agent_cascade.log._AppLoggerProxy). Replaces the
+# former eager `from agent_cascade.log import logger` so every module-level logger.* call resolves the
+# current log.logger (works before/after init_logging, with or without a per-instance id).
+logger = _AppLoggerProxy()
 
 # Max length for function/tool call arguments before truncation (shared across utils and agent_invoker)
 MAX_FC_ARGS_LEN = 2048
@@ -522,11 +527,8 @@ def repair_invalid_json(text: str) -> str:
 
 
 def json_loads(text: str) -> Union[dict, str]:
-    import logging
-
     import json5
 
-    _logger = logging.getLogger(__name__)
     original_text = text.strip()
 
     # 0. Strip thinking blocks first to avoid them interfering with parsing
@@ -554,7 +556,7 @@ def json_loads(text: str) -> Union[dict, str]:
     try:
         return json5.loads(original_text)
     except Exception:
-        _logger.debug('JSON parse attempt 1 failed (direct)')
+        logger.debug('JSON parse attempt 1 failed (direct)')
 
     # 2. Try stripping markdown code blocks (handles cases where the whole response is wrapped)
     text = original_text
@@ -568,14 +570,14 @@ def json_loads(text: str) -> Union[dict, str]:
     try:
         return json5.loads(text)
     except Exception:
-        _logger.debug('JSON parse attempt 2 failed (markdown strip)')
+        logger.debug('JSON parse attempt 2 failed (markdown strip)')
 
     # 3. Try repairing common mistakes (triple quotes, literal newlines)
     try:
         repaired = repair_invalid_json(original_text)
         return json5.loads(repaired)
     except Exception:
-        _logger.debug('JSON parse attempt 3 failed (repair)')
+        logger.debug('JSON parse attempt 3 failed (repair)')
 
     # 4. Try extracting just the JSON object between the first { and last }
     try:
@@ -590,14 +592,14 @@ def json_loads(text: str) -> Union[dict, str]:
             except Exception:
                 return json5.loads(repaired)
     except Exception:
-        _logger.debug('Failed to parse JSON from extracted block')
+        logger.debug('Failed to parse JSON from extracted block')
 
     # 5. Try repairing the STRIPPED text as a last resort
     try:
         repaired = repair_invalid_json(text)
         return json5.loads(repaired)
     except Exception:
-        _logger.debug('Failed to parse JSON after repair')
+        logger.debug('Failed to parse JSON after repair')
 
     # 6. Return stripped original text as string fallback (for non-JSON input)
     return text.strip()

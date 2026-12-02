@@ -21,11 +21,11 @@ Date: 2026-06-19
 Version: 2.1 - Dynamic path mappings, no hardcoded defaults
 """
 
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import re
 from typing import Tuple
 
-_logger = logging.getLogger(__name__)
+_logger = _AppLoggerProxy()
 
 # ============================================================================
 # PATH MAPPINGS CONFIGURATION

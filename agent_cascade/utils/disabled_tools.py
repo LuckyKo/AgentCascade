@@ -12,10 +12,10 @@
 
 from __future__ import annotations
 
-import logging
+from agent_cascade.log import _AppLoggerProxy
 from typing import Dict, List, Optional, Set, Union
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Import from constants — DO NOT duplicate these defaults here.
 # Only the safe baseline is applied by this resolver; per-agent-class restrictions come from

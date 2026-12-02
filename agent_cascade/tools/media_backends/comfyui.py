@@ -46,9 +46,9 @@ from agent_cascade.tools.image_gen import (
 )
 from agent_cascade.utils.tool_path_resolver import resolve_tool_path
 
-import logging
+from agent_cascade.log import _AppLoggerProxy
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 # Save-node class types that write a file to disk (video / audio) rather than
 # returning bytes in the /history outputs.

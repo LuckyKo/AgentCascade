@@ -27,14 +27,14 @@ the same DB are serialized only by SQLite's own busy-timeout.
 from __future__ import annotations
 
 import json
-import logging
+from agent_cascade.log import _AppLoggerProxy
 import os
 import sqlite3
 import threading
 from functools import lru_cache
 from pathlib import Path
 
-logger = logging.getLogger(__name__)
+logger = _AppLoggerProxy()
 
 #: File name of the index database inside the instance-scoped log dir.
 DEFAULT_DB_NAME = 'log_index.db'
