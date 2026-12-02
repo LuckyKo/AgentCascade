@@ -37,8 +37,16 @@ from agent_cascade import settings, snapshot
 from agent_cascade.agent_instance import ACTIVE_STATES
 from agent_cascade.job_registry import _ensure_job_registry
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, Message
-from agent_cascade.log import logger
+from agent_cascade.log import _AppLoggerProxy
 from agent_cascade.session_state_store import save_active_stack_id
+
+#: Live delegate to the current app logger: resolves ``log.logger`` lazily on every
+#: attribute access so records follow the ``init_logging()`` rebind to the
+#: per-instance child that actually carries the handlers. The eager
+#: ``from agent_cascade.log import logger`` form instead freezes the pre-init,
+#: handler-less base parent, whose INFO/DEBUG records fall to ``logging.lastResort``
+#: and never reach ``console_<id>.log`` under ``AGENT_CASCADE_INSTANCE_ID``.
+logger = _AppLoggerProxy()
 
 #: Result status when nothing could be parked (no live fleet, or swap disabled):
 #: the pool is left exactly as it was and no job runs.
