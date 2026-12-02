@@ -159,15 +159,21 @@ def test_ws_stop_with_none_telemetry_is_noop(tmp_path):
 
 
 def test_do_stop_idle_is_noop_leaves_instances_alive():
-    """BUG_0438: Stop on an idle session must NOT tear down idle sub-agents.
+    """BUG_0438: Stop on a fully-idle session must NOT tear down idle sub-agents.
 
     With ``generating=False`` and an idle-only pool (``has_active_agent()`` False), there is
-    no generation in flight to stop, so ``do_stop`` must return before ``stop_session()`` —
-    whose Step 6 (clear_sub_agents -> dismiss_instance) terminates IDLE instances.
+    no generation in flight to stop, so today's ``do_stop`` fast-path returns before
+    ``stop_session()`` is ever called — hence ``stop_session_calls == 0`` and the flags and
+    instances are untouched.
 
-    The fake's ``stop_session`` is wired to model that real cascade (terminate idle
-    sub-agents), so the survival assertions below are load-bearing: without the
-    generation gate, ``stop_session`` would run and terminate idle1/idle2.
+    Idle survival has TWO independent guards, and the survival assertions below are
+    load-bearing for both:
+      1. The fast-path gate returns before ``stop_session()`` at all (so no Step 6 runs).
+      2. Even if that gate were later simplified/removed (it is documented as an
+         optimization, NOT the safety guard), the post-fix Stop path calls
+         ``stop_session(dismiss_sub_agents=False)``, so Step 6 is skipped and idle1/idle2
+         still survive. The fake below honours that flag so it models both guards instead of
+         TypeError-ing on the kwarg if the gate is removed.
     """
     pool = _FakePool(instances={
         'idle1': _FakeInstance(AgentState.IDLE),
@@ -176,9 +182,13 @@ def test_do_stop_idle_is_noop_leaves_instances_alive():
     session = {'stop_requested': False, 'generating': False, 'generation_id': 7}
     assert pool.has_active_agent() is False  # precondition: genuinely idle (a real bool)
 
-    # Model the real Step 6 cascade: if stop_session runs, idle sub-agents terminate.
-    def _stop_session(release_slots=True):
+    # Model the real Step 6 cascade, honouring the dismiss_sub_agents flag: terminate IDLE
+    # instances only when dismissal is requested (so the test stays valid if the fast-path
+    # gate is removed and do_stop instead calls stop_session(dismiss_sub_agents=False)).
+    def _stop_session(release_slots=True, *, dismiss_sub_agents=True):
         pool.stop_session_calls += 1
+        if not dismiss_sub_agents:
+            return
         for name, inst in pool.instances.items():
             if inst.state is AgentState.IDLE:
                 inst.state = AgentState.TERMINATED
