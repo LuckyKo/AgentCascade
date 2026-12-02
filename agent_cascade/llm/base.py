@@ -489,18 +489,15 @@ class BaseChatModel(ABC):
                     generate_cfg=generate_cfg,
                     lang=lang,
                 )
-            else:
-                # TODO: Optimize code structure
-                if messages[-1].role == ASSISTANT:
-                    assert not delta_stream, 'Continuation mode does not currently support `delta_stream`'
-                    return self._continue_assistant_response(messages, generate_cfg=generate_cfg, stream=stream)
-                else:
-                    return self._chat(
-                        messages,
-                        stream=stream,
-                        delta_stream=delta_stream,
-                        generate_cfg=generate_cfg,
-                    )
+            if messages[-1].role == ASSISTANT:
+                assert not delta_stream, 'Continuation mode does not currently support `delta_stream`'
+                return self._continue_assistant_response(messages, generate_cfg=generate_cfg, stream=stream)
+            return self._chat(
+                messages,
+                stream=stream,
+                delta_stream=delta_stream,
+                generate_cfg=generate_cfg,
+            )
 
         # Direct call — no L1 retry wrapper. Retries are handled by L2 (API router) and L3 (execution engine).
         # Bypassing wrappers entirely to preserve ModelServiceError instance attributes for _classify_llm_error().
