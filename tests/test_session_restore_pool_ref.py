@@ -113,6 +113,11 @@ class _PoolDouble(SessionIOMixin):
         self.instances = {}
         self._instances_version = 0
         self.instance_summaries = {}
+        # [BUG_0467] The real AgentPool always carries these (pool/core.py:274);
+        # load_session_from_log now discards the loaded root from terminated_instances
+        # under _pool_lock, so this double must expose both to stay pool-faithful.
+        self.terminated_instances = set()
+        self._pool_lock = threading.RLock()
         self._execution = SimpleNamespace(_state_lock=threading.RLock())
         # workspace_dir=None → the real _parse_json_input falls back to DEFAULT_WORKSPACE for any
         # relative path; our JSONL input is parsed line-by-line (Strategy 2) so no file I/O occurs.

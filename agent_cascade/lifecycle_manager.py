@@ -487,17 +487,17 @@ class AgentLifecycleManager:
                 logger.info(f"[LOG_FILE_LOAD] Loaded session for '{instance_name}': {status}")
                 session_was_loaded = True
 
-                # A resurrected instance must not be pre-terminated. The name-scoped
-                # pool.terminated_instances set is NOT cleared by load_session_from_log (it only
-                # swaps the instance object), so a stale entry left behind by a prior
-                # terminate_instance() with no clean thread-join (sub-agent names never register a
-                # thread in pool._instance_threads, so their entry is immortal) would make
-                # is_instance_terminated(name) return True and abort the run at core.py before the
-                # first turn. Clear it here — the orchestration decision point ("this call is
-                # resurrecting an instance"). Mirrors the reuse-path flag reset.
-                # Only runs on the log_file branch; discard on an absent name is a no-op. Under
-                # _pool_lock (the RLock guarding instances + terminated_instances); taken alone
-                # here — never nested inside a per-instance lock.
+                # A resurrected instance must not be pre-terminated. BUG_0467: the PRIMARY
+                # clear now happens inside load_session_from_log (it discards the loaded root
+                # from pool.terminated_instances right after its _state_lock block), so in the
+                # normal case the set is already clean by the time we get here and was_terminated
+                # is False. This block is a redundant SAFETY NET for the narrow post-load window
+                # in which a concurrent terminate (e.g. a DMS holder-pass, whose sub-agent names
+                # never register a thread in pool._instance_threads and so their entry is
+                # immortal) re-adds the name after the load's discard. Idempotent; discard on an
+                # absent name is a no-op. Only runs on the log_file branch. Under _pool_lock (the
+                # RLock guarding instances + terminated_instances); taken alone here — never
+                # nested inside a per-instance lock.
                 with self.pool._pool_lock:
                     was_terminated = instance_name in self.pool.terminated_instances
                     self.pool.terminated_instances.discard(instance_name)

@@ -698,6 +698,19 @@ class SessionIOMixin:
             )
             self._self_heal_restored_metadata(new_inst, cleaned, instance_name)
 
+        # [BUG_0467] Clear any orphaned terminated_instances membership for the
+        # (re)loaded root. A prior termination (DMS holder-pass, or the multi-root
+        # exclude_caller restore at session_io.py:167) can leave the NAME in
+        # pool.terminated_instances while the fresh instance object is clean
+        # (state=IDLE, is_terminated=False). is_instance_terminated's `in_set` term
+        # (pool/slots.py:464) then reports True -> _is_terminal_stop short-circuits
+        # `continue` with no LLM call, leaving the root stuck IDLE. Placed AFTER
+        # _state_lock is released: _pool_lock must never be nested inside
+        # _state_lock (lock-ordering gotcha, see
+        # .agent_lessons/independent-review-lock-ordering-gotcha.md).
+        with self._pool_lock:
+            self.terminated_instances.discard(instance_name)
+
         # --- 8. Set up logger pointing to the log file ---------------------
         self._setup_logger_after_load(
             key=key,
