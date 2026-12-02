@@ -37,7 +37,7 @@ from agent_cascade.settings import (SKILL_MATCH_THRESHOLD, MAX_AUTO_SKILLS_PER_C
                                     SKILL_BANDIT_WEIGHT, SKILL_BANDIT_CONTROLLER,
                                     SKILL_BANDIT_PRIOR_MASS,
                                     SKILL_BANDIT_TARGET_FIRE, SKILL_BANDIT_GAIN,
-                                     SKILL_BANDIT_THETA_MAX,
+                                     SKILL_BANDIT_THETA_MAX, SKILL_CONVERSION_METRIC,
                                      MEMORY_BANDIT_WEIGHT, MEMORY_BANDIT_PRIOR_MASS,
                                      MEMORY_BANDIT_TARGET_FIRE, MEMORY_BANDIT_GAIN,
                                      MEMORY_BANDIT_THETA_MAX, MEMORY_BANDIT_M_FLOOR)
@@ -194,6 +194,23 @@ skill_autoload_failed_by_reason: Dict[str, int] = {
     'exception': 0,
 }
 _AUTOLOAD_FAILURE_LOCK = threading.Lock()
+
+# ── Skill-hint→load CONVERSION ledger (tier7-skill-hint-load-conversion, top-1) ──
+# Purely ADDITIVE / OBSERVABILITY-ONLY: records, per (instance, skill), the first-hint
+# turn, a running total-hints, and the first-observed-loaded turn, so a periodic summary
+# can report "loads within N turns / total hints" — the conversion signal the open-loop
+# matcher lacks (a skill hinted 1–2× that never loads is pure context noise today).
+# Gated by SKILL_CONVERSION_METRIC (default OFF ⇒ the ledger is never touched ⇒ zero
+# overhead, byte-identical deploy). It NEVER feeds back into hinting, thresholds, the
+# bandit, or hint emission. Guarded by a lock because tests may drive _process_job from
+# multiple threads even though the production worker is single-threaded.
+_CONVERSION_LEDGER_LOCK = threading.Lock()
+# instance_name -> skill_lower -> {'first_hint_turn': Optional[int], 'total_hints': int,
+#                                  'load_turn': Optional[int], 'loaded': bool}
+_CONVERSION_LEDGER: Dict[str, Dict[str, dict]] = {}
+_CONVERSION_EVENTS = 0          # running count of recorded hint events
+_CONVERSION_SUMMARY_EVERY = 50  # emit a conversion summary every N recorded hint events
+_CONVERSION_WINDOW_TURNS = 3    # "within N turns" window for the summary
 
 
 def _bandit_posterior(loads: int, hints: int, pbar: float, m0: float) -> tuple:
@@ -1174,6 +1191,13 @@ class MemoryHintManager:
         except Exception as e:  # noqa: BLE001 — best-effort, never break the hint path
             logger.debug('[MEMORY_HINT] %s: hint telemetry failed: %s', name, e)
 
+        # tier7 (top-1): record the per-skill hint→load conversion event (additive, gated).
+        # Purely observability — no feedback into hinting/thresholds/emission. No-op when
+        # SKILL_CONVERSION_METRIC is off (default), so the default deploy is byte-identical.
+        if SKILL_CONVERSION_METRIC and skill_names:
+            self._record_skill_conversion(name, job.get('turn', -1), skill_names,
+                                         skill_counts, loaded)
+
     def _maybe_autoload_skills(self, inst, name: str, skill_names: List[str],
                               skill_counts: Dict[str, int], loaded: set, settings: dict) -> None:
         """BUG_0263: auto-load a skill that keeps getting hinted but was never loaded.
@@ -1243,6 +1267,91 @@ class MemoryHintManager:
             else:
                 logger.info('[MEMORY_HINT] %s: auto-loaded repeatedly-hinted skill %r '
                             '(status=%s, hints=%d)', name, n, status, skill_counts.get(n, 0))
+
+    def _record_skill_conversion(self, name: str, turn: int, skill_names: List[str],
+                                 skill_counts: Dict[str, int], loaded: set) -> None:
+        """tier7 (top-1): record a per-skill hint→load CONVERSION event (additive, gated).
+
+        Purely observability: for each skill hinted this turn, update the module-level
+        ledger (first-hint turn, running total-hints, first-observed-loaded turn). This is
+        what lets a periodic summary report "loads within N turns / total hints" — the
+        conversion signal the open-loop matcher lacks. NEVER feeds back into hinting,
+        thresholds, the bandit, or hint emission. No-op when the caller's
+        SKILL_CONVERSION_METRIC gate is off, so the default deploy is byte-identical.
+        ``loaded`` is the lower-cased set of skills loaded on this instance at hint time
+        (a "first-observed-loaded" sample — a load landing between two hints is caught at
+        the next hint; acceptable for a lightweight metric). Best-effort: a ledger hiccup
+        must never break the hint path.
+        """
+        global _CONVERSION_EVENTS
+        try:
+            should_emit = False
+            with _CONVERSION_LEDGER_LOCK:
+                rec = _CONVERSION_LEDGER.setdefault(name, {})
+                for n in skill_names:
+                    key = str(n).lower()
+                    e = rec.setdefault(key, {'first_hint_turn': None, 'total_hints': 0,
+                                            'load_turn': None, 'loaded': False})
+                    e['total_hints'] = int(e.get('total_hints', 0)) + 1
+                    if isinstance(turn, int) and turn > 0:
+                        if e['first_hint_turn'] is None or turn < e['first_hint_turn']:
+                            e['first_hint_turn'] = turn
+                        if key in loaded and e['load_turn'] is None:
+                            e['load_turn'] = turn
+                            e['loaded'] = True
+                _CONVERSION_EVENTS += 1
+                should_emit = (_CONVERSION_EVENTS % _CONVERSION_SUMMARY_EVERY == 0)
+            if should_emit:
+                self._emit_conversion_summary()
+        except Exception as e:  # noqa: BLE001 — best-effort, never break the hint path
+            logger.debug('[MEMORY_HINT] %s: conversion ledger update failed: %s', name, e)
+
+    def summarize_skill_conversion(self, window: int = _CONVERSION_WINDOW_TURNS) -> Dict[str, dict]:
+        """tier7 (top-1): per-skill hint→load conversion summary (loads within ``window``).
+
+        Aggregates the module-level ledger across instances. For each skill returns
+        ``{'total_hints', 'converted_instances', 'instances_hinting', 'conversion_rate'}``
+        where a (instance, skill) counts as *converted* when the skill was first observed
+        loaded within ``window`` turns of its first hint (``load_turn - first_hint_turn <=
+        window``). Pure read-only / observability — never mutates the ledger and never
+        affects hinting. Returns ``{}`` when nothing has been recorded (metric off / no
+        hints yet).
+        """
+        with _CONVERSION_LEDGER_LOCK:
+            snapshot = {inst: {s: dict(e) for s, e in skills.items()}
+                       for inst, skills in _CONVERSION_LEDGER.items()}
+        agg: Dict[str, dict] = {}
+        for skills in snapshot.values():
+            for s, e in skills.items():
+                a = agg.setdefault(s, {'total_hints': 0, 'converted_instances': 0,
+                                       'instances_hinting': 0})
+                a['total_hints'] += int(e.get('total_hints', 0))
+                a['instances_hinting'] += 1
+                ft, lt = e.get('first_hint_turn'), e.get('load_turn')
+                if lt is not None and ft is not None and (lt - ft) <= window:
+                    a['converted_instances'] += 1
+        for s, a in agg.items():
+            a['conversion_rate'] = (round(a['converted_instances'] / a['instances_hinting'], 3)
+                                    if a['instances_hinting'] else 0.0)
+        return agg
+
+    def _emit_conversion_summary(self) -> None:
+        """tier7 (top-1): log a periodic top-N skill hint→load conversion summary.
+
+        Called from :meth:`_record_skill_conversion` every ``_CONVERSION_SUMMARY_EVERY``
+        recorded hint events (only when the metric is on). Emits the top-5 skills by
+        total-hints with their "within N turns" conversion rate. Pure observability — a
+        log line only, never affects the hint path.
+        """
+        summary = self.summarize_skill_conversion(window=_CONVERSION_WINDOW_TURNS)
+        if not summary:
+            return
+        top = sorted(summary.items(), key=lambda kv: -kv[1]['total_hints'])[:5]
+        parts = [f"{s}: rate={v['conversion_rate']:.2f} hints={v['total_hints']} "
+                 f"conv={v['converted_instances']}/{v['instances_hinting']}"
+                 for s, v in top]
+        logger.info('[MEMORY_HINT] skill hint→load conversion (window=%d turns, top-5 by hints): %s',
+                    _CONVERSION_WINDOW_TURNS, '; '.join(parts))
 
     def _recall_signals(self):
         """BUG_0428: build the recency + importance maps + weights for the cross-session

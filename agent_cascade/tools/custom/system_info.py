@@ -260,6 +260,11 @@ class SystemInfo(BaseTool):
                 lines.append('')
                 lines.append(missed)
 
+            conversion = self._render_skill_conversion()
+            if conversion:
+                lines.append('')
+                lines.append(conversion)
+
             # ── Skill autoload failures ── (BUG_0284 observability)
             # Failed skill auto-loads by reason from the memory-hint auto-load path's
             # module-level counter. Read-only; omitted entirely if unavailable, so it
@@ -335,6 +340,32 @@ class SystemInfo(BaseTool):
             return '\n'.join(out)
         except Exception as e:  # noqa: BLE001 — never degrade the rest of the dump
             logger.debug(f"system_info missed-skills render failed: {e}")
+            return ''
+
+    def _render_skill_conversion(self, top_n: int = 5) -> str:
+        """Render a per-skill hint→load CONVERSION summary (tier7 top-1).
+
+        Reads the memory-hint manager's ``summarize_skill_conversion()`` (the additive,
+        SKILL_CONVERSION_METRIC-gated ledger) and renders the top-N skills by total-hints
+        with their "within N turns" conversion rate. Read-only; omitted entirely when the
+        manager is unavailable or the ledger is empty (metric off / no hints yet), so it
+        can never blank the surrounding dump.
+        """
+        try:
+            mgr = getattr(self.agent_pool, 'memory_hint_manager', None)
+            if mgr is None or not hasattr(mgr, 'summarize_skill_conversion'):
+                return ''
+            summary = mgr.summarize_skill_conversion()
+            if not summary:
+                return ''
+            rows = sorted(summary.items(), key=lambda kv: -kv[1]['total_hints'])[:top_n]
+            out = ['Skill hint→load conversion (window=3 turns):']
+            for name, v in rows:
+                out.append(f"  {name}: rate={v['conversion_rate']:.2f} hints={v['total_hints']} "
+                           f"conv={v['converted_instances']}/{v['instances_hinting']}")
+            return '\n'.join(out)
+        except Exception as e:  # noqa: BLE001 — never degrade the rest of the dump
+            logger.debug(f"system_info skill-conversion render failed: {e}")
             return ''
 
     def _render_skill_autoload_failures(self) -> str:

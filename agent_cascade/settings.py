@@ -1614,6 +1614,17 @@ SKILL_BANDIT_GAIN: float = float(os.getenv('AGENT_CASCADE_SKILL_BANDIT_GAIN', '0
 #   dropped by the bandit. 0.0 (the seed / safe state) = admit-all = rank-only identity.
 SKILL_BANDIT_THETA_MAX: float = float(os.getenv('AGENT_CASCADE_SKILL_BANDIT_THETA_MAX', '0.6'))
 
+# SKILL_CONVERSION_METRIC: master toggle for the skill-hint→load CONVERSION metric
+# (top-1 recommendation from admin_suggestion_box/tier7-skill-hint-load-conversion.md).
+# 0 = OFF (default) ⇒ zero overhead: the memory-hint manager records NO per-skill
+# hint→load ledger and emits NO summary (deploy-time behaviour byte-identical to today).
+# 1/true = ON ⇒ the manager records a per-(instance,skill) ledger (first-hint turn, total
+# hints, first-observed-loaded turn) at the existing hint choke point and emits a periodic
+# "loads within N turns / total hints" summary. PURELY ADDITIVE / OBSERVABILITY-ONLY: it
+# never feeds back into hinting, thresholds, the bandit, or hint emission. Set to 1/true
+# to enable; everything else (including unset) is OFF.
+SKILL_CONVERSION_METRIC: bool = os.getenv('AGENT_CASCADE_SKILL_CONVERSION_METRIC', '0').strip().lower() in ('1', 'true')
+
 # ── Memory-hint Thompson-Sampling bandit (self-adapting value ranking, BUG_0317) ──
 # A ranking-only layer applied in _match_memories between the dedup/cooldown result
 # and the max_entries cap (memory_hint/manager.py). It multiplies the cosine relevance
