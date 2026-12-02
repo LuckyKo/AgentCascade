@@ -32,14 +32,16 @@ Run serially (single process; mirrors the swap suites):
     python -m pytest tests/test_job_e2e_nested.py -q -o addopts=""
 """
 
+import json
 import threading
+from types import SimpleNamespace
 
 import pytest
 from unittest.mock import MagicMock
 
 from agent_cascade import job_driver
 from agent_cascade.agent_instance import AgentState
-from agent_cascade.llm.schema import ASSISTANT, Message
+from agent_cascade.llm.schema import ASSISTANT, FUNCTION, FunctionCall, Message
 from agent_cascade.ws_handlers import MsgType, WsEnvelope, WsMessageHandler
 from tests._snapshot_fleet_double import (
     ROOT,
@@ -134,7 +136,7 @@ def _stub_llm_seams(monkeypatch, pool, tmp_path, recorded):
     import agent_cascade.api_integration_pkg.runner as runner_mod
 
     def create(pool, instance_name, system_message_content='',
-               conversation=None, max_turns=None):
+               conversation=None, max_turns=None, **kwargs):
         recorded['system_prompts'].append(system_message_content)
         inst = make_instance(instance_name, agent_class='orchestrator', depth=0, cfg=None)
         inst.state = AgentState.IDLE
@@ -460,3 +462,202 @@ def test_run_job_idle_chain_not_kicked(monkeypatch, tmp_path):
     assert MAIN not in kicked, f'idle root spuriously kicked; kicked={kicked}'
     assert CHILD not in kicked, f'idle child spuriously kicked; kicked={kicked}'
     assert GRANDCHILD not in kicked, f'idle leaf spuriously kicked; kicked={kicked}'
+
+
+LEAF = 'coder_leaf'
+PENDING_TOOL = 'run_command'
+PENDING_ARGS = '{"cmd": "echo hi"}'
+PENDING_FID = 'call_leaf_tool'
+OPEN_PARENT_FID = 'call_root_to_leaf'
+REAL_TOOL_RESULT = 'REAL TOOL RESULT: hi'
+REAL_LEAF_ANSWER = 'REAL LEAF ANSWER: the echo said hi'
+
+
+def _open_call_jsonl(tmp_path, fname, meta_name, extra_lines):
+    """Write a fleet log: metadata line + an OPEN assistant tool call (+ plain lines).
+
+    ``write_jsonl`` only emits ``{role, content}`` so an assistant ``function_call``
+    never round-trips through the restore path (Phase 5a rebuilds the conversation from
+    the log via the real ``_build_restored_messages`` -> ``Message(**dict)``). This writes
+    the full dict shape so the PARENT's open ``call_agent`` survives restore and the
+    unwind in ``resume_restored_chain`` can close it with the leaf's real answer.
+    """
+    lines = [json.dumps({'metadata': {'instance_name': meta_name}})]
+    lines.extend(json.dumps(d) for d in extra_lines)
+    path = tmp_path / fname
+    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return path
+
+
+def _midtool_fleet(tmp_path):
+    """MAIN -> LEAF, both mid-turn; the leaf is stopped WITH an open tool call.
+
+    The leaf's live conversation ends on an unanswered ``function_call`` (this is what
+    the park captures as ``pending_tool_call``). MAIN's log carries an OPEN
+    ``call_agent`` so its restored conversation has the dangling call the unwind closes.
+    """
+    p = _PoolDouble(log_dir=tmp_path)
+    main = make_instance(MAIN, agent_class='orchestrator', display='Maine', depth=0, cfg=None)
+    leaf = make_instance(LEAF, parent=MAIN, depth=1, cfg=None)
+    for inst in (main, leaf):
+        inst.state = AgentState.RUNNING
+        register(p, inst)
+    p.children = {MAIN: [LEAF]}
+    # Leaf mid-tool: the trailing assistant message has an open, unanswered tool call.
+    leaf.conversation = [
+        Message(role=ASSISTANT, content='',
+                function_call=FunctionCall(name=PENDING_TOOL, arguments=PENDING_ARGS),
+                extra={'function_id': PENDING_FID}),
+    ]
+    # MAIN's log round-trips an OPEN call_agent so restore rebuilds the dangling call.
+    _open_call_jsonl(tmp_path, 'main.jsonl', MAIN, [
+        {'role': 'user', 'content': 'do the task'},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'call_agent',
+                           'arguments': json.dumps({'instance_name': LEAF})},
+         'extra': {'function_id': OPEN_PARENT_FID}},
+    ])
+    write_jsonl(tmp_path / 'leaf.jsonl', LEAF, 2)
+    p.instance_loggers = {
+        MAIN: LoggerDouble(str(tmp_path / 'main.jsonl')),
+        LEAF: LoggerDouble(str(tmp_path / 'leaf.jsonl')),
+    }
+    p._async_shell_tracker = MagicMock()
+    p._cli_agent_tracker = MagicMock()
+    p._async_registry = MagicMock()
+    p.stopped = False
+    return p
+
+
+def _stub_midtool_seams(monkeypatch, pool, tmp_path, recorded):
+    """Job-instance mint + a turn that lands a real assistant answer on its target.
+
+    The leaf turn appends ``REAL_LEAF_ANSWER`` (its continuation); ``_harvest_last_assistant``
+    reads exactly that, and the unwind closes MAIN's open ``call_agent`` with it.
+    """
+    import agent_cascade.api_integration as ai
+    import agent_cascade.api_integration_pkg.runner as runner_mod
+
+    def create(pool, instance_name, system_message_content='',
+               conversation=None, max_turns=None, **kwargs):
+        inst = make_instance(instance_name, agent_class='orchestrator', depth=0, cfg=None)
+        inst.state = AgentState.IDLE
+        logp = tmp_path / f'job-{instance_name}.jsonl'
+        write_jsonl(logp, instance_name, 1)
+        pool.instances[instance_name] = inst
+        pool.instance_loggers[instance_name] = LoggerDouble(str(logp))
+        return inst
+
+    def execute(pool, name, prompt, ui_cfg):
+        recorded.setdefault('kicked', []).append(name)
+        inst = pool.instances[name]
+        answer = REAL_LEAF_ANSWER if name == LEAF else 'job answer'
+        conv = getattr(inst, 'conversation', None)
+        if conv is None:
+            conv = []
+            inst.conversation = conv
+        conv.append(Message(role=ASSISTANT, content=answer))
+        return iter([])
+
+    monkeypatch.setattr(ai, 'create_main_agent_instance', create)
+    monkeypatch.setattr(runner_mod, 'execute_agent_turn', execute)
+
+
+def _install_recording_dispatcher(pool, calls):
+    """Put a minimal ``tool_dispatcher`` on the pool so the re-dispatch seam is observable.
+
+    ``_redispatch_pending_tool`` reaches ``pool._execution.tool_dispatcher.execute_tool``;
+    the double's ``_execution`` has no such attribute, so without this the re-dispatch
+    silently falls back (returns False). This records the exact call and returns a result
+    that the production code then appends as the leaf's FUNCTION result.
+    """
+    def execute_tool(inst, tool_name, tool_args, llm_messages, *, function_id=None):
+        calls.append({
+            'instance_name': inst.instance_name, 'name': tool_name,
+            'arguments': tool_args, 'function_id': function_id,
+        })
+        return REAL_TOOL_RESULT
+    pool._execution.tool_dispatcher = SimpleNamespace(execute_tool=execute_tool)
+
+
+def test_run_job_completes_midturn_leaf_tool_and_returns_real_parent_answer(monkeypatch, tmp_path):
+    """BUG_0465 (ON): a parked mid-turn leaf's open tool call is RE-DISPATCHED on restore,
+    its turn completes against the REAL result, and the parent's ``call_agent`` returns that
+    real answer instead of a killed-close/interrupted summary.
+
+    Fleet: MAIN -> LEAF, both mid-turn, leaf stopped WITH an open ``run_command`` call and
+    MAIN's log carrying an open ``call_agent``. With ``SUSPEND_NESTED_CHAIN_ON_PARK`` ON the
+    leaf is SUSPENDED (tool left open, recorded), so ``resume_restored_chain`` re-dispatches
+    that one call and drives the leaf's continuation; the unwind then closes MAIN's
+    ``call_agent`` with the leaf's real answer.
+
+    Non-vacuity: without the fix the leaf is force-halted to IDLE (no ``pending_tool_call``),
+    so the re-dispatch seam is NEVER called, and the leaf's conversation carries a
+    killed-close. The first assertion below fails on the pre-fix path.
+    """
+    monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', True)
+    pool = _midtool_fleet(tmp_path)
+    recorded = {}
+    _stub_midtool_seams(monkeypatch, pool, tmp_path, recorded)
+    calls = []
+    _install_recording_dispatcher(pool, calls)
+
+    result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
+    assert result['status'] == 'ok', result
+
+    # (a) The leaf's open tool call was re-dispatched once, with its EXACT recorded args.
+    assert calls == [
+        {'instance_name': LEAF, 'name': PENDING_TOOL,
+         'arguments': PENDING_ARGS, 'function_id': PENDING_FID},
+    ], f're-dispatch seam not invoked with the leaf pending tool; calls={calls}'
+
+    leaf_conv = pool.instances[LEAF].conversation
+    leaf_texts = [m.get('content') if isinstance(m, dict) else m.content for m in leaf_conv]
+    # (b) The leaf was suspended, not killed: no killed-tool-result close in its conversation.
+    assert not any('Tool execution skipped' in (t or '') for t in leaf_texts), \
+        f'leaf got a killed-tool-result close (old contract); texts={leaf_texts}'
+    # The re-dispatched result IS present as a FUNCTION result (the turn completed against it).
+    func_msgs = [m for m in leaf_conv
+                 if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION]
+    assert any((m.get('name') if isinstance(m, dict) else m.name) == PENDING_TOOL for m in func_msgs), \
+        f're-dispatched tool result missing from leaf conversation; conv={leaf_conv}'
+    # (c) The leaf ends on its real assistant answer.
+    last_assistant = next(
+        (m for m in reversed(leaf_conv)
+         if (m.get('role') if isinstance(m, dict) else m.role) == ASSISTANT), None)
+    assert last_assistant is not None
+    assert (last_assistant.get('content') if isinstance(last_assistant, dict)
+            else last_assistant.content) == REAL_LEAF_ANSWER
+
+    # (d) The parent's call_agent FUNCTION result == that real answer (not a summary/kill).
+    main_conv = pool.instances[MAIN].conversation
+    parent_close = [m for m in main_conv
+                    if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                    and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+    assert parent_close, f'MAIN call_agent never closed with the leaf answer; main_conv={main_conv}'
+    closed = parent_close[-1]
+    assert (closed.get('content') if isinstance(closed, dict) else closed.content) == REAL_LEAF_ANSWER
+
+
+def test_run_job_kills_midturn_leaf_tool_when_suspend_disabled(monkeypatch, tmp_path):
+    """BUG_0465 (OFF): documents today's defect -- the leaf's open tool call is DISCARDED.
+
+    Same fleet, but ``SUSPEND_NESTED_CHAIN_ON_PARK`` OFF routes the leaf through the legacy
+    force-halt: no ``pending_tool_call`` is recorded and the leaf is NOT re-driven from its
+    interrupted point -- so the re-dispatch seam is NEVER invoked. This is the exact behavior
+    the ON test above proves is wrong: the leaf's in-progress work is collapsed, and the real
+    answer is never recovered by completing that call. (The double's ``execute_agent_turn``
+    still lands an answer, so this variant asserts only the discriminator that genuinely
+    differs today: the pending tool is not re-dispatched.)
+    """
+    monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', False)
+    pool = _midtool_fleet(tmp_path)
+    recorded = {}
+    _stub_midtool_seams(monkeypatch, pool, tmp_path, recorded)
+    calls = []
+    _install_recording_dispatcher(pool, calls)
+
+    result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
+    assert result['status'] == 'ok', result
+    # Legacy path: no re-dispatch of the leaf's pending tool (the tool call was discarded).
+    assert calls == [], f'OFF path unexpectedly re-dispatched; calls={calls}'

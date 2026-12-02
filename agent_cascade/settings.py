@@ -1078,6 +1078,20 @@ def _parse_snapshot_grace() -> int:
 
 SNAPSHOT_GRACE_SECONDS: int = _parse_snapshot_grace()
 
+# When a stack park force-halts the in-flight turns of a nested ``call_agent`` chain,
+# the DEEPEST in-flight instance (the leaf — the working end where the delegation is
+# actually happening) is SUSPENDED instead of force-halted-and-discarded: its
+# background tools are still killed, but its trailing unanswered tool call is left
+# open and recorded (pending tool call + a suspend marker on the snapshot) so the
+# job-resume path can re-dispatch that one call and let the interrupted turn
+# COMPLETE, rather than closing it with a killed-result and re-driving from a
+# poisoned point. The blocked ancestors keep their force-halt-with-open-call_agent
+# treatment either way. ON by default; 0 = OFF (every in-flight instance takes the
+# legacy force-halt+discard path, byte-identical to the pre-suspend behavior). Only
+# read when ENABLE_STACK_SWAP is on.
+SUSPEND_NESTED_CHAIN_ON_PARK: bool = os.getenv(
+    'AGENT_CASCADE_SUSPEND_NESTED_CHAIN_ON_PARK', '1').strip() in ('1', 'true', 'yes', 'on')
+
 
 def _parse_snapshot_retention() -> int:
     """Defensively parse AGENT_CASCADE_SNAPSHOT_RETENTION_COUNT; fall back to 3.

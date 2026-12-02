@@ -35,7 +35,14 @@ def _open_call_agent_conv(inst_name: str, child_name: str, call_id: str):
 
 
 def test_park_and_restore_preserves_call_agent_on_root_and_branches(tmp_path):
-    """Root and Branch keep their open call_agent calls across park/restore; only Leaf tool closes."""
+    """Root/Branch keep their open call_agent across park; Leaf's tool call stays OPEN (suspended).
+
+    Under ``SUSPEND_NESTED_CHAIN_ON_PARK`` (ON by default) the deepest in-flight leaf is
+    SUSPENDED, not force-halted: its trailing tool call is left unanswered and recorded on the
+    snapshot (``suspended`` + ``pending_tool_call``) for resumable re-drive instead of being
+    closed with a killed-tool-result. INTENTIONAL contract change: this test previously asserted
+    the leaf tool WAS closed at park -- the old buggy behavior this fix removes.
+    """
     pool = PoolDouble(log_dir=tmp_path)
     pool.get_instance = lambda n: pool.instances.get(n)
     root = make_instance('root', agent_class='orchestrator', depth=0, cfg=None)
@@ -64,17 +71,24 @@ def test_park_and_restore_preserves_call_agent_on_root_and_branches(tmp_path):
     env = snapshot.park_active_stack(pool, trigger='job')
     assert env is not None
 
-    # Pre-clear: park must NOT have closed call_agent on root or branch,
-    # while leaf's non-call_agent tool MUST have been closed.
+    # Pre-clear: park must NOT have closed call_agent on root or branch. Under the flag-ON
+    # suspend path the leaf's tool call ALSO stays open (recorded on the snapshot for
+    # re-drive), so no FUNCTION is appended to the leaf either.
     assert not any(getattr(m, 'role', None) == FUNCTION for m in root.conversation), (
         f'root call_agent was spuriously closed on park: {root.conversation}'
     )
     assert not any(getattr(m, 'role', None) == FUNCTION for m in branch.conversation), (
         f'branch call_agent was spuriously closed on park: {branch.conversation}'
     )
-    leaf_fn = [m for m in leaf.conversation if getattr(m, 'role', None) == FUNCTION]
-    assert len(leaf_fn) == 1
-    assert leaf_fn[0].extra.get('function_id') == 'call_leaf_tool'
+    assert not any(getattr(m, 'role', None) == FUNCTION for m in leaf.conversation), (
+        f'leaf tool was spuriously closed on park (suspend leaves it open): {leaf.conversation}'
+    )
+    leaf_snap = env.instances['leaf']
+    assert leaf_snap.suspended is True, f'leaf not marked suspended; suspended={leaf_snap.suspended}'
+    ptc = leaf_snap.pending_tool_call
+    assert ptc is not None and ptc.get('function_id') == 'call_leaf_tool', (
+        f'leaf pending tool call not recorded on snapshot; pending_tool_call={ptc}'
+    )
 
     snapshot.activate_stack(pool, env, gate_checked=True, normalize_states=True)
 
@@ -268,3 +282,42 @@ def test_quick_on_start_and_on_complete_swap_ui_and_launch_resume(monkeypatch):
     assert session['session_name'] == 'root'
     assert session['generating'] is True
     assert resumed == [('leaf', [{'parent': 'root', 'child': 'leaf'}])]
+
+
+def test_quick_job_uses_settings_agent_class(monkeypatch, tmp_path):
+    """run_job forwards settings.QUICK_JOB_AGENT_CLASS when non-orchestrator."""
+    from agent_cascade import settings
+    monkeypatch.setattr(settings, 'QUICK_JOB_AGENT_CLASS', 'generalist')
+
+    pool = PoolDouble(log_dir=tmp_path)
+    pool.get_instance = lambda n: pool.instances.get(n)
+    pool.stopped = False
+    root = make_instance('root', agent_class='orchestrator', depth=0, cfg=None)
+    root.state = AgentState.IDLE
+    register(pool, root)
+    write_jsonl(tmp_path / 'root.jsonl', 'root', 2)
+    pool.instance_loggers['root'] = LoggerDouble(str(tmp_path / 'root.jsonl'))
+
+    minted = []
+
+    def _fake_create(pool, instance_name, system_message_content='', max_turns=None, agent_class='orchestrator'):
+        minted.append(agent_class)
+        inst = make_instance(instance_name, agent_class=agent_class, depth=0, cfg=None)
+        inst.state = AgentState.IDLE
+        inst.conversation = []
+        pool.instances[instance_name] = inst
+        logp = tmp_path / f'{instance_name}.jsonl'
+        write_jsonl(logp, instance_name, 1)
+        pool.instance_loggers[instance_name] = LoggerDouble(str(logp))
+        return inst
+
+    def _fake_exec(p, name, prompt, ui_cfg=None):
+        p.get_instance(name).conversation.append(Message(role=ASSISTANT, content='ok'))
+        return iter(())
+
+    monkeypatch.setattr('agent_cascade.api_integration.create_main_agent_instance', _fake_create)
+    monkeypatch.setattr('agent_cascade.api_integration_pkg.runner.execute_agent_turn', _fake_exec)
+
+    res = job_driver.run_job(pool, {'job_id': 'quick', 'prompt_template': '{text}'}, {'text': 'hi'})
+    assert res['status'] == 'ok'
+    assert minted == ['generalist']

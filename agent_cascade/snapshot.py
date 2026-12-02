@@ -128,6 +128,13 @@ class InstanceSnapshot:
     memory_hints: Dict[str, Any]
     llm_override: Dict[str, Any]
     kv: Optional[Dict[str, Any]] = None
+    #: Set only for a leaf suspended at park (a resumable mid-turn call_agent chain
+    #: end): the trailing unanswered tool call ``{name, function_id, arguments}`` the
+    #: resume path re-dispatches. ``None`` for every normal instance/old envelope.
+    pending_tool_call: Optional[Dict[str, Any]] = None
+    #: Marks a park-suspended leaf so restore skips the killed-tool-result close and the
+    #: job-resume path re-dispatches ``pending_tool_call``. ``False`` for non-suspended.
+    suspended: bool = False
 
     #: Ordered ``json_key == attribute name`` pairs — SINGLE SOURCE OF TRUTH shared
     #: by ``to_dict`` (emits in this order) and ``from_dict`` (reads in this order).
@@ -140,7 +147,7 @@ class InstanceSnapshot:
         'token_counters', 'budget', 'loop_detection', 'mcp', 'memory_hints',
         'llm_override',
     )
-    _FIELDS = _REQUIRED_FIELDS + ('kv',)
+    _FIELDS = _REQUIRED_FIELDS + ('kv', 'pending_tool_call', 'suspended')
 
     def to_dict(self) -> Dict[str, Any]:
         return {name: getattr(self, name) for name in self._FIELDS}
@@ -153,6 +160,10 @@ class InstanceSnapshot:
         _validate_state_block(raw['state'])
         data = {name: raw[name] for name in cls._REQUIRED_FIELDS}   # strict: KeyError on missing
         data['kv'] = raw.get('kv')                                  # optional: defaults to None
+        # suspend fields were added later: absent on every older envelope -> defaults,
+        # so a pre-suspend snapshot loads unchanged (treated as non-suspended).
+        data['pending_tool_call'] = raw.get('pending_tool_call')
+        data['suspended'] = bool(raw.get('suspended', False))
         return cls(**data)
 
 
@@ -467,6 +478,53 @@ def _resolve_instance_log_path(pool, instance_name: str) -> Optional[str]:
     return None
 
 
+def _find_pending_tool_call(instance) -> Optional[Dict[str, Any]]:
+    """Return ``{name, function_id, arguments}`` for ``instance``'s trailing unanswered
+    assistant tool call, or ``None`` if the conversation is not mid-tool-call.
+
+    Used only for a park-suspended leaf: the resume path re-dispatches exactly this call
+    so the interrupted turn completes against its real result. Reads the trailing-most
+    assistant message: if it carries no ``function_call`` the turn already finished, and
+    if its ``function_id`` is already answered there is nothing pending. The call id must
+    be present to be re-dispatchable (the engine always stamps it on a tool result), so an
+    id-less orphan is treated as no pending call and left to the normal re-drive.
+    """
+    from agent_cascade.llm.schema import FUNCTION
+    from contextlib import nullcontext
+
+    conversation = getattr(instance, 'conversation', None)
+    if conversation is None or not hasattr(conversation, '__iter__'):
+        return None
+    lock = getattr(instance, '_compression_lock', None)
+    try:
+        with (lock if lock is not None else nullcontext()):
+            msgs = list(conversation)
+    except Exception:  # noqa: BLE001 — a torn read must not abort capture
+        return None
+
+    answered_ids = set()
+    for m in msgs:
+        if _msg_get(m, 'role') == FUNCTION:
+            fid = (_msg_get(m, 'extra') or {}).get('function_id')
+            if fid:
+                answered_ids.add(fid)
+    for m in reversed(msgs):
+        if _msg_get(m, 'role') != 'assistant':
+            continue
+        fc = _msg_get(m, 'function_call')
+        if fc is None:
+            return None  # trailing assistant is plain text -> turn finished, nothing pending
+        fid = (_msg_get(m, 'extra') or {}).get('function_id')
+        if fid is None or fid in answered_ids:
+            return None  # id-less orphan or already answered -> not re-dispatchable
+        return {
+            'name': _msg_get(fc, 'name') or _msg_get(m, 'name'),
+            'function_id': fid,
+            'arguments': _msg_get(fc, 'arguments'),
+        }
+    return None
+
+
 def _capture_instance(
     instance,
     *,
@@ -565,6 +623,13 @@ def _capture_instance(
     }
     llm_override = {'generate_cfg_override': _copy_jsonable(_safe_get(instance, '_generate_cfg_override'), label='llm_override')}
 
+    # A park-suspended leaf (marked by _suspend_turn) records its trailing unanswered
+    # tool call + the suspend marker so restore/resume re-dispatch it instead of letting
+    # the killed-tool-result close sever the interrupted turn. Non-suspended instances
+    # stay (None, False) -> current behavior.
+    suspended = bool(getattr(instance, '_suspended_park', False))
+    pending_tool_call = _find_pending_tool_call(instance) if suspended else None
+
     return InstanceSnapshot(
         identity=identity,
         clocks=clocks,
@@ -579,6 +644,8 @@ def _capture_instance(
         memory_hints=memory_hints,
         llm_override=llm_override,
         kv=kv_block,
+        pending_tool_call=pending_tool_call,
+        suspended=suspended,
     )
 
 
@@ -1293,11 +1360,20 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
     # Blocked parents in ps.blocking_calls intentionally keep their open call_agent call
     # across park/restore so the delegation chain can resume bottom-up without severing it.
     blocked_parents = {edge['parent'] for edge in ps.blocking_calls if isinstance(edge, dict) and 'parent' in edge}
-    for name in envelope.instances:
-        _inject_killed_tool_result(
-            pool, pool.instances[name], name,
-            skip_call_agent=(name in blocked_parents),
-        )
+    for name, snap in envelope.instances.items():
+        inst = pool.instances[name]
+        if getattr(snap, 'suspended', False):
+            # Park-suspended leaf: its trailing tool call is left OPEN and re-dispatched by
+            # the job-resume path, so injecting a killed-close here would re-poison it.
+            # Surface the recorded pending tool call on the live instance for the resume.
+            ptc = getattr(snap, 'pending_tool_call', None)
+            if ptc:
+                try:
+                    inst._pending_tool_call = ptc
+                except Exception:  # noqa: BLE001 — best-effort attach, never block restore
+                    logger.debug('[FLEET_RESTORE] could not attach pending tool call to %s', name, exc_info=True)
+            continue
+        _inject_killed_tool_result(pool, inst, name, skip_call_agent=(name in blocked_parents))
 
     # Phase 5b — resume classification (data-level; state writes under each instance lock).
     for name, snap in envelope.instances.items():
@@ -1594,6 +1670,34 @@ def _swap_latch(pool) -> Optional[threading.Event]:
     return ev
 
 
+def _single_active_child_chain(instances: Dict[str, Any], root_id: str) -> List[str]:
+    """Walk the single-active-child descent from ``root_id`` to the deepest non-terminated
+    descendant; return the chain ``[root_id, ..., leaf]``.
+
+    Single source of truth for leaf selection, shared by the pre-park leaf-resume gate
+    (:func:`agent_cascade.job_driver._main_chain_gate`) and the park force-halt loop
+    (:func:`park_active_stack`), so both pick the SAME leaf. Parallel sibling branches are
+    unsupported (the first non-terminated child wins, the common nested-``call_agent``
+    case); ``seen`` bounds the walk against a malformed parent cycle. Works for any
+    single-active-child depth.
+    """
+    children: Dict[str, List[str]] = {}
+    for name, inst in instances.items():
+        parent = getattr(inst, 'parent_instance', None)
+        if parent:
+            children.setdefault(parent, []).append(name)
+    chain, cur, seen = [root_id], root_id, set()
+    while cur in children and cur not in seen:
+        seen.add(cur)
+        kids = [c for c in children[cur]
+                if not getattr(instances.get(c), 'is_terminated', False)]
+        if not kids:
+            break
+        cur = kids[0]  # single-active-child nested-call shape; parallel sibling branches unsupported
+        chain.append(cur)
+    return chain
+
+
 def _inflight_turn_instances(pool) -> List[Any]:
     """Instances whose run loop is mid-turn (the turns a grace window protects).
 
@@ -1808,6 +1912,55 @@ def _force_halt_turn(pool, inst, name: str, *, skip_call_agent: bool = False) ->
     return None if was_already_halted else name
 
 
+def _suspend_turn(pool, inst, name: str) -> None:
+    """Suspend the LEAF of a parked nested ``call_agent`` chain for resumable re-drive.
+
+    Sibling of :func:`_force_halt_turn` for the working end of the chain (the deepest
+    in-flight descendant), where the delegated work is actually happening. Unlike a force-
+    halt, this does NOT collapse the interrupted turn: it kills the instance's background
+    tools (same M4 teardown, so nothing still-writing can emit a result for a turn we are
+    checkpointing), transitions it to ``IDLE`` at the turn boundary (so its wedged run
+    thread unwinds at the swap-latch exactly as a force-halt does), but leaves the trailing
+    unanswered tool call OPEN so the capture records it as ``pending_tool_call`` and the
+    job-resume path re-dispatches it — completing the turn against its real result instead
+    of closing it with a killed-result and re-driving from a poisoned point.
+
+    A park-suspend is transient (the run loop is already stopped at the swap boundary), so
+    — mirroring the BUG_0377 ``was_already_halted`` rule — it is NOT added to
+    ``_halted_instances`` (which would re-halt the restored instance and reject every new
+    turn), while a genuinely pre-existing (manual/compression) halt is left in place.
+    Returns ``None`` always: unlike a newly-forced force-halt there is nothing to exclude
+    from the captured halted-set.
+    """
+    _kill_instance_tools(pool, name)
+    halted = getattr(pool, '_halted_instances', None)
+    # Do NOT add: a suspend is transient. If it was already halted, that genuine durable
+    # halt stays untouched. If it was not, it is not halted — nothing to do.
+    was_already_halted = halted is not None and name in halted
+    try:
+        from agent_cascade.agent_instance import AgentState
+        transition = getattr(inst, '_transition', None)
+        if callable(transition):
+            transition(AgentState.IDLE)
+        else:
+            inst.state = AgentState.IDLE
+    except Exception as e:  # noqa: BLE001 — state transition must not block the park
+        logger.warning('[STACK_SWAP] could not transition suspended leaf %s to IDLE: %s', name, e)
+        try:
+            from agent_cascade.agent_instance import AgentState
+            inst.state = AgentState.IDLE
+        except Exception:  # noqa: BLE001 — last-resort direct set, park must proceed
+            pass
+    if was_already_halted:
+        logger.debug('[STACK_SWAP] leaf %s suspended but already halted (durable halt preserved)', name)
+    # Signal to capture: this is a resumable leaf, record pending tool call + suspend marker.
+    try:
+        inst._suspended_park = True
+    except Exception:  # noqa: BLE001 — attribute set must never abort the park
+        logger.debug('[STACK_SWAP] could not mark %s as park-suspended', name, exc_info=True)
+    return None
+
+
 def _release_held_slots(pool, instances: Dict[str, Any]) -> None:
     """Release sticky-slot permits held by the instances being parked.
 
@@ -1951,7 +2104,28 @@ def park_active_stack(
         logger.debug('[STACK_SWAP] grace window (%.1fs) expired for %d in-flight turn(s), '
                      'force-halting: %s', grace, len(inflight),
                      [i.instance_name for i in inflight])
+        suspend_enabled = getattr(settings, 'SUSPEND_NESTED_CHAIN_ON_PARK', False)
+        leaf_name = None
+        suspend_leaf = False
+        if suspend_enabled:
+            chain_root = active_stack_now[0][0] if active_stack_now else _root_instance_name(instances_now)
+            chain = _single_active_child_chain(instances_now, chain_root)
+            leaf_name = chain[-1]
+            inflight_names = {i.instance_name for i in inflight}
+            # Suspend only the end of a genuinely multi-in-flight call_agent chain: the leaf
+            # must be in-flight AND have an in-flight ancestor to unwind back to. A lone
+            # in-flight instance (its parent already idle / parked out of turn) has no
+            # resumable chain, so it keeps the legacy force-halt+discard it is contracted to.
+            suspend_leaf = (
+                leaf_name in inflight_names
+                and any(n in inflight_names for n in chain[:-1])
+            )
         for inst in inflight:
+            if suspend_leaf and inst.instance_name == leaf_name:
+                # Working end of the chain: suspend (leave its trailing tool call open +
+                # record it) instead of discarding, so the resume path re-dispatches it.
+                _suspend_turn(pool, inst, inst.instance_name)
+                continue
             n = _force_halt_turn(
                 pool, inst, inst.instance_name,
                 skip_call_agent=(inst.instance_name in blocked_parents),

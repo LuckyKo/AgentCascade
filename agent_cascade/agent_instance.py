@@ -15,7 +15,7 @@ import time
 from collections import deque  # Rolling buffer for cache pool
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any, Callable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from agent_cascade.llm.schema import SYSTEM, Message
 from agent_cascade.settings import (
@@ -343,6 +343,12 @@ class AgentInstance:
     # dropped → over-offer on reload). Seeded from the replayed marker count on session reload
     # (pool/session_io) so post-reload discriminators continue past the existing ones.
     _mcp_unload_seq: int = field(default=0)  # count of MCP unload markers emitted this instance
+    # BUG_0465: the single pending tool call of a park-SUSPENDED leaf, attached by
+    # restore_fleet_snapshot Phase 5f so the job-resume path can re-dispatch it. MUST be a
+    # declared field: this dataclass is slots=True, so an undeclared attribute would raise
+    # AttributeError on the Phase 5f attach and silently drop the re-dispatch. None by
+    # default → non-suspended instances (and the flag-OFF path) are byte-identical.
+    _pending_tool_call: Optional[Dict[str, Any]] = None
     compression_summary: Optional[str] = None  # Current cumulative summary (if any)
     _compression_lock: threading.RLock = field(
         default_factory=threading.RLock)  # RLock: recovery paths may re-acquire via instance_conversations.__setitem__

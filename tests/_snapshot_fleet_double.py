@@ -70,6 +70,10 @@ class PoolDouble(SessionIOMixin):
         with self._queue_lock:
             self.message_queues.setdefault(instance_name, []).append(text)
 
+    def get_instance(self, instance_name):
+        # Mirrors the real pool's instance lookup (job_driver / resume paths call this).
+        return self.instances.get(instance_name)
+
 
 KV_TS = '20260101_143022'  # stable birth TS carried by instance doubles (YYYYMMDD_HHMMSS)
 

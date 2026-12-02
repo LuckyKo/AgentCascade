@@ -162,22 +162,10 @@ def _main_chain_gate(pool, root_id):
     completed-but-not-yet-terminated sibling is still a leaf candidate), whereas the ``was_mid_turn``
     gate is the separate ``ACTIVE_STATES`` in-flight check — the two use different notions of "active".
     With several non-terminated children we take the first branch (the common nested case); parallel
-    sibling branches are unsupported. ``seen`` bounds the walk against any malformed parent cycle.
+    sibling branches are unsupported. The descent itself is shared with ``park_active_stack`` via
+    :func:`agent_cascade.snapshot._single_active_child_chain` so the gate and the park pick the SAME leaf.
     """
-    children = {}
-    for name, inst in pool.instances.items():
-        parent = getattr(inst, 'parent_instance', None)
-        if parent:
-            children.setdefault(parent, []).append(name)
-    chain, cur, seen = [root_id], root_id, set()
-    while cur in children and cur not in seen:
-        seen.add(cur)
-        kids = [c for c in children[cur]
-                if not getattr(pool.instances.get(c), 'is_terminated', False)]
-        if not kids:
-            break
-        cur = kids[0]  # single-active-child nested-call shape; parallel sibling branches unsupported
-        chain.append(cur)
+    chain = snapshot._single_active_child_chain(pool.instances, root_id)
     was_mid_turn = any(
         getattr(pool.instances.get(n), 'state', None) in ACTIVE_STATES
         for n in chain
@@ -268,6 +256,92 @@ def _complete_parent_call_agent(pool, parent_name: str, child_name: str, child_o
     return True
 
 
+def _redispatch_pending_tool(pool, inst, pending) -> bool:
+    """Re-dispatch a park-suspended leaf's single recorded tool call once, so its
+    interrupted turn completes against its REAL result instead of a killed-close.
+
+    Best-effort. Runs the recorded tool through the existing ``ToolDispatcher.execute_tool``
+    seam off the resume thread (no full turn-loop re-entry; for a generic leaf tool it does
+    not re-acquire a held slot — only ``call_agent`` spawn would, which is never the leaf's
+    own pending tool). The FUNCTION result is appended under the instance's
+    ``_compression_lock`` after a conversation ``function_id`` dedup scan — post-park the
+    halt-set and instances are cleared by ``_clear_pool_state``, so the conversation is the
+    only valid "already answered" gate. Returns True if the result is now present (recorded
+    or already there); False on any failure so the caller falls back to the current
+    re-drive-only behavior (never worse than before the fix).
+    """
+    name = pending.get('name')
+    function_id = pending.get('function_id')
+    arguments = pending.get('arguments')
+    if not name or not function_id or name == 'call_agent':
+        return False
+    engine = getattr(pool, '_execution', None)
+    dispatcher = getattr(engine, 'tool_dispatcher', None) if engine is not None else None
+    if dispatcher is None:
+        return False
+
+    from agent_cascade.llm.schema import FUNCTION, Message
+    from contextlib import nullcontext
+    lock = getattr(inst, '_compression_lock', None)
+
+    def _answered(conv) -> bool:
+        for m in conv:
+            role = m.get('role') if isinstance(m, dict) else getattr(m, 'role', None)
+            if role == FUNCTION:
+                extra = (m.get('extra') if isinstance(m, dict) else getattr(m, 'extra', None)) or {}
+                if extra.get('function_id') == function_id:
+                    return True
+        return False
+
+    with (lock if lock is not None else nullcontext()):
+        if _answered(getattr(inst, 'conversation', None) or []):
+            return True
+        snapshot_conv = list(getattr(inst, 'conversation', []) or [])
+
+    # Dispatch OFF the lock (a blocking tool must never hold the compression lock).
+    try:
+        result = dispatcher.execute_tool(inst, name, arguments, snapshot_conv, function_id=function_id)
+    except Exception:
+        logger.exception('[JOB] pending-tool re-dispatch raised for %s (call %s)',
+                         inst.instance_name, name)
+        return False
+    if not isinstance(result, str):
+        result = str(result)
+    success = True
+    detect = getattr(engine, '_detect_tool_result_failure', None)
+    if callable(detect):
+        try:
+            success, _ = detect(result)
+        except Exception:  # noqa: BLE001 — heuristic only; default to success on a clean return
+            pass
+
+    with (lock if lock is not None else nullcontext()):
+        conv = getattr(inst, 'conversation', None)
+        if conv is None or not hasattr(conv, 'append'):
+            return False
+        if _answered(conv):  # re-check under the lock before appending
+            return True
+        fn_msg = Message(
+            role=FUNCTION, name=name, content=result,
+            extra={'function_id': function_id, 'tool_success': success},
+        )
+        conv.append(fn_msg)
+
+    # Mirror to the on-disk JSONL outside the compression lock, best-effort (coherent log).
+    loggers = getattr(pool, 'instance_loggers', None)
+    try:
+        if loggers is not None and hasattr(loggers, 'get'):
+            logger_obj = loggers.get(inst.instance_name)
+            if logger_obj is not None and hasattr(logger_obj, 'log_message'):
+                logger_obj.log_message({
+                    'role': FUNCTION, 'name': name, 'content': result,
+                    'extra': fn_msg.extra, 'metadata': {'instance_name': inst.instance_name},
+                })
+    except Exception:  # noqa: BLE001 — logging the recovered result is non-critical
+        logger.debug('[JOB] failed to log re-dispatched tool result for %s', inst.instance_name, exc_info=True)
+    return True
+
+
 def resume_restored_chain(
     pool,
     leaf_name: str,
@@ -303,6 +377,19 @@ def resume_restored_chain(
             break
 
         has_parent = cur in parent_of and parent_of[cur] in pool.instances
+        # A park-suspended leaf carries an open pending tool call; re-dispatch it ONCE so
+        # the turn completes against its real result before we drive the continuation.
+        # Best-effort: on failure we fall through to the current re-drive-only behavior.
+        cur_inst = pool.get_instance(cur)
+        pending = getattr(cur_inst, '_pending_tool_call', None) if cur_inst is not None else None
+        if pending is not None:
+            if not _redispatch_pending_tool(pool, cur_inst, pending):
+                logger.warning('[JOB] leaf %s pending-tool re-dispatch failed; falling back to re-drive', cur)
+            if cur_inst is not None:
+                try:
+                    cur_inst._pending_tool_call = None  # consume: do not re-dispatch on a later pass
+                except Exception:
+                    pass
         if send_queue is not None and loop is not None:
             run_agent_thread_unified(
                 pool=pool,
