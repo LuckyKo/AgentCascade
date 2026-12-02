@@ -856,6 +856,37 @@ class CompressionHandler:
             self.pool, instance, conv, fallback_tokens, instance._allocated_max_input_tokens or 0)
         return self._format_compression_feedback(label, messages_discarded, tokens_after, max_tokens)
 
+    def _finalize_compression(self, instance: AgentInstance, result, conv, label: str) -> str:
+        """Build the authoritative post-compression feedback string.
+
+        Shared readout used by all three compression entrypoints
+        (``execute_force_compression``, ``handle_compress_tool``,
+        ``handle_compress_command``): an authoritative token count over the LLM
+        working set (``_authoritative_usage``) formatted by
+        ``_format_compression_feedback``. ``result`` is the ``CompressResult``
+        produced by the compression call when the path has one; the ``/compress``
+        command path has no CompressResult and passes ``None``, so the discarded/
+        token fallbacks degrade to 0 exactly as before.
+
+        Returns the notification text and performs no other side effect: the
+        CALLER transports it (append to the conversation, append into
+        ``response``, or return directly) and sets the loop-suppress flag,
+        because that transport is genuinely different per entrypoint and cannot
+        be unified without changing behavior (the forced path validates/recovers
+        *between* this readout and the append; the tool path returns instead of
+        appending and guards the suppress flag under ``if conv``).
+
+        Must be called BEFORE the notification is appended so the reported count
+        excludes the notification itself (see tests/test_bug0446_*.py T8).
+        """
+        return self._measure_and_format(
+            instance,
+            conv,
+            label,
+            result.messages_discarded if result is not None else 0,
+            result.tokens_after if result is not None else 0,
+        )
+
     def _inject_usage_warning(self, instance: AgentInstance, llm_messages: List[Message],
                               usage_pct: float) -> None:
         """Count the LLM working set and inject a compression warning with matching A/B ratio."""
@@ -1035,8 +1066,8 @@ class CompressionHandler:
                     # (the wrapper culls conv before measuring): count AFTER the logger sync and
                     # BEFORE the notification is appended, so it excludes the notification itself.
                     # `conv` was re-fetched above (post-mutation snapshot); reuse it.
-                    notification_text = self._measure_and_format(
-                        instance, conv, 'forced', result.messages_discarded, result.tokens_after)
+                    notification_text = self._finalize_compression(
+                        instance, result, conv, 'forced')
 
                     # Validate BEFORE appending notification to avoid false recovery from notif role alternation
                     conv = self.pool.get_conversation(inst_name)
@@ -1288,8 +1319,7 @@ class CompressionHandler:
             # here — a manual call without a summary is rejected earlier in core.py and never reaches
             # this success path, so the label always matches what executed.
             comp_type = 'manual' if mode == 'manual' else 'auto'
-            return self._measure_and_format(instance, conv_for_count, comp_type, result.messages_discarded,
-                                            result.tokens_after)
+            return self._finalize_compression(instance, result, conv_for_count, comp_type)
         else:
             return f"Compression failed: {result.error}"
 
@@ -1466,7 +1496,7 @@ class CompressionHandler:
             # of use: _recover_or_halt above may have replaced the pool contents. Count is taken
             # BEFORE the notification is appended, so it excludes the notification itself.
             conv_for_count = self.pool.get_conversation(inst_name)
-            notification_text = self._measure_and_format(instance, conv_for_count, 'manual', 0)
+            notification_text = self._finalize_compression(instance, None, conv_for_count, 'manual')
             notif_msg = Message(role=USER, content=notification_text)
             self.engine._append_and_log(instance, notif_msg)
             if response is not None:
