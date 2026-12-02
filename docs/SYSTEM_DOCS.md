@@ -1235,6 +1235,14 @@ idle (not generating), no work is queued, and the previous nudge's cooldown has 
 session-continuing) — its accumulating context is what lets it recall work it already dispatched
 (tier-0 dedup) and not re-issue it.
 
+**Task extraction.** The dispatch extracts only the `[TASK]…[END]` block from the Admin's final
+message (`child_runner._extract_task_block`), so analysis/prose never reaches the root. If the run
+extends into an **auto-skill reflection**, the conversation tail is reflection history, not the
+task-bearing message; extraction then uses the pre-reflection task snapshot
+(`instance._auto_skill_task_output`) captured at trigger time. Without that, a trailing reflection
+silently displaced the assigned `[TASK]` (BUG_0462). When no block is present anywhere, the whole
+message is posted verbatim as the task (the Admin skipped the block contract).
+
 **How to enable.** AFK is off by default. It is controlled by three runtime-state keys (single
 writer `runtime_state.set_afk`; settable from the WebUI config handlers `afk_enabled` / `afk_message`
 / `afk_mode`, `config_handlers.py`):

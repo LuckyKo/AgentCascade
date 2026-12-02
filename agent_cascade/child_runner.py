@@ -366,7 +366,9 @@ def run_child_core(
     Returns a formatted result string. When ``extract_task=True`` the [TASK]…[END] block
     is extracted from the result (falling back to the whole result when no block is
     present) — used by the AFK-Admin direct-run dispatch so only the task reaches the
-    root, wrapped as a normal call_agent task.
+    root, wrapped as a normal call_agent task. If the run extended into an auto-skill
+    reflection, the block is taken from the pre-reflection task snapshot instead of the
+    reflection tail (BUG_0462).
 
     Args:
         max_auto_retries: Kept for backward compatibility (no longer used; rollback
@@ -446,14 +448,28 @@ def run_child_core(
     total_cost = max(0.0, _after_cost - baseline_cost)
     elapsed_s = time.monotonic() - _child_start
     if extract_task:
-        # AFK Admin path: parse ONLY the last message (conv[-1]) — the Admin's final
-        # message is the block-bearing message (the prompt contract requires the
-        # [TASK]…[END] block to be the last element). conv is guaranteed non-empty
-        # here (run_child_core returns early above when conv is empty), so conv[-1]
-        # is safe. Do NOT use extract_instance_output's backwards-search fallback,
-        # which can pick an earlier message (without the block) when messages[-1] is
-        # a tool result (root-cause A).
+        # AFK Admin path: the Admin's final message is normally the block-bearing one
+        # (the prompt contract requires the [TASK]…[END] block to be the last element).
+        # conv is guaranteed non-empty here (run_child_core returns early above when conv
+        # is empty), so conv[-1] is safe. Do NOT use extract_instance_output's general
+        # backwards-search fallback, which can pick an earlier message WITHOUT the block
+        # when messages[-1] is a tool result (root-cause A).
+        #
+        # BUG_0462: an auto-skill reflection EXTENDS the run, so conv[-1] is then
+        # reflection history, not the Admin's task-bearing message — a trailing
+        # reflection silently displaced the [TASK]. The task message is the
+        # pre-reflection snapshot captured at trigger time, which is set for THIS run
+        # only (reset at every run start). Prefer it on a clean (non-dirty) run: a
+        # reflection can legitimately echo the "[TASK]…[END]" format, so testing
+        # conv[-1] for a block would still mistake the reflection for the task. On a
+        # dirty (last-turn tool-call) stop the snapshot may be a mid-run progress note,
+        # so use it only when it actually carries a block; otherwise keep conv[-1].
         last_text = extract_text_from_message(conv[-1], add_upload_info=False).strip()
+        snap = getattr(inst, '_auto_skill_task_output', None)
+        dirty = getattr(inst, '_auto_skill_dirty_stop', False)
+        if isinstance(snap, str) and snap.strip():
+            if _AFK_TASK_BLOCK_RE.search(snap) or not dirty:
+                last_text = snap.strip()
         return _extract_task_block(last_text)
     return _format_result(
         instance_name=instance_name,
