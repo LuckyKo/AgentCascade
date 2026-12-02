@@ -79,11 +79,19 @@ def _stacked_history(n_markers):
     return h
 
 
-def _pile_budget(effective_limit):
+def _pile_budget(effective_limit, min_tokens=None):
     """Marker-pile token budget: max(floor, pct%% of the effective limit). Mirrors
-    ``_should_consolidate``'s budget so the fixtures cannot drift from production."""
+    ``_should_consolidate``'s budget so the fixtures cannot drift from production.
+
+    ``min_tokens`` pins the floor; when omitted it falls back to the global
+    ``COMPRESSION_MARKER_PILE_MIN_TOKENS`` (unchanged behaviour for callers that want the
+    production default). Tests that exercise the *mechanism* pass a controlled floor so they
+    stay meaningful even when the global default is retuned (e.g. the BUG_0464 65k stopgap).
+    """
+    if min_tokens is None:
+        min_tokens = COMPRESSION_MARKER_PILE_MIN_TOKENS
     return max(
-        COMPRESSION_MARKER_PILE_MIN_TOKENS,
+        min_tokens,
         int(effective_limit * COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT / 100),
     )
 
@@ -168,7 +176,9 @@ class TestBigSessionBounded:
 
     Simulates many L1 compressions on a ~117k-token window. The load-bearing production
     function is ``_should_consolidate`` (count OR size), driven directly at each
-    post-compression check with the real ``COMPRESSION_MARKER_PILE_*`` defaults; on fire the
+    post-compression check with the pile floor pinned to ``PILE_MIN_TOKENS`` so the outcome
+    depends only on the size-vs-count mechanism, not on the global
+    ``COMPRESSION_MARKER_PILE_MIN_TOKENS`` default (which BUG_0464 retunes); on fire the
     pile is collapsed N->2 (modelled as one L2 roll-up + the newest marker, the documented
     shrink). The resident pile is exactly what, unbounded, raised the working-set floor toward
     the 96% force-threshold and produced the ~113-compression avalanche, so bounding it bounds
@@ -176,9 +186,14 @@ class TestBigSessionBounded:
     count threshold — i.e. the test fails if the size branch is removed.
     """
 
-    WINDOW = 117_000          # mimics the observed avalanche session
+    WINDOW = 117_000           # mimics the observed avalanche session
     PER_MARKER_TOKENS = 2_500  # ~1-3k-token L1 summaries
     TURNS = 40
+    # Pin the pile floor to 0 so budget = 10% of WINDOW = 11_700: the original intended size
+    # trigger. This isolates the mechanism from the global COMPRESSION_MARKER_PILE_MIN_TOKENS
+    # (65k under BUG_0464), which would otherwise let the count branch fire before size and
+    # defeat the point of the test.
+    PILE_MIN_TOKENS = 0
 
     def _drive(self, size_trigger_enabled):
         """Run the simulated session; return (max_pile_tokens, max_resident_markers,
@@ -187,7 +202,6 @@ class TestBigSessionBounded:
         max_pile = 0
         max_resident = 0
         consolidations = 0
-        budget = _pile_budget(self.WINDOW)
         pct = COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT if size_trigger_enabled else 0.0
 
         for _ in range(self.TURNS):
@@ -200,6 +214,8 @@ class TestBigSessionBounded:
             hist.extend(_tail())
             indices = list(range(2, 2 + len(resident)))
             with patch.object(compression_core, 'COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT', pct), \
+                 patch.object(compression_core, 'COMPRESSION_MARKER_PILE_MIN_TOKENS',
+                              self.PILE_MIN_TOKENS), \
                  patch.object(compression_core, '_count_message_tokens',
                               lambda msgs: len(msgs) * self.PER_MARKER_TOKENS):
                 should_run, _reason = compression_core._should_consolidate(
@@ -209,14 +225,13 @@ class TestBigSessionBounded:
                 # Modelled N->2 shrink: one L2 roll-up (covers the oldest windows) + newest.
                 newest = resident[-1]
                 l2 = build_consolidation_marker_message(
-                    'roll-up', num_summaries_consolidated=max(len(resident) - 1, 1),
-                    first_ts=1000.0, last_ts=1500.0)
+                    'roll-up', first_ts=1000.0, last_ts=1500.0)
                 resident = [l2, newest]
 
         return max_pile, max_resident, consolidations
 
     def test_pile_stays_within_budget_and_below_count_threshold(self):
-        budget = _pile_budget(self.WINDOW)
+        budget = _pile_budget(self.WINDOW, min_tokens=self.PILE_MIN_TOKENS)
         max_pile, max_resident, consolidations = self._drive(size_trigger_enabled=True)
         # (a) Resident pile never drifts above budget by more than one marker's worth
         #     (we collapse the instant the check sees it exceed budget).
@@ -232,7 +247,7 @@ class TestBigSessionBounded:
     def test_disabled_size_trigger_grows_pile_past_budget(self):
         """Non-vacuity control: without the size trigger the pile ratchets up to the count
         threshold, inflating well past the token budget — the pre-fix avalanche signature."""
-        budget = _pile_budget(self.WINDOW)
+        budget = _pile_budget(self.WINDOW, min_tokens=self.PILE_MIN_TOKENS)
         max_pile, max_resident, _ = self._drive(size_trigger_enabled=False)
         assert max_pile > budget, (
             f'pile only reached {max_pile} <= budget {budget} without the size trigger; '

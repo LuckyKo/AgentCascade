@@ -665,7 +665,6 @@ def _consolidate_markers(
             # task lives in the live conversation, never in the L2 roll-up.
             new_marker = build_consolidation_marker_message(
                 consolidated_summary,
-                len(summaries_to_consolidate),
                 first_ts=l2_first_ts,
                 last_ts=l2_last_ts,
                 caption=consolidated_caption,

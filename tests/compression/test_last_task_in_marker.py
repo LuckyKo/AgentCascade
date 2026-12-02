@@ -160,7 +160,9 @@ class TestBuildMarkerMessage:
         """
         summary = 'The raw summary text here.'
         n_messages = 10
-        fallback_header = f"{n_messages} messages summarized"
+        # build_marker_message now prefixes the header with the 'L1, ' level token, so the
+        # golden expected header must carry it too.
+        fallback_header = f"L1, {n_messages} messages summarized"
         expected = COMPRESSION_BASELINE_TEMPLATE.format(header=fallback_header, summary=summary)
         marker = build_marker_message(summary, first_ts=None, last_ts=None, n_messages=n_messages)
         assert _content(marker) == expected
@@ -215,7 +217,7 @@ class TestSummaryExtractionRegression:
 class TestBuildConsolidationMarkerMessage:
     def test_never_appends_task_block(self):
         """L2 roll-ups are historical: they must NOT carry a <last_supervisor_task> block."""
-        m = build_consolidation_marker_message('cons summary', 3)
+        m = build_consolidation_marker_message('cons summary')
         c = _content(m)
         assert '<last_supervisor_task>' not in c
         assert c.count('</context_summary>') == 1
@@ -224,7 +226,7 @@ class TestBuildConsolidationMarkerMessage:
         # The carry-forward parameter was removed outright; a stray kwarg must fail loudly
         # rather than be silently ignored.
         with pytest.raises(TypeError):
-            build_consolidation_marker_message('cons summary', 3, last_task='carried task')
+            build_consolidation_marker_message('cons summary', last_task='carried task')
 
 
 # ────────────────────────────────────────────────────────────────────────────

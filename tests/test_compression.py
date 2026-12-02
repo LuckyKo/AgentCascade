@@ -201,9 +201,9 @@ class TestBuildMarkerMessage:
         assert summary in msg.content
 
     def test_no_timestamp_fallback(self):
-        """Missing timestamps produce a neutral 'N messages summarized' header (no crash)."""
+        """Missing timestamps produce a neutral 'L1, N messages summarized' header (no crash)."""
         msg = build_marker_message('summary', n_messages=5)
-        assert '5 messages summarized' in msg.content
+        assert 'L1, 5 messages summarized' in msg.content
 
 
 # ──────────────────────────────────────────────

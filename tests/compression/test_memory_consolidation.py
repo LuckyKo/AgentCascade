@@ -203,20 +203,20 @@ class TestBuildConsolidationMarkerMessage:
 
     def test_returns_user_role_message(self):
         """Result should be a USER-role Message object."""
-        msg = build_consolidation_marker_message('Merged summary', num_summaries_consolidated=5)
+        msg = build_consolidation_marker_message('Merged summary')
         assert isinstance(msg, Message)
         assert msg.role == USER
 
     def test_contains_l2_header(self):
-        """Header should indicate L2 consolidation and count of merged summaries."""
-        msg = build_consolidation_marker_message('Summary', num_summaries_consolidated=7)
+        """Header should carry the 'L2, ' level token and render the caption."""
+        msg = build_consolidation_marker_message('Summary', caption='Consolidated work log')
         content = str(msg.content)
-        assert 'L2' in content
-        assert '7 summaries consolidated' in content
+        assert content.startswith(COMPRESSION_MARKER + ' (L2, ')
+        assert 'L2, Consolidated work log' in content
 
     def test_contains_context_summary_tags(self):
         """Content should be wrapped in <context_summary> tags."""
-        msg = build_consolidation_marker_message('My summary text', num_summaries_consolidated=3)
+        msg = build_consolidation_marker_message('My summary text')
         content = str(msg.content)
         assert '<context_summary>' in content
         assert '</context_summary>' in content
@@ -224,40 +224,45 @@ class TestBuildConsolidationMarkerMessage:
     def test_contains_original_summary(self):
         """The provided summary text should appear inside the tags."""
         original = 'This is the consolidated content'
-        msg = build_consolidation_marker_message(original, num_summaries_consolidated=2)
+        msg = build_consolidation_marker_message(original)
         content = str(msg.content)
         assert original in content
 
     def test_starts_with_compression_marker_prefix(self):
         """Content should start with COMPRESSION_MARKER so it's detected as a marker."""
-        msg = build_consolidation_marker_message('Summary', num_summaries_consolidated=4)
+        msg = build_consolidation_marker_message('Summary')
         content = str(msg.content)
         assert content.startswith(COMPRESSION_MARKER)
 
     def test_is_detected_as_valid_marker(self):
         """Built consolidation marker should be recognized by AgentPool.count_markers."""
-        msg = build_consolidation_marker_message('Summary', num_summaries_consolidated=3)
+        msg = build_consolidation_marker_message('Summary')
         assert _is_compression_marker(msg) is True
 
-    def test_header_without_timestamps_uses_fallback(self):
-        """With no timestamps, header keeps the plain 'L2, N summaries consolidated' form."""
-        msg = build_consolidation_marker_message('Summary', num_summaries_consolidated=4)
+    def test_header_without_timestamps_renders_caption_only(self):
+        """With no timestamps, the header is the plain 'L2, <caption>' form (no arrow range)."""
+        msg = build_consolidation_marker_message('Summary', caption='Topic label')
         content = str(msg.content)
-        assert 'L2, 4 summaries consolidated' in content
-        # No arrow range should be present.
+        assert 'L2, Topic label' in content
         assert '→' not in content
 
+    def test_header_without_timestamps_or_caption_keeps_l2_token(self):
+        """Doubly-degenerate L2 (no ts, no caption) still leads with 'L2, ' for detection."""
+        msg = build_consolidation_marker_message('Summary')
+        assert str(msg.content).startswith(COMPRESSION_MARKER + ' (L2,')
+        assert '→' not in str(msg.content)
+
     def test_header_with_timestamps_includes_range(self):
-        """With both timestamps, header includes the time span before the summary count."""
+        """With both timestamps, header includes the time span and the caption."""
         start = 1757086440.0   # some fixed unix ts
         end = start + 80160     # ~22h 16m later
         msg = build_consolidation_marker_message(
-            'Summary', num_summaries_consolidated=3, first_ts=start, last_ts=end
+            'Summary', first_ts=start, last_ts=end, caption='Spine topic'
         )
         content = str(msg.content)
-        assert 'L2' in content
+        assert content.startswith(COMPRESSION_MARKER + ' (L2, ')
         assert '→' in content
-        assert '3 summaries consolidated' in content
+        assert 'Spine topic' in content
         # The range portion should be parseable back to the same timestamps.
         parsed_start, parsed_end = _parse_marker_timestamps(msg)
         assert parsed_start is not None and parsed_end is not None
@@ -265,12 +270,12 @@ class TestBuildConsolidationMarkerMessage:
         assert abs(parsed_end - end) < 60
 
     def test_header_with_only_one_timestamp_uses_fallback(self):
-        """If only one timestamp is provided, fall back to the plain form."""
+        """If only one timestamp is provided, no interval renders — caption-only header, no arrow."""
         msg = build_consolidation_marker_message(
-            'Summary', num_summaries_consolidated=2, first_ts=1757086440.0
+            'Summary', first_ts=1757086440.0, caption='One ts only'
         )
         content = str(msg.content)
-        assert 'L2, 2 summaries consolidated' in content
+        assert 'L2, One ts only' in content
         assert '→' not in content
 
 
@@ -292,7 +297,7 @@ class TestParseMarkerTimestamps:
         start = 1757086440.0
         end = start + 80160
         msg = build_consolidation_marker_message(
-            'Summary', num_summaries_consolidated=5, first_ts=start, last_ts=end
+            'Summary', first_ts=start, last_ts=end
         )
         parsed_start, parsed_end = _parse_marker_timestamps(msg)
         assert parsed_start is not None and parsed_end is not None
@@ -301,7 +306,7 @@ class TestParseMarkerTimestamps:
 
     def test_returns_none_for_no_range(self):
         """A marker with no timestamp range yields (None, None)."""
-        msg = build_consolidation_marker_message('Summary', num_summaries_consolidated=3)
+        msg = build_consolidation_marker_message('Summary')
         assert _parse_marker_timestamps(msg) == (None, None)
 
     def test_returns_none_for_plain_text(self):
@@ -1411,7 +1416,7 @@ class TestProductionIsCompressionMarker:
     def test_consolidation_marker_is_valid(self):
         """A consolidation marker built by build_consolidation_marker_message is detected."""
         from agent_cascade.compression.helpers import is_compression_marker
-        msg = build_consolidation_marker_message('Consolidated', num_summaries_consolidated=5)
+        msg = build_consolidation_marker_message('Consolidated')
         assert is_compression_marker(msg) is True
 
 

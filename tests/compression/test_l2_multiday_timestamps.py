@@ -132,7 +132,7 @@ class TestMarkerTimeRange:
 
     def test_builders_stamp_span_but_never_dump_it(self):
         l1 = build_marker_message('s', first_ts=BASE, last_ts=BASE + DAY, n_messages=2)
-        l2 = build_consolidation_marker_message('s', 3, first_ts=BASE, last_ts=BASE + DAY)
+        l2 = build_consolidation_marker_message('s', first_ts=BASE, last_ts=BASE + DAY)
         for marker in (l1, l2):
             assert marker.summary_start_ts == BASE
             assert marker.summary_end_ts == BASE + DAY

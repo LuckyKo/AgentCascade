@@ -18,6 +18,7 @@ import pytest
 from agent_cascade.compression.helpers import (_format_timestamp_interval, build_consolidation_marker_message,
                                                build_marker_message)
 from agent_cascade.llm.schema import USER, Message
+from agent_cascade.prompts.dna import COMPRESSION_MARKER
 
 
 def _ts(*args):
@@ -126,7 +127,14 @@ class TestNoTimestampFallback:
     def test_marker_message_no_ts_no_crash(self):
         msg = build_marker_message('summary', first_ts=None, last_ts=None, n_messages=4)
         assert isinstance(msg, Message)
-        assert '4 messages summarized' in msg.content
+        assert 'L1, 4 messages summarized' in msg.content
+
+    def test_l1_marker_carries_level_prefix(self):
+        """L1 headers must carry the 'L1, ' level token inside the parens (symmetry with L2)."""
+        msg = build_marker_message('summary', first_ts=_ts(2026, 9, 6, 10, 14),
+                                   last_ts=_ts(2026, 9, 7, 8, 30), n_messages=2)
+        assert msg.content.startswith(COMPRESSION_MARKER + ' (L1, ')
+        assert 'L1, 2026-09-06 10:14 → 2026-09-07 08:30' in msg.content
 
     def test_default_args_fallback(self):
         # No ts args at all -> neutral header with 0 messages.
@@ -257,11 +265,11 @@ class TestConsolidationMarkerRange:
 
         # Consolidate M1 only (as _consolidate_markers does: all markers except the newest).
         l2 = build_consolidation_marker_message('consolidated',
-                                                1,
                                                 first_ts=_ts(2026, 9, 6, 10, 14),
-                                                last_ts=_ts(2026, 9, 7, 8, 30))
+                                                last_ts=_ts(2026, 9, 7, 8, 30),
+                                                caption='M1 roll-up')
 
-        assert 'L2' in l2.content
+        assert l2.content.startswith(COMPRESSION_MARKER + ' (L2, ')
         # Start time = M1's start (the original first message of the compressed history),
         # NOT M2's start — folding in the kept marker would render M2's start here.
         assert '2026-09-06 10:14 →' in l2.content
@@ -269,13 +277,19 @@ class TestConsolidationMarkerRange:
         # End time = M1's end; the kept marker's later window is already covered by the
         # next L1 compression inheriting this range (see compress_context step 9).
         assert '→ 2026-09-07 08:30' in l2.content
+        # The caption is rendered as the trailing header field.
+        assert 'M1 roll-up' in l2.content
 
     def test_l2_multi_marker_span_first_start_last_end(self):
         # Two consolidated markers: L2 span = first marker's start → last marker's end.
         s1, _ = _ts(2026, 9, 6, 10, 14), _ts(2026, 9, 7, 8, 30)
         _, e2 = _ts(2026, 9, 7, 9, 0), _ts(2026, 9, 8, 10, 0)
-        l2 = build_consolidation_marker_message('consolidated', 2, first_ts=s1, last_ts=e2)
+        l2 = build_consolidation_marker_message('consolidated', first_ts=s1, last_ts=e2,
+                                                caption='Merged span')
         assert '2026-09-06 10:14 → 2026-09-08 10:00' in l2.content
+        # Header keeps the 'L2, ' prefix and renders the caption (not a count).
+        assert l2.content.startswith(COMPRESSION_MARKER + ' (L2, ')
+        assert 'Merged span' in l2.content
 
 
 if __name__ == '__main__':

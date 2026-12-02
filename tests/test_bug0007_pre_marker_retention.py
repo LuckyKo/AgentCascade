@@ -38,7 +38,7 @@ def _assistant(content: str) -> dict:
 
 def _marker(summary: str, kind: str = 'l1') -> dict:
     if kind == 'l2':
-        header = 'L2, 7 summaries consolidated'
+        header = 'L2, Consolidated work log'
     else:
         header = summary
     return {

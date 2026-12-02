@@ -13,9 +13,10 @@ from agent_cascade.utils.utils import extract_text_from_message
 logger = _AppLoggerProxy()
 
 # Matches the timestamp interval embedded in compression marker headers, e.g.
-# "2026-09-06 10:14 → 2026-09-07 08:30, 22h 16m" (L1) or "L2, <same>, N summaries consolidated".
-# Anchored on the arrow pattern only — no surrounding parens required, so it matches both L1
-# and L2 formats. Groups: (1) start datetime, (2) end datetime.
+# "2026-09-06 10:14 → 2026-09-07 08:30, 22h 16m" (L1: prefixed "L1, ") or "L2, <same>, <caption>".
+# Anchored on the arrow pattern only — no surrounding parens and no level prefix required — so it
+# matches both L1 and L2 formats regardless of their leading "L1, "/"L2, " token. Groups: (1) start
+# datetime, (2) end datetime.
 _MARKER_TS_RE = re.compile(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}) → (\d{4}-\d{2}-\d{2} \d{2}:\d{2})')
 
 # Trailing block appended to a compression marker carrying the verbatim text of the last
@@ -35,6 +36,28 @@ LAST_TASK_SECTION = '\n\n<last_supervisor_task>\n{task}\n</last_supervisor_task>
 # trips through JSONL). Skipped when the caption is empty, so a legacy L2 carries no such tag and
 # the archive hook falls back to the summary's first line.
 L2_CAPTION_SECTION = '\n\n<l2_caption>{caption}</l2_caption>'
+
+# Max characters of the L2 marker's header caption label. The header sits on the single
+# "... ---" opening line inside the marker's parentheses, so the caption is collapsed to one
+# line and capped here (total length INCLUDING the trailing ellipsis is <= this value) to keep
+# that line from wrapping. The full caption text is still stored verbatim in the <l2_caption>
+# body block (and re-read by the spine-archiving hook); this cap only governs the terse label.
+L2_HEADER_CAPTION_MAX_CHARS = 80
+
+
+def _one_line_header_field(text: str, max_chars: int) -> str:
+    """Collapse *text* into a single-line, length-capped header field.
+
+    Compression marker headers live on one line inside the ``({header}) ---`` opening, so any
+    embedded newline would break the single-line layout every summary consumer assumes. All
+    runs of whitespace (newlines included) are collapsed to single spaces; a long field is
+    truncated so the result (ellipsis included) never exceeds ``max_chars`` chars. Returns ''.
+    """
+    collapsed = ' '.join(str(text).split())
+    if len(collapsed) > max_chars:
+        # Reserve one char for the ellipsis so the total field stays within max_chars.
+        collapsed = collapsed[:max_chars - 1].rstrip() + '…'
+    return collapsed
 
 
 def _effective_review_retries(agent_pool) -> int:
@@ -621,10 +644,10 @@ def build_marker_message(summary_text, first_ts=None, last_ts=None, n_messages=0
     """
     Wrap a raw summary in the COMPRESSION_BASELINE_TEMPLATE to create a marker message.
 
-    The header shows the timestamp interval (first → last message compressed) plus
-    an adaptive duration, e.g. ``"2026-09-06 10:14 → 2026-09-07 08:30, 22h 16m"``.
-    When no timestamps are available it falls back to a neutral
-    ``"{n_messages} messages summarized"`` header.
+    The header carries the ``L1,`` level prefix (mirroring the L2 roll-up) plus the
+    timestamp interval (first → last message compressed) and an adaptive duration,
+    e.g. ``"L1, 2026-09-06 10:14 → 2026-09-07 08:30, 22h 16m"``. When no timestamps are
+    available it falls back to a neutral ``"L1, {n_messages} messages summarized"`` header.
 
     Args:
         summary_text: The raw summary text (before template wrapping).
@@ -645,7 +668,7 @@ def build_marker_message(summary_text, first_ts=None, last_ts=None, n_messages=0
     Returns:
         A Message object (USER role) with the formatted compression marker.
     """
-    header = _format_timestamp_interval(first_ts, last_ts, n_messages)
+    header = f"L1, {_format_timestamp_interval(first_ts, last_ts, n_messages)}"
 
     content = COMPRESSION_BASELINE_TEMPLATE.format(
         header=header,
@@ -657,17 +680,18 @@ def build_marker_message(summary_text, first_ts=None, last_ts=None, n_messages=0
 
 def build_consolidation_marker_message(
     summary_text: str,
-    num_summaries_consolidated: int,
     first_ts: float | None = None,
     last_ts: float | None = None,
     caption: str | None = None,
 ) -> Message:
     """Build a L2 consolidation marker message.
 
-    Wraps the consolidated summary in COMPRESSION_BASELINE_TEMPLATE with an L2 header
-    indicating how many summaries were merged into this higher-level marker. When both
-    timestamps are available, the combined time span of all consolidated markers is also
-    included (e.g. ``"L2, 2026-09-06 10:14 → 2026-09-07 08:30, 22h 16m, 3 summaries consolidated"``).
+    Wraps the consolidated summary in COMPRESSION_BASELINE_TEMPLATE with an L2 header. The
+    header carries the segment caption (the LLM-generated topic label) and, when both
+    timestamps are available, the combined time span of all consolidated markers
+    (e.g. ``"L2, 2026-09-06 10:14 → 2026-09-07 08:30, 22h 16m, Fix the compression headers"``).
+    With no caption the caption field is simply omitted, leaving at least the ``"L2, "``
+    level token that the spine-archiving hook greps for (``startswith('--- CONTEXT COMPRESSED (L2,')``).
 
     The L2 marker deliberately carries **no** ``<last_supervisor_task>`` block: consolidation
     is a historical roll-up, so any task found in the consolidated markers is already
@@ -676,21 +700,22 @@ def build_consolidation_marker_message(
 
     Args:
         summary_text: The raw consolidated summary text (before template wrapping).
-        num_summaries_consolidated: Number of lower-level summaries merged into this one.
         first_ts: Start timestamp (unix seconds) of the first consolidated marker's window.
         last_ts: End timestamp (unix seconds) of the last consolidated marker's window.
-        caption: Optional LLM-generated caption describing this segment's topic (BUG_0439). When
-            truthy, a single <l2_caption>{caption}</l2_caption> line is appended AFTER
-            </context_summary>; the archive hook reads it to seed the session-spine ToC. Empty/None
-            → no line (a legacy or non-compliant L2 falls back to the summary's first line).
-
-    Returns:
-        A Message object (USER role) with the formatted consolidation marker.
+        caption: Optional LLM-generated caption describing this segment's topic (BUG_0439). Rendered
+            twice: collapsed to one line and length-capped (L2_HEADER_CAPTION_MAX_CHARS) in the header,
+            and stored verbatim in a single <l2_caption>{caption}</l2_caption> line appended AFTER
+            </context_summary>, which the archive hook reads to seed the session-spine ToC. Empty/None
+            → neither the header field nor the body line (a legacy or non-compliant L2).
     """
+    fields = []
     if first_ts is not None and last_ts is not None:
-        header = f"L2, {_format_timestamp_interval(first_ts, last_ts, 0)}, {num_summaries_consolidated} summaries consolidated"
-    else:
-        header = f"L2, {num_summaries_consolidated} summaries consolidated"
+        fields.append(_format_timestamp_interval(first_ts, last_ts, 0))
+    if caption and caption.strip():
+        fields.append(_one_line_header_field(caption, L2_HEADER_CAPTION_MAX_CHARS))
+    # 'L2, ' is always the leading token so the marker stays detectable as an L2 roll-up
+    # even when both the interval and the caption are absent.
+    header = 'L2, ' + ', '.join(fields)
 
     content = COMPRESSION_BASELINE_TEMPLATE.format(
         header=header,
@@ -706,9 +731,9 @@ def _parse_marker_timestamps(msg: Any) -> Tuple[float | None, float | None]:
 
     Marker headers embed a timestamp interval rendered by ``_format_timestamp_interval``
     as ``"{start} → {end}, {duration}"`` (e.g. ``"2026-09-06 10:14 → 2026-09-07 08:30, 22h 16m"``).
-    Both L1 markers and L2 consolidation markers carry this range (L2 prefixes it with
-    ``"L2, "``), so a single arrow-based pattern matches both without requiring surrounding
-    parens.
+    Both L1 markers and L2 consolidation markers carry this range (each prefixes it with
+    a level token — ``"L1, "`` or ``"L2, "``), so a single arrow-based pattern matches both
+    without requiring surrounding parens or the level token.
 
     Args:
         msg: A Message object or dict that is a compression marker.

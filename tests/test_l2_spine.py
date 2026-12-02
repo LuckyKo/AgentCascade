@@ -80,7 +80,7 @@ def _mk_pool(tmp_path, metadata=None):
 
 def _l2_marker(caption='Topic A', summary='L2 summary body\nsecond line'):
     return build_consolidation_marker_message(
-        summary, 2, first_ts=1000.0, last_ts=2000.0, caption=caption)
+        summary, first_ts=1000.0, last_ts=2000.0, caption=caption)
 
 
 def _l1_marker(summary='L1 body'):
@@ -151,7 +151,7 @@ class TestArchiveHook:
     def test_caption_fallback_to_first_line_when_marker_has_none(self, tmp_path):
         pool = _mk_pool(tmp_path)
         legacy = build_consolidation_marker_message(
-            'The legacy caption was absent here\nmore body', 2,
+            'The legacy caption was absent here\nmore body',
             first_ts=1000.0, last_ts=2000.0, caption=None)
         # sanity: this marker genuinely carries no <l2_caption>
         assert extract_l2_caption_from_marker(legacy) is None

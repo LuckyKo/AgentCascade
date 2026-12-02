@@ -44,7 +44,7 @@ def _assistant(content: str, ts: str = None) -> dict:
 
 
 def _marker(summary: str, ts: str, kind: str = 'l1') -> dict:
-    header = 'L2, 7 summaries consolidated' if kind == 'l2' else summary
+    header = 'L2, Consolidated work log' if kind == 'l2' else summary
     return {
         'role': 'user',
         'content': (f"{COMPRESSION_MARKER} ({header}) ---\n<context_summary>\n{summary}\n</context_summary>"),

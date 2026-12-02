@@ -677,7 +677,7 @@ COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT: float = float(
               10.0))  # Trigger L2 consolidation when stacked marker tokens exceed X% of effective window (0 = off)
 COMPRESSION_MARKER_PILE_MIN_TOKENS: int = int(
     os.getenv('AGENT_CASCADE_COMPRESSION_MARKER_PILE_MIN_TOKENS',
-              2000))  # Floor (tokens) for the marker-pile consolidation budget on small windows
+              65000))  # Floor (tokens) for the marker-pile consolidation budget; 65k keeps the size trigger quiet until the pile is large (see BUG_0464)
 COMPRESSION_MAX_CONSOLIDATION_TOKENS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_MAX_CONSOLIDATION_TOKENS',
                                                           100000))  # Max tokens for consolidation input before aborting
 
