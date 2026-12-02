@@ -477,7 +477,7 @@ def build_state_from_pool(
     ALL state comes from pool.instances[name].conversation.
 
     Takes a snapshot of pool.instances to avoid RuntimeError during concurrent
-    agent add/remove (C3 fix from DESIGN_REWRITE §4.2).
+    agent add/remove.
 
     Args:
         pool: The AgentPool managing all instances.

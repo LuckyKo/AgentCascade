@@ -2,7 +2,7 @@
 Child Agent Runner — Shared core logic for sync and async child agent execution.
 
 Unifies the duplicated execution paths from tool_dispatcher.py, agent_pool.py,
-and api_integration.py (root agent recovery). See DESIGN_REWRITE.md §4.3.
+and api_integration.py (root agent recovery).
 """
 
 import re

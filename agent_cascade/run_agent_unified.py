@@ -9,8 +9,6 @@ After Phase 4, ALL agents (including the main orchestrator) are instances in the
 pool, executed through ExecutionEngine.run(), with state read from
 pool.instances[name].conversation. NO session['history'].
 
-See DESIGN_REWRITE.md §5 for design rationale.
-
 Key principle: This module provides drop-in replacements for the api_server.py
 functions that use ONLY the new unified architecture. The old code remains until
 integration is complete.

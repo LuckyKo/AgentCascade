@@ -330,7 +330,7 @@ class CompressionExecMixin:
 
         Optimized rebuild with proper cache invalidation.
 
-        With clean-trim model (DESIGN_REWRITE §2.4), the pool is already compact —
+        With clean-trim model, the pool is already compact —
         we just replace our references with deepcopies of the current pool content.
 
         Cache Invalidation Strategy:

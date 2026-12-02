@@ -6,8 +6,6 @@ coordinator that owns only the instance registry, template registry, and simple
 state structures. Logger lifecycle, idle detection, and parallel execution are
 delegated to focused managers (LoggerManager, IdleManager, ParallelAgentManager).
 
-See DESIGN_REWRITE.md §2.2 for design rationale.
-
 Phase 2 module-split: the implementation now lives in the ``agent_cascade.pool``
 sub-package (see ``pool/core.py`` and its mixins). This file is a thin facade that
 preserves the historical import surface — production code and tests continue to do
