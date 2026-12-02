@@ -206,3 +206,79 @@ def test_guard_parallel_calls_no_op_identity():
     assert out == clean
     assert all(a is b for a, b in zip(clean, out))
     assert out is not clean
+
+
+# --------------------------------------------------------------------------- #
+# Halt/restore duplicate: keep the REAL result over the killed-placeholder (BUG_04xx)
+# --------------------------------------------------------------------------- #
+
+_KILLED = 'Tool execution skipped: instance sub was halted/stopped'
+
+
+def _killed_tool(tid, content=_KILLED):
+    return {'role': 'tool', 'tool_call_id': tid, 'content': content}
+
+
+def test_guard_keeps_real_result_over_killed_placeholder_dict():
+    """A force-halt injects the placeholder AFTER the real result for the same id; the
+    trim must keep the real answer, not the dummy it appended."""
+    raw = [
+        _assistant_toolcall('ca_x'),
+        _tool('ca_x', 'REAL child answer'),          # real result, present first
+        _killed_tool('ca_x'),                        # dummy injected after by the halt path
+    ]
+    # Discriminating precondition: both the real and the dummy are in the input.
+    assert any(m['content'] == 'REAL child answer' for m in raw)
+    assert any(m['content'] == _KILLED for m in raw)
+
+    out = sanitize_tool_messages(raw)
+    results = [m for m in out if m['role'] == 'tool']
+    assert len(results) == 1
+    assert results[0]['content'] == 'REAL child answer'
+
+
+def test_guard_keeps_real_result_over_killed_placeholder_before_dict():
+    """Order-independent: even when the dummy precedes the real result, the real one wins
+    (we keep the last REAL result, not merely the last message)."""
+    raw = [
+        _assistant_toolcall('ca_x'),
+        _killed_tool('ca_x'),
+        _tool('ca_x', 'REAL child answer'),
+    ]
+    out = sanitize_tool_messages(raw)
+    results = [m for m in out if m['role'] == 'tool']
+    assert len(results) == 1
+    assert results[0]['content'] == 'REAL child answer'
+
+
+def test_guard_keeps_last_when_all_duplicates_are_dummies_dict():
+    """When every duplicate is a placeholder there is no real answer to prefer, so the
+    last dummy is kept (unchanged behavior)."""
+    dummy_a = _killed_tool('ca_x', 'Tool execution skipped: instance A was halted/stopped')
+    dummy_b = _killed_tool('ca_x', 'Tool execution skipped: instance B was halted/stopped')
+    raw = [_assistant_toolcall('ca_x'), dummy_a, dummy_b]
+    out = sanitize_tool_messages(raw)
+    results = [m for m in out if m['role'] == 'tool']
+    assert len(results) == 1
+    assert results[0]['content'] == dummy_b['content']
+
+
+def test_guard_keeps_real_call_agent_over_killed_placeholder_messages():
+    """Production-shape regression: an already-answered call_agent (Message objects) +
+    the halt path's placeholder duplicate collapses to the child's real result."""
+    real = 'call_agent_realid'
+    messages = [
+        Message(role=ASSISTANT, content='', function_call={'name': 'call_agent', 'arguments': '{}'},
+                extra={'function_id': real}),
+        # The child's real result, already present.
+        Message(role=FUNCTION, name='call_agent', content='SUB-AGENT REAL ANSWER',
+                extra={'function_id': real, 'tool_success': True}),
+        # The orphan handler's placeholder, injected after the real result for the same id.
+        Message(role=FUNCTION, name='call_agent', content=_KILLED,
+                extra={'function_id': real, 'tool_success': False}),
+    ]
+    out = sanitize_tool_messages(messages)
+    results = [m for m in out if m.role == FUNCTION]
+    assert len(results) == 1
+    assert results[0].content == 'SUB-AGENT REAL ANSWER'
+    assert results[0].extra['function_id'] == real

@@ -16,8 +16,9 @@ because it is also shared by token-counting and direct-conversion callers/tests 
 must see messages unchanged). It:
 
 - drops any ``tool``/``function`` result whose id matches no preceding assistant call;
-- collapses duplicate results for one *uniquely-declared* id, keeping the LAST
-  (canonical) response;
+- collapses duplicate results for one *uniquely-declared* id, keeping the LAST real
+  result and dropping the earlier ones; a duplicate carrying only halt/stop
+  placeholder results keeps the last of those (never the placeholder over a real answer);
 - reorders so each unique-id result sits immediately after the assistant call that
   owns it;
 - leaves results for a *reused* id (one declared by more than one assistant message --
@@ -67,6 +68,24 @@ def _result_id(msg):
     else:
         rid = getattr(msg, 'tool_call_id', None) or _extra(msg).get('function_id')
     return rid or None
+
+
+# Prefix of the halt/stop placeholder a force-halt or restore injects to close a
+# dangling tool call (matches the standard killed-result text and the engine's
+# equivalent f-string verbatim). Such a placeholder is a stand-in for a missing
+# answer, NOT a real result, so a duplicate trim must not keep it over a real one.
+_KILLED_DUMMY_PREFIX = 'Tool execution skipped: instance'
+
+
+def _is_killed_dummy(msg):
+    """True when a tool result is the halt/stop placeholder, not a real answer.
+
+    When the placeholder is injected for a call that already has a real result, it is a
+    duplicate whose id is the SAME as the real one. Preferring the real result here is
+    what keeps the child's answer instead of silently dropping it for the dummy.
+    """
+    content = msg.get('content') if isinstance(msg, dict) else getattr(msg, 'content', None)
+    return isinstance(content, str) and content.startswith(_KILLED_DUMMY_PREFIX)
 
 
 def _assistant_call_ids(msg):
@@ -124,8 +143,8 @@ def _sanitize_tool_messages_impl(messages):
     # Pass 1+2: ORDER-AWARE forward scan. We only admit a result whose owning call-id
     # was already declared by an assistant message appearing *before* it; a result
     # that precedes its owner is an orphan (would be a 400) and is dropped. For a
-    # duplicated UNIQUE id we keep the LAST occurrence (the canonical, usually the
-    # real result) and drop the earlier ones -- a documented, deliberate choice.
+    # duplicated UNIQUE id we keep the LAST real result and drop the earlier ones; a
+    # duplicate carrying only halt/stop placeholders falls back to the last of those.
     # Reused-id results are never collapsed.
     seen_call_ids = set()
     drop_idx = set()
@@ -150,11 +169,18 @@ def _sanitize_tool_messages_impl(messages):
 
     for rid, idxs in occurrences.items():
         if len(idxs) > 1:
-            for i in idxs[:-1]:  # keep the last response per tool_call
-                drop_idx.add(i)
-                logger.warning(
-                    '[BUG_0415] Dropping duplicate tool result (index=%d, id=%r); keeping '
-                    'the last response for this tool_call.', i, rid)
+            # Prefer the LAST real result; fall back to the last only when every duplicate
+            # is a halt/stop placeholder (no real answer exists to keep). The placeholder is
+            # injected AFTER a call's real result on halt/restore, so a blind "keep last"
+            # would discard the real answer.
+            real = [i for i in idxs if not _is_killed_dummy(messages[i])]
+            keep = real[-1] if real else idxs[-1]
+            for i in idxs:
+                if i != keep:
+                    drop_idx.add(i)
+                    logger.warning(
+                        '[BUG_0415] Dropping duplicate tool result (index=%d, id=%r); keeping '
+                        'the last real result (else last duplicate) for this tool_call.', i, rid)
 
     work = [m for i, m in enumerate(messages) if i not in drop_idx]
 

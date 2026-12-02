@@ -110,6 +110,31 @@ def _function_id_of(message) -> Optional[str]:
     return extra.get('function_id')
 
 
+def _answered_function_ids(instance) -> set:
+    """Ids already answered by a ``function``/``tool`` result in ``instance.conversation``.
+
+    Tolerates both the AC ``Message`` shape (id in ``extra['function_id']``) and the
+    OpenAI-dict shape (``tool_call_id`` / ``id``). A tool call whose id is already
+    answered must NOT receive a second result: two FUNCTION results for one tool_call_id
+    is a hard OpenAI 400. This mirrors the pairing guard the boot/restore close already
+    applies (``snapshot._inject_killed_tool_result``) so the live halt path is consistent.
+    """
+    ids = set()
+    conversation = getattr(instance, 'conversation', None) or []
+    for msg in conversation:
+        is_dict = isinstance(msg, dict)
+        role = msg.get('role') if is_dict else getattr(msg, 'role', None)
+        if role not in ('function', 'tool'):
+            continue
+        extra = (msg.get('extra') if is_dict else getattr(msg, 'extra', None)) or {}
+        for rid in (extra.get('function_id'),
+                    msg.get('tool_call_id') if is_dict else getattr(msg, 'tool_call_id', None),
+                    msg.get('id') if is_dict else getattr(msg, 'id', None)):
+            if rid:
+                ids.add(rid)
+    return ids
+
+
 # Tools whose STRING output is attacker-controllable (file/web/log/shell/code reads).
 # v1 allowlist. web_search is a web fetch whose result string is attacker-controllable,
 # so it is wrapped like web_extractor. Excluded: view_media/view_image (multimodal),
@@ -819,6 +844,10 @@ class ToolExecMixin:
         _orphan_template, _orphan_disabled_tools, _orphan_function_map = self._resolve_tool_policy(instance)
 
         with instance._compression_lock:  # FIX #1: Batch lock acquisition for all placeholder appends
+            # Ids that already have a real result, scanned under the lock so this batch is
+            # atomic vs. any concurrent append (matches the boot/restore close's pairing
+            # guard). Never inject a second result for an already-answered call.
+            answered_ids = _answered_function_ids(instance)
 
             for out in turn_output:
                 use_tool, tool_name, tool_args, _ = self._detect_tool(out)
@@ -841,6 +870,12 @@ class ToolExecMixin:
 
                 # Extract function_id from the assistant message that had the tool call
                 _orphan_function_id = _function_id_of(out)  # Use same pattern as primary loop
+
+                # Duplicate guard: the call already has a real result (e.g. a call_agent
+                # whose child returned before the halt), so appending a placeholder here
+                # would emit a second FUNCTION result for the same id -> OpenAI 400. Skip.
+                if _orphan_function_id and _orphan_function_id in answered_ids:
+                    continue
 
                 # Add placeholder FUNCTION result for unexecuted tool.
                 # Use denial message if tool is disabled/inexistent, otherwise skip message.
