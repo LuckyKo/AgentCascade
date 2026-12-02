@@ -1117,11 +1117,16 @@ def test_restore_normalize_states_overrides_run_states_to_idle(pool, tmp_path, m
     assert pool.instances[WORKER].state == AgentState.RUNNING        # captured verbatim
     assert pool.instances[PLAIN].state == AgentState.RUNNING         # COMPLETING -> RUNNING (5b)
 
-    # Job-interruption restore: no live run threads -> all live-run states -> IDLE,
-    # overriding both the 5b COMPLETING->RUNNING and the 5d blocked-parent re-block.
+    # Job-interruption restore: stale live-run states -> IDLE (overriding 5b COMPLETING
+    # ->RUNNING), BUT the in-flight chain's BLOCKED PARENT (ROOT — children still on the
+    # active stack) is EXCLUDED and stays RUNNING intact so the parked chain is not
+    # trashed. WORKER/PARKED/PLAIN are leaves (not blocked parents) so they still
+    # normalize to IDLE.
     _dismiss(pool)
     restore_fleet_snapshot(pool, env, normalize_states=True)
-    for name in (ROOT, WORKER, PARKED, PLAIN):
+    assert pool.instances[ROOT].state == AgentState.RUNNING, \
+        f'ROOT (blocked parent) must stay RUNNING intact; got {pool.instances[ROOT].state}'
+    for name in (WORKER, PARKED, PLAIN):
         assert pool.instances[name].state == AgentState.IDLE, \
             f'{name} not normalized to IDLE under normalize_states=True'
 

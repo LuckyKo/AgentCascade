@@ -187,14 +187,16 @@ def test_run_job_swaps_back_double_nested_main_usable(monkeypatch, tmp_path):
         assert name not in pool._halted_instances, f'{name} wrongly restored as halted'
         assert name not in pool.terminated_instances
 
-    # The force-halt killed the run threads, so restored instances must be IDLE
-    # (not RUNNING) — the engine's IDLE->RUNNING entry guard requires IDLE to accept
-    # the next turn. MAIN and CHILD were also re-blocked to RUNNING by Phase 5d
-    # (children still on the active stack); run_job's normalize_states=True must win.
-    for name in (MAIN, CHILD, GRANDCHILD):
+    # The parked in-flight chain is restored INTACT. MAIN and CHILD are RUNNING blocked
+    # parents (sitting patiently on their open call_agent) and MUST stay RUNNING — the new
+    # contract never IDLE-collapses a waiting ancestor (that was the trashing bug). The
+    # leaf GRANDCHILD is the resumed instance, so it ends IDLE.
+    for name in (MAIN, CHILD):
         inst = pool.instances[name]
-        assert inst.state == AgentState.IDLE, \
-            f'{name} restored as {inst.state}, expected IDLE (no live thread)'
+        assert inst.state == AgentState.RUNNING, \
+            f'{name} (blocked ancestor) restored as {inst.state}, expected RUNNING (intact)'
+    assert pool.instances[GRANDCHILD].state == AgentState.IDLE, \
+        f'leaf GRANDCHILD restored as {pool.instances[GRANDCHILD].state}, expected IDLE (kicked)'
 
     main = pool.instances[MAIN]
     assert not main.is_terminated
@@ -372,7 +374,10 @@ def test_run_job_quick_on_complete_keeps_child_session_e2e(monkeypatch, tmp_path
     for name in (MAIN, CHILD, GRANDCHILD):
         assert name in pool.instances, f'{name} not restored into pool.instances'
         assert name not in pool._halted_instances
-        assert pool.instances[name].state == AgentState.IDLE
+    # Ancestors stay RUNNING (intact on their open call_agent); only the leaf is IDLE.
+    assert pool.instances[MAIN].state == AgentState.RUNNING
+    assert pool.instances[CHILD].state == AgentState.RUNNING
+    assert pool.instances[GRANDCHILD].state == AgentState.IDLE
     child = pool.instances[CHILD]
     assert child.is_terminated is False
 
@@ -629,14 +634,17 @@ def test_run_job_completes_midturn_leaf_tool_and_returns_real_parent_answer(monk
     assert (last_assistant.get('content') if isinstance(last_assistant, dict)
             else last_assistant.content) == REAL_LEAF_ANSWER
 
-    # (d) The parent's call_agent FUNCTION result == that real answer (not a summary/kill).
+    # (d) NEW CONTRACT: MAIN's call_agent stays OPEN — no FUNCTION result injected and MAIN
+    # stays RUNNING. The leaf's answer flows up naturally when its turn completes; the
+    # restore must NOT force-close a waiting ancestor. (The OLD contract closed it here.)
     main_conv = pool.instances[MAIN].conversation
     parent_close = [m for m in main_conv
                     if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
                     and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
-    assert parent_close, f'MAIN call_agent never closed with the leaf answer; main_conv={main_conv}'
-    closed = parent_close[-1]
-    assert (closed.get('content') if isinstance(closed, dict) else closed.content) == REAL_LEAF_ANSWER
+    assert not parent_close, \
+        f'MAIN call_agent was force-closed on restore (trashed ancestor); main_conv={main_conv}'
+    assert pool.instances[MAIN].state == AgentState.RUNNING, \
+        f'MAIN (blocked ancestor) restored as {pool.instances[MAIN].state}, expected RUNNING'
 
 
 def test_run_job_kills_midturn_leaf_tool_when_suspend_disabled(monkeypatch, tmp_path):
@@ -672,6 +680,130 @@ LEAF3 = 'leaf_3'
 PARENT_FID3 = 'call_parent3_to_leaf3'   # PARENT3's open call_agent(LEAF3)
 ROOT_FID3 = 'call_root3_to_parent3'      # ROOT3's open call_agent(PARENT3)
 PARENT_ANSWER3 = 'PARENT ANSWER: leaf said the echo said hi'
+
+
+# ── byte-identity snapshot helpers (swap-intact strict contract) ────────────────
+# An ancestor must come back EXACTLY as it left it across park->restore: same
+# agent state, same conversation (verbatim, ordered, open call_agent intact), same
+# persisted per-instance KV. These helpers build a canonical, comparable snapshot of
+# that trio so the e2e can diff pre-park vs post-restore byte-for-byte.
+#
+# Wall-clock fields (created_at / last_activity / system_started_at) are DELIBERATELY
+# EXCLUDED: restore does an exact wall<->monotonic clock projection (documented in
+# test_fleet_snapshot_restore §9.2) and recomputes them, so they are not "state" and
+# are expected to differ. Endpoint config is likewise recomputed on restore. Only the
+# persisted identity / KV / runtime counters that the snapshot carries verbatim are
+# included.
+
+# snapshot-key -> instance attribute name, for the persisted KV / identity block.
+#
+# The endpoint-allocation triple (_session_digest / _session_digest_endpoint /
+# _last_endpoint_config) is EXCLUDED on purpose. _instantiate_instance builds a fresh
+# AgentInstance and re-applies ONLY the continuing-session identity fields verbatim
+# (e.g. kv_birth_ts, snapshot.py:1204-1206); the endpoint digest/config triple is NOT in
+# that list — it is re-derived when the instance re-allocates its endpoint on its next
+# turn, so a restored instance legitimately carries None here. That is the same
+# "recomputed on restore" class as the wall-clocks, not immutable persisted state.
+_ANC_KV_FIELDS = (
+    ('kv_birth_ts', 'kv_birth_ts'),
+    ('nest_depth', '_nest_depth'),
+    ('agent_class', 'agent_class'),
+    ('parent_instance', 'parent_instance'),
+    ('display_name', 'display_name'),
+    ('is_terminated', 'is_terminated'),
+    ('terminated_reason', '_terminated_reason'),
+    ('max_turns', 'max_turns'),
+    ('token_budget', 'token_budget'),
+    ('budget_unit', 'budget_unit'),
+    ('last_actual_token_count', '_last_actual_token_count'),
+    ('allocated_max_input_tokens', '_allocated_max_input_tokens'),
+    ('current_turn', '_current_turn'),
+    ('turn_consumed', '_turn_consumed'),
+    ('loop_rollback_count', '_loop_rollback_count'),
+    ('compression_summary', 'compression_summary'),
+    ('force_compress_count', '_force_compress_count'),
+)
+
+
+def _canon_args(args):
+    """Normalize a tool-call ``arguments`` value so a dict<->str round-trip with any
+    key ordering compares equal (the on-disk log stores a JSON string; a rebuilt
+    ``Message`` may carry a dict or the same string)."""
+    if isinstance(args, str):
+        try:
+            return json.dumps(json.loads(args), sort_keys=True)
+        except (ValueError, TypeError):
+            return args
+    if isinstance(args, dict):
+        return json.dumps(args, sort_keys=True)
+    return args
+
+
+def _canon_msg(m):
+    """Canonicalize one message to a comparable dict, handling BOTH the on-disk log
+    dict shape and a rebuilt ``Message`` (or any attr-bearing) object, so a replayed
+    conversation compares byte-equal to its source log."""
+    if isinstance(m, dict):
+        _get = m.get
+        extra = m.get('extra') or {}
+        fc = m.get('function_call')
+        name = m.get('name')
+    else:
+        _get = lambda k, d=None: getattr(m, k, d)  # noqa: E731
+        extra = getattr(m, 'extra', None) or {}
+        fc = getattr(m, 'function_call', None)
+        name = getattr(m, 'name', None)
+    fc_canon = None
+    if fc is not None:
+        if isinstance(fc, dict):
+            fc_name, fc_args = fc.get('name'), fc.get('arguments')
+        else:
+            fc_name, fc_args = getattr(fc, 'name', None), getattr(fc, 'arguments', None)
+        fc_canon = (fc_name, _canon_args(fc_args))
+    fid = (extra.get('function_id') if isinstance(extra, dict) else None) or _get('function_id')
+    return {
+        'role': _get('role'),
+        'content': _get('content'),
+        'name': name,
+        'function_call': fc_canon,
+        'function_id': fid,
+    }
+
+
+def _canon_conv(conv):
+    """Canonicalize a full conversation (list of dicts / Messages) into a comparable
+    list. ``None`` -> empty list."""
+    if conv is None:
+        return []
+    return [_canon_msg(m) for m in conv]
+
+
+def _load_log_msgs(path):
+    """Read the message lines of a fleet JSONL log (skipping the metadata header),
+    yielding the on-disk conversation an ancestor carried before the park."""
+    msgs = []
+    for line in path.read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        d = json.loads(line)
+        if 'metadata' in d:
+            continue
+        msgs.append(d)
+    return msgs
+
+
+def _ancestor_snapshot(inst, conversation_iterable):
+    """Full comparable snapshot of an ancestor's persisted state: agent state,
+    conversation (canonicalized), and the KV / identity block. The conversation is
+    supplied explicitly so the pre-park capture (from the source log) and the
+    post-restore capture (from the rebuilt ``inst.conversation``) are canonicalized
+    through the SAME code path and can be compared byte-for-byte."""
+    return {
+        'state': inst.state,
+        'conversation': _canon_conv(conversation_iterable),
+        'kv': {key: getattr(inst, attr, None) for key, attr in _ANC_KV_FIELDS},
+    }
 
 
 def _midtool_fleet_3level(tmp_path, *, root_state=AgentState.RUNNING,
@@ -775,21 +907,21 @@ def _stub_midtool_seams_3level(monkeypatch, pool, tmp_path, recorded):
     monkeypatch.setattr(runner_mod, 'execute_agent_turn', execute)
 
 
-def test_run_job_completes_3level_leaf_and_unwinds_intermediate_parent(monkeypatch, tmp_path):
-    """BUG_0465 (3-level): a parked mid-turn leaf in a 3-deep call_agent chain
-    (ROOT3 -> PARENT3 -> LEAF3) is re-dispatched on restore, its REAL answer unwinds
-    through the INTERMEDIATE parent's open call_agent (not a killed-close), and the
-    parent's own answer then closes the root's call_agent.
+def test_run_job_kicks_only_3level_leaf_ancestors_intact(monkeypatch, tmp_path):
+    """NEW CONTRACT (3-level ROOT3 -> PARENT3 -> LEAF3): on swap-back ONLY the leaf is
+    kicked; the two waiting ancestors are restored INTACT.
 
-    This pins the lower-branch-node gap the 2-level suite cannot: the intermediate
-    PARENT3 must keep its open call_agent(LEAF3) through the park/restore round-trip
-    so the leaf's completed turn has somewhere to return. Without the fix the
-    intermediate parent is force-halted to IDLE with its call_agent replied, so the
-    leaf's answer is lost (parent idle, no open call to close).
+    The leaf's park-suspended tool call is re-dispatched (its turn resumes against the
+    real result). PARENT3 and ROOT3 — blocked on their open ``call_agent`` — must NOT be
+    driven, their ``call_agent`` must NOT be force-closed, nothing must be injected into
+    their conversations, and they must NOT be collapsed to IDLE: they stay RUNNING exactly
+    as captured, sitting patiently while the leaf finishes. The chain resolves naturally
+    once the leaf's answer lands; we never force it. This is the spec's "save them as they
+    were, load them as they were, kick only the leaf."
 
-    Non-vacuity: the intermediate parent's call_agent FUNCTION result must equal the
-    leaf's REAL answer (not a killed-close / interrupted summary), and the parent's
-    own turn must be driven to produce its answer, which then closes the root's call.
+    Non-vacuity: the OLD force-complete path drove PARENT3, closed PARENT3's and ROOT3's
+    ``call_agent`` with answers, and IDLE-collapsed them. Assertions (b)-(d) below fail on
+    that path.
     """
     monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', True)
     pool = _midtool_fleet_3level(tmp_path)
@@ -797,6 +929,28 @@ def test_run_job_completes_3level_leaf_and_unwinds_intermediate_parent(monkeypat
     _stub_midtool_seams_3level(monkeypatch, pool, tmp_path, recorded)
     calls = []
     _install_recording_dispatcher(pool, calls)
+
+    # Pre-park capture: the EXACT persisted state of each ANCESTOR (PARENT3, ROOT3) before
+    # the swap. Their live instances carry no in-memory ``conversation`` (the history lives
+    # in the JSONL log, which is exactly what capture reads), so the conversation baseline is
+    # the log's message lines. State + KV come off the live instance (what capture snapshots).
+    anc_log = {PARENT3: tmp_path / 'parent3.jsonl', ROOT3: tmp_path / 'root3.jsonl'}
+    pre = {
+        anc: _ancestor_snapshot(
+            pool.instances[anc],
+            _load_log_msgs(anc_log[anc]),
+        )
+        for anc in (PARENT3, ROOT3)
+    }
+    # Sanity: the baseline is non-trivial (the open call_agent + prior user turn are present),
+    # so a vacuous empty-vs-empty comparison can never pass this test.
+    for anc, snap in pre.items():
+        assert len(snap['conversation']) == 2, \
+            f'{anc} pre-park baseline should carry [user, assistant call_agent]; got {snap['conversation']}'
+        assert snap['conversation'][-1]['function_call'][0] == 'call_agent', \
+            f'{anc} pre-park baseline missing its open call_agent; got {snap['conversation']}'
+        assert snap['state'] == AgentState.RUNNING, \
+            f'{anc} pre-park state {snap['state']}, expected RUNNING'
 
     result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
     assert result['status'] == 'ok', result
@@ -807,33 +961,42 @@ def test_run_job_completes_3level_leaf_and_unwinds_intermediate_parent(monkeypat
          'arguments': PENDING_ARGS, 'function_id': PENDING_FID},
     ], f're-dispatch seam not invoked with the leaf pending tool; calls={calls}'
 
-    # (b) The INTERMEDIATE parent's call_agent was closed with the leaf's REAL answer.
-    parent_conv = pool.instances[PARENT3].conversation
-    parent_close = [m for m in parent_conv
-                    if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
-                    and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
-    assert parent_close, f'PARENT3 call_agent never closed with the leaf answer; conv={parent_conv}'
-    closed = parent_close[-1]
-    assert (closed.get('content') if isinstance(closed, dict) else closed.content) == REAL_LEAF_ANSWER, \
-        f'PARENT3 call_agent closed with the wrong content; got={closed}'
+    # (b)-(d) NEW CONTRACT: only the leaf is kicked. PARENT3 and ROOT3 are restored INTACT
+    # — RUNNING, their open call_agent preserved, NOTHING injected, none of them driven.
+    # The chain resolves naturally once the leaf's answer lands; force-unwinding the
+    # ancestors (the OLD behavior) is exactly the trashing this fix removes.
+    for anc, anc_conv in ((PARENT3, pool.instances[PARENT3].conversation),
+                          (ROOT3, pool.instances[ROOT3].conversation)):
+        anc_close = [m for m in anc_conv
+                     if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                     and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+        assert not anc_close, \
+            f'{anc} call_agent force-closed on restore (trashed ancestor); conv={anc_conv}'
+        assert anc not in recorded.get('kicked', []), \
+            f'{anc} spuriously driven; kicked={recorded.get('kicked')}'
+        assert pool.instances[anc].state == AgentState.RUNNING, \
+            f'{anc} (blocked ancestor) restored as {pool.instances[anc].state}, expected RUNNING'
 
-    # (c) The intermediate parent's turn was driven and produced its OWN answer.
-    assert PARENT3 in recorded.get('kicked', []), \
-        f'PARENT3 not driven (leaf answer had nowhere to return); kicked={recorded.get('kicked')}'
-    parent_last = next(
-        (m for m in reversed(parent_conv)
-         if (m.get('role') if isinstance(m, dict) else m.role) == ASSISTANT), None)
-    assert parent_last is not None
-    assert (parent_last.get('content') if isinstance(parent_last, dict) else parent_last.content) == PARENT_ANSWER3
+    # Only the leaf was kicked — no ancestor was.
+    kicked = recorded.get('kicked', [])
+    assert LEAF3 in kicked and PARENT3 not in kicked and ROOT3 not in kicked, \
+        f'expected only the leaf kicked; kicked={kicked}'
 
-    # (d) The root's call_agent was closed with the parent's answer.
-    root_conv = pool.instances[ROOT3].conversation
-    root_close = [m for m in root_conv
-                  if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
-                  and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
-    assert root_close, f'ROOT3 call_agent never closed with the parent answer; conv={root_conv}'
-    closed_root = root_close[-1]
-    assert (closed_root.get('content') if isinstance(closed_root, dict) else closed_root.content) == PARENT_ANSWER3
+    # (e) STRICT byte-identity (the load-bearing upgrade): each ancestor's FULL state must be
+    #     EXACTLY as it was before the swap — same agent state (RUNNING), same conversation
+    #     (verbatim, open call_agent intact, nothing added/removed/modified), same persisted
+    #     KV — byte-for-byte equal to the pre-park capture. The leaf is the only exception
+    #     (it took the continue kick). Any difference here is a restore-path leak, not a test
+    #     to weaken.
+    for anc in (PARENT3, ROOT3):
+        post = _ancestor_snapshot(
+            pool.instances[anc],
+            getattr(pool.instances[anc], 'conversation', None),
+        )
+        if post != pre[anc]:
+            diff = {k: (pre[anc][k], post[k]) for k in pre[anc] if pre[anc][k] != post[k]}
+            raise AssertionError(
+                f'{anc} NOT byte-identical after swap-back (restore leaked); diffs={diff}')
 
 
 def test_run_job_suspends_leaf_with_sleeping_intermediate_parent(monkeypatch, tmp_path):
@@ -874,11 +1037,14 @@ def test_run_job_suspends_leaf_with_sleeping_intermediate_parent(monkeypatch, tm
     assert not any('Tool execution skipped' in (t or '') for t in leaf_texts), \
         f'leaf got a killed-tool-result close (SLEEPING ancestors broke the suspend gate); texts={leaf_texts}'
 
-    # (c) The intermediate parent's call_agent was closed with the leaf's REAL answer.
+    # (c) NEW CONTRACT: PARENT3 (a SLEEPING blocked ancestor) is restored INTACT — its
+    # open call_agent still present, nothing injected, and NOT collapsed to IDLE. It
+    # stays blocked on the leaf; the chain resolves naturally once the leaf's answer lands.
     parent_conv = pool.instances[PARENT3].conversation
     parent_close = [m for m in parent_conv
                     if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
                     and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
-    assert parent_close, f'PARENT3 call_agent never closed with the leaf answer; conv={parent_conv}'
-    closed = parent_close[-1]
-    assert (closed.get('content') if isinstance(closed, dict) else closed.content) == REAL_LEAF_ANSWER
+    assert not parent_close, \
+        f'PARENT3 call_agent force-closed (trashed ancestor); conv={parent_conv}'
+    assert pool.instances[PARENT3].state != AgentState.IDLE, \
+        f'PARENT3 (blocked ancestor) collapsed to IDLE; state={pool.instances[PARENT3].state}'

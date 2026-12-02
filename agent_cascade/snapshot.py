@@ -51,7 +51,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from agent_cascade import settings
 
@@ -1254,7 +1254,8 @@ def _instantiate_instance(
     return inst
 
 
-def _normalize_restored_run_states(pool, *, reason: str) -> None:
+def _normalize_restored_run_states(pool, *, reason: str,
+                                   skip_names: Optional[Set[str]] = None) -> None:
     """Normalize stale live-run states to IDLE after a restore with NO live run threads.
 
     RUNNING/SLEEPING/COMPLETING captured in the snapshot are stale when the run loops
@@ -1265,10 +1266,23 @@ def _normalize_restored_run_states(pool, *, reason: str) -> None:
     MUST run AFTER restore Phase 5d, which re-blocks parents with children still on the
     active stack back to RUNNING — normalizing before 5d would be silently undone.
     ``reason`` only labels the log line (e.g. 'boot-restore', 'job-restore').
+
+    ``skip_names`` is the set of BLOCKED PARENTS of a parked in-flight ``call_agent``
+    chain (the ancestors sitting blocked on their ``call_agent`` result). They are NOT
+    stale — their open call_agent is still live on the rebuilt conversation and the
+    chain resolves naturally once the leaf is re-kicked — so they are left RUNNING
+    exactly as captured. Collapsing them to IDLE here would trash a patiently-waiting
+    ancestor (and orphan its open call_agent). The leaf is NOT in this set (it carries
+    the pending-tool-call suspension and is re-driven), so it still normalizes normally.
     """
     from agent_cascade.agent_instance import AgentState
+    skip = skip_names or frozenset()
     for inst in pool.instances.values():
         with inst._state_lock:
+            if inst.instance_name in skip:
+                logger.debug('[FLEET_RESTORE] %s: %s kept %s (in-flight call_agent ancestor)',
+                             reason, inst.instance_name, inst.state.name)
+                continue
             if inst.state in (AgentState.RUNNING, AgentState.SLEEPING, AgentState.COMPLETING):
                 prev = inst.state
                 inst.state = AgentState.IDLE
@@ -1421,8 +1435,13 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
     # RUNNING/SLEEPING stale, and Phase 5d just re-blocked any parent back to RUNNING.
     # Normalizing HERE (after 5d) is what makes the root accept the next turn; doing it in
     # 5b would be undone by 5d for any instance that was a blocked parent.
+    # BLOCKED PARENTS of a parked in-flight call_agent chain (the `blocked_parents` set
+    # computed earlier in Phase 5f, ~L1376) are EXCLUDED: they sit patiently on their
+    # still-open call_agent and are restored RUNNING intact; the chain resolves naturally
+    # once the leaf is re-kicked, so the ancestors must NOT be collapsed to IDLE here
+    # (that would trash a waiting session).
     if normalize_states:
-        _normalize_restored_run_states(pool, reason='job-restore')
+        _normalize_restored_run_states(pool, reason='job-restore', skip_names=blocked_parents)
 
     # Phase 6 — KV verify/arm per streaming instance (verify+arm only; plan §5).
     from agent_cascade import state_ops
@@ -2139,10 +2158,18 @@ def park_active_stack(
                 # record it) instead of discarding, so the resume path re-dispatches it.
                 _suspend_turn(pool, inst, inst.instance_name)
                 continue
-            n = _force_halt_turn(
-                pool, inst, inst.instance_name,
-                skip_call_agent=(inst.instance_name in blocked_parents),
-            )
+            if inst.instance_name in blocked_parents:
+                # Blocked ancestor sitting patiently on its open call_agent: do NOT
+                # force-halt it. Collapsing it to IDLE here trashes a waiting session —
+                # it must be captured RUNNING and restored RUNNING, with its call_agent
+                # still open. Its wedged thread unwinds via the swap latch + pool clear
+                # (same as a SLEEPING ancestor, which never reaches this loop at all), and
+                # its tools are torn down fleet-wide in step 4; its open call_agent is
+                # never closed. The chain resolves naturally once the leaf is re-kicked.
+                continue
+            # Only a non-ancestor wedged turn reaches here (leaf suspended / blocked
+            # ancestors `continue`d above). Force-halt it outright — no call_agent to skip.
+            n = _force_halt_turn(pool, inst, inst.instance_name)
             if n:
                 forced_new.add(n)
         # Single informative report of the force-halt event (pre-loop is DEBUG only).

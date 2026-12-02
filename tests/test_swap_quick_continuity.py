@@ -96,8 +96,15 @@ def test_park_and_restore_preserves_call_agent_on_root_and_branches(tmp_path):
     assert not any(getattr(m, 'role', None) == FUNCTION for m in pool.instances['branch'].conversation)
 
 
-def test_resume_restored_chain_unwinds_bottom_up_without_garbage(monkeypatch, tmp_path):
-    """resume_restored_chain passes user_message_content=None and unwinds leaf -> branch -> root."""
+def test_resume_restored_chain_kicks_only_leaf(monkeypatch, tmp_path):
+    """resume_restored_chain kicks ONLY the leaf; branch/root ancestors stay intact.
+
+    The new contract: on restore we do NOT unwind the chain. We resume the leaf's own
+    interrupted turn (no synthetic prompt) and leave every waiting ancestor EXACTLY as
+    restored — still holding its open, unanswered ``call_agent``, with nothing injected
+    into its conversation. The chain resolves naturally once the leaf's answer flows up;
+    force-driving/closing the ancestors here is what used to trash them.
+    """
     pool = PoolDouble(log_dir=tmp_path)
     pool.get_instance = lambda n: pool.instances.get(n)
     pool.stopped = False
@@ -125,7 +132,6 @@ def test_resume_restored_chain_unwinds_bottom_up_without_garbage(monkeypatch, tm
         return iter(())
 
     monkeypatch.setattr('agent_cascade.api_integration_pkg.runner.execute_agent_turn', _fake_exec)
-    monkeypatch.setattr(state_ops, 'save_instance_state', lambda inst: True)
 
     blocking = [
         {'parent': 'root', 'child': 'branch'},
@@ -133,20 +139,27 @@ def test_resume_restored_chain_unwinds_bottom_up_without_garbage(monkeypatch, tm
     ]
     job_driver.resume_restored_chain(pool, 'leaf', blocking)
 
-    assert calls == [('leaf', None), ('branch', None), ('root', None)]
-    # No synthetic quick-job prompt was injected anywhere.
-    for name in ('leaf', 'branch', 'root'):
-        assert not any(
-            'quick job' in str(getattr(m, 'content', ''))
-            for m in pool.instances[name].conversation
+    # Only the leaf was kicked (no synthetic prompt — prompt is None). No ancestor driven.
+    assert calls == [('leaf', None)], f'expected exactly the leaf to be kicked; got {calls}'
+
+    # The leaf's continuation landed (its own turn completed).
+    leaf_fn_assistant = [m for m in leaf.conversation
+                         if getattr(m, 'role', None) == ASSISTANT]
+    assert any(getattr(m, 'content', '') == 'answer from leaf' for m in leaf_fn_assistant)
+
+    # Non-vacuity for the old "trash" bug: NO FUNCTION (call_agent result) was injected
+    # into branch or root, and their open call_agent is still the trailing assistant call.
+    for name in ('branch', 'root'):
+        conv = pool.instances[name].conversation
+        assert not any(getattr(m, 'role', None) == FUNCTION for m in conv), (
+            f'{name} got a spurious call_agent result injected on restore; conv={conv}'
         )
-    # Branch received leaf's answer; root received branch's answer.
-    branch_fn = [m for m in branch.conversation if getattr(m, 'role', None) == FUNCTION]
-    assert branch_fn[-1].content == 'answer from leaf'
-    assert branch_fn[-1].extra['function_id'] == 'cid_branch'
-    root_fn = [m for m in root.conversation if getattr(m, 'role', None) == FUNCTION]
-    assert root_fn[-1].content == 'answer from branch'
-    assert root_fn[-1].extra['function_id'] == 'cid_root'
+        last = conv[-1]
+        assert getattr(last, 'role', None) == ASSISTANT, \
+            f'{name} trailing message changed; conv={conv}'
+        fc = getattr(last, 'function_call', None)
+        assert fc is not None and getattr(fc, 'name', None) == 'call_agent', \
+            f'{name} open call_agent was severed; last={last}'
 
 
 def test_swap_stack_normalizes_running_instances_to_idle(tmp_path):

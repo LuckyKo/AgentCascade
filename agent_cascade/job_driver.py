@@ -36,7 +36,7 @@ from typing import Optional
 from agent_cascade import settings, snapshot
 from agent_cascade.agent_instance import ACTIVE_STATES
 from agent_cascade.job_registry import _ensure_job_registry
-from agent_cascade.llm.schema import ASSISTANT, FUNCTION, Message
+from agent_cascade.llm.schema import ASSISTANT
 from agent_cascade.log import _AppLoggerProxy
 from agent_cascade.session_state_store import save_active_stack_id
 
@@ -173,89 +173,6 @@ def _main_chain_gate(pool, root_id):
     return chain[-1], was_mid_turn
 
 
-def _complete_parent_call_agent(pool, parent_name: str, child_name: str, child_output: str) -> bool:
-    """Close a suspended parent's open ``call_agent`` tool call with ``child_output``.
-
-    Finds the trailing unpaired ``call_agent`` call on ``parent_name`` under its
-    ``_compression_lock``, appends the matching ``FUNCTION`` result (and mirrors it
-    to the parent's JSONL logger), and pops ``child_name`` from ``active_stack``.
-    Returns ``True`` when an open call was closed, ``False`` otherwise.
-    """
-    parent_inst = pool.get_instance(parent_name)
-    if parent_inst is None:
-        return False
-    conv = getattr(parent_inst, 'conversation', None)
-    if conv is None:
-        return False
-
-    from contextlib import nullcontext
-    lock = getattr(parent_inst, '_compression_lock', None)
-    injected = None
-    with (lock if lock is not None else nullcontext()):
-        answered_ids = set()
-        for m in conv:
-            role = m.get('role') if isinstance(m, dict) else getattr(m, 'role', None)
-            if role == FUNCTION:
-                extra = (m.get('extra') if isinstance(m, dict) else getattr(m, 'extra', None)) or {}
-                fid = extra.get('function_id')
-                if fid:
-                    answered_ids.add(fid)
-
-        open_call_id = None
-        for m in reversed(conv):
-            role = m.get('role') if isinstance(m, dict) else getattr(m, 'role', None)
-            if role != ASSISTANT:
-                continue
-            fc = m.get('function_call') if isinstance(m, dict) else getattr(m, 'function_call', None)
-            if fc is None:
-                continue
-            fc_name = fc.get('name') if isinstance(fc, dict) else getattr(fc, 'name', None)
-            if fc_name != 'call_agent':
-                continue
-            extra = (m.get('extra') if isinstance(m, dict) else getattr(m, 'extra', None)) or {}
-            fid = extra.get('function_id')
-            if fid and fid not in answered_ids:
-                open_call_id = fid
-                break
-
-        if not open_call_id:
-            return False
-
-        fn_msg = Message(
-            role=FUNCTION,
-            name='call_agent',
-            content=child_output,
-            extra={'function_id': open_call_id, 'tool_success': True},
-        )
-        conv.append(fn_msg)
-        injected = fn_msg
-
-    # Mirror to parent's on-disk JSONL outside _compression_lock.
-    loggers = getattr(pool, 'instance_loggers', None)
-    if injected is not None and loggers is not None and hasattr(loggers, 'get'):
-        try:
-            logger_obj = loggers.get(parent_name)
-            if logger_obj is not None and hasattr(logger_obj, 'log_message'):
-                logger_obj.log_message({
-                    'role': FUNCTION,
-                    'name': 'call_agent',
-                    'content': child_output,
-                    'extra': injected.extra,
-                    'metadata': {'instance_name': parent_name},
-                })
-        except Exception:
-            logger.debug('[JOB] failed to log call_agent completion for %s', parent_name, exc_info=True)
-
-    # Pop finished child from active_stack.
-    exec_obj = getattr(pool, '_execution', None)
-    if exec_obj is not None and hasattr(exec_obj, 'active_stack'):
-        with exec_obj._state_lock:
-            exec_obj.active_stack[:] = [
-                entry for entry in exec_obj.active_stack if entry[0] != child_name
-            ]
-    return True
-
-
 def _redispatch_pending_tool(pool, inst, pending) -> bool:
     """Re-dispatch a park-suspended leaf's single recorded tool call once, so its
     interrupted turn completes against its REAL result instead of a killed-close.
@@ -351,76 +268,66 @@ def resume_restored_chain(
     send_queue=None,
     loop=None,
 ) -> None:
-    """Resume a restored ``call_agent`` chain from ``leaf_name`` up to the root.
+    """Kick ONLY the in-flight LEAF of a restored ``call_agent`` chain.
 
-    Continues ``leaf_name`` without injecting a synthetic user prompt, then unwinds
-    each ``blocking_calls`` edge bottom-up: saving the child's KV, closing the
-    parent's open ``call_agent`` call with the child's answer, and continuing the
-    parent. Streams via ``run_agent_thread_unified`` when ``send_queue`` and
-    ``loop`` are provided; otherwise runs headlessly via ``execute_agent_turn``.
+    The parked ancestors (every parent that was sitting blocked on its ``call_agent``
+    result) are restored EXACTLY as captured: still RUNNING, with their open
+    ``call_agent`` preserved and NOTHING injected into their conversations. This function
+    deliberately does NOT walk the chain, drive an ancestor, close a parent's
+    ``call_agent``, harvest a child's answer, or touch any parent in any way. The chain
+    resolves NATURALLY once the leaf's continuation lands — the leaf's answer flows up to
+    its parent's open ``call_agent`` on its own. The single action here is to resume the
+    leaf's own interrupted turn: re-dispatch its park-suspended pending tool call ONCE (so
+    the turn completes against its real result), then continue the leaf — streaming via
+    ``run_agent_thread_unified`` when ``send_queue`` and ``loop`` are wired, else headless
+    ``execute_agent_turn``.
+
+    ``blocking_calls`` is retained only to decide ``emit_done``: the leaf closes the
+    user-facing turn (emit_done=True) only when no parent is still waiting on it.
     """
     from agent_cascade.api_integration_pkg.runner import execute_agent_turn
     from agent_cascade.run_agent_unified import run_agent_thread_unified
-    from agent_cascade import state_ops
 
-    parent_of = {
-        e['child']: e['parent']
-        for e in (blocking_calls or [])
-        if isinstance(e, dict) and 'child' in e and 'parent' in e
-    }
-    cur = leaf_name
-    seen = set()
-    while cur and cur not in seen and cur in pool.instances and not pool.stopped:
-        seen.add(cur)
-        latch = getattr(pool, '_pending_swap_event', None)
-        if latch is not None and latch.is_set():
-            break
+    latch = getattr(pool, '_pending_swap_event', None)
+    if pool.stopped or (latch is not None and latch.is_set()):
+        return
+    if leaf_name not in pool.instances:
+        return
 
-        has_parent = cur in parent_of and parent_of[cur] in pool.instances
-        # A park-suspended leaf carries an open pending tool call; re-dispatch it ONCE so
-        # the turn completes against its real result before we drive the continuation.
-        # Best-effort: on failure we fall through to the current re-drive-only behavior.
-        cur_inst = pool.get_instance(cur)
-        pending = getattr(cur_inst, '_pending_tool_call', None) if cur_inst is not None else None
-        if pending is not None:
-            if not _redispatch_pending_tool(pool, cur_inst, pending):
-                logger.warning('[JOB] leaf %s pending-tool re-dispatch failed; falling back to re-drive', cur)
-            if cur_inst is not None:
-                try:
-                    cur_inst._pending_tool_call = None  # consume: do not re-dispatch on a later pass
-                except Exception:
-                    pass
-        if send_queue is not None and loop is not None:
-            run_agent_thread_unified(
-                pool=pool,
-                instance_name=cur,
-                system_message_content=None,
-                ui_cfg=ui_cfg or {},
-                send_queue=send_queue,
-                loop=loop,
-                preserve_active_stack=True,
-                emit_done=not has_parent,
-            )
-        else:
-            list(execute_agent_turn(pool, cur, None, ui_cfg))
-
-        if pool.stopped or (latch is not None and latch.is_set()):
-            break
-        if not has_parent:
-            break
-
-        parent = parent_of[cur]
-        cur_inst = pool.get_instance(cur)
-        if cur_inst is not None:
+    # A park-suspended leaf carries an open pending tool call; re-dispatch it ONCE so the
+    # turn completes against its real result before continuing. Best-effort: on failure we
+    # fall through to the re-drive-only behavior (never worse than before the fix).
+    leaf_inst = pool.get_instance(leaf_name)
+    pending = getattr(leaf_inst, '_pending_tool_call', None) if leaf_inst is not None else None
+    if pending is not None:
+        if not _redispatch_pending_tool(pool, leaf_inst, pending):
+            logger.warning('[JOB] leaf %s pending-tool re-dispatch failed; falling back to re-drive',
+                           leaf_name)
+        if leaf_inst is not None:
             try:
-                state_ops.save_instance_state(cur_inst)
+                leaf_inst._pending_tool_call = None  # consume: do not re-dispatch on a later pass
             except Exception:
-                logger.debug('[JOB] failed to save child KV for %s during unwind', cur, exc_info=True)
-        child_out = _harvest_last_assistant(pool, cur) or '(completed)'
-        if not _complete_parent_call_agent(pool, parent, cur, child_out):
-            # Parent has no open call_agent (e.g., synthetic test chain): stop cleanly.
-            break
-        cur = parent
+                pass
+
+    # emit_done only when the leaf tops its own turn (no parent awaiting its result); a
+    # nested leaf feeds its parent's still-open call_agent rather than closing the UI turn.
+    has_parent = any(
+        isinstance(e, dict) and e.get('child') == leaf_name
+        for e in (blocking_calls or [])
+    )
+    if send_queue is not None and loop is not None:
+        run_agent_thread_unified(
+            pool=pool,
+            instance_name=leaf_name,
+            system_message_content=None,
+            ui_cfg=ui_cfg or {},
+            send_queue=send_queue,
+            loop=loop,
+            preserve_active_stack=True,
+            emit_done=not has_parent,
+        )
+    else:
+        list(execute_agent_turn(pool, leaf_name, None, ui_cfg))
 
 
 def run_job(
