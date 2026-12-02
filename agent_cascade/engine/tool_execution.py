@@ -858,6 +858,13 @@ class ToolExecMixin:
                 if tool_name in executed_set:
                     continue
 
+                # A call_agent is a tracked, in-flight delegation: it either already has a
+                # real result or will get one when the child completes. A killed-placeholder
+                # for it is never correct (it would be a duplicate FUNCTION result -> 400),
+                # so never close a call_agent with a placeholder here.
+                if tool_name == 'call_agent':
+                    continue
+
                 # ── Disabled/Inexistent Tool Auto-Deny (orphan handling)
                 # ────────
                 # For unexecuted tools due to halt, check if they're disabled/inexistent.

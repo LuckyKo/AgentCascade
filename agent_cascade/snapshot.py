@@ -1827,7 +1827,11 @@ def _inject_killed_tool_result(pool, inst, name: str, *, skip_call_agent: bool =
                 if fc is None:
                     continue
                 call_name = _msg_get(fc, 'name') or _msg_get(m, 'name')
-                if skip_call_agent and call_name == 'call_agent':
+                # A call_agent is a tracked delegation that either already has a real result
+                # or will get one when the child completes; a killed-placeholder for it is
+                # never correct (a duplicate FUNCTION result -> 400). Skip it unconditionally
+                # (supersedes the skip_call_agent flag, which only covered the park path).
+                if call_name == 'call_agent':
                     continue
                 raw_id = (_msg_get(m, 'extra') or {}).get('function_id')
                 if raw_id:

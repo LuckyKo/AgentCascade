@@ -83,11 +83,11 @@ class TestOrphanPlaceholderGuard:
         assert executed == []
 
     def test_still_injects_placeholder_for_unanswered_call(self):
-        """Control: a genuinely unanswered call still receives exactly one placeholder
-        (the guard must not suppress the legitimate close)."""
-        instance = _Instance([_answered_result('call_agent', 'ca_other')])
+        """Control: a genuinely unanswered NON-call_agent tool still receives exactly one
+        placeholder (the guard must not suppress the legitimate close)."""
+        instance = _Instance([_answered_result('shell_cmd', 'shell_other')])
         h = _OrphanHarness()
-        turn_output = [_assistant_call('call_agent', 'ca_open')]
+        turn_output = [_assistant_call('shell_cmd', 'shell_open')]
         response, executed = [], []
 
         h._handle_orphaned_tool_calls(instance, 'coder', turn_output, executed, response)
@@ -95,10 +95,25 @@ class TestOrphanPlaceholderGuard:
         assert len(h.appended) == 1
         msg = h.appended[0]
         assert msg.role == FUNCTION
-        assert msg.extra['function_id'] == 'ca_open'
+        assert msg.extra['function_id'] == 'shell_open'
         assert 'Tool execution skipped' in msg.content
         assert response == [msg]
-        assert executed == ['call_agent']
+        assert executed == ['shell_cmd']
+
+    def test_never_closes_call_agent_with_placeholder(self):
+        """A call_agent is a tracked delegation: it either already has a real result or
+        will get one when the child completes, so it is NEVER closed with a placeholder --
+        not even when open. Closing it would be a duplicate FUNCTION result -> 400."""
+        instance = _Instance([_answered_result('shell_cmd', 'shell_other')])
+        h = _OrphanHarness()
+        turn_output = [_assistant_call('call_agent', 'ca_open')]
+        response, executed = [], []
+
+        h._handle_orphaned_tool_calls(instance, 'coder', turn_output, executed, response)
+
+        assert h.appended == []
+        assert response == []
+        assert executed == []
 
     def test_mixed_open_and_answered_calls(self):
         """One already-answered and one open call in the same turn: only the open one is
