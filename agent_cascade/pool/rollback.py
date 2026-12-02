@@ -42,6 +42,11 @@ class RollbackMixin:
         """Extract a field from a message (dict or Message object)."""
         return msg.get(field, default) if isinstance(msg, dict) else getattr(msg, field, default)
 
+    @staticmethod
+    def _reason_suffix(reason: Optional[str]) -> str:
+        """Trailing ' (reason)' log suffix; empty string when reason is None/empty."""
+        return f" ({reason})" if reason else ''
+
     def _rollback_instance(
         self,
         instance_name: str,
@@ -80,21 +85,16 @@ class RollbackMixin:
             2. Refines pop_count to avoid leaving dangling tool calls (when refine_function_boundary=True)
         """
 
-        # Resolve effective pop_count from target_length if provided
-        if target_length >= 0 and pop_count == 0:
-            # We'll compute pop_count inside after finding the instance length
-            pass  # handled below
-
         inst = self.instances.get(instance_name)
         if not inst:
             logger.warning(f"Rollback for '{instance_name}' failed — instance not found in pool" +
-                           (f" ({reason})" if reason else ''))
+                           self._reason_suffix(reason))
             return 0
 
         with inst._compression_lock:
             if not inst.conversation:
                 logger.info(f"Rollback for '{instance_name}' no-op — conversation is empty"
-                            + (f" ({reason})" if reason else ''))
+                            + self._reason_suffix(reason))
                 return 0
 
             conv = inst.conversation
@@ -106,7 +106,7 @@ class RollbackMixin:
             elif pop_count <= 0:
                 logger.info(f"Rollback for '{instance_name}' no-op — nothing to remove "
                             f"(pop_count={pop_count}, target_length={target_length}, current_len={current_len})"
-                            + (f" ({reason})" if reason else ''))
+                            + self._reason_suffix(reason))
                 return 0
 
             # Safety: determine minimum messages to preserve (SYSTEM + first USER)
