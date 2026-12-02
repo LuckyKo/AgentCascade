@@ -86,20 +86,24 @@ def _enable_swap(monkeypatch):
     monkeypatch.setattr('agent_cascade.settings.SNAPSHOT_GRACE_SECONDS', 0)
 
 
-def _nested_fleet(tmp_path):
-    """main -> child -> grandchild, all RUNNING (a live double-nested call chain).
+def _nested_fleet(tmp_path, state=AgentState.RUNNING):
+    """main -> child -> grandchild, all in ``state`` (a live double-nested call chain).
 
     Logs are written before any capture so the restore-time integrity gate sees the
     same on-disk state the capture recorded. cfg=None keeps every instance non-streaming
     so no KV seam is needed (mirrors the swap suites' non-capable double).
+
+    ``state`` defaults to RUNNING (the whole chain mid-turn / in-flight); the negative
+    control passes IDLE to assert the resume gate suppresses a kick on a deliberately
+    idle chain (BUG_0377 leaf-resume).
     """
     p = _PoolDouble(log_dir=tmp_path)
     main = make_instance(MAIN, agent_class='orchestrator', display='Maine', depth=0, cfg=None)
     child = make_instance(CHILD, parent=MAIN, depth=1, cfg=None)
     grandchild = make_instance(GRANDCHILD, parent=CHILD, depth=2, cfg=None)
     for inst in (main, child, grandchild):
-        inst.state = AgentState.RUNNING  # the whole chain is mid-turn (in-flight)
-        register(p, inst)                # into pool.instances + _execution.active_stack
+        inst.state = state              # RUNNING = mid-turn (in-flight); IDLE for the control
+        register(p, inst)               # into pool.instances + _execution.active_stack
 
     p.children = {MAIN: [CHILD], CHILD: [GRANDCHILD]}
     for name, fname in ((MAIN, 'main.jsonl'), (CHILD, 'child.jsonl'), (GRANDCHILD, 'gc.jsonl')):
@@ -142,6 +146,10 @@ def _stub_llm_seams(monkeypatch, pool, tmp_path, recorded):
 
     def execute(pool, name, prompt, ui_cfg):
         recorded['prompts'].append(prompt)
+        # Record which instance a turn was kicked on. The job run lands here once with
+        # the job persona name; the BUG_0377 leaf-resume kick lands a second time with
+        # the leaf name. Asserting the leaf (not root/child) is what proves the fix.
+        recorded.setdefault('kicked', []).append(name)
         pool.instances[name].conversation = [Message(role=ASSISTANT, content='job answer')]
         return iter([])
 
@@ -160,7 +168,11 @@ def test_run_job_swaps_back_double_nested_main_usable(monkeypatch, tmp_path):
     # Task-1 integration: the job minted with an empty system prompt (no bespoke
     # quick-answer prompt), i.e. it will build the default orchestrator prompt.
     assert recorded['system_prompts'] == ['']
-    assert recorded['prompts'] == ['hello']
+    # The job's own prompt ('hello') runs first; the chain was captured RUNNING so the
+    # BUG_0377 leaf-resume adds a second kick. Assert the job prompt led (not that it was
+    # the only turn — an auto-resume now legitimately follows a mid-turn park).
+    assert recorded['prompts'][0] == 'hello'
+    assert len(recorded['prompts']) == 2, recorded['prompts']  # job run + leaf resume
 
     # The whole fleet was parked (cleared) then re-seeded by the real restore.
     for name in (MAIN, CHILD, GRANDCHILD):
@@ -396,3 +408,55 @@ def test_run_job_quick_on_complete_falls_back_to_root_e2e(monkeypatch, tmp_path)
     assert len(ghost) == 1, f'expected exactly 1 ghost frame, got {broadcasts}'
     assert ghost[0][WsEnvelope.INSTANCE_NAME] == MAIN
     assert refreshes == [{WsEnvelope.INSTANCE: MAIN}]
+
+
+def test_run_job_resumes_nested_leaf_not_root(monkeypatch, tmp_path):
+    """BUG_0377: after a /quick swap-back, the LEAF (deepest active instance) resumes, not the root.
+
+    The restore (``activate_stack(normalize_states=True)``) force-normalizes the whole
+    chain to IDLE but runs no turn — so the parked in-flight orchestrator chain sits idle
+    and never picks its work back up. ``run_job``'s finally must kick exactly one headless
+    turn on the DEEPEST non-terminated instance (GRANDCHILD), because that is where the
+    in-flight ``call_agent`` chain is actually waiting; kicking the root would restart the
+    whole chain from the top and re-entering an already-blocked parent is wrong.
+
+    Non-vacuity: WITHOUT the fix the only ``execute_agent_turn`` call is the job run itself,
+    so ``recorded['kicked']`` contains only the (dynamic) job persona name -- ``GRANDCHILD in
+    kicked`` is False and this test fails. WITH the fix the leaf kick lands a second call.
+    """
+    pool = _nested_fleet(tmp_path)          # MAIN -> CHILD -> GRANDCHILD, all RUNNING (mid-turn)
+    recorded = {'system_prompts': [], 'prompts': []}
+    _stub_llm_seams(monkeypatch, pool, tmp_path, recorded)
+
+    result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
+
+    assert result['status'] == 'ok', result
+    kicked = recorded.get('kicked', [])
+    # The leaf (deepest instance) is kicked exactly once -- this is the resume.
+    assert GRANDCHILD in kicked, f'leaf not resumed; kicked={kicked}'
+    # Root and mid-chain must NOT be kicked: kicking the root would restart the chain and
+    # kicking a still-blocked parent would re-enter a turn that is waiting on its child.
+    assert MAIN not in kicked, f'root spuriously kicked; kicked={kicked}'
+    assert CHILD not in kicked, f'mid-chain spuriously kicked; kicked={kicked}'
+
+
+def test_run_job_idle_chain_not_kicked(monkeypatch, tmp_path):
+    """Negative control for the resume gate: an already-IDLE chain must NOT be kicked.
+
+    Same nested fleet, but every instance was captured IDLE (deliberately idle session, not a
+    recoverable mid-turn interruption). The gate keys on "was any chain instance captured
+    non-IDLE"; if none was, ``run_job`` must NOT inject a spurious turn. This is what stops
+    REST / boot-reconcile / nested callers from over-resuming a session the user left idle.
+    """
+    pool = _nested_fleet(tmp_path, state=AgentState.IDLE)   # captured already idle
+    recorded = {'system_prompts': [], 'prompts': []}
+    _stub_llm_seams(monkeypatch, pool, tmp_path, recorded)
+
+    result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
+
+    assert result['status'] == 'ok', result
+    kicked = recorded.get('kicked', [])
+    # Only the job persona ran; no instance of the restored main chain was kicked.
+    assert MAIN not in kicked, f'idle root spuriously kicked; kicked={kicked}'
+    assert CHILD not in kicked, f'idle child spuriously kicked; kicked={kicked}'
+    assert GRANDCHILD not in kicked, f'idle leaf spuriously kicked; kicked={kicked}'

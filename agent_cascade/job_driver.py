@@ -34,6 +34,7 @@ import threading
 from typing import Optional
 
 from agent_cascade import settings, snapshot
+from agent_cascade.agent_instance import ACTIVE_STATES
 from agent_cascade.job_registry import _ensure_job_registry
 from agent_cascade.llm.schema import ASSISTANT
 from agent_cascade.log import logger
@@ -129,6 +130,53 @@ def _job_instance_name(job_id: str) -> str:
     return f'{JOB_INSTANCE_PREFIX}{slug}_{int(time.time() * 1000)}'
 
 
+def _main_chain_gate(pool, root_id):
+    """Pre-park gate for the leaf-resume: ``(leaf, was_mid_turn)`` over the live pool.
+
+    Must be called on the LIVE pool BEFORE ``park_active_stack`` (which force-halts every
+    in-flight turn to IDLE BEFORE capture, so the envelope can never report the interruption
+    — hence this live read). ``_force_halt_turn`` normalizes to IDLE pre-capture, so the gate
+    source cannot be the captured snapshot.
+
+    ``(leaf, was_mid_turn)``:
+      * ``leaf`` — the deepest non-terminated descendant of ``root_id`` (``chain[-1]``). In the
+        single-active-child nested-call shape (MAIN -> CHILD -> GRANDCHILD) this is the
+        grandchild — where the parked ``call_agent`` work is waiting — so kicking it resumes
+        the in-flight work without re-entering an already-blocked ancestor (kicking the root
+        would restart the whole chain from the top). The leaf, never the root, is the target.
+      * ``was_mid_turn`` — whether ANY instance on that chain is currently in ``ACTIVE_STATES``
+        (``RUNNING``/``SLEEPING``/``COMPLETING``). Enum membership is robust: a non-enum state
+        simply won't match, where a ``.name`` string compare would silently read ``None`` and
+        misclassify. Scoping the scan to the root chain (not the whole pool) keeps a
+        deliberately-idle main session — or an idle unrelated fleet — from triggering the kick.
+
+    NOTE on "active" vs "non-terminated": the LEAF WALK descends to non-terminated children (a
+    completed-but-not-yet-terminated sibling is still a leaf candidate), whereas the ``was_mid_turn``
+    gate is the separate ``ACTIVE_STATES`` in-flight check — the two use different notions of "active".
+    With several non-terminated children we take the first branch (the common nested case); parallel
+    sibling branches are unsupported. ``seen`` bounds the walk against any malformed parent cycle.
+    """
+    children = {}
+    for name, inst in pool.instances.items():
+        parent = getattr(inst, 'parent_instance', None)
+        if parent:
+            children.setdefault(parent, []).append(name)
+    chain, cur, seen = [root_id], root_id, set()
+    while cur in children and cur not in seen:
+        seen.add(cur)
+        kids = [c for c in children[cur]
+                if not getattr(pool.instances.get(c), 'is_terminated', False)]
+        if not kids:
+            break
+        cur = kids[0]  # single-active-child nested-call shape; parallel sibling branches unsupported
+        chain.append(cur)
+    was_mid_turn = any(
+        getattr(pool.instances.get(n), 'state', None) in ACTIVE_STATES
+        for n in chain
+    )
+    return chain[-1], was_mid_turn
+
+
 def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_complete=None) -> dict:
     """Run one job to completion and guarantee main is restored afterwards.
 
@@ -181,6 +229,22 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_comple
     from agent_cascade.api_integration_pkg.runner import execute_agent_turn
 
     job_id = job_def.get('job_id')
+
+    # 0. Pre-park leaf-resume gate (BUG_0377). ``park_active_stack`` force-halts every
+    # in-flight turn to IDLE *before* capture, so the envelope's captured state can never
+    # say "was mid-turn" — that fact must be read off the LIVE pool now, before the park.
+    # ``_resume_leaf`` is the deepest live descendant of the active-stack root (the parked
+    # call_agent chain's working end); ``_resume_mid_turn`` is the recoverable-vs-idle gate.
+    # Instance names are preserved verbatim on restore, so the leaf name stays valid.
+    _resume_leaf = None
+    _resume_mid_turn = False
+    _active = getattr(pool, 'active_stack', None)
+    if _active:
+        try:
+            _resume_leaf, _resume_mid_turn = _main_chain_gate(pool, _active[0][0])
+        except Exception:
+            logger.exception('[JOB] leaf-resume pre-park gate failed; skipping resume')
+            _resume_leaf, _resume_mid_turn = None, False
 
     # 1. Park main. Nothing parkable -> abort before the swap-back finally runs.
     main_env = snapshot.park_active_stack(pool, trigger='job')
@@ -297,6 +361,25 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_comple
         # run un-stopped. Only touched when we actually cleared it.
         if stopped_toggled:
             pool.stopped = _prior_stopped
+        # 5b. Auto-resume the interrupted nested chain (BUG_0377). The restore above
+        # force-normalized every restored instance to IDLE but ran no turn, so a park that
+        # interrupted an in-flight ``call_agent`` chain leaves the orchestrator idle instead
+        # of picking its work back up. Kick exactly ONE headless turn — on the LEAF (deepest
+        # live descendant), NOT the root, since that is where the parked chain is waiting
+        # (kicking the root would restart the whole chain from the top). Gated on the chain
+        # having been captured mid-turn so a deliberately idle session is never over-resumed;
+        # runs AFTER the stopped-restore above (and re-checks ``pool.stopped``) so a
+        # user-stopped pool is never resumed. Placed in the job path only — NOT inside
+        # ``activate_stack`` (shared with boot-restore/true-swap). Wrapped defensively: a
+        # fault here can never corrupt the restored pool or the result handed to on_complete.
+        try:
+            if _resume_mid_turn and not pool.stopped and _resume_leaf in pool.instances:
+                _resume_prompt = (
+                    f"[quick job '{job_id}' completed: {result.get('output')}]"
+                )
+                list(execute_agent_turn(pool, _resume_leaf, _resume_prompt, ui_cfg))
+        except Exception:
+            logger.exception('[JOB] leaf-resume kick failed for job %r', job_id)
         # 6. Notify the caller (if any) that the job finished and the swap-back ran.
         # This is the LAST step of the finally so it fires regardless of whether the
         # job itself raised, the job-stack park failed, or main's activation failed —
