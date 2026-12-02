@@ -93,6 +93,8 @@ class RollbackMixin:
 
         with inst._compression_lock:
             if not inst.conversation:
+                logger.info(f"Rollback for '{instance_name}' no-op — conversation is empty"
+                            + (f" ({reason})" if reason else ''))
                 return 0
 
             conv = inst.conversation
@@ -102,6 +104,9 @@ class RollbackMixin:
             if target_length >= 0 and pop_count == 0:
                 pop_count = max(0, current_len - target_length)
             elif pop_count <= 0:
+                logger.info(f"Rollback for '{instance_name}' no-op — nothing to remove "
+                            f"(pop_count={pop_count}, target_length={target_length}, current_len={current_len})"
+                            + (f" ({reason})" if reason else ''))
                 return 0
 
             # Safety: determine minimum messages to preserve (SYSTEM + first USER)

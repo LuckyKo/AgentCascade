@@ -1218,6 +1218,114 @@ class TestRollbackTailSync:
         in_sync, pool_tail, jsonl_tail = check_tail_sync('test-sync', inst.conversation, test_jsonl)
         assert in_sync, f"Tail sync failed: pool_tail={pool_tail}, jsonl_tail={jsonl_tail}"
 
+    def test_rollback_noop_paths_log_reason_and_return_zero(self, tmp_path):
+        """BUG_0466: the silent no-op rollback paths must log a reason AND return 0.
+
+        Guards the reliability fix without changing behavior:
+          - Part A: a real rollback trims the JSONL logger by N and clears the
+            stale working-set caches (_cached_messages / _cached_llm_messages).
+          - Part B: an empty-conversation no-op returns 0 for a logged reason.
+          - Part C: a pop_count<=0 / at-floor no-op returns 0 for a logged reason.
+
+        Uses a direct log-capture handler on agent_cascade.log.logger. A fresh
+        agent_cascade_logger carries NOTSET level, so under pytest its effective
+        level follows the (usually WARNING) root and logger.info() would be
+        filtered before reaching any handler — hence we lower its level for the
+        capture window and restore it in finally.
+        """
+        import logging
+
+        from agent_cascade.agent_pool import AgentPool
+        from agent_cascade.llm.schema import ASSISTANT, USER, Message
+        from agent_cascade.log import logger as ac_logger
+
+        class _Capture(logging.Handler):
+            def __init__(self):
+                super().__init__(level=logging.DEBUG)
+                self.records = []
+
+            def emit(self, record):
+                self.records.append(record)
+
+        cap = _Capture()
+        _orig_level = ac_logger.level
+        ac_logger.addHandler(cap)
+        ac_logger.setLevel(logging.DEBUG)
+        try:
+            # ---------- Part A: real rollback trims JSONL by N + clears caches ----------
+            conv = self._build_conv(4)  # SYSTEM + 4 USER/ASSISTANT pairs = 9 messages
+            assert len(conv) == 9
+
+            pool = AgentPool(llm_cfg={})
+            inst = pool.create_instance('test-sync', 'coder')
+            inst.conversation = list(conv)
+
+            log_inst = pool.get_logger('test-sync', 'coder')
+            assert log_inst.log_path
+            test_jsonl = log_inst.log_path
+
+            self._write_jsonl(test_jsonl, conv)
+            log_inst.load_history_from_file()
+
+            extra = [
+                Message(role=USER, content='Extra user 1'),
+                Message(role=ASSISTANT, content='Extra assistant 1'),
+                Message(role=USER, content='Extra user 2'),
+            ]
+            inst.conversation.extend(extra)
+            assert len(inst.conversation) == 12
+            log_inst.update_history(extra)
+
+            # Seed the working-set caches with stale content so the post-rollback
+            # "cleared" assertions are non-vacuous: they prove the rollback cleared
+            # them rather than them being empty to begin with.
+            inst._cached_messages = list(inst.conversation)
+            inst._cached_llm_messages = list(inst.conversation)
+            assert len(inst._cached_messages) == 12
+            assert len(inst._cached_llm_messages) == 12
+
+            removed = pool._rollback_instance(
+                'test-sync',
+                target_length=9,
+                sync_logger=True,
+                tail_sync_check=True,
+            )
+            assert removed == 3, f"Expected 3 removed, got {removed}"
+            assert len(inst.conversation) == 9
+
+            jsonl_msgs_after = self._read_jsonl_messages(test_jsonl)
+            assert len(jsonl_msgs_after) == 9, \
+                f"JSONL has {len(jsonl_msgs_after)} messages, expected 9"
+
+            # Real rollback must drop the stale working-set caches.
+            assert len(inst._cached_messages) == 0, \
+                '_cached_messages not cleared after a real rollback'
+            assert len(inst._cached_llm_messages) == 0, \
+                '_cached_llm_messages not cleared after a real rollback'
+
+            # ---------- Part B: empty-conversation no-op -> 0, reason logged ----------
+            cap.records.clear()  # isolate the reason assertion to this call
+            inst.conversation = []
+            removed = pool._rollback_instance('test-sync', pop_count=3)
+            assert removed == 0, f"Empty-conversation no-op should return 0, got {removed}"
+            assert any(
+                'no-op' in r.getMessage() and 'empty' in r.getMessage()
+                for r in cap.records
+            ), 'empty-conversation no-op reason was not logged'
+
+            # ---------- Part C: pop_count<=0 / at-floor no-op -> 0, reason logged ----------
+            cap.records.clear()  # isolate the reason assertion to this call
+            inst.conversation = self._build_conv(4)  # non-empty, but nothing to remove
+            removed = pool._rollback_instance('test-sync', pop_count=0)
+            assert removed == 0, f"pop_count<=0 no-op should return 0, got {removed}"
+            assert any(
+                'no-op' in r.getMessage() and 'nothing to remove' in r.getMessage()
+                for r in cap.records
+            ), 'nothing-to-remove no-op reason was not logged'
+        finally:
+            ac_logger.removeHandler(cap)
+            ac_logger.setLevel(_orig_level)
+
     def test_rollback_tail_sync_after_compression(self, tmp_path):
         """Rollback after compression: tail counts match between pool and JSONL.
 
