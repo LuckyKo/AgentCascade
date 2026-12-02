@@ -1268,7 +1268,7 @@ class _FakePool:
     def _mark_activity(self, name):
         pass
 
-    def stop_session(self, release_slots=True):
+    def stop_session(self, release_slots=True, *, dismiss_sub_agents=True):
         self.stop_session_calls += 1
 
     def has_active_agent(self) -> bool:

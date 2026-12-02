@@ -264,7 +264,7 @@ class SessionIOMixin:
         finally:
             self._on_dismissed_callbacks = _callbacks
 
-    def stop_session(self, release_slots: bool = True):
+    def stop_session(self, release_slots: bool = True, *, dismiss_sub_agents: bool = True):
         """Minimal interrupt for "Stop" action — halts execution but preserves sessions.
 
         This method is used when the user clicks "Stop" to halt all streaming and put
@@ -281,7 +281,8 @@ class SessionIOMixin:
           3. Release concurrency slots for all active instances (NEW — prevents stuck API slots)
           4. Clear cached message sets / message queues / async results
           5. Clear pending approvals (unblocks any threads waiting for user approval)
-          6. Dismiss sub-agent instances (prevents stale context across sessions)
+          6. Dismiss sub-agent instances (prevents stale context across sessions) — only when
+             dismiss_sub_agents is True; the Stop path passes False to keep this NON-DESTRUCTIVE.
 
         Does NOT:
           - Clear conversations of root orchestrator (user expects to Resume from the same point)
@@ -293,6 +294,10 @@ class SessionIOMixin:
             release_slots: If True, immediately release concurrency slots for all instances.
                          This ensures API endpoints are freed even if execution threads
                          haven't noticed the stop signal yet. Default is True.
+            dismiss_sub_agents: If True (default), Step 6 dismisses sub-agent instances so they
+                         don't carry stale context into the next generation. Pass False on the
+                         user-facing Stop path so idle sub-agents are PRESERVED (Stop is
+                         generation-only). Default preserves every legacy caller's behavior.
 
         See reset() for full session reset that dismisses sub-agents and clears everything.
         """
@@ -425,7 +430,7 @@ class SessionIOMixin:
             # Count sub-agents before dismissal for logging
             with self._pool_lock:
                 sub_agent_count = sum(1 for inst in self.instances.values() if inst.parent_instance is not None)
-            if sub_agent_count > 0:
+            if sub_agent_count > 0 and dismiss_sub_agents:
                 self.clear_sub_agents()
                 logger.info(f"[STOP_SESSION] Dismissed {sub_agent_count} sub-agent instance(s)")
         except Exception as e:

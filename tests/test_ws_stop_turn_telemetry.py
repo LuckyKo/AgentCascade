@@ -32,8 +32,10 @@ import agent_cascade.telemetry as telemetry_mod
 class _FakeInstance:
     """Minimal AgentInstance double exposing the state attrs do_stop touches."""
 
-    def __init__(self, state):
+    def __init__(self, state, parent_instance=None):
         self.state = state
+        self.parent_instance = parent_instance  # None == root orchestrator
+        self.is_terminated = False
         self._state_lock = threading.RLock()
         self._compression_lock = threading.RLock()
         self._continue_saved_msg = None
@@ -43,6 +45,12 @@ class _FakeInstance:
         if self.state not in ACTIVE_STATES:
             raise InvalidStateTransition(self.state, new_state)
         self.state = new_state
+
+    def terminate(self):
+        # Mirrors dismiss_instance's non-active branch -> inst.terminate() (lifecycle.py:457):
+        # IDLE -> TERMINATED is legal/idempotent. Records the fact so tests can assert survival.
+        self.state = AgentState.TERMINATED
+        self.is_terminated = True
 
 
 class _FakePool:
@@ -59,8 +67,17 @@ class _FakePool:
     def _mark_activity(self, name):
         pass
 
-    def stop_session(self, release_slots=True):
+    def stop_session(self, release_slots=True, *, dismiss_sub_agents=True):
         self.stop_session_calls += 1
+        if not dismiss_sub_agents:
+            # Stop path (BUG_0438): generation-only — skip Step 6, preserve idle sub-agents.
+            return
+        # Models stop_session Step 6 (session_io.py:429) -> clear_sub_agents -> dismiss_instance
+        # terminate branch (lifecycle.py:457): every non-active sub-agent gets terminated.
+        for name, inst in self.instances.items():
+            if inst.parent_instance is not None and inst.state not in ACTIVE_STATES:
+                inst.terminate()
+                self.terminated_instances.add(name)
 
     def has_active_agent(self) -> bool:
         """Mirror AgentPool.has_active_agent (pool/core.py:464) — a real bool, not a mock."""
@@ -179,4 +196,64 @@ def test_do_stop_idle_is_noop_leaves_instances_alive():
     # Idle instances survive: still present, still IDLE, none terminated.
     assert set(pool.instances) == {'idle1', 'idle2'}
     assert all(inst.state is AgentState.IDLE for inst in pool.instances.values())
+    assert pool.terminated_instances == set()
+
+
+def test_do_stop_mix_generation_preserves_idle_subagents():
+    """BUG_0438 live repro: Stop during a generation (active root + idle subs) must
+    halt the generation but PRESERVE the idle sub-agents (not terminate them).
+
+    With ``generating=True`` and a RUNNING root, ``has_active_agent()`` is True, so the
+    do_stop fast-path does NOT no-op and ``stop_session()`` runs. Pre-fix its Step 6
+    (clear_sub_agents -> dismiss_instance) terminated the IDLE subs; post-fix Stop is
+    generation-only (``dismiss_sub_agents=False``) so they survive. Non-inert: the fake's
+    ``stop_session`` models that Step 6, so without the fix these subs are terminated.
+    """
+    pool = _FakePool(instances={
+        'root': _FakeInstance(AgentState.RUNNING),
+        'sub1': _FakeInstance(AgentState.IDLE, parent_instance='root'),
+        'sub2': _FakeInstance(AgentState.IDLE, parent_instance='root'),
+    }, telemetry=None)
+    session = {'stop_requested': False, 'generating': True, 'generation_id': 9}
+    assert pool.has_active_agent() is True  # precondition: generation in flight
+
+    WsMessageHandler.do_stop(session, threading.Lock(), pool)
+
+    # Generation halted: root ACTIVE -> IDLE, flag cleared, non-destructive steps ran once.
+    assert pool.instances['root'].state is AgentState.IDLE
+    assert session['generating'] is False
+    assert session['stop_requested'] is True
+    assert pool.stop_session_calls == 1
+    # Sub-agents SURVIVE: still present, still IDLE, none terminated.
+    assert 'sub1' in pool.instances and 'sub2' in pool.instances
+    for name in ('sub1', 'sub2'):
+        assert pool.instances[name].state is AgentState.IDLE
+        assert pool.instances[name].is_terminated is False
+    assert pool.terminated_instances == set()
+
+
+def test_do_stop_stale_generating_flag_preserves_idle_subagents():
+    """BUG_0438 axis (b): a stale ``generating=True`` with an ALL-idle pool still proceeds
+    past the fast-path (was_generating True), so Stop must still preserve idle sub-agents.
+
+    Same Step-6 root cause as the MIX case; neutralized by the same fix. Non-inert: pre-fix
+    the gate proceeds and Step 6 terminates the subs.
+    """
+    pool = _FakePool(instances={
+        'root': _FakeInstance(AgentState.IDLE),
+        'sub1': _FakeInstance(AgentState.IDLE, parent_instance='root'),
+        'sub2': _FakeInstance(AgentState.IDLE, parent_instance='root'),
+    }, telemetry=None)
+    # Stale flag: every instance is IDLE, yet generating=True (e.g. crashed generation).
+    session = {'stop_requested': False, 'generating': True, 'generation_id': 11}
+    assert pool.has_active_agent() is False  # genuinely idle, but the flag is stale-True
+
+    WsMessageHandler.do_stop(session, threading.Lock(), pool)
+
+    # Stale flag -> proceeds past the fast-path -> stop_session still runs (once).
+    assert pool.stop_session_calls == 1
+    # Sub-agents survive regardless of the stale flag.
+    for name in ('sub1', 'sub2'):
+        assert pool.instances[name].state is AgentState.IDLE
+        assert pool.instances[name].is_terminated is False
     assert pool.terminated_instances == set()
