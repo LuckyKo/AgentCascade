@@ -58,6 +58,8 @@ def _make_pool(tmp_path):
             self.instance_summaries = {}
             self.children = {}
             self.terminated_instances = set()
+            # [BUG_0467] load_session_from_log discards the loaded root under _pool_lock.
+            self._pool_lock = threading.RLock()
             self._halted_instances = set()
             self._compression_halted = set()
             self._instances_version = 0

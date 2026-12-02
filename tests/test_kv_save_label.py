@@ -264,6 +264,10 @@ class _SessionPool(SessionIOMixin):
         self.instances = {}
         self._instances_version = 0
         self.instance_summaries = {}
+        # [BUG_0467] load_session_from_log now discards the loaded root from
+        # terminated_instances under _pool_lock; the real AgentPool always carries both.
+        self.terminated_instances = set()
+        self._pool_lock = threading.RLock()
         self._execution = SimpleNamespace(_state_lock=threading.RLock())
         self._logger = SimpleNamespace(
             _lock=threading.RLock(), _loggers={}, log_dir='.', workspace_dir=None)
