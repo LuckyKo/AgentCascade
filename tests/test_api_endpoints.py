@@ -190,7 +190,26 @@ def test_app(mock_llm_server):
     agents = [orchestrator]
 
     app = create_app(agents=agents, agent_pool=pool, config={'session_name': TEST_SESSION_NAME})
-    return app
+    try:
+        yield app
+    finally:
+        # Module-scope boundary: reclaim this module-scoped pool's daemon threads once the
+        # module's tests are done. The pool was never stopped before -- pytest sets up higher-
+        # scope fixtures BEFORE function-scope autouse fixtures, so conftest's per-test
+        # AgentPool.__init__ wrap is not yet installed when this fixture builds the pool, and
+        # it is therefore never captured/shut down. Its candidate-eval / idle-checker /
+        # memory-hint / async-executor threads then tick for the whole xdist-worker lifetime
+        # -> accumulate -> leaked thread -> worker crash. Reclaimed here at module end.
+        # Bounded + idempotent (shutdown() guards re-entry); best-effort so teardown never
+        # breaks a run.
+        try:
+            pool.stopped = True
+        except Exception:
+            pass
+        try:
+            pool.shutdown()
+        except Exception:
+            pass
 
 
 @pytest.fixture
