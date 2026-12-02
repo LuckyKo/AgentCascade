@@ -661,3 +661,224 @@ def test_run_job_kills_midturn_leaf_tool_when_suspend_disabled(monkeypatch, tmp_
     assert result['status'] == 'ok', result
     # Legacy path: no re-dispatch of the leaf's pending tool (the tool call was discarded).
     assert calls == [], f'OFF path unexpectedly re-dispatched; calls={calls}'
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 3-level chain: ROOT3 -> PARENT3 -> LEAF3 (pins the intermediate-parent unwind)
+# ──────────────────────────────────────────────────────────────────────────────
+ROOT3 = 'root_3'
+PARENT3 = 'parent_3'
+LEAF3 = 'leaf_3'
+PARENT_FID3 = 'call_parent3_to_leaf3'   # PARENT3's open call_agent(LEAF3)
+ROOT_FID3 = 'call_root3_to_parent3'      # ROOT3's open call_agent(PARENT3)
+PARENT_ANSWER3 = 'PARENT ANSWER: leaf said the echo said hi'
+
+
+def _midtool_fleet_3level(tmp_path, *, root_state=AgentState.RUNNING,
+                          parent_state=AgentState.RUNNING):
+    """ROOT3 -> PARENT3 -> LEAF3, all mid-turn; LEAF3 stopped WITH an open tool call.
+
+    PARENT3's log carries an OPEN call_agent(LEAF3) and ROOT3's log carries an OPEN
+    call_agent(PARENT3), so the restored conversations have the dangling calls the
+    bottom-up unwind closes. This is the 3-deep shape the 2-level ``_midtool_fleet``
+    cannot exercise: the INTERMEDIATE parent (PARENT3) must keep its open call_agent
+    through the park/restore round-trip, or the leaf's completed turn has nowhere to
+    return (the lower-branch-node gap).
+
+    ``root_state`` / ``parent_state`` let the caller model the real nested-``call_agent``
+    shape where the ancestors are BLOCKED (SLEEPING) on their children rather than
+    RUNNING: a genuine nested chain has ROOT blocked on PARENT and PARENT blocked on
+    LEAF, so only the leaf is RUNNING. The ``suspend_leaf`` in-flight-ancestor gate
+    must cover that shape too.
+    """
+    p = _PoolDouble(log_dir=tmp_path)
+    root = make_instance(ROOT3, agent_class='orchestrator', display='Root', depth=0, cfg=None)
+    parent = make_instance(PARENT3, parent=ROOT3, depth=1, cfg=None)
+    leaf = make_instance(LEAF3, parent=PARENT3, depth=2, cfg=None)
+    for inst in (root, parent, leaf):
+        inst.state = AgentState.RUNNING
+        register(p, inst)
+    root.state = root_state      # RUNNING (all-in-flight) or SLEEPING (blocked on child)
+    parent.state = parent_state  # RUNNING (all-in-flight) or SLEEPING (blocked on child)
+    p.children = {ROOT3: [PARENT3], PARENT3: [LEAF3]}
+    # Leaf mid-tool: the trailing assistant message has an open, unanswered tool call.
+    leaf.conversation = [
+        Message(role=ASSISTANT, content='',
+                function_call=FunctionCall(name=PENDING_TOOL, arguments=PENDING_ARGS),
+                extra={'function_id': PENDING_FID}),
+    ]
+    # PARENT3's log round-trips an OPEN call_agent(LEAF3) so restore rebuilds the dangling call.
+    _open_call_jsonl(tmp_path, 'parent3.jsonl', PARENT3, [
+        {'role': 'user', 'content': 'do the task'},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'call_agent',
+                           'arguments': json.dumps({'instance_name': LEAF3})},
+         'extra': {'function_id': PARENT_FID3}},
+    ])
+    # ROOT3's log round-trips an OPEN call_agent(PARENT3).
+    _open_call_jsonl(tmp_path, 'root3.jsonl', ROOT3, [
+        {'role': 'user', 'content': 'do the task'},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'call_agent',
+                           'arguments': json.dumps({'instance_name': PARENT3})},
+         'extra': {'function_id': ROOT_FID3}},
+    ])
+    write_jsonl(tmp_path / 'leaf3.jsonl', LEAF3, 2)
+    p.instance_loggers = {
+        ROOT3: LoggerDouble(str(tmp_path / 'root3.jsonl')),
+        PARENT3: LoggerDouble(str(tmp_path / 'parent3.jsonl')),
+        LEAF3: LoggerDouble(str(tmp_path / 'leaf3.jsonl')),
+    }
+    p._async_shell_tracker = MagicMock()
+    p._cli_agent_tracker = MagicMock()
+    p._async_registry = MagicMock()
+    p.stopped = False
+    return p
+
+
+def _stub_midtool_seams_3level(monkeypatch, pool, tmp_path, recorded):
+    """Job-instance mint + a turn that lands the right answer per instance name.
+
+    LEAF3 lands ``REAL_LEAF_ANSWER`` (its continuation); PARENT3 lands ``PARENT_ANSWER3``
+    (its continuation, built on the leaf's answer); everything else lands 'job answer'.
+    """
+    import agent_cascade.api_integration as ai
+    import agent_cascade.api_integration_pkg.runner as runner_mod
+
+    def create(pool, instance_name, system_message_content='',
+               conversation=None, max_turns=None, **kwargs):
+        inst = make_instance(instance_name, agent_class='orchestrator', depth=0, cfg=None)
+        inst.state = AgentState.IDLE
+        logp = tmp_path / f'job-{instance_name}.jsonl'
+        write_jsonl(logp, instance_name, 1)
+        pool.instances[instance_name] = inst
+        pool.instance_loggers[instance_name] = LoggerDouble(str(logp))
+        return inst
+
+    def execute(pool, name, prompt, ui_cfg):
+        recorded.setdefault('kicked', []).append(name)
+        inst = pool.instances[name]
+        if name == LEAF3:
+            answer = REAL_LEAF_ANSWER
+        elif name == PARENT3:
+            answer = PARENT_ANSWER3
+        else:
+            answer = 'job answer'
+        conv = getattr(inst, 'conversation', None)
+        if conv is None:
+            conv = []
+            inst.conversation = conv
+        conv.append(Message(role=ASSISTANT, content=answer))
+        return iter([])
+
+    monkeypatch.setattr(ai, 'create_main_agent_instance', create)
+    monkeypatch.setattr(runner_mod, 'execute_agent_turn', execute)
+
+
+def test_run_job_completes_3level_leaf_and_unwinds_intermediate_parent(monkeypatch, tmp_path):
+    """BUG_0465 (3-level): a parked mid-turn leaf in a 3-deep call_agent chain
+    (ROOT3 -> PARENT3 -> LEAF3) is re-dispatched on restore, its REAL answer unwinds
+    through the INTERMEDIATE parent's open call_agent (not a killed-close), and the
+    parent's own answer then closes the root's call_agent.
+
+    This pins the lower-branch-node gap the 2-level suite cannot: the intermediate
+    PARENT3 must keep its open call_agent(LEAF3) through the park/restore round-trip
+    so the leaf's completed turn has somewhere to return. Without the fix the
+    intermediate parent is force-halted to IDLE with its call_agent replied, so the
+    leaf's answer is lost (parent idle, no open call to close).
+
+    Non-vacuity: the intermediate parent's call_agent FUNCTION result must equal the
+    leaf's REAL answer (not a killed-close / interrupted summary), and the parent's
+    own turn must be driven to produce its answer, which then closes the root's call.
+    """
+    monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', True)
+    pool = _midtool_fleet_3level(tmp_path)
+    recorded = {}
+    _stub_midtool_seams_3level(monkeypatch, pool, tmp_path, recorded)
+    calls = []
+    _install_recording_dispatcher(pool, calls)
+
+    result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
+    assert result['status'] == 'ok', result
+
+    # (a) The leaf's open tool call was re-dispatched once, with its EXACT recorded args.
+    assert calls == [
+        {'instance_name': LEAF3, 'name': PENDING_TOOL,
+         'arguments': PENDING_ARGS, 'function_id': PENDING_FID},
+    ], f're-dispatch seam not invoked with the leaf pending tool; calls={calls}'
+
+    # (b) The INTERMEDIATE parent's call_agent was closed with the leaf's REAL answer.
+    parent_conv = pool.instances[PARENT3].conversation
+    parent_close = [m for m in parent_conv
+                    if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                    and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+    assert parent_close, f'PARENT3 call_agent never closed with the leaf answer; conv={parent_conv}'
+    closed = parent_close[-1]
+    assert (closed.get('content') if isinstance(closed, dict) else closed.content) == REAL_LEAF_ANSWER, \
+        f'PARENT3 call_agent closed with the wrong content; got={closed}'
+
+    # (c) The intermediate parent's turn was driven and produced its OWN answer.
+    assert PARENT3 in recorded.get('kicked', []), \
+        f'PARENT3 not driven (leaf answer had nowhere to return); kicked={recorded.get('kicked')}'
+    parent_last = next(
+        (m for m in reversed(parent_conv)
+         if (m.get('role') if isinstance(m, dict) else m.role) == ASSISTANT), None)
+    assert parent_last is not None
+    assert (parent_last.get('content') if isinstance(parent_last, dict) else parent_last.content) == PARENT_ANSWER3
+
+    # (d) The root's call_agent was closed with the parent's answer.
+    root_conv = pool.instances[ROOT3].conversation
+    root_close = [m for m in root_conv
+                  if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                  and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+    assert root_close, f'ROOT3 call_agent never closed with the parent answer; conv={root_conv}'
+    closed_root = root_close[-1]
+    assert (closed_root.get('content') if isinstance(closed_root, dict) else closed_root.content) == PARENT_ANSWER3
+
+
+def test_run_job_suspends_leaf_with_sleeping_intermediate_parent(monkeypatch, tmp_path):
+    """BUG_0465 (lower-branch-node gap): the REAL nested-``call_agent`` shape has BOTH
+    ancestors BLOCKED (SLEEPING) — ROOT blocked on PARENT, PARENT blocked on LEAF — so
+    only the leaf is RUNNING. The ``suspend_leaf`` gate keys on "the leaf has an
+    in-flight (RUNNING) ancestor"; with every ancestor SLEEPING that check fails, the
+    leaf is force-halted (its open tool call discarded), and on restore the leaf re-drives
+    from a poisoned point while the idle parent's open call_agent has no real answer to
+    receive ("the lower branch nodes get their call_agent replied; when the leaf ends it
+    has nowhere to return because that parent agent is idle").
+
+    Non-vacuity: with the pre-fix gate the re-dispatch seam is NEVER called (``calls == []``)
+    and the leaf's conversation carries a killed-tool-result close; assertions (a) and (b)
+    fail.
+    """
+    monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', True)
+    pool = _midtool_fleet_3level(tmp_path, root_state=AgentState.SLEEPING,
+                                 parent_state=AgentState.SLEEPING)
+    recorded = {}
+    _stub_midtool_seams_3level(monkeypatch, pool, tmp_path, recorded)
+    calls = []
+    _install_recording_dispatcher(pool, calls)
+
+    result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
+    assert result['status'] == 'ok', result
+
+    # (a) The leaf's open tool call was re-dispatched once, with its EXACT recorded args —
+    #     even though BOTH ancestors are SLEEPING, not RUNNING.
+    assert calls == [
+        {'instance_name': LEAF3, 'name': PENDING_TOOL,
+         'arguments': PENDING_ARGS, 'function_id': PENDING_FID},
+    ], f'leaf not suspended with a SLEEPING ancestor chain; calls={calls}'
+
+    # (b) The leaf was suspended, not killed: no killed-tool-result close in its conversation.
+    leaf_conv = pool.instances[LEAF3].conversation
+    leaf_texts = [m.get('content') if isinstance(m, dict) else m.content for m in leaf_conv]
+    assert not any('Tool execution skipped' in (t or '') for t in leaf_texts), \
+        f'leaf got a killed-tool-result close (SLEEPING ancestors broke the suspend gate); texts={leaf_texts}'
+
+    # (c) The intermediate parent's call_agent was closed with the leaf's REAL answer.
+    parent_conv = pool.instances[PARENT3].conversation
+    parent_close = [m for m in parent_conv
+                    if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                    and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+    assert parent_close, f'PARENT3 call_agent never closed with the leaf answer; conv={parent_conv}'
+    closed = parent_close[-1]
+    assert (closed.get('content') if isinstance(closed, dict) else closed.content) == REAL_LEAF_ANSWER

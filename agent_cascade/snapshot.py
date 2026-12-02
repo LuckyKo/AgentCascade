@@ -2112,13 +2112,22 @@ def park_active_stack(
             chain = _single_active_child_chain(instances_now, chain_root)
             leaf_name = chain[-1]
             inflight_names = {i.instance_name for i in inflight}
-            # Suspend only the end of a genuinely multi-in-flight call_agent chain: the leaf
-            # must be in-flight AND have an in-flight ancestor to unwind back to. A lone
-            # in-flight instance (its parent already idle / parked out of turn) has no
-            # resumable chain, so it keeps the legacy force-halt+discard it is contracted to.
+            # Suspend the working end of a nested call_agent chain: the leaf must be
+            # in-flight AND have an ACTIVE ancestor to unwind back to. "Active" means
+            # RUNNING / SLEEPING / COMPLETING — an ancestor blocked (SLEEPING) on the
+            # leaf's result is exactly the real nested shape, so an all-SLEEPING
+            # ancestor chain must still suspend (the leaf's real answer has a parent
+            # call_agent to land in). A lone in-flight instance whose parent is already
+            # IDLE / parked out of turn has no active ancestor to resume, so it keeps
+            # the legacy force-halt+discard it is contracted to.
+            from agent_cascade.agent_instance import AgentState
+            _active_states = (AgentState.RUNNING, AgentState.SLEEPING, AgentState.COMPLETING)
             suspend_leaf = (
                 leaf_name in inflight_names
-                and any(n in inflight_names for n in chain[:-1])
+                and any(
+                    getattr(instances_now.get(n), 'state', None) in _active_states
+                    for n in chain[:-1]
+                )
             )
         for inst in inflight:
             if suspend_leaf and inst.instance_name == leaf_name:
