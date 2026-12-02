@@ -220,7 +220,7 @@ Each phase is a focused method (~20-60 lines), making them independently testabl
 dismissal / superseded); on a normal completion the message stays queued. The API run-end
 hook (`api_server._retrigger_stranded_message`) then starts a follow-up run for an IDLE
 instance with a queued message, so the message is answered instead of silently dropped, and
-`has_messages` cannot block the AFK idle nudge forever. SLEEPING instances are owned by the
+`has_messages` cannot block the AFK idle nudge (§5.10) forever. SLEEPING instances are owned by the
 sleep/wake path; a requested Stop / session switch suppresses the follow-up.
 
 ### 3.4 API Server
@@ -984,7 +984,7 @@ Agent A calls: call_agent(agent_class="researcher", instance_name="Researcher1",
   - `concurrency_limit = -1`: unlimited (no scheduling)
   - `concurrency_limit = 0`: sequential — agents run one at a time; all seq endpoints share the same slot to avoid cache trashing
   - `concurrency_limit = N>0`: up to N agents can run simultaneously on that endpoint
-- Slot acquisition happens via `_acquire_slot()` (in `pool/slots.py`) → `router.scheduler.acquire()`. The wait is normally the live dead-man's-switch activity window (hard cap `max(6×window, 60)`), so a healthy holder that shows signs of life never kills its waiters. Lightweight advisors (Skill Advisor, AFK Admin reviewer) run synchronously on the caller's thread, so they pass a per-instance `_slot_acquire_timeout` (set in `advisor_runner.py`) that `_acquire_slot()` honors as a plain fixed wait (both timeout and hard cap collapse to `min(window, override)`), strictly below `holder_dms_window_s`, so a saturated pool makes the advisor fail fast to basic matching rather than converge with the holder-DMS deadline.
+- Slot acquisition happens via `_acquire_slot()` (in `pool/slots.py`) → `router.scheduler.acquire()`. The wait is normally the live dead-man's-switch activity window (hard cap `max(6×window, 60)`), so a healthy holder that shows signs of life never kills its waiters. Lightweight advisors (Skill Advisor, AFK Admin reviewer — the AFK idle-oversight loop, §5.10) run synchronously on the caller's thread, so they pass a per-instance `_slot_acquire_timeout` (set in `advisor_runner.py`) that `_acquire_slot()` honors as a plain fixed wait (both timeout and hard cap collapse to `min(window, override)`), strictly below `holder_dms_window_s`, so a saturated pool makes the advisor fail fast to basic matching rather than converge with the holder-DMS deadline.
 - The caller continues its turn and transitions to **SLEEPING** at end-of-turn if pending async calls exist. It wakes up to drain results from `pool.drain_async_results()`, which returns `[Parallel Agent ...]` prefixed messages
 - Completion is communicated via the message queue system — the caller drains its queue on the next iteration and sees the result
 - If the pool reaches capacity, new requests block until a slot opens (via endpoint slot acquisition)
@@ -1154,7 +1154,7 @@ Sensitive tool calls (shell commands, file writes, etc.) are gated by an approva
 
 **AFK auto-reject (server-side):**
 
-When the user is away-from-keyboard (AFK), an approval is auto-rejected **once, at registration** — this replaced the browser's renderApprovals loop, so the rejection is deterministic and race-free. It is **skipped while Auto-Ask Security is active**: in that case the pending approval must reach the Security Advisor, which vets it and auto-applies a YES/NO verdict. Only when no automated review will handle the call (security off) does AFK reject immediately, so the call never waits on an absent user.
+When the user is away-from-keyboard (AFK), an approval is auto-rejected **once, at registration** — this replaced the browser's renderApprovals loop, so the rejection is deterministic and race-free. It is **skipped while Auto-Ask Security is active**: in that case the pending approval must reach the Security Advisor, which vets it and auto-applies a YES/NO verdict. Only when no automated review will handle the call (security off) does AFK reject immediately, so the call never waits on an absent user. (This is the AFK *approval* path — distinct from the AFK idle-oversight / `AFK_Admin` loop, §5.10.)
 
 **Telegram approval notification (fire-and-forget):**
 
@@ -1208,6 +1208,44 @@ Lets a text-only endpoint "see" media. When an agent's active endpoint lacks a m
 **Phase 1 (shipped, `476e3417` v0.14.24):** per-modality endpoint flags + the `agent_priorities['caption']` list (UI Audio/Video toggles + a "Captioner" role row).
 
 **Phase 2 (shipped — backend `f5d99320` v0.14.26, UI `e14b4706` v0.14.28):** the `qwenvl_oai` adapter emits `input_audio`/`video_url` (MIME-tagged inline base64) when the endpoint is capable, with a text fallback (`[Audio file:…]`/`[Video file:…]`) when it is not; the generic media-attach UI (image/audio/video in the chat input bar) is live. `ContentItem` carries `audio`/`video` fields and the flatten paths (state builder, compression) are aligned. The only open item is empirical omni-model validation.
+
+### 5.10 AFK Idle Oversight (AFK Admin)
+
+When the user is **away-from-keyboard (AFK)** and the supervisor goes idle, AC can put that idle
+compute to work instead of sitting still. In **AFK admin mode**, each idle nudge spawns a
+session-continuing **`AFK_Admin`** child (`agent_class='Admin'`, `instance_name=AFK_ADMIN_INSTANCE_NAME`
+— default `AFK_Admin`, env `AGENT_CASCADE_AFK_ADMIN_INSTANCE_NAME`) that reviews the idle
+supervisor's session log + telemetry and hands back a **single follow-up TASK**, which is posted to
+the root's user queue and starts a new run (`api_server.py:_afk_admin_nudge` →
+`child_runner.run_child_core`).
+
+**Purpose — by design, not a defect.** The Admin walks a priority ladder (polish → recent bugs →
+open bug-tracker tickets → perf → cleanup → tech-debt → free research) and dispatches the highest
+actionable item, so the fleet keeps making progress while the user is away. The loop has **no
+terminal/stop state** ("never declare the window closed") — that is *intentional*: the point is to
+*use* the idle time productively, not to stand by. See `[[tier7-afk-oversight-loop-and-escalation-exit]]`
+and `.agent_lessons/afk-admin-productive-re-dispatch-is-by-design.md` for the design rationale.
+
+**Cadence & gate.** The idle-nudge gate (`api_server.afk_should_nudge`) fires once per
+`AFK_NUDGE_COOLDOWN` (5 min, `AFK_NUDGE_COOLDOWN = 5*60`) while `afk_enabled` is on, the instance is
+idle (not generating), no work is queued, and the previous nudge's cooldown has elapsed. A
+`_afk_admin_in_flight` flag de-bounces stacked dispatches.
+
+**Warm instance.** The `AFK_Admin` instance is **reused across dispatches** (`force_fresh=False`,
+session-continuing) — its accumulating context is what lets it recall work it already dispatched
+(tier-0 dedup) and not re-issue it.
+
+**How to enable.** AFK is off by default. It is controlled by three runtime-state keys (single
+writer `runtime_state.set_afk`; settable from the WebUI config handlers `afk_enabled` / `afk_message`
+/ `afk_mode`, `config_handlers.py`):
+- `afk_enabled` (bool, default `False`) — the master AFK toggle.
+- `afk_mode` (`'basic'` | `'admin'`, default from `AGENT_CASCADE_AFK_MODE`, else `'basic'`) —
+  **`admin`** runs the oversight Admin; **`basic`** just posts the idle nudge text.
+- `afk_message` (str, default `''`) — the nudge text (falls back to `AFK_DEFAULT_MESSAGE`).
+
+To enable the AFK Admin: set `afk_enabled=True` **and** `afk_mode='admin'` (WebUI, or
+`AGENT_CASCADE_AFK_MODE=admin` for the mode default). This is distinct from the AFK **auto-reject**
+of approvals (§5.7), a separate behavior that fires whenever AFK is on.
 
 ---
 
