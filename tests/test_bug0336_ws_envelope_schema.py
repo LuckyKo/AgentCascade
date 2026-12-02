@@ -36,12 +36,15 @@ EXPECTED_MSG_TYPES = {
     'LOAD_SESSION': 'load_session', 'INJECT': 'inject', 'DISMISS_QUEUE': 'dismiss_queue',
     'EXPORT_SETTINGS': 'export_settings', 'IMPORT_SETTINGS': 'import_settings',
     'MIGRATE_SETTINGS_LOCAL': 'migrate_settings_local', 'REQUEST_STATE': 'request_state',
+    # BUG_0461: durable park-to-disk + boot resume (fleet stack-swap family).
+    'PARK_SESSION': 'park_session', 'RESUME_SESSION': 'resume_session',
     # Outgoing-only response types (+ kv_state_result from handle_kv_state).
     'STATE': 'state', 'STREAM_UPDATE': 'stream_update', 'ERROR': 'error',
     'REFRESH_AGENTS_RESULT': 'refresh_agents_result', 'KV_STATE_RESULT': 'kv_state_result',
     'SETTINGS_APPLIED': 'settings_applied', 'SETTINGS_CHANGED': 'settings_changed',
     'INFO': 'info', 'WARNING': 'warning', 'CLI_AGENT_OAUTH_FAILED': 'cli_agent_oauth_failed',
     'CLI_AGENT_OAUTH_STATUS': 'cli_agent_oauth_status',
+    'PARK_SESSION_RESULT': 'park_session_result', 'RESUME_SESSION_RESULT': 'resume_session_result',
     # BUG_0437: ephemeral in-thread bubble (browser-only; never persisted to JSONL).
     'GHOST_MESSAGE': 'ghost_message',
     # S4/S5 fleet stack-swap envelope (BUG_0323).
