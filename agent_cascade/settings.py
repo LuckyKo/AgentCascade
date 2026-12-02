@@ -160,6 +160,18 @@ AUTO_EFFORT_ENABLED: bool = os.getenv('AGENT_CASCADE_AUTO_EFFORT', '0').strip().
 # 'classifier' here and revalidated (defensively) in the estimator and config handler.
 AUTO_EFFORT_ESTIMATOR: str = (os.getenv('AGENT_CASCADE_AUTO_EFFORT_ESTIMATOR', 'classifier').strip().lower() or 'classifier')
 
+# Notch used when the classifier has NO opinion (endpoint down / timeout / abstention /
+# an answer outside trivial|standard|hard). A degraded estimate must not silently
+# down-shift every task, so it defaults to the conservative 'high'; the manual dial is
+# still a ceiling, so this can only tighten, never bypass, the user's dial. Must be one of
+# EFFORT_LEVELS — an invalid value falls back to 'high' (NOT EFFORT_LEVEL_DEFAULT, whose
+# 'ultra' fallback would be reckless for a failure path). Only consulted when the
+# estimator is 'classifier'; an explicit 'heuristic' mode always uses the heuristic score.
+AUTO_EFFORT_FALLBACK_NOTCH: str = (
+    os.getenv('AGENT_CASCADE_AUTO_EFFORT_FALLBACK_NOTCH', 'high').strip().lower() or 'high')
+if AUTO_EFFORT_FALLBACK_NOTCH not in EFFORT_LEVELS:
+    AUTO_EFFORT_FALLBACK_NOTCH = 'high'
+
 # Score thresholds that map a 0..1 difficulty estimate to a notch; must be strictly
 # increasing (low < medium < high). Shipped defaults are the fallback if an env override
 # breaks monotonicity, because non-monotonic thresholds make notch selection nonsensical.
@@ -678,6 +690,13 @@ COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT: float = float(
 COMPRESSION_MARKER_PILE_MIN_TOKENS: int = int(
     os.getenv('AGENT_CASCADE_COMPRESSION_MARKER_PILE_MIN_TOKENS',
               65000))  # Floor (tokens) for the marker-pile consolidation budget; 65k keeps the size trigger quiet until the pile is large (see BUG_0464)
+# Opt-in switch for the marker-pile SIZE branch of the L2 consolidation trigger. OFF (the
+# default) makes _should_consolidate count-only; ON additionally fires when the stacked pile
+# tokens exceed the budget (pct/min above). Pool-backed (compression_size_trigger_enabled)
+# and UI-editable; the gate live-reads pool.settings so a UI save applies without restart.
+COMPRESSION_SIZE_TRIGGER_ENABLED: bool = os.getenv('AGENT_CASCADE_COMPRESSION_SIZE_TRIGGER_ENABLED',
+                                                   'false').lower() in ('1', 'true', 'yes',
+                                                       'on')  # Enable the marker-pile token-budget L2 consolidation trigger (default OFF)
 COMPRESSION_MAX_CONSOLIDATION_TOKENS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_MAX_CONSOLIDATION_TOKENS',
                                                           100000))  # Max tokens for consolidation input before aborting
 

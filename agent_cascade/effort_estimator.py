@@ -10,9 +10,13 @@ writes the result onto the child as ``effort_level_override``. The four notch re
 all consult ``settings.effective_effort_level``, which prefers this override.
 
 When the master switch is OFF the estimator is never invoked, so the whole feature is
-inert. Every public entry point degrades gracefully: a classifier abstention, error, or
-missing endpoint falls back to the heuristic, and the heuristic never raises, so a run
-always receives the notch it would have without this module.
+inert. Every public entry point degrades gracefully: with the ``heuristic`` estimator the
+deterministic score always works; with ``classifier`` a missing endpoint, timeout,
+abstention, or unknown answer selects the configurable safe notch
+``settings.AUTO_EFFORT_FALLBACK_NOTCH`` (default ``high``) instead of pretending the task
+is trivial. The manual dial remains a ceiling in every path, and any unexpected exception
+leaves the override unset (the run keeps the pool dial), so estimation can never break a
+dispatch.
 """
 
 from __future__ import annotations
@@ -108,11 +112,13 @@ def _classifier_score(pool, task, context) -> None | float:
 
 
 def estimate_task_difficulty(pool, task, context, agent_class='') -> float:
-    """Estimate task difficulty in [0, 1]. Always returns a float (never None/raises).
+    """Diagnostic difficulty score in [0, 1]. Always returns a float (never None/raises).
 
     Prefers the configured estimator (``classifier`` default); a classifier abstention or
-    failure falls through to the deterministic heuristic, which is the final always-works
-    fallback. An unknown estimator string is treated as ``classifier`` (then heuristic).
+    failure falls through to the deterministic heuristic. NOTE: the dispatch notch is NOT
+    derived from this score on a classifier failure — :func:`apply_auto_effort` selects
+    ``settings.AUTO_EFFORT_FALLBACK_NOTCH`` there, because a failed classifier is not
+    evidence that the task is trivial.
     """
     score, _source = _estimate_with_source(pool, task, context, agent_class)
     return score
@@ -138,13 +144,42 @@ def _estimate_with_source(pool, task, context, agent_class='') -> tuple[float, s
     return _heuristic_score(task, context, agent_class), 'heuristic'
 
 
+def _clamp_to_ceiling(notch: str, ceiling=None) -> str:
+    """Clamp ``notch`` to the manual dial when ``AUTO_EFFORT_RESPECT_MANUAL_CEILING`` is ON.
+
+    ``ceiling`` is the manual pool dial; notch order is low < medium < high < ultra, so a
+    clamp only ever lowers the notch. Read live from ``settings`` so tests can monkeypatch.
+    """
+    from agent_cascade import settings as _ac_settings
+    if not _ac_settings.AUTO_EFFORT_RESPECT_MANUAL_CEILING or ceiling is None:
+        return notch
+    order = _ac_settings.EFFORT_LEVELS
+    ceiling_norm = _ac_settings.normalize_effort_level(ceiling)
+    if order.index(notch) > order.index(ceiling_norm):
+        return ceiling_norm
+    return notch
+
+
+def _fallback_notch(ceiling=None) -> str:
+    """Safe notch when the classifier has no opinion (down / timeout / abstention).
+
+    ``settings.AUTO_EFFORT_FALLBACK_NOTCH`` (default ``high``) keeps a degraded estimate
+    from silently down-shifting every task to ``low``; the manual dial still clamps it.
+    An invalid configured value degrades to ``high`` rather than the dial's ``ultra``
+    default, which would be reckless on a failure path.
+    """
+    from agent_cascade import settings as _ac_settings
+    notch = _ac_settings.AUTO_EFFORT_FALLBACK_NOTCH
+    if notch not in _ac_settings.EFFORT_LEVELS:
+        notch = 'high'
+    return _clamp_to_ceiling(notch, ceiling)
+
+
 def map_difficulty_to_notch(score: float, ceiling=None) -> str:
     """Map a 0..1 difficulty score to a notch, clamped by the manual ``ceiling`` notch.
 
     Thresholds and the respect-ceiling flag are read live from ``settings`` so tests can
-    monkeypatch them. ``ceiling`` is the manual pool dial; when
-    ``AUTO_EFFORT_RESPECT_MANUAL_CEILING`` is ON the returned notch never ranks above it
-    (notch order: low < medium < high < ultra).
+    monkeypatch them.
     """
     from agent_cascade import settings as _ac_settings
     try:
@@ -161,12 +196,32 @@ def map_difficulty_to_notch(score: float, ceiling=None) -> str:
     else:
         notch = 'ultra'
 
-    if _ac_settings.AUTO_EFFORT_RESPECT_MANUAL_CEILING and ceiling is not None:
-        order = _ac_settings.EFFORT_LEVELS
-        ceiling_norm = _ac_settings.normalize_effort_level(ceiling)
-        if order.index(notch) > order.index(ceiling_norm):
-            notch = ceiling_norm
-    return notch
+    return _clamp_to_ceiling(notch, ceiling)
+
+
+def _resolve_notch(pool, task, context, agent_class='', ceiling=None) -> tuple[str, float | None, str]:
+    """Resolve ``(notch, score, source)`` for one dispatch.
+
+    ``source`` is ``heuristic`` (explicit mode), ``classifier`` (model answered), or
+    ``fallback`` (classifier had no opinion → ``AUTO_EFFORT_FALLBACK_NOTCH``; ``score`` is
+    ``None`` because no difficulty was actually estimated). The ceiling is applied to all
+    three paths so the manual dial can never be exceeded.
+    """
+    from agent_cascade import settings as _ac_settings
+    try:
+        mode = str(getattr(getattr(pool, 'settings', None), 'auto_effort_estimator',
+                           _ac_settings.AUTO_EFFORT_ESTIMATOR)).strip().lower()
+    except Exception:  # noqa: BLE001 — a hostile pool double must not break the dispatch
+        mode = _ac_settings.AUTO_EFFORT_ESTIMATOR
+
+    if mode == 'heuristic':  # explicit zero-cost mode: the heuristic IS the estimate
+        score = _heuristic_score(task, context, agent_class)
+        return map_difficulty_to_notch(score, ceiling), score, 'heuristic'
+
+    score = _classifier_score(pool, task, context)  # 'classifier' or unknown mode
+    if score is not None:
+        return map_difficulty_to_notch(score, ceiling), score, 'classifier'
+    return _fallback_notch(ceiling), None, 'fallback'
 
 
 def apply_auto_effort(pool, instance, task, context, agent_class='') -> None | str:
@@ -178,20 +233,20 @@ def apply_auto_effort(pool, instance, task, context, agent_class='') -> None | s
     or ``None`` if the feature was inert for this call.
     """
     try:
-        score, source = _estimate_with_source(pool, task, context, agent_class)
         pool_notch = getattr(getattr(pool, 'settings', None), 'effort_level',
                              _default_notch())
         ceiling = pool_notch
-        notch = map_difficulty_to_notch(score, ceiling=ceiling)
+        notch, score, source = _resolve_notch(pool, task, context, agent_class,
+                                              ceiling=ceiling)
 
         instance.effort_level_override = notch
         instance.auto_effort_score = score
 
         logger.info(
-            '[AUTO-EFFORT] instance=%s class=%s estimator=%s score=%.2f notch=%s pool=%s '
+            '[AUTO-EFFORT] instance=%s class=%s estimator=%s score=%s notch=%s pool=%s '
             'ceiling=%s',
-            getattr(instance, 'instance_name', '?'), agent_class, source, score,
-            notch, pool_notch, ceiling)
+            getattr(instance, 'instance_name', '?'), agent_class, source,
+            'n/a' if score is None else f'{score:.2f}', notch, pool_notch, ceiling)
         return notch
     except Exception as e:  # noqa: BLE001 — estimation must never break a dispatch
         logger.warning('[AUTO-EFFORT] estimation failed for %s, keeping pool notch: %s',

@@ -161,10 +161,9 @@ class TestPropagateSettingsHook:
 
     def test_manual_dial_caps_the_auto_notch(self):
         # Ceiling semantics: a maximally hard task on a 'low' dial stays 'low'.
-        pool = self._pool(effort_level='low', auto_on=True)
+        pool = self._pool(effort_level='low', auto_on=True, estimator='heuristic')
         child = self._child()
-        with patch('agent_cascade.effort_estimator._estimate_with_source',
-                   return_value=(0.99, 'heuristic')):
+        with patch('agent_cascade.effort_estimator._heuristic_score', return_value=0.99):
             AgentLifecycleManager(pool).propagate_settings(
                 child, 'main', 'child_cls', call_agent_args={'task': 'huge job'})
         assert child.effort_level_override == 'low'

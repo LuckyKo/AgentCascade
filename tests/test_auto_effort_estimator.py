@@ -83,6 +83,48 @@ class TestApply:
         assert inst.effort_level_override is None
 
 
+class TestClassifierFailureFallback:
+    """A failed classifier must NOT be treated as "the task is trivial".
+
+    Pre-fix: classifier None -> heuristic score -> almost always 'low', silently
+    down-shifting every dispatch while the endpoint is down. Post-fix: the configurable
+    AUTO_EFFORT_FALLBACK_NOTCH (default 'high') is selected, still ceiling-clamped.
+    """
+
+    def test_no_classifier_endpoint_uses_the_fallback_notch(self):
+        # _fake_pool has no api_router -> resolve_endpoints returns [] -> classifier None.
+        pool = _fake_pool(effort_level='ultra', estimator='classifier')
+        inst = _fake_instance()
+        notch = apply_auto_effort(pool, inst, 'What does slot_lock do?', '', 'coder')
+        assert notch == settings.AUTO_EFFORT_FALLBACK_NOTCH == 'high'
+        assert inst.effort_level_override == 'high'
+        assert inst.auto_effort_score is None, 'no difficulty was actually estimated'
+
+    def test_fallback_notch_is_configurable(self, monkeypatch):
+        monkeypatch.setattr(settings, 'AUTO_EFFORT_FALLBACK_NOTCH', 'medium')
+        pool = _fake_pool(effort_level='ultra', estimator='classifier')
+        assert apply_auto_effort(pool, _fake_instance(), 'x', '', 'coder') == 'medium'
+
+    def test_fallback_is_still_ceiling_clamped(self):
+        # The manual dial is a ceiling on EVERY path, including the failure path.
+        pool = _fake_pool(effort_level='low', estimator='classifier')
+        assert apply_auto_effort(pool, _fake_instance(), 'x', '', 'coder') == 'low'
+
+    def test_invalid_configured_fallback_degrades_to_high(self, monkeypatch):
+        monkeypatch.setattr(settings, 'AUTO_EFFORT_FALLBACK_NOTCH', 'banana')
+        from agent_cascade.effort_estimator import _fallback_notch
+        assert _fallback_notch() == 'high'
+
+    def test_explicit_heuristic_mode_does_not_use_the_fallback(self):
+        # 'heuristic' is a deliberate mode: the real heuristic estimate applies, so a
+        # trivial task is correctly 'low' even though the fallback notch is 'high'.
+        pool = _fake_pool(effort_level='ultra', estimator='heuristic')
+        inst = _fake_instance()
+        notch = apply_auto_effort(pool, inst, 'What does slot_lock do?', '', 'coder')
+        assert notch == 'low'
+        assert inst.auto_effort_score is not None
+
+
 def _fake_pool(effort_level='ultra', estimator='heuristic'):
     from types import SimpleNamespace
     return SimpleNamespace(settings=SimpleNamespace(
