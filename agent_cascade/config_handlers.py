@@ -134,16 +134,28 @@ def _handle_default_workspace(ui_cfg: dict, agent_pool: Optional[Any], agents: l
             _logger.debug('[update_config] Base workspace unchanged')
 
 
+def _finite_non_negative(raw) -> float:
+    """Coerce a timeout value to a non-negative float, rejecting NaN and +inf.
+
+    Behavior-identical to the inline guard it replaced: NaN is rejected via the
+    ``val != val`` self-test, ``float('inf')`` via equality; -inf is NOT rejected
+    (it falls through and clamps to 0.0). Raises ValueError on NaN/+inf, and lets
+    float() errors on a missing/non-numeric value propagate so the caller's
+    try/except can log them exactly as before.
+    """
+    val = float(raw)
+    if val != val or val == float('inf'):  # NaN or +inf check
+        raise ValueError(f"Invalid timeout value: {val}")
+    return max(0.0, val)
+
+
 @register_config_handler('idle_timeout_seconds')
 def _handle_idle_timeout(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update idle timeout setting on the agent pool."""
     from agent_cascade.log import logger as _logger
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
         try:
-            val = float(ui_cfg['idle_timeout_seconds'])
-            if val != val or val == float('inf'):  # NaN or inf check
-                raise ValueError(f"Invalid timeout value: {val}")
-            agent_pool.settings.idle_timeout_seconds = max(0.0, val)
+            agent_pool.settings.idle_timeout_seconds = _finite_non_negative(ui_cfg['idle_timeout_seconds'])
         except Exception as e:
             _logger.warning(f"Failed to set idle timeout: {e}")
 
@@ -154,10 +166,8 @@ def _handle_system_agent_idle_timeout(ui_cfg: dict, agent_pool: Optional[Any], a
     from agent_cascade.log import logger as _logger
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
         try:
-            val = float(ui_cfg['system_agent_idle_timeout_seconds'])
-            if val != val or val == float('inf'):  # NaN or inf check
-                raise ValueError(f"Invalid timeout value: {val}")
-            agent_pool.settings.system_agent_idle_timeout_seconds = max(0.0, val)
+            agent_pool.settings.system_agent_idle_timeout_seconds = _finite_non_negative(
+                ui_cfg['system_agent_idle_timeout_seconds'])
         except Exception as e:
             _logger.warning(f"Failed to set system agent idle timeout: {e}")
 
@@ -929,12 +939,22 @@ for _skill_score_key in SKILL_SCORE_SETTINGS:
     register_config_handler(_skill_score_key)(_make_skill_score_handler(_skill_score_key))
 
 
+def _set_llm_cfg_int(ui_cfg: dict, agent_pool: Optional[Any], key: str, default: int) -> None:
+    """Set agent_pool.llm_cfg[key] to int(ui_cfg.get(key, default)), guarding on llm_cfg.
+
+    The shared shape of the char-limit-style handlers: act only when the pool exposes
+    ``llm_cfg``, coerce with ``int()`` (a bad value raises so dispatch sees the same
+    error as the original inline code), and fall back to ``default`` when the key is
+    absent. Behavior-identical to the per-handler inline it replaced.
+    """
+    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
+        agent_pool.llm_cfg[key] = int(ui_cfg.get(key, default))
+
+
 @register_config_handler('grep_char_limit')
 def _handle_grep_char_limit(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update grep output character limit (-1 = unlimited)."""
-    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        val = int(ui_cfg.get('grep_char_limit', -1))
-        agent_pool.llm_cfg['grep_char_limit'] = val
+    _set_llm_cfg_int(ui_cfg, agent_pool, 'grep_char_limit', -1)
 
 
 @register_config_handler('grep_spillover')
@@ -947,33 +967,25 @@ def _handle_grep_spillover(ui_cfg: dict, agent_pool: Optional[Any], agents: list
 @register_config_handler('shell_char_limit')
 def _handle_shell_char_limit(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update shell_cmd output character limit (-1 = unlimited)."""
-    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        val = int(ui_cfg.get('shell_char_limit', -1))
-        agent_pool.llm_cfg['shell_char_limit'] = val
+    _set_llm_cfg_int(ui_cfg, agent_pool, 'shell_char_limit', -1)
 
 
 @register_config_handler('code_char_limit')
 def _handle_code_char_limit(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update code_interpreter output character limit (-1 = unlimited)."""
-    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        val = int(ui_cfg.get('code_char_limit', -1))
-        agent_pool.llm_cfg['code_char_limit'] = val
+    _set_llm_cfg_int(ui_cfg, agent_pool, 'code_char_limit', -1)
 
 
 @register_config_handler('list_dir_char_limit')
 def _handle_list_dir_char_limit(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update list_dir output character limit (-1 = unlimited)."""
-    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        val = int(ui_cfg.get('list_dir_char_limit', -1))
-        agent_pool.llm_cfg['list_dir_char_limit'] = val
+    _set_llm_cfg_int(ui_cfg, agent_pool, 'list_dir_char_limit', -1)
 
 
 @register_config_handler('read_file_max_chars')
 def _handle_read_file_max_chars(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update read_file no-limit char default (4000; -1/0 disables)."""
-    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        val = int(ui_cfg.get('read_file_max_chars', 4000))
-        agent_pool.llm_cfg['read_file_max_chars'] = val
+    _set_llm_cfg_int(ui_cfg, agent_pool, 'read_file_max_chars', 4000)
 
 
 @register_config_handler('max_images_for_llm')
@@ -1143,13 +1155,13 @@ def _handle_compression_marker_pile_min_tokens(ui_cfg: dict, agent_pool: Optiona
 
 
 def apply_skill_bandit_weight(value: float) -> None:
-    """Live-patch the skill-hint bandit weight into its consumer namespace (BUG_0417).
+    """Live-patch the skill-hint bandit weight into its consumer namespace.
 
     memory_hint/manager.py imports ``SKILL_BANDIT_WEIGHT`` via a module-level
-    ``from settings import`` (read at manager.py:1053/1523/1546), NOT ``pool.settings``,
+    ``from settings import`` and reads it as a module global (NOT ``pool.settings``),
     so a live UI save must patch that module attribute to take effect without a restart.
     Imported lazily to avoid an import cycle. Used by the handler below and the
-    api_server boot sync (seam #10).
+    api_server boot-sync seam.
     """
     import agent_cascade.memory_hint.manager as _mgr
     _mgr.SKILL_BANDIT_WEIGHT = value
