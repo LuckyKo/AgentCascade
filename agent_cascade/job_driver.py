@@ -36,7 +36,7 @@ from typing import Optional
 from agent_cascade import settings, snapshot
 from agent_cascade.agent_instance import ACTIVE_STATES
 from agent_cascade.job_registry import _ensure_job_registry
-from agent_cascade.llm.schema import ASSISTANT
+from agent_cascade.llm.schema import ASSISTANT, FUNCTION, Message
 from agent_cascade.log import logger
 from agent_cascade.session_state_store import save_active_stack_id
 
@@ -177,7 +177,169 @@ def _main_chain_gate(pool, root_id):
     return chain[-1], was_mid_turn
 
 
-def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_complete=None) -> dict:
+def _complete_parent_call_agent(pool, parent_name: str, child_name: str, child_output: str) -> bool:
+    """Close a suspended parent's open ``call_agent`` tool call with ``child_output``.
+
+    Finds the trailing unpaired ``call_agent`` call on ``parent_name`` under its
+    ``_compression_lock``, appends the matching ``FUNCTION`` result (and mirrors it
+    to the parent's JSONL logger), and pops ``child_name`` from ``active_stack``.
+    Returns ``True`` when an open call was closed, ``False`` otherwise.
+    """
+    parent_inst = pool.get_instance(parent_name)
+    if parent_inst is None:
+        return False
+    conv = getattr(parent_inst, 'conversation', None)
+    if conv is None:
+        return False
+
+    from contextlib import nullcontext
+    lock = getattr(parent_inst, '_compression_lock', None)
+    injected = None
+    with (lock if lock is not None else nullcontext()):
+        answered_ids = set()
+        for m in conv:
+            role = m.get('role') if isinstance(m, dict) else getattr(m, 'role', None)
+            if role == FUNCTION:
+                extra = (m.get('extra') if isinstance(m, dict) else getattr(m, 'extra', None)) or {}
+                fid = extra.get('function_id')
+                if fid:
+                    answered_ids.add(fid)
+
+        open_call_id = None
+        for m in reversed(conv):
+            role = m.get('role') if isinstance(m, dict) else getattr(m, 'role', None)
+            if role != ASSISTANT:
+                continue
+            fc = m.get('function_call') if isinstance(m, dict) else getattr(m, 'function_call', None)
+            if fc is None:
+                continue
+            fc_name = fc.get('name') if isinstance(fc, dict) else getattr(fc, 'name', None)
+            if fc_name != 'call_agent':
+                continue
+            extra = (m.get('extra') if isinstance(m, dict) else getattr(m, 'extra', None)) or {}
+            fid = extra.get('function_id')
+            if fid and fid not in answered_ids:
+                open_call_id = fid
+                break
+
+        if not open_call_id:
+            return False
+
+        fn_msg = Message(
+            role=FUNCTION,
+            name='call_agent',
+            content=child_output,
+            extra={'function_id': open_call_id, 'tool_success': True},
+        )
+        conv.append(fn_msg)
+        injected = fn_msg
+
+    # Mirror to parent's on-disk JSONL outside _compression_lock.
+    loggers = getattr(pool, 'instance_loggers', None)
+    if injected is not None and loggers is not None and hasattr(loggers, 'get'):
+        try:
+            logger_obj = loggers.get(parent_name)
+            if logger_obj is not None and hasattr(logger_obj, 'log_message'):
+                logger_obj.log_message({
+                    'role': FUNCTION,
+                    'name': 'call_agent',
+                    'content': child_output,
+                    'extra': injected.extra,
+                    'metadata': {'instance_name': parent_name},
+                })
+        except Exception:
+            logger.debug('[JOB] failed to log call_agent completion for %s', parent_name, exc_info=True)
+
+    # Pop finished child from active_stack.
+    exec_obj = getattr(pool, '_execution', None)
+    if exec_obj is not None and hasattr(exec_obj, 'active_stack'):
+        with exec_obj._state_lock:
+            exec_obj.active_stack[:] = [
+                entry for entry in exec_obj.active_stack if entry[0] != child_name
+            ]
+    return True
+
+
+def resume_restored_chain(
+    pool,
+    leaf_name: str,
+    blocking_calls: list,
+    ui_cfg=None,
+    *,
+    send_queue=None,
+    loop=None,
+) -> None:
+    """Resume a restored ``call_agent`` chain from ``leaf_name`` up to the root.
+
+    Continues ``leaf_name`` without injecting a synthetic user prompt, then unwinds
+    each ``blocking_calls`` edge bottom-up: saving the child's KV, closing the
+    parent's open ``call_agent`` call with the child's answer, and continuing the
+    parent. Streams via ``run_agent_thread_unified`` when ``send_queue`` and
+    ``loop`` are provided; otherwise runs headlessly via ``execute_agent_turn``.
+    """
+    from agent_cascade.api_integration_pkg.runner import execute_agent_turn
+    from agent_cascade.run_agent_unified import run_agent_thread_unified
+    from agent_cascade import state_ops
+
+    parent_of = {
+        e['child']: e['parent']
+        for e in (blocking_calls or [])
+        if isinstance(e, dict) and 'child' in e and 'parent' in e
+    }
+    cur = leaf_name
+    seen = set()
+    while cur and cur not in seen and cur in pool.instances and not pool.stopped:
+        seen.add(cur)
+        latch = getattr(pool, '_pending_swap_event', None)
+        if latch is not None and latch.is_set():
+            break
+
+        has_parent = cur in parent_of and parent_of[cur] in pool.instances
+        if send_queue is not None and loop is not None:
+            run_agent_thread_unified(
+                pool=pool,
+                instance_name=cur,
+                system_message_content=None,
+                ui_cfg=ui_cfg or {},
+                send_queue=send_queue,
+                loop=loop,
+                preserve_active_stack=True,
+                emit_done=not has_parent,
+            )
+        else:
+            list(execute_agent_turn(pool, cur, None, ui_cfg))
+
+        if pool.stopped or (latch is not None and latch.is_set()):
+            break
+        if not has_parent:
+            break
+
+        parent = parent_of[cur]
+        cur_inst = pool.get_instance(cur)
+        if cur_inst is not None:
+            try:
+                state_ops.save_instance_state(cur_inst)
+            except Exception:
+                logger.debug('[JOB] failed to save child KV for %s during unwind', cur, exc_info=True)
+        child_out = _harvest_last_assistant(pool, cur) or '(completed)'
+        if not _complete_parent_call_agent(pool, parent, cur, child_out):
+            # Parent has no open call_agent (e.g., synthetic test chain): stop cleanly.
+            break
+        cur = parent
+
+
+def run_job(
+    pool,
+    job_def: dict,
+    payload,
+    ui_cfg=None,
+    effort=None,
+    *,
+    on_start=None,
+    on_complete=None,
+    send_queue=None,
+    loop=None,
+) -> dict:
     """Run one job to completion and guarantee main is restored afterwards.
 
     Sequence (main restoration is unconditional once a park succeeds):
@@ -227,6 +389,13 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_comple
     """
     from agent_cascade.api_integration import create_main_agent_instance
     from agent_cascade.api_integration_pkg.runner import execute_agent_turn
+
+    if on_start is None and on_complete is not None:
+        on_start = getattr(on_complete, '_on_start', None)
+    if send_queue is None and on_complete is not None:
+        send_queue = getattr(on_complete, '_send_queue', None)
+    if loop is None and on_complete is not None:
+        loop = getattr(on_complete, '_loop', None)
 
     job_id = job_def.get('job_id')
 
@@ -315,9 +484,28 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_comple
                 pool.stopped = False
                 stopped_toggled = True
 
-            # 3. Headless run — generator exhaustion == engine.run returned == done.
+            # 3. Run job turn — stream to WS when send_queue+loop are provided, else headless.
+            if on_start is not None:
+                try:
+                    on_start(job_name)
+                except Exception:
+                    logger.exception('[JOB] on_start callback failed for %r', job_id)
             prompt = _render_prompt(job_def.get('prompt_template', '{payload}'), payload)
-            list(execute_agent_turn(pool, job_name, prompt, ui_cfg))
+            if send_queue is not None and loop is not None:
+                from agent_cascade.run_agent_unified import run_agent_thread_unified
+                pool.enqueue_message(job_name, prompt)
+                run_agent_thread_unified(
+                    pool=pool,
+                    instance_name=job_name,
+                    system_message_content=None,
+                    ui_cfg=ui_cfg or {},
+                    send_queue=send_queue,
+                    loop=loop,
+                    preserve_active_stack=True,
+                    emit_done=False,
+                )
+            else:
+                list(execute_agent_turn(pool, job_name, prompt, ui_cfg))
 
             # 4. Harvest the job's answer.
             result = {
@@ -361,25 +549,22 @@ def run_job(pool, job_def: dict, payload, ui_cfg=None, effort=None, *, on_comple
         # run un-stopped. Only touched when we actually cleared it.
         if stopped_toggled:
             pool.stopped = _prior_stopped
-        # 5b. Auto-resume the interrupted nested chain (BUG_0377). The restore above
-        # force-normalized every restored instance to IDLE but ran no turn, so a park that
-        # interrupted an in-flight ``call_agent`` chain leaves the orchestrator idle instead
-        # of picking its work back up. Kick exactly ONE headless turn — on the LEAF (deepest
-        # live descendant), NOT the root, since that is where the parked chain is waiting
-        # (kicking the root would restart the whole chain from the top). Gated on the chain
-        # having been captured mid-turn so a deliberately idle session is never over-resumed;
-        # runs AFTER the stopped-restore above (and re-checks ``pool.stopped``) so a
-        # user-stopped pool is never resumed. Placed in the job path only — NOT inside
-        # ``activate_stack`` (shared with boot-restore/true-swap). Wrapped defensively: a
-        # fault here can never corrupt the restored pool or the result handed to on_complete.
-        try:
-            if _resume_mid_turn and not pool.stopped and _resume_leaf in pool.instances:
-                _resume_prompt = (
-                    f"[quick job '{job_id}' completed: {result.get('output')}]"
-                )
-                list(execute_agent_turn(pool, _resume_leaf, _resume_prompt, ui_cfg))
-        except Exception:
-            logger.exception('[JOB] leaf-resume kick failed for job %r', job_id)
+        # 5b. Auto-resume the interrupted nested chain (BUG_0377).
+        # No synthetic user prompt is injected into the leaf's conversation; the leaf
+        # continues directly and unwinds any suspended call_agent parents bottom-up.
+        # When WS streaming is wired (send_queue + loop), on_complete handles UI resync
+        # and launches the streaming resume thread; otherwise run headlessly here.
+        blocking_calls = list(getattr(getattr(main_env, 'pool_state', None), 'blocking_calls', []) or [])
+        will_resume = bool(_resume_mid_turn and not pool.stopped and _resume_leaf in pool.instances)
+        if will_resume and send_queue is not None and loop is not None:
+            result['will_resume'] = True
+            result['resume_leaf'] = _resume_leaf
+            result['blocking_calls'] = blocking_calls
+        elif will_resume:
+            try:
+                resume_restored_chain(pool, _resume_leaf, blocking_calls, ui_cfg)
+            except Exception:
+                logger.exception('[JOB] leaf-resume kick failed for job %r', job_id)
         # 6. Notify the caller (if any) that the job finished and the swap-back ran.
         # This is the LAST step of the finally so it fires regardless of whether the
         # job itself raised, the job-stack park failed, or main's activation failed —
@@ -439,7 +624,8 @@ class _JobWorker:
         self._thread = threading.Thread(target=self._run, name='JobWorker', daemon=True)
         self._thread.start()
 
-    def push(self, job_id: str, payload, ui_cfg, effort=None, on_complete=None) -> int:
+    def push(self, job_id: str, payload, ui_cfg, effort=None, on_complete=None,
+             *, on_start=None, send_queue=None, loop=None) -> int:
         """Queue a trigger. Raises :class:`JobStackFull` if the stack is at capacity.
 
         ``effort`` is an optional per-trigger notch override carried to ``run_job``;
@@ -453,7 +639,7 @@ class _JobWorker:
         with self._cv:
             if len(self._stack) >= self._depth:
                 raise JobStackFull(f'job stack full (depth {self._depth})')
-            self._stack.append((job_id, payload, ui_cfg, effort, on_complete))
+            self._stack.append((job_id, payload, ui_cfg, effort, on_complete, on_start, send_queue, loop))
             self._cv.notify()
             return len(self._stack)
 
@@ -464,13 +650,17 @@ class _JobWorker:
                     self._cv.wait()
                 if self._stop:
                     return  # clean shutdown: drop any pending queue
-                job_id, payload, ui_cfg, effort, on_complete = self._stack.pop()  # LIFO: most-recent first
+                job_id, payload, ui_cfg, effort, on_complete, on_start, send_queue, loop = self._stack.pop()  # LIFO: most-recent first
             job_def = _ensure_job_registry(self._pool).get(job_id)
             if job_def is None or not job_def.get('enabled', True):
                 logger.debug('[JOB] queued job %r vanished/disabled; skipped', job_id)
                 continue
             try:
-                run_job(self._pool, job_def, payload, ui_cfg, effort=effort, on_complete=on_complete)
+                run_job(
+                    self._pool, job_def, payload, ui_cfg,
+                    effort=effort, on_start=on_start, on_complete=on_complete,
+                    send_queue=send_queue, loop=loop,
+                )
             except Exception:
                 logger.exception('[JOB] worker run_job failed for %r', job_id)
 
@@ -511,7 +701,18 @@ def _ensure_job_worker(pool) -> _JobWorker:
     return worker
 
 
-def trigger_job(pool, job_id: str, payload, ui_cfg=None, effort=None, *, on_complete=None) -> int:
+def trigger_job(
+    pool,
+    job_id: str,
+    payload,
+    ui_cfg=None,
+    effort=None,
+    *,
+    on_complete=None,
+    on_start=None,
+    send_queue=None,
+    loop=None,
+) -> int:
     """Validate a job trigger and stack it for serial execution.
 
     Rejects an unknown or disabled job with :class:`JobNotFound` and an at-capacity
@@ -527,7 +728,10 @@ def trigger_job(pool, job_id: str, payload, ui_cfg=None, effort=None, *, on_comp
     job_def = _ensure_job_registry(pool).get(job_id)
     if job_def is None or not job_def.get('enabled', True):
         raise JobNotFound(f'job {job_id!r} not found or disabled')
-    return _ensure_job_worker(pool).push(job_id, payload, ui_cfg, effort, on_complete)
+    return _ensure_job_worker(pool).push(
+        job_id, payload, ui_cfg, effort, on_complete,
+        on_start=on_start, send_queue=send_queue, loop=loop,
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────────────

@@ -1864,26 +1864,24 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 loop=loop,
             )
         finally:
-            # Reset session['generating'] when thread completes
-            # This ensures the flag is cleared automatically after execution finishes
-            _stop_generation(session)
-            # BUG_0434: a user message that arrived in the run-end tail was enqueued while
-            # generating was still True, so no run was started for it. Give it a follow-up
-            # run BEFORE the AFK hook — otherwise it stays queued forever and the AFK idle
-            # nudge stays blocked on has_messages (gate 6).
-            try:
-                _retrigger_stranded_message(target_instance_name or session['session_name'], loop)
-            except Exception as e:
-                logger.warning('[RETRIGGER] stranded-message hook failed for %s: %s',
-                               target_instance_name or session['session_name'], e)
-            # Server-side AFK idle auto-reply (replaces browser checkAfkAutoReply/triggerAfkSend).
-            # MUST run AFTER _stop_generation: /api/message refuses to start while generating=True.
-            # `loop` is the run's own loop (a param of run_agent_thread, not a create_app local).
-            try:
-                _afk_maybe_nudge(target_instance_name or session['session_name'], loop)
-            except Exception as e:
-                logger.warning('[AFK] idle auto-reply hook failed for %s: %s',
-                               target_instance_name or session['session_name'], e)
+            # Reset session['generating'] only when this thread is still the active
+            # generation; a superseded thread (e.g. parked by stack-swap / /quick)
+            # must not clobber the incoming session's generating flag or fire hooks.
+            with session_lock:
+                is_current_gen = (session.get('generation_id') == gen_id)
+                if is_current_gen:
+                    session['generating'] = False
+            if is_current_gen:
+                try:
+                    _retrigger_stranded_message(target_instance_name or session['session_name'], loop)
+                except Exception as e:
+                    logger.warning('[RETRIGGER] stranded-message hook failed for %s: %s',
+                                   target_instance_name or session['session_name'], e)
+                try:
+                    _afk_maybe_nudge(target_instance_name or session['session_name'], loop)
+                except Exception as e:
+                    logger.warning('[AFK] idle auto-reply hook failed for %s: %s',
+                                   target_instance_name or session['session_name'], e)
 
     def _retrigger_stranded_message(instance_name: str, loop) -> None:
         """Start a follow-up run for a user message stranded at run end (BUG_0434).

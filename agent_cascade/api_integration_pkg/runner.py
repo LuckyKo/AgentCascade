@@ -308,7 +308,7 @@ def run_agent_in_pool_with_recovery(
 def execute_agent_turn(
     pool: AgentPool,
     instance_name: str,
-    user_message_content: str,
+    user_message_content: Optional[str],
     ui_cfg: Optional[Dict[str, Any]] = None,
 ) -> Iterator[List[Message]]:
     """Add a user message and execute one agent turn through the unified engine.
@@ -342,10 +342,10 @@ def execute_agent_turn(
     if instance is None:
         raise KeyError(f"Instance '{instance_name}' not found in pool")
 
-    # Enqueue the user message — same queue used by tool responses.
-    # The existing _drain_and_inject logic will pick it up at normal injection points
-    # (pre-LLM, post-tool), appending to working lists just like any other message.
-    pool.enqueue_message(instance_name, user_message_content)
+    # Enqueue the user message when provided; None means continue the existing
+    # conversation as-is (e.g., resuming an interrupted stack after park/restore).
+    if user_message_content is not None:
+        pool.enqueue_message(instance_name, user_message_content)
 
     # Apply UI config if provided (sanitize and inject into LLM config)
     if ui_cfg:

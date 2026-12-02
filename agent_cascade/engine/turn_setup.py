@@ -88,7 +88,20 @@ class TurnSetupMixin:
         # (a missed restore is far better than a wrongful eviction).
         with instance._state_lock:
             has_saved_state = instance._state_label is not None
-        if instance._slot_release is None:
+        can_restore_kv = instance._slot_release is not None
+        if not can_restore_kv:
+            router = getattr(self.pool, 'api_router', None)
+            if router is not None and hasattr(router, 'get_effective_slot_info'):
+                try:
+                    slot_info = router.get_effective_slot_info(
+                        instance.agent_class, instance_name=inst_name) or {}
+                    can_restore_kv = (
+                        slot_info.get('needs_slot') is False
+                        and bool(slot_info.get('api_base'))
+                    )
+                except Exception:
+                    can_restore_kv = False
+        if not can_restore_kv:
             logger.debug('[STATE_RESTORE_SKIP] %s holds no slot - skipping state restore', inst_name)
             # Defense-in-depth: a label set without a held slot cannot be restored this turn.
             # Clear it so it does not leak and re-trigger an expensive state/load next turn.

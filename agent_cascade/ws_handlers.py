@@ -475,7 +475,7 @@ class WsMessageHandler:
     def _start_generation(self) -> int:
         with self._session_lock:
             self.session['stop_requested'] = False
-            self.session['generation_id'] += 1
+            self.session['generation_id'] = self.session.get('generation_id', 0) + 1
             self.session['generating'] = True
             return self.session['generation_id']
 
@@ -949,6 +949,57 @@ class WsMessageHandler:
             lines.append(f'  {name}: {model} ({state}){suffix}')
         return '\n'.join(lines)
 
+    def _make_quick_on_start(self, loop) -> Callable[[str], None]:
+        """Build the ``/quick`` job-start callback that swaps the UI into the job session."""
+        def _on_job_start(job_name: str) -> None:
+            try:
+                async def _push_start():
+                    with self._session_lock:
+                        self.session['generation_id'] = self.session.get('generation_id', 0) + 1
+                        self.session['generating'] = True
+                        self.session['stop_requested'] = False
+                    self.session['session_name'] = job_name
+                    await self._broadcast(generating=True)
+
+                coro = _push_start()
+                try:
+                    asyncio.run_coroutine_threadsafe(coro, loop)
+                except Exception:
+                    coro.close()
+                    raise
+            except Exception:
+                logger.exception('[JOB] failed to schedule /quick start swap to UI')
+        return _on_job_start
+
+    def _start_resumed_chain_thread(self, leaf_name: str, blocking_calls: list, loop) -> None:
+        """Launch streaming bottom-up chain continuation on a daemon thread."""
+        gen_id = self._start_generation()
+        ui_cfg = dict(self.session.get('generate_cfg') or {})
+
+        def _worker():
+            try:
+                from agent_cascade.job_driver import resume_restored_chain
+                resume_restored_chain(
+                    self.agent_pool,
+                    leaf_name,
+                    blocking_calls,
+                    ui_cfg,
+                    send_queue=self.send_queue,
+                    loop=loop,
+                )
+            except Exception:
+                logger.exception('[JOB] streaming chain resume failed for %s', leaf_name)
+            finally:
+                with self._session_lock:
+                    if self.session.get('generation_id') == gen_id:
+                        self.session['generating'] = False
+
+        threading.Thread(
+            target=_worker,
+            name=f'quick-resume-{leaf_name}',
+            daemon=True,
+        ).start()
+
     def _make_quick_on_complete(self, loop) -> Callable[[dict], None]:
         """Build the ``/quick`` job-completion callback bound to the UI event loop.
 
@@ -961,12 +1012,11 @@ class WsMessageHandler:
         loop thread, exactly like every other ``handle_*`` method (the per-connection
         ``session`` dict has no lock for ``session_name``).
 
-        The callback does two things the bare fire-and-forget ``/quick`` reply could not:
-        re-point ``session['session_name']`` to the restored main stack root **only when
-        the current session target is no longer a live pool instance** (a still-valid
-        child session must never be downgraded), and push the job result so the user
-        sees it finished. It is deliberately exception-safe: a fault here must never
-        propagate into the worker.
+        The callback re-points ``session['session_name']`` to the restored main stack root
+        **only when the current session target is no longer a live pool instance** (a
+        still-valid child session must never be downgraded), pushes the job result as a
+        ghost message, refreshes the UI state, and — if an interrupted chain needs to
+        continue — launches streaming chain resumption on the leaf.
         """
         def _on_job_done(result: dict) -> None:
             try:
@@ -981,6 +1031,9 @@ class WsMessageHandler:
                 # restored main stack's depth-0 ROOT (main_env.stack_id) — a FALLBACK
                 # routing identity, not the user's own instance.
                 main_name = result.get('main_stack_root')
+                will_resume = bool(result.get('will_resume'))
+                resume_leaf = result.get('resume_leaf')
+                blocking_calls = list(result.get('blocking_calls') or [])
 
                 async def _push():
                     # Re-sync routing identity BEFORE pushing so the ghost target and the
@@ -994,6 +1047,12 @@ class WsMessageHandler:
                             and main_name in self.agent_pool.instances):
                         self.session['session_name'] = main_name
                     target = self._resolve_instance_name({})
+                    if will_resume and resume_leaf and self.agent_pool and resume_leaf in self.agent_pool.instances:
+                        with self._session_lock:
+                            self.session['generating'] = True
+                    else:
+                        with self._session_lock:
+                            self.session['generating'] = False
                     await self.broadcast_fn({
                         WsEnvelope.TYPE: MsgType.GHOST_MESSAGE,
                         WsEnvelope.INSTANCE_NAME: target,
@@ -1001,6 +1060,8 @@ class WsMessageHandler:
                     })
                     # Force-resync the (now-correct) session so its chat re-renders.
                     await self.handle_request_state({WsEnvelope.INSTANCE: target})
+                    if will_resume and resume_leaf and self.agent_pool and resume_leaf in self.agent_pool.instances:
+                        self._start_resumed_chain_thread(resume_leaf, blocking_calls, loop)
 
                 coro = _push()
                 try:
@@ -1063,6 +1124,10 @@ class WsMessageHandler:
         except RuntimeError:
             loop = None
         on_complete = self._make_quick_on_complete(loop) if loop is not None else None
+        if on_complete is not None:
+            on_complete._on_start = self._make_quick_on_start(loop)
+            on_complete._send_queue = self.send_queue
+            on_complete._loop = loop
         try:
             trigger_job(self.agent_pool, BUILTIN_QUICK_JOB_ID, {'text': text},
                         effort=effort, on_complete=on_complete)
@@ -1297,6 +1362,11 @@ class WsMessageHandler:
                        'message': "'target_stack_id' (str) required"}
         else:
             from agent_cascade.snapshot import SnapshotIntegrityError, swap_stack
+            # Bump generation_id and clear generating before parking so any exiting
+            # run_agent_thread from the outgoing stack cannot race the incoming stack.
+            with self._session_lock:
+                self.session['generation_id'] = self.session.get('generation_id', 0) + 1
+                self.session['generating'] = False
             try:
                 await asyncio.to_thread(swap_stack, self.agent_pool, target,
                                         target_snapshot_id=target_snapshot_id)

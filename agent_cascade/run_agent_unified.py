@@ -79,6 +79,9 @@ def run_agent_thread_unified(
     ui_cfg: Dict[str, Any],
     send_queue: asyncio.Queue,
     loop: asyncio.AbstractEventLoop,
+    *,
+    preserve_active_stack: bool = False,
+    emit_done: bool = True,
 ) -> None:
     """Run the main agent through the unified ExecutionEngine.
 
@@ -116,7 +119,7 @@ def run_agent_thread_unified(
     try:
         # ── Initialize pool state ────────────────────────────────────────
         pool.stopped = False
-        if hasattr(pool, '_execution'):
+        if not preserve_active_stack and hasattr(pool, '_execution'):
             with pool._execution._state_lock:
                 pool._execution.active_stack.clear()
 
@@ -285,32 +288,35 @@ def run_agent_thread_unified(
         # No post-run block remains here; surrounding completion logic is untouched.
 
         # ── Final state broadcast ────────────────────────────────────────
-        try:
-            final_state = build_state_from_pool(
-                pool=pool,
-                instance_name=instance_name,
-                generating=False,
-            )
-            if final_state is not None:
-                # Match old api_server behavior: type='done' + instance_halted field
-                halted = pool.is_instance_halted(instance_name)
-                asyncio.run_coroutine_threadsafe(
-                    send_queue.put({
-                        'type': 'done',
-                        **final_state,
-                        'instance_halted': halted,
-                    }),
-                    loop,
+        swap_latch = getattr(pool, '_pending_swap_event', None)
+        swapped_out = bool(swap_latch is not None and swap_latch.is_set()) or (current_generation != pool._run_generation)
+        if emit_done and not swapped_out:
+            try:
+                final_state = build_state_from_pool(
+                    pool=pool,
+                    instance_name=instance_name,
+                    generating=False,
                 )
-        except Exception as e:
-            # Non-critical: the run already finished; a failed final broadcast must not
-            # prevent the generator from being closed (the inner finally above handles it).
-            # WARNING (not debug): this frame is the ONLY thing that lowers the UI's
-            # `generating` latch, so losing it leaves the client on "Generating..." until a
-            # refresh (BUG_0142). The idle-status heartbeat recovers the client, but the
-            # failure itself must still be visible in the logs.
-            logger.warning(f"Final 'done' state broadcast failed for {instance_name} — "
-                           f"UI will need the idle-status heartbeat to clear 'generating': {e}")
+                if final_state is not None:
+                    # Match old api_server behavior: type='done' + instance_halted field
+                    halted = pool.is_instance_halted(instance_name)
+                    asyncio.run_coroutine_threadsafe(
+                        send_queue.put({
+                            'type': 'done',
+                            **final_state,
+                            'instance_halted': halted,
+                        }),
+                        loop,
+                    )
+            except Exception as e:
+                # Non-critical: the run already finished; a failed final broadcast must not
+                # prevent the generator from being closed (the inner finally above handles it).
+                # WARNING (not debug): this frame is the ONLY thing that lowers the UI's
+                # `generating` latch, so losing it leaves the client on "Generating..." until a
+                # refresh (BUG_0142). The idle-status heartbeat recovers the client, but the
+                # failure itself must still be visible in the logs.
+                logger.warning(f"Final 'done' state broadcast failed for {instance_name} — "
+                               f"UI will need the idle-status heartbeat to clear 'generating': {e}")
 
     except (KeyboardInterrupt, SystemExit):
         # Never swallow user interrupts or explicit exits

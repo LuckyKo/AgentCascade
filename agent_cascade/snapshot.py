@@ -1290,8 +1290,14 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
     # appends the standard killed close under _compression_lock, and mirrors the close to the
     # on-disk JSONL. No-op when every trailing call is already answered (the park path already
     # closed it and 5a replayed that close into the rebuilt conversation).
+    # Blocked parents in ps.blocking_calls intentionally keep their open call_agent call
+    # across park/restore so the delegation chain can resume bottom-up without severing it.
+    blocked_parents = {edge['parent'] for edge in ps.blocking_calls if isinstance(edge, dict) and 'parent' in edge}
     for name in envelope.instances:
-        _inject_killed_tool_result(pool, pool.instances[name], name)
+        _inject_killed_tool_result(
+            pool, pool.instances[name], name,
+            skip_call_agent=(name in blocked_parents),
+        )
 
     # Phase 5b — resume classification (data-level; state writes under each instance lock).
     for name, snap in envelope.instances.items():
@@ -1644,7 +1650,7 @@ def _msg_get(msg, key, default=None):
     return getattr(msg, key, default)
 
 
-def _inject_killed_tool_result(pool, inst, name: str) -> None:
+def _inject_killed_tool_result(pool, inst, name: str, *, skip_call_agent: bool = False) -> None:
     """Close a force-halted turn's dangling tool calls with the standard killed result.
 
     Called from both the park path (``_force_halt_turn``: a force-halted wedged turn) and the
@@ -1717,6 +1723,8 @@ def _inject_killed_tool_result(pool, inst, name: str) -> None:
                 if fc is None:
                     continue
                 call_name = _msg_get(fc, 'name') or _msg_get(m, 'name')
+                if skip_call_agent and call_name == 'call_agent':
+                    continue
                 raw_id = (_msg_get(m, 'extra') or {}).get('function_id')
                 if raw_id:
                     # id-present: the engine stamps function_id on every FUNCTION result (real
@@ -1761,7 +1769,7 @@ def _inject_killed_tool_result(pool, inst, name: str) -> None:
         logger.debug('[STACK_OPS] could not log killed-tool result for %s: %s', name, e)
 
 
-def _force_halt_turn(pool, inst, name: str) -> Optional[str]:
+def _force_halt_turn(pool, inst, name: str, *, skip_call_agent: bool = False) -> Optional[str]:
     """Force-halt + discard one wedged in-flight turn at its last coherent point.
 
     Order is deliberate: kill the instance's background tools FIRST (so nothing still
@@ -1796,7 +1804,7 @@ def _force_halt_turn(pool, inst, name: str) -> Optional[str]:
             inst.state = AgentState.IDLE
         except Exception:  # noqa: BLE001 — last-resort direct set, park must proceed
             pass
-    _inject_killed_tool_result(pool, inst, name)
+    _inject_killed_tool_result(pool, inst, name, skip_call_agent=skip_call_agent)
     return None if was_already_halted else name
 
 
@@ -1934,11 +1942,20 @@ def park_active_stack(
     # was already halted before this park is a genuine durable halt and must be kept.
     forced_new = set()
     if inflight:
+        active_stack_now = [(n, d) for n, d in getattr(pool, 'active_stack', [])]
+        instances_now = dict(getattr(pool, 'instances', {}))
+        blocked_parents = {
+            e['parent'] for e in _blocking_edges(instances_now, active_stack_now)
+            if isinstance(e, dict) and 'parent' in e
+        }
         logger.debug('[STACK_SWAP] grace window (%.1fs) expired for %d in-flight turn(s), '
                      'force-halting: %s', grace, len(inflight),
                      [i.instance_name for i in inflight])
         for inst in inflight:
-            n = _force_halt_turn(pool, inst, inst.instance_name)
+            n = _force_halt_turn(
+                pool, inst, inst.instance_name,
+                skip_call_agent=(inst.instance_name in blocked_parents),
+            )
             if n:
                 forced_new.add(n)
         # Single informative report of the force-halt event (pre-loop is DEBUG only).
@@ -2163,7 +2180,7 @@ def swap_stack(
     # 3. Activate the target; roll back to the source on ANY error. Activations are
     #    gate_checked so a mid-swap flag flip cannot silently no-op and empty the pool.
     try:
-        activate_stack(pool, target_env, gate_checked=True)
+        activate_stack(pool, target_env, gate_checked=True, normalize_states=True)
         reg.set_active(target_stack_id)
         _persist_active_stack(target_stack_id)
     except Exception:
@@ -2174,7 +2191,7 @@ def swap_stack(
         # Re-activate the source from the retained in-memory envelope (no disk re-read),
         # guaranteeing the pool is never left empty.
         try:
-            activate_stack(pool, source_env, gate_checked=True)
+            activate_stack(pool, source_env, gate_checked=True, normalize_states=True)
         except Exception:
             logger.critical('[STACK_SWAP] source %s rollback re-activation FAILED — pool may be '
                             'left empty; manual recovery required', source_stack_id, exc_info=True)

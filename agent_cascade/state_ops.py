@@ -764,17 +764,18 @@ def verify_and_restore_instance_kv(pool, instance: 'AgentInstance', kv_block) ->
     endpoint_cfg = kv_block.get('endpoint_cfg') or {}
     rec_base = endpoint_cfg.get('api_base', '') or ''
     rec_model = endpoint_cfg.get('model', '') or ''
-    digest_ep = kv_block.get('session_digest_endpoint')
-    if not isinstance(digest_ep, (list, tuple)) or len(digest_ep) != 2:
-        logger.info('[FLEET_RESTORE] %s KV session_digest_endpoint torn/missing, refusing arm', inst_name)
-        return False
     norm_rec_base = _normalize_api_base(rec_base)
-    dig_base = _normalize_api_base(digest_ep[0] or '')
-    dig_model = digest_ep[1] or ''
-    if (dig_base, dig_model) != (norm_rec_base, rec_model):
-        logger.info('[FLEET_RESTORE] %s KV digest/endpoint incoherent %s/%s != %s/%s, refusing arm',
-                    inst_name, dig_base, dig_model, norm_rec_base, rec_model)
-        return False
+    digest_ep = kv_block.get('session_digest_endpoint')
+    if digest_ep is not None:
+        if not isinstance(digest_ep, (list, tuple)) or len(digest_ep) != 2:
+            logger.info('[FLEET_RESTORE] %s KV session_digest_endpoint torn, refusing arm', inst_name)
+            return False
+        dig_base = _normalize_api_base(digest_ep[0] or '')
+        dig_model = digest_ep[1] or ''
+        if (dig_base, dig_model) != (norm_rec_base, rec_model):
+            logger.info('[FLEET_RESTORE] %s KV digest/endpoint incoherent %s/%s != %s/%s, refusing arm',
+                        inst_name, dig_base, dig_model, norm_rec_base, rec_model)
+            return False
     held = resolve_held_endpoint(pool, instance)
     if held is None:
         logger.info('[FLEET_RESTORE] %s no held endpoint, refusing KV arm (message-only cold start)', inst_name)
