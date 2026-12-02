@@ -1398,8 +1398,15 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             # first run and strands queued messages. (Boot-restore exception to phase
             # 5b's "never blanket" rule, which is correct for runtime swaps.)
             snapshot.normalize_boot_restore_states(agent_pool)
-            roots = [n for n, i in agent_pool.instances.items() if getattr(i, 'parent_instance', None) is None]
-            session['session_name'] = roots[0] if roots else default_session_name
+            # BUG_0461: only re-point when the seeded session name is gone. A still-valid
+            # restored session (e.g. a non-root user session inside a paused stack) must
+            # not be downgraded to the stack root — same class as RC2 84dd53fd. The common
+            # single-root resume has _cur == root already present, so the guard is a no-op.
+            _cur = session['session_name']
+            if _cur not in agent_pool.instances:
+                roots = [n for n, i in agent_pool.instances.items()
+                         if getattr(i, 'parent_instance', None) is None]
+                session['session_name'] = roots[0] if roots else default_session_name
             # BUG_0359 (diagnostic): record the restored root's state immediately after
             # activate_stack — a not-cleanly-IDLE boot root would be rejected by the
             # engine's IDLE→RUNNING entry guard on the first run.

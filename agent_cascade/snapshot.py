@@ -1877,6 +1877,7 @@ def park_active_stack(
     kv_saver=None,
     sleeper=time.sleep,
     clock=time.monotonic,
+    persist_active: bool = False,
 ) -> Optional[SnapshotEnvelope]:
     """Park the active stack into a snapshot and empty the pool, readying a swap.
 
@@ -1901,6 +1902,10 @@ def park_active_stack(
         grace_seconds: Override the grace window (tests); ``None`` → settings value.
         kv_saver: Injectable KV saver, forwarded to ``capture_fleet_snapshot``.
         sleeper / clock: Time seams so the grace window is testable without real waits.
+        persist_active: when True, persist ``active_stack_id`` to ``env.stack_id``
+            instead of clearing it, marking this parked stack as the durable resume
+            point for the next boot (BUG_0461). Job-swap / runtime-swap callers leave it
+            False so a crash mid-swap reconciles via ``reconcile_job_boot``.
     """
     if not settings.ENABLE_STACK_SWAP:
         logger.debug('[STACK_SWAP] park requested but ENABLE_STACK_SWAP is off — no-op')
@@ -1987,8 +1992,14 @@ def park_active_stack(
     # Empty the pool; the swap event stays latched until activation clears it so any
     # straggler thread cannot resume into the now-empty (or target) pool mid-swap.
     _clear_pool_state(pool)
-    reg.set_active(None)
-    _persist_active_stack(None)
+    if persist_active:
+        # BUG_0461: mark the freshly-parked stack as the durable resume point so boot's
+        # load_boot_stack re-hydrates it. In-memory registry + disk pointer stay coherent.
+        reg.set_active(env.stack_id)
+        _persist_active_stack(env.stack_id)
+    else:
+        reg.set_active(None)
+        _persist_active_stack(None)
     logger.info('[STACK_SWAP] parked stack %s (%d instance(s), snapshot %s)',
                 env.stack_id, len(env.instances), env.snapshot_id)
     return env

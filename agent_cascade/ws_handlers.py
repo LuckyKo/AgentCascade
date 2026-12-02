@@ -40,6 +40,8 @@ class MsgType(str, Enum):
     PAUSE = 'pause'
     RESUME_ALL = 'resume_all'
     RESUME = 'resume'
+    PARK_SESSION = 'park_session'      # BUG_0461: durable park-to-disk (resume on next boot)
+    RESUME_SESSION = 'resume_session'  # BUG_0461: in-process un-park of a parked stack
     TERMINATE_AGENT_INSTANCE = 'terminate_agent_instance'
     TERMINATE_SUB_AGENT = 'terminate_sub_agent'
     TERMINATE_TOOLS = 'terminate_tools'
@@ -83,6 +85,8 @@ class MsgType(str, Enum):
     ERROR = 'error'
     REFRESH_AGENTS_RESULT = 'refresh_agents_result'
     KV_STATE_RESULT = 'kv_state_result'
+    PARK_SESSION_RESULT = 'park_session_result'
+    RESUME_SESSION_RESULT = 'resume_session_result'
     STACKS_RESULT = 'stacks_result'
     SETTINGS_APPLIED = 'settings_applied'
     SETTINGS_CHANGED = 'settings_changed'
@@ -346,6 +350,8 @@ class WsMessageHandler:
             MsgType.PAUSE: self.handle_pause,
             MsgType.RESUME_ALL: self.handle_resume_all,
             MsgType.RESUME: self.handle_resume,
+            MsgType.PARK_SESSION: self.handle_park_session,
+            MsgType.RESUME_SESSION: self.handle_resume_session,
             MsgType.TERMINATE_AGENT_INSTANCE: self.handle_terminate,
             MsgType.TERMINATE_SUB_AGENT: self.handle_terminate,  # Alias
             MsgType.TERMINATE_TOOLS: self.handle_terminate_tools,
@@ -620,6 +626,19 @@ class WsMessageHandler:
         """
         return {WsEnvelope.STATUS: status, WsEnvelope.ACTION: action,
                 WsEnvelope.INSTANCE_NAME: instance_name,
+                WsEnvelope.REASON: reason, WsEnvelope.MESSAGE: message}
+
+    @staticmethod
+    def _park_result(action: str, stack_id: str, status: str,
+                     reason: str = '', message: str = '') -> dict:
+        """Canonical park_session / resume_session result shape.
+
+        Mirrors ``_kv_result``: carries ``action`` and ``stack_id`` (as ``instance_name``)
+        on EVERY result — success AND failure — because the frontend renders
+        ``${data.action}: ${data.message}`` for both the park and resume paths.
+        """
+        return {WsEnvelope.STATUS: status, WsEnvelope.ACTION: action,
+                WsEnvelope.INSTANCE_NAME: stack_id,
                 WsEnvelope.REASON: reason, WsEnvelope.MESSAGE: message}
 
     @staticmethod
@@ -1098,6 +1117,87 @@ class WsMessageHandler:
             self.agent_pool.pause()  # Sets _paused Event — backend blocks Phase 4 tool execution
             from agent_cascade.log import logger
             logger.info(f"Paused all instances: {inst_names}")
+
+    async def handle_park_session(self, data: dict) -> None:
+        """Handle 'park_session' — durable park-to-disk of the active stack (BUG_0461).
+
+        Saves the live fleet to disk and marks it as the boot resume point
+        (``persist_active=True``) so a process restart re-hydrates it. Turn-boundary only
+        — never cuts a running LLM call short. Park is blocking, so it runs on a worker
+        thread like the ``stacks_*`` handlers. Result frame is ``park_session_result``.
+        Does not touch the ``generating`` session flag.
+        """
+        result = None
+        if not settings.ENABLE_STACK_SWAP:
+            result = WsMessageHandler._park_result('park', '', 'failed',
+                'stack-swap-disabled', 'stack-swap disabled — cannot park')
+        elif self.agent_pool is None:
+            result = WsMessageHandler._park_result('park', '', 'failed', 'no-pool', 'no pool')
+        else:
+            from agent_cascade import snapshot
+            pool = self.agent_pool
+            env = await asyncio.to_thread(
+                snapshot.park_active_stack, pool, trigger='pause', persist_active=True)
+            if env is None:
+                # park latched the turn-boundary swap event then returned None WITHOUT
+                # clearing the pool (capture-None path). Un-latch or the LIVE fleet is
+                # stranded by the run-loop turn-boundary gate (mirror job_driver.py:187-193).
+                latch = getattr(pool, '_pending_swap_event', None)
+                if latch is not None:
+                    latch.clear()
+                result = WsMessageHandler._park_result('park', '', 'failed',
+                    'no-parkable-active-stack', 'nothing parkable')
+            else:
+                # Success: pool intentionally emptied, active=env.stack_id persisted to disk.
+                # Leaving the swap latch SET is fine — every later entry point clears it
+                # (handle_stacks_new, handle_resume_session, boot activate_stack).
+                await self._broadcast()
+                await self._broadcast_stacks()
+                result = WsMessageHandler._park_result('park', env.stack_id, 'ok', '',
+                    f'parked {env.stack_id}; resumes on boot')
+        result[WsEnvelope.TYPE] = MsgType.PARK_SESSION_RESULT
+        await self.broadcast_fn(result)
+
+    async def handle_resume_session(self, data: dict) -> None:
+        """Handle 'resume_session' — in-process un-park of a parked stack (BUG_0461).
+
+        S1 guard: acts only on a PARKED/empty pool. Calling it on a live pool would hit
+        ``activate_stack``'s name-collision backstop and raise a confusing error, so we
+        refuse first. ``load_boot_stack`` is read-only/fail-open, safe at runtime. Result
+        frame is ``resume_session_result``.
+        """
+        from agent_cascade import snapshot
+        from agent_cascade.snapshot import SnapshotIntegrityError
+        pool = self.agent_pool
+        if pool is None or getattr(pool, 'instances', None):
+            reason = 'no-pool' if pool is None else 'already-active'
+            msg = 'no pool' if pool is None else 'a stack is already active — nothing to resume'
+            result = WsMessageHandler._park_result('resume', '', 'failed', reason, msg)
+        else:
+            env = snapshot.load_boot_stack(pool)   # read-only; env for the persisted active pointer
+            if env is None:
+                result = WsMessageHandler._park_result('resume', '', 'failed',
+                    'no-bootable-stack', 'no parked stack to resume')
+            else:
+                try:
+                    await asyncio.to_thread(snapshot.activate_stack, pool, env)
+                    snapshot.normalize_boot_restore_states(pool)   # match boot (api_server.py)
+                    # §4 routing-identity guard: preserve a still-valid session pointer,
+                    # re-point to the restored root only when the current value is stale.
+                    if self.session['session_name'] not in pool.instances:
+                        roots = [n for n, i in pool.instances.items()
+                                 if getattr(i, 'parent_instance', None) is None]
+                        if roots:
+                            self.session['session_name'] = roots[0]
+                    await self._broadcast()
+                    await self._broadcast_stacks()
+                    result = WsMessageHandler._park_result('resume', env.stack_id, 'ok', '',
+                        f'resumed {env.stack_id}')
+                except (SnapshotIntegrityError, ValueError) as exc:
+                    result = WsMessageHandler._park_result('resume', '', 'failed',
+                        'activate-failed', str(exc))
+        result[WsEnvelope.TYPE] = MsgType.RESUME_SESSION_RESULT
+        await self.broadcast_fn(result)
 
     async def handle_kv_state(self, data: dict) -> None:
         """Handle 'kv_state' — manual KV state save/load for one instance.

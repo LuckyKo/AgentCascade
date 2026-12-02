@@ -238,6 +238,8 @@
             <button id="terminateToolBtn" class="btn btn-danger" title="Kill in-flight tools (async shell / call_cli_agent) for the active agent — keeps the agent alive">🛑 Terminate Tool</button>
             <button id="saveKvBtn" class="btn btn-kv" title="Save this agent's KV state on its current endpoint">💾 Save KV</button>
             <button id="loadKvBtn" class="btn btn-kv" title="Load this agent's saved KV state (refuses while another agent holds this endpoint)">📂 Load KV</button>
+            <button id="parkBtn" class="btn btn-secondary" title="Save this session to disk and end it here — resumes automatically on next boot. Lets in-flight turns finish at their turn boundary. (stack-swap only)" style="display:none;">💾 Save & Park</button>
+            <button id="resumeBtn" class="btn btn-secondary" title="Resume the last parked session in this running process. (stack-swap only)" style="display:none;">▶️ Resume Session</button>
             <button id="terminateBtn" class="btn btn-danger" title="Terminate the active agent" style="display:none;">🗑️ Terminate</button>
             <span class="status-text" id="statusText"></span>
           </div>

@@ -772,10 +772,15 @@ const terminateToolBtn = $('#terminateToolBtn');
 const pauseBtn = $('#pauseBtn');
 const saveKvBtn = $('#saveKvBtn');
 const loadKvBtn = $('#loadKvBtn');
+const parkBtn = $('#parkBtn');        // BUG_0461: durable park-to-disk (capability-gated)
+const resumeBtn = $('#resumeBtn');    // BUG_0461: in-process un-park of a parked stack
 // Shared KV in-flight flag — declared HERE (module scope, before every use in
 // Steps 8/9/10). `let` is TDZ-bound: declaring it later (e.g. at the handler
 // block ~:5720) would throw when updateControls (~:4922) reads it first.
 let kvOpInFlight = false;
+// BUG_0461 park/resume are one-shot session ops sharing one in-flight guard, declared at
+// module scope for the same TDZ reason as kvOpInFlight (updateControls reads it).
+let parkOpInFlight = false;
 const resetBtn = $('#resetBtn');
 const agentSelect = $('#agentSelect');
 const sessionNameInput = $('#sessionName');
@@ -3071,6 +3076,25 @@ function handleServerMessage(data) {
         showInSystemToastBar(`✅ ${data.message} (${data.instance_name})`);
       } else {
         showInSystemToastBar(`⚠️ KV ${data.action}: ${data.message}`);
+      }
+      break;
+    }
+
+    case 'park_session_result':
+    case 'resume_session_result': {
+      // BUG_0461 durable park / in-process resume outcome. The two buttons share one
+      // in-flight guard; restore whichever shows ⏳ and re-enable both. Render BOTH ok
+      // and failed (${data.action}: ${data.message}) so a rejected op is never a
+      // silently dead button. Backend broadcasts fresh state + stacks on success.
+      parkOpInFlight = false;
+      for (const b of [parkBtn, resumeBtn]) {
+        if (b && b.textContent.startsWith('⏳')) b.textContent = b.dataset.parkLabel;
+        if (b) b.disabled = false;
+      }
+      if (data.status === 'ok') {
+        showInSystemToastBar(`✅ ${data.action}: ${data.message}`);
+      } else {
+        showInSystemToastBar(`⚠️ ${data.action}: ${data.message} (${data.reason || 'failed'})`);
       }
       break;
     }
@@ -5940,6 +5964,16 @@ function updateControls() {
     loadKvBtn.style.display = 'inline-flex';
   }
 
+  // BUG_0461 park/resume are stack-swap-only: reveal them only when the capability is on,
+  // so a non-swap build never shows a control the server would reject. This is the HARD
+  // capability gate (ENABLE_STACK_SWAP), NOT the pause-state toggle — required so the UI
+  // stays correct on ENABLE_STACK_SWAP=off builds.
+  if (parkBtn && resumeBtn) {
+    const parkVisible = state.stackSwapEnabled ? 'inline-flex' : 'none';
+    if (parkBtn.style.display !== parkVisible) parkBtn.style.display = parkVisible;
+    if (resumeBtn.style.display !== parkVisible) resumeBtn.style.display = parkVisible;
+  }
+
   chatInput.placeholder = state.generating
     ? 'Inject a message into the active agent...'
     : 'Send a message...';
@@ -6724,6 +6758,42 @@ function createPauseButton(btn, instanceSource) {
 
 // Main chat pause button
 if (pauseBtn) createPauseButton(pauseBtn, () => getActiveInstanceName());
+
+// BUG_0461 Save & Park / Resume Session — one-shot session ops wired like the pause
+// button (a factory + one invocation), but NOT a toggle. Mirrors sendKvState's
+// in-flight guard + label swap + safety timeout so a lost result frame can't strand
+// the buttons. Capability-gated (ENABLE_STACK_SWAP) by the display block in
+// updateControls; the server also refuses on a non-swap build, so the gate is belt
+// and suspenders. Only one session op may be in flight at a time.
+function createParkResumeButton(btn, action) {
+  if (!btn) return;
+  btn.dataset.parkLabel = btn.textContent;  // live label — restored when the result lands
+  btn.addEventListener('click', () => {
+    if (parkOpInFlight) return;
+    // Park/resume swap the WHOLE pool out/in — confirm before the state-changing op.
+    const msg = action === 'park'
+      ? 'Save this session to disk and end it here? It resumes automatically on next boot.'
+      : 'Resume the last parked session in this running process?';
+    if (!confirm(msg)) return;
+    parkOpInFlight = true;
+    btn.textContent = action === 'park' ? '⏳ Parking…' : '⏳ Resuming…';
+    for (const b of [parkBtn, resumeBtn]) { if (b) b.disabled = true; }
+    // Safety timeout so a lost result frame can't strand the buttons (result case clears it).
+    setTimeout(() => {
+      if (parkOpInFlight) {
+        parkOpInFlight = false;
+        for (const b of [parkBtn, resumeBtn]) {
+          if (b && b.textContent.startsWith('⏳')) b.textContent = b.dataset.parkLabel;
+          if (b) b.disabled = false;
+        }
+      }
+    }, 180000);
+    send({ type: action === 'park' ? 'park_session' : 'resume_session' });
+  });
+}
+if (parkBtn) createParkResumeButton(parkBtn, 'park');
+if (resumeBtn) createParkResumeButton(resumeBtn, 'resume');
+
 
 // Main chat terminate button
 const terminateBtn = $('#terminateBtn');
