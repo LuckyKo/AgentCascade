@@ -90,11 +90,12 @@
             <div class="sidebar-effort">
               <label class="sidebar-label" for="effort-slider">Effort</label>
               <select id="effort-slider" class="effort-select" autocomplete="off"
-                      title="Effort bounds per-call turns + nested sub-agents + budgeting. low=30 turns/1 sub-agent · medium=50/3 · high=100/7 · ultra=no cap">
+                      title="Effort bounds per-call turns + nested sub-agents + budgeting. low=30 turns/1 sub-agent · medium=50/3 · high=100/7 · ultra=no cap. Auto = estimate each sub-agent's task difficulty and pick its notch per dispatch; the notch you last chose stays as the ceiling (auto never exceeds it).">
                 <option value="low">Low</option>
                 <option value="medium">Medium</option>
                 <option value="high">High</option>
                 <option value="ultra" selected>Ultra</option>
+                <option value="auto">Auto</option>
               </select>
               <div id="effort-slider-info" class="effort-info"></div>
             </div>
@@ -614,7 +615,7 @@
                           <input autocomplete="off" type="checkbox" id="setting-completion-classifier" checked />
                         </label>
                         <label class="setting-field toggle-field">
-                          <span title="Auto Effort: on each new sub-agent dispatch, estimate task difficulty and pick that run's effort notch instead of the fixed Effort dial above. The Effort dial remains a ceiling (auto never exceeds it). Off (default) = Effort dial used exactly as before.">Auto Effort</span>
+                          <span title="Auto Effort: on each new sub-agent dispatch, estimate task difficulty and pick that run's effort notch instead of the fixed Effort dial. The notch remains a ceiling (auto never exceeds it). Also selectable as the Auto option in the sidebar Effort dial. Off (default) = Effort dial used exactly as before.">Auto Effort</span>
                           <input autocomplete="off" type="checkbox" id="setting-auto-effort-enabled" />
                         </label>
                         <label class="setting-field">

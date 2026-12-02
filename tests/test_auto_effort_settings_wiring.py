@@ -47,3 +47,13 @@ class TestUiControls:
         js = (_ROOT / 'web_ui' / 'app.js').read_text(encoding='utf-8')
         assert "'auto_effort_enabled'" in js
         assert "'auto_effort_estimator'" in js
+
+    def test_effort_selector_offers_auto_option(self):
+        # The sidebar Effort dial must expose the auto mode directly (not only the
+        # settings-panel checkbox): <option value="auto"> + the hydration/change hooks.
+        html = (_ROOT / 'web_ui' / 'index.html').read_text(encoding='utf-8')
+        js = (_ROOT / 'web_ui' / 'app.js').read_text(encoding='utf-8')
+        assert '<option value="auto">Auto</option>' in html
+        assert 'function syncEffortSelectMode' in js
+        assert "queueSettingChange('auto_effort_enabled', true)" in js
+        assert "queueSettingChange('auto_effort_enabled', false)" in js

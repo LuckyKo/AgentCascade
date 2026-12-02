@@ -21,6 +21,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const APP_JS = fs.readFileSync(path.join(__dirname, '..', 'web_ui', 'app.js'), 'utf8');
+const INDEX_HTML = fs.readFileSync(path.join(__dirname, '..', 'web_ui', 'index.html'), 'utf8');
 
 function extractFunction(name) {
   const re = new RegExp('function\\s+' + name + '\\s*\\(', 'g');
@@ -51,7 +52,7 @@ const RENDER_SRC = extractFunction('renderEffortInfo');
 
 // renderEffortInfo's fallback branch references module-level consts defined outside it;
 // extract both so the sandbox has them (the "keys present" case never reads them).
-const DEFAULTS_SRC = ['EFFORT_DEFAULT_TURN_CAPS', 'EFFORT_DEFAULT_NESTED_CAPS']
+const DEFAULTS_SRC = ['EFFORT_DEFAULT_TURN_CAPS', 'EFFORT_DEFAULT_NESTED_CAPS', 'EFFORT_LABELS']
   .map((name) => {
     const m = new RegExp('const\\s+' + name + '\\s*=\\s*{[^}]*};', 'g').exec(APP_JS);
     assert.ok(m, `Could not find "const ${name} = {...};" in app.js`);
@@ -124,4 +125,49 @@ test('renderEffortInfo is a no-op when the info element is absent (no crash)', (
   ctx.snapshot = { effort_turn_caps: {}, effort_nested_caps: {} };
   // Must not throw even though $() is null.
   assert.doesNotThrow(() => vm.runInContext('renderEffortInfo(snapshot)', ctx));
+});
+
+// ── Auto-effort option in the sidebar Effort selector (BUG_0413) ────────────────
+
+test('the Effort selector offers an Auto option', () => {
+  assert.ok(INDEX_HTML.includes('<option value="auto">Auto</option>'),
+    'the sidebar Effort select must offer the auto option');
+  assert.ok(APP_JS.includes('function syncEffortSelectMode'),
+    'syncEffortSelectMode must exist to hydrate the auto option from the server snapshot');
+  assert.ok(APP_JS.includes("queueSettingChange('auto_effort_enabled', true)"),
+    'selecting auto must enable the auto_effort_enabled pool setting');
+});
+
+test('renderEffortInfo describes auto mode by its ceiling notch', () => {
+  const dom = makeDom();
+  const ctx = buildSandbox(dom);
+  // Sentinel caps differ from the built-in defaults so this proves the snapshot wins.
+  const snapshot = {
+    effort_level: 'high',
+    auto_effort_enabled: true,
+    effort_turn_caps: { low: 7, medium: 80, high: 200, ultra: null },
+    effort_nested_caps: { low: 2, medium: 5, high: 9, ultra: null },
+  };
+  ctx.snapshot = snapshot;
+  dom.$('#effort-slider').value = 'auto';
+  vm.runInContext('renderEffortInfo(snapshot)', ctx);
+  assert.equal(dom.elements['#effort-slider-info'].textContent,
+    'Auto ≤ High: 200 turns · 9 sub · per-task estimate');
+});
+
+test('syncEffortSelectMode shows auto only while auto_effort_enabled is ON', () => {
+  const dom = makeDom();
+  const ctx = buildSandbox(dom);
+  vm.runInContext(extractFunction('syncEffortSelectMode'), ctx, { filename: 'syncEffortSelectMode.js' });
+
+  // Auto ON: the synthetic option wins; the stored notch is only the ceiling.
+  dom.$('#effort-slider').value = 'ultra';
+  ctx.snapshot = { effort_level: 'high', auto_effort_enabled: true };
+  vm.runInContext('syncEffortSelectMode(snapshot)', ctx);
+  assert.equal(dom.$('#effort-slider').value, 'auto');
+
+  // Auto OFF: the concrete dial value is shown (auto never persists as the select value).
+  ctx.snapshot = { effort_level: 'high', auto_effort_enabled: false };
+  vm.runInContext('syncEffortSelectMode(snapshot)', ctx);
+  assert.equal(dom.$('#effort-slider').value, 'high');
 });

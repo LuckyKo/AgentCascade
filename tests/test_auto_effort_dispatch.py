@@ -5,10 +5,13 @@ single resolver every notch reader consults returns exactly the pool dial — i.
 is identical to before this feature existed.
 """
 
-from unittest.mock import MagicMock
+import threading
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from agent_cascade import settings
-from agent_cascade.agent_instance import PoolSettings
+from agent_cascade.agent_instance import AgentInstance, PoolSettings
+from agent_cascade.lifecycle_manager import AgentLifecycleManager
 from agent_cascade.settings import effective_effort_level
 
 
@@ -79,7 +82,6 @@ class TestDispatchSetsOverrideWhenOn:
     def test_off_path_leaves_override_none(self):
         # Mirrors the lifecycle hook condition: with auto_effort_enabled False the estimator
         # is never invoked, so the instance keeps its None override (pool dial wins).
-        from types import SimpleNamespace
         inst = SimpleNamespace(effort_level_override=None)
         pool = SimpleNamespace(settings=SimpleNamespace(auto_effort_enabled=False))
         # The exact guard the hook uses:
@@ -87,3 +89,93 @@ class TestDispatchSetsOverrideWhenOn:
             raise AssertionError('estimator must not run when the toggle is off')
         assert inst.effort_level_override is None
         assert effective_effort_level('high', inst) == 'high'
+
+
+class TestPropagateSettingsHook:
+    """Drive the REAL ``propagate_settings`` seam (create + reuse) instead of re-stating
+    the guard, so a hook regression (wrong branch, missing reset, no override write) fails.
+    """
+
+    @staticmethod
+    def _pool(effort_level='high', auto_on=False, estimator='heuristic'):
+        pool = MagicMock()
+        pool.api_router = MagicMock()
+        pool.settings = MagicMock(
+            effort_level=effort_level,
+            auto_effort_enabled=auto_on,
+            auto_effort_estimator=estimator,
+            enable_agent_budgeting=True,
+            tail_sync_check_enabled=False,
+        )
+        pool._state_lock = threading.RLock()
+        caller = SimpleNamespace(agent_class='caller_cls', _generate_cfg_override=None,
+                                 max_turns=50, token_budget=0)
+        template = SimpleNamespace(name='Caller', agent_type='coder',
+                                   llm=SimpleNamespace(generate_cfg=None))
+        pool.get_instance = lambda name: caller if name == 'main' else None
+        pool.get_template = lambda agent_class: template
+        pool.get_ui_disabled_tools_for_agent = lambda *a, **k: set()
+        return pool
+
+    @staticmethod
+    def _child(override=None, score=None):
+        child = AgentInstance(
+            instance_name='worker1',
+            agent_class='child_cls',
+            conversation=[],
+            max_turns=None,
+            parent_instance='main',
+            created_at=0.0,
+            last_activity=0.0,
+            compression_summary=None,
+            latest_marker_index=-1,
+        )
+        child.effort_level_override = override
+        child.auto_effort_score = score
+        return child
+
+    def test_toggle_off_clears_previous_dispatch_override(self):
+        # A warm instance reused after the user turns auto-effort OFF must not keep the
+        # notch its PREVIOUS dispatch got — otherwise the dial would silently lie.
+        pool = self._pool(auto_on=False)
+        child = self._child(override='low', score=0.20)
+        with patch('agent_cascade.effort_estimator.apply_auto_effort') as est:
+            AgentLifecycleManager(pool).propagate_settings(
+                child, 'main', 'child_cls', call_agent_args={'task': 'do a thing'})
+        est.assert_not_called()
+        assert child.effort_level_override is None
+        assert child.auto_effort_score is None
+        assert effective_effort_level('high', child) == 'high'
+
+    def test_toggle_on_sets_override_through_the_real_estimator(self):
+        pool = self._pool(effort_level='ultra', auto_on=True, estimator='heuristic')
+        child = self._child()
+        AgentLifecycleManager(pool).propagate_settings(
+            child, 'main', 'child_cls',
+            call_agent_args={'task': 'Refactor every module across multiple files; migrate '
+                                     'the schema and then deploy to production',
+                             'context': ''})
+        assert child.effort_level_override in settings.EFFORT_LEVELS
+        assert isinstance(child.auto_effort_score, float)
+        assert effective_effort_level('ultra', child) == child.effort_level_override
+
+    def test_manual_dial_caps_the_auto_notch(self):
+        # Ceiling semantics: a maximally hard task on a 'low' dial stays 'low'.
+        pool = self._pool(effort_level='low', auto_on=True)
+        child = self._child()
+        with patch('agent_cascade.effort_estimator._estimate_with_source',
+                   return_value=(0.99, 'heuristic')):
+            AgentLifecycleManager(pool).propagate_settings(
+                child, 'main', 'child_cls', call_agent_args={'task': 'huge job'})
+        assert child.effort_level_override == 'low'
+        assert child.auto_effort_score == 0.99
+
+    def test_system_agent_path_never_invokes_the_estimator(self):
+        # System agents call propagate_settings WITHOUT call_agent_args (Security /
+        # Compressor / restores): no estimation, no override write.
+        pool = self._pool(auto_on=True)
+        child = self._child(override='medium', score=0.5)   # e.g. restored snapshot value
+        with patch('agent_cascade.effort_estimator.apply_auto_effort') as est:
+            AgentLifecycleManager(pool).propagate_settings(child, 'main', 'child_cls')
+        est.assert_not_called()
+        assert child.effort_level_override == 'medium'       # untouched

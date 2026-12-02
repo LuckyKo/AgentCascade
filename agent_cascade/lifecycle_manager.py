@@ -894,6 +894,13 @@ class AgentLifecycleManager:
                         context=str(call_agent_args.get('context') or ''),
                         agent_class=agent_class,
                     )
+                else:
+                    # Reuse hygiene: a warm instance can still carry the override its
+                    # PREVIOUS dispatch received. Turning auto-effort OFF must restore the
+                    # pool dial for the next run, so clear the pair when the branch is
+                    # inactive (never when the toggle is ON — the estimator just set it).
+                    instance.effort_level_override = None
+                    instance.auto_effort_score = None
 
             # Effort gate: 'ultra' forces budgeting OFF at READ time (the all-out notch
             # always uses max turns, no per-call token budget) — without overwriting the

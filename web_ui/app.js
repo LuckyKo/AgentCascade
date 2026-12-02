@@ -458,7 +458,9 @@ function syncPoolSettings(ps) {
     }
   }
 
-  // Effort sidebar: refresh the visible per-notch description from the snapshot.
+  // Effort sidebar: the select shows the synthetic "auto" option while auto-effort is
+  // ON (the concrete effort_level stays the ceiling), then refresh its description.
+  syncEffortSelectMode(ps);
   renderEffortInfo(ps);
 }
 
@@ -467,11 +469,24 @@ function syncPoolSettings(ps) {
 // nested caps match the real EFFORT_NESTED_CAPS in settings.py (low1/med3/high7).
 const EFFORT_DEFAULT_TURN_CAPS = { low: 30, medium: 50, high: 100, ultra: null };
 const EFFORT_DEFAULT_NESTED_CAPS = { low: 1, medium: 3, high: 7, ultra: null };
+const EFFORT_LABELS = { low: 'Low', medium: 'Med', high: 'High', ultra: 'Ultra' };
+
+/** Reflect the auto-effort mode in the Effort select. Auto ON shows the synthetic
+ *  "auto" option; the server's stored effort_level is then the CEILING (any concrete
+ *  notch picked turns auto OFF). Auto OFF shows the concrete dial value. */
+function syncEffortSelectMode(ps) {
+  const sel = $('#effort-slider');
+  if (!sel || !ps || ps.effort_level === undefined) return;
+  if (sel === document.activeElement) return;   // never stomp a control being edited
+  const want = ps.auto_effort_enabled ? 'auto' : ps.effort_level;
+  if (sel.value !== want && want !== undefined) sel.value = want;
+}
 
 /** Fill #effort-slider-info with the description of the CURRENTLY-SELECTED notch only,
  *  read from the pool-settings snapshot (effort_turn_caps / effort_nested_caps; fall back
  *  to defaults if absent). Budgeting on/off is intrinsic to the notch: ultra forces it
- *  off (always max turns); low/med/high honor the Enable Agent Budgeting toggle. */
+ *  off (always max turns); low/med/high honor the Enable Agent Budgeting toggle.
+ *  "auto" describes the cap (the stored effort_level) + the per-task estimate. */
 function renderEffortInfo(ps) {
   const el = $('#effort-slider-info');
   if (!el) return;
@@ -479,7 +494,15 @@ function renderEffortInfo(ps) {
   const lvl = (sel && sel.value) || 'ultra';
   const tc = (ps && ps.effort_turn_caps) || EFFORT_DEFAULT_TURN_CAPS;
   const nc = (ps && ps.effort_nested_caps) || EFFORT_DEFAULT_NESTED_CAPS;
-  const label = { low: 'Low', medium: 'Med', high: 'High', ultra: 'Ultra' }[lvl] || 'Ultra';
+  if (lvl === 'auto') {
+    const cap = (ps && ps.effort_level) || 'ultra';
+    const turn = tc[cap] == null ? 'no cap' : `${tc[cap]} turns`;
+    const capParts = [turn];
+    if (nc[cap] != null) capParts.push(`${nc[cap]} sub`);
+    el.textContent = `Auto ≤ ${EFFORT_LABELS[cap] || cap}: ${capParts.join(' · ')} · per-task estimate`;
+    return;
+  }
+  const label = EFFORT_LABELS[lvl] || 'Ultra';
   const turn = tc[lvl] == null ? 'no cap' : `${tc[lvl]} turns`;
   const parts = [turn];
   if (nc[lvl] != null) parts.push(`${nc[lvl]} sub`);
@@ -3218,6 +3241,10 @@ function handleServerMessage(data) {
           if (serverSettingsSnapshot) Object.assign(serverSettingsSnapshot, data.settings);
           if (!pendingSettings) pendingSettings = {};
           Object.assign(pendingSettings, data.settings);
+          // The generic loop above wrote the concrete effort_level into the select; if the
+          // imported settings have auto-effort ON, show the "auto" option instead.
+          syncEffortSelectMode(data.settings);
+          renderEffortInfo(data.settings);
 
            // Apply imported disabled_tools to agentDisabledTools and re-render checkboxes.
            if (data.settings.disabled_tools && typeof agentDisabledTools !== 'undefined') {
@@ -7332,13 +7359,22 @@ if ($('#restart-server-btn')) {
   });
 }
 
-// Effort slider: the select's value IS the notch string (low|medium|high|ultra), sent
-// verbatim as the effort_level pool key via the debounced delta path. Hydration + reject
-// revert are map-driven (see POOL_SETTINGS_MAP entry for effort_level).
+// Effort slider: for low|medium|high|ultra the select's value IS the notch string, sent
+// verbatim as the effort_level pool key via the debounced delta path. The synthetic
+// "auto" option toggles auto_effort_enabled instead (BUG_0413) — the stored notch stays
+// the ceiling, so auto never exceeds the dial the user had. Hydration + reject revert are
+// map-driven (see POOL_SETTINGS_MAP entry for effort_level; syncEffortSelectMode restores
+// the auto option from the server snapshot).
 if ($('#effort-slider')) {
   $('#effort-slider').addEventListener('change', (e) => {
-    queueSettingChange('effort_level', e.target.value);
-    renderEffortInfo(state.pool_settings);   // update the sidebar info to the new notch
+    if (e.target.value === 'auto') {
+      queueSettingChange('auto_effort_enabled', true);
+    } else {
+      // An explicit notch pick is a dial choice: leave auto mode, apply the notch.
+      queueSettingChange('auto_effort_enabled', false);
+      queueSettingChange('effort_level', e.target.value);
+    }
+    renderEffortInfo(state.pool_settings);   // update the sidebar info
   });
 }
 
