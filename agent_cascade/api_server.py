@@ -65,7 +65,7 @@ try:
 except ImportError:
     PENDING_USER_INPUT = 'PENDING_USER_INPUT'
 
-# Re-exports for backward compatibility (Phase 4a refactor)
+# Re-exports for backward compatibility
 from agent_cascade.content_parse import _extract_system_message, _parse_multimodal_content
 from agent_cascade.path_security import _get_allowed_file_roots, _is_path_allowed, _is_within  # noqa: F401 (only _get_allowed_file_roots is a re-export; _is_path_allowed/_is_within are used in-module)
 
@@ -75,7 +75,7 @@ from agent_cascade.path_security import _get_allowed_file_roots, _is_path_allowe
 # Protects session state mutations (generation_id, generating, stop_requested).
 session_lock = threading.Lock()
 
-# LLM_CONFIG_KEYS is imported from agent_cascade.constants (single source of truth, BUG_0012).
+# LLM_CONFIG_KEYS is imported from agent_cascade.constants (single source of truth).
 
 # Per-client WebSocket send timeout (seconds). Bounds each client's send in
 # broadcast() so one slow/wedged client (e.g. a backgrounded tab or a full TCP
@@ -101,7 +101,7 @@ TIMEOUT_MIN_S = 30
 TIMEOUT_MAX_S = 600
 SDCPP_TIMEOUT_MAX_S = 1800
 
-# ── Idle status heartbeat (BUG_0142) ─────────────────────────────────────────
+# ── Idle status heartbeat ────────────────────────────────────────────────────
 # The frontend's `state.generating` is a one-way latch: it goes true on every
 # stream_update and is only lowered by a full `state`/`done` frame or an `error`
 # frame (web_ui/app.js). If the closing `done` frame for a run never reaches the
@@ -116,7 +116,7 @@ WS_IDLE_STATUS_QUIET_SECS = 20.0   # required gap since the last broadcast
 
 
 def should_push_idle_status(*, now: float, last_broadcast: float, connection_count: int) -> bool:
-    """Decide whether the idle-status heartbeat should push a frame now (BUG_0142).
+    """Decide whether the idle-status heartbeat should push a frame now.
 
     Pure so it is unit-testable without an event loop. ``last_broadcast`` is a
     ``time.monotonic()`` timestamp of the last frame handed to clients (0.0 when
@@ -286,7 +286,7 @@ def _scan_sessions_sync(log_dir: Path) -> list[dict]:
 # ── AFK idle auto-reply (server-side; replaces the browser's checkAfkAutoReply) ──
 
 AFK_NUDGE_COOLDOWN = 5 * 60  # seconds — server is now the single source of truth for the AFK nudge cooldown
-AFK_NUDGE_TICK_SECS = 5.0    # background re-check cadence for the idle AFK nudge loop (BUG_0172)
+AFK_NUDGE_TICK_SECS = 5.0    # background re-check cadence for the idle AFK nudge loop
 AFK_DEFAULT_MESSAGE = ('User is AFK, continue working on given task or polish/verify '
                        'your work if there are things to improve...')  # server-side default AFK nudge message
 
@@ -336,7 +336,7 @@ def afk_should_nudge(pool, om: OperationManager, *, instance_name: str, instance
 
 def should_retrigger_stranded(*, pool, instance, generating: bool, stop_requested: bool,
                               has_messages: bool) -> bool:
-    """Pure decision: does a message stranded at run end need a follow-up run? (BUG_0434)
+    """Pure decision: does a message stranded at run end need a follow-up run?
 
     Called from the run-end finally after ``generating`` is cleared. A message still queued
     there arrived after the engine's last drain point; without a follow-up run nothing would
@@ -360,7 +360,7 @@ def should_retrigger_stranded(*, pool, instance, generating: bool, stop_requeste
 
 
 def _build_skill_action_table(metrics: dict) -> list:
-    """Build the BUG_0311 per-skill hint action-rate table (BUG_0311).
+    """Build the per-skill hint action-rate table from skill metrics.
 
     Pure helper (reads only its argument) so the ordering/exclusion/rounding rules can be
     unit-tested directly, independent of the FastAPI route. Given ``skill_manager.
@@ -392,7 +392,7 @@ def _build_skill_action_table(metrics: dict) -> list:
 
 
 def _build_skill_evolution_table(metrics: dict) -> list:
-    """BUG_0312 per-skill skill-evolution table (read-only projection of the durable ledger).
+    """Per-skill skill-evolution table (read-only projection of the durable ledger).
 
     Pure helper (reads only its argument) so the ordering/exclusion rules can be
     unit-tested directly, independent of the FastAPI route. Given ``skill_manager.
@@ -401,7 +401,7 @@ def _build_skill_evolution_table(metrics: dict) -> list:
 
     - EXCLUDES the synthetic ``'self-augmentation'`` entry.
     - Counts default to 0 when a ledger entry predates these fields (``.get(field, 0)``),
-      so an entry with no evolution activity — or a pre-BUG_0312 on-disk record — reads
+      so an entry with no evolution activity — or an on-disk record written before these fields existed — reads
       as all-zero and never crashes the projection.
     - Sorted by ``transitions`` descending (most-evolved first), name ascending tiebreak.
 
@@ -426,7 +426,7 @@ def _build_skill_evolution_table(metrics: dict) -> list:
 
 
 def _build_skill_evolution_aggregate(table: list, pruned_total: int = 0) -> dict:
-    """BUG_0312 global skill-evolution aggregate derived from an evolution table.
+    """Global skill-evolution aggregate derived from an evolution table.
 
     Sums the per-skill fields already projected by :func:`_build_skill_evolution_table`
     (which excludes the synthetic ``'self-augmentation'`` entry), so the aggregate never
@@ -560,7 +560,7 @@ def _merge_media_gen_config(existing: dict, posted: dict) -> dict:
     save — backend blocks the UI has no tab for (e.g. a newly added backend),
     and keys inside a posted block that the UI does not expose (media_types
     ownership lists, backend-only keys). A naive overwrite used to drop exactly
-    those (see the settings-save audit / BUG_0093).
+    those.
 
     Pure (no factory-local closure): only dict/``setdefault``. Mutates ``posted``
     in place and returns it, matching the route's original write target.
@@ -643,18 +643,18 @@ def _resolve_threshold_params(cfg: dict, qp) -> tuple:
 
 
 def _resolve_score_overrides(cfg: dict, qp) -> dict:
-    """Resolve the Phase C scoring constants for the threshold preview.
+    """Resolve the scoring constants for the threshold preview.
 
     Pure helper extracted from ``api_skill_threshold``: returns
     ``{kwarg: (value, lo, hi)}`` — base values from ``llm_cfg`` (typed via the
     single source-of-truth ``SKILL_SCORE_SETTINGS`` table), optional query-param
-    overrides, each clamped IDENTICALLY to the Phase E config handlers. Reads
+    overrides, each clamped IDENTICALLY to the config handlers. Reads
     module globals ``SKILL_SCORE_SETTINGS`` / ``clamp_skill_setting`` directly;
     the ``_cfg_float`` / ``_cfg_int`` helpers are local to it.
     """
-    # Phase C scoring constants: base values from llm_cfg (same keys/defaults as pool/core.py),
+    # Scoring constants: base values from llm_cfg (same keys/defaults as pool/core.py),
     # optional ?q0=&kq=&... overrides for live preview. Each is clamped IDENTICALLY to the
-    # Phase E config handlers via the single source-of-truth table (settings.SKILL_SCORE_SETTINGS)
+    # config handlers via the single source-of-truth table (settings.SKILL_SCORE_SETTINGS)
     # so a displayed number always matches what a real save+pass would compute. Out-of-range typed
     # values are bounded exactly as they would be after saving.
     def _cfg_float(key: str, default: float) -> float:
@@ -786,7 +786,7 @@ def build_skills_router(agent_pool) -> 'APIRouter':
 
 
 def build_stacks_router(agent_pool) -> 'APIRouter':
-    """Build the ``/api/stacks`` fleet-snapshot & stack-swap route family (BUG_0323 S5).
+    """Build the ``/api/stacks`` fleet-snapshot & stack-swap route family.
 
     Mirrors :func:`build_skills_router`: an ``APIRouter`` closing over only its
     ``agent_pool`` parameter, with FastAPI bits lazily imported (they are
@@ -929,7 +929,7 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
 
 
 def build_jobs_router(agent_pool) -> 'APIRouter':
-    """Build the ``/api/jobs`` event-job route family (BUG_0377 v1).
+    """Build the ``/api/jobs`` event-job route family.
 
     Mirrors :func:`build_stacks_router`: an ``APIRouter`` closing over only its
     ``agent_pool`` parameter, with FastAPI bits lazily imported and the job logic
@@ -1066,7 +1066,7 @@ async def _audit_event(method, route, status, key_id, role, ip, dur_ms=0):
 
 
 def install_auth_gate(app, *, sessions=None):
-    """Install the BUG_0435 auth gate middleware on ``app`` (single source of truth).
+    """Install the auth gate middleware on ``app`` (single source of truth).
 
     Both ``create_app`` (production) and the auth-gate tests build their app through
     this function, so the enforced-mode behavior (401 no-key / 403 viewer-on-mutation /
@@ -1182,7 +1182,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     app = FastAPI(title='AgentCascade API')
 
     # Resolve the session's extra work folders (RO + RW) at REQUEST time so /api/file
-    # can serve images that live in extra paths (BUG_0066). Since BUG_0068 it ALSO
+    # can serve images that live in extra paths. It ALSO
     # supplies the session's LIVE workspace root (om.base_dir) when it differs from the
     # import-time DEFAULT_WORKSPACE, so files under a relocated/renamed live workspace
     # render in the WebUI instead of 403. Read per-request (no caching) so live config
@@ -1207,7 +1207,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             return []
         roots = (list(getattr(om, 'extra_work_folders_ro', []) or [])
                  + list(getattr(om, 'extra_work_folders_rw', []) or []))
-        # BUG_0068: also allow the LIVE workspace root when it differs from
+        # Also allow the LIVE workspace root when it differs from
         # DEFAULT_WORKSPACE. getattr(om, 'base_dir', None) is MANDATORY (not om.base_dir)
         # — the test stub _ExtraRootsOm has no base_dir attribute and a bare access would
         # raise AttributeError inside the request handler. Dedup is hygiene, not
@@ -1260,7 +1260,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     # (created lazily in security_handler.py) to prevent unlimited parallelism
     # and allow reentrant acquisition for nested security checks.
 
-    # ── BUG_0029 Phase 2: current_auto_security property alias ────────────────
+    # ── current_auto_security property alias ────────────────
     # The live flag lives on the process-level runtime_state.state singleton
     # (single owner of UI-settable state). This per-instance descriptor keeps all
     # existing getattr(app, 'current_auto_security', ...) read sites and direct
@@ -1298,12 +1298,12 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         **_cors_kwargs(),
     )
 
-    # ── BUG_0435: the global auth gate (single source of truth = install_auth_gate +
+    # ── Global auth gate (single source of truth = install_auth_gate +
     # agent_cascade.auth) is registered right after CORS via install_auth_gate() at the
     # api_sessions definition below (it needs the session dict). INERT when
     # auth_state()=="disabled" (loopback bind + no key) -> byte-identical to today.
 
-    # ── Unified architecture imports (Phase 5) ───────────────────────────
+    # ── Unified architecture imports ───────────────────────────
     from agent_cascade.api_integration import (_build_agents_list, _get_approvals, _resolve_max_tokens,
                                                build_state_from_pool,
                                                create_main_agent_instance, serialize_message)
@@ -1361,7 +1361,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     # so it survives a restart. Precedence: explicit config arg > persisted file >
     # default. An explicit config session_name is the most specific signal (and is what
     # tests rely on); when no config arg is given, the persisted file provides the
-    # server-wide resume value (plan §11.2) and load_session_name() falls back to the
+    # server-wide resume value and load_session_name() falls back to the
     # default ('Maine') when the file is absent.
     from agent_cascade.session_state_store import load_session_name
     if config.get('session_name'):
@@ -1380,7 +1380,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     if agent_pool is not None and settings.ENABLE_STACK_SWAP:
         from agent_cascade import snapshot
         snapshot.ensure_registry_loaded(agent_pool)
-        # BUG_0377 (Commit 5): a hard crash while a job stack was foregrounded leaves the
+        # A hard crash while a job stack was foregrounded leaves the
         # persisted active pointer naming a now-dead `job-*` instance. Reconcile it BEFORE
         # load_boot_stack so boot resumes the real session (nearest parked main snapshot)
         # rather than a throwaway job persona. Inert (no-op) when active is not `job-*`.
@@ -1392,22 +1392,22 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     if agent_pool and boot_stack_env is not None:
         try:
             snapshot.activate_stack(agent_pool, boot_stack_env)
-            # BUG_0359: a boot-restore has no live run threads, so normalize any
+            # A boot-restore has no live run threads, so normalize any
             # restored instance left in a live-run state (RUNNING/SLEEPING/COMPLETING)
             # to IDLE — otherwise the engine's IDLE->RUNNING entry guard rejects the
-            # first run and strands queued messages. (Boot-restore exception to phase
-            # 5b's "never blanket" rule, which is correct for runtime swaps.)
+            # first run and strands queued messages. (Boot-restore exception to the
+            # "never blanket" rule, which is correct for runtime swaps.)
             snapshot.normalize_boot_restore_states(agent_pool)
-            # BUG_0461: only re-point when the seeded session name is gone. A still-valid
+            # Only re-point when the seeded session name is gone. A still-valid
             # restored session (e.g. a non-root user session inside a paused stack) must
-            # not be downgraded to the stack root — same class as RC2 84dd53fd. The common
+            # not be downgraded to the stack root. The common
             # single-root resume has _cur == root already present, so the guard is a no-op.
             _cur = session['session_name']
             if _cur not in agent_pool.instances:
                 roots = [n for n, i in agent_pool.instances.items()
                          if getattr(i, 'parent_instance', None) is None]
                 session['session_name'] = roots[0] if roots else default_session_name
-            # BUG_0359 (diagnostic): record the restored root's state immediately after
+            # Diagnostic: record the restored root's state immediately after
             # activate_stack — a not-cleanly-IDLE boot root would be rejected by the
             # engine's IDLE→RUNNING entry guard on the first run.
             _root_inst = agent_pool.instances.get(session['session_name'])
@@ -1437,11 +1437,11 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     )
                     loaded_identity = False  # Fall through to fallback creation below
                 else:
-                    # BUG_0354: a real session was hydrated from disk on boot. Arm a one-shot
+                    # A real session was hydrated from disk on boot. Arm a one-shot
                     # KV restore that the engine consumes the FIRST time this instance holds a
                     # slot (engine/turn_setup.py). Do NOT restore here: no slot is held at boot
                     # and resolve_held_endpoint is cursor-based, so a load now could evict a
-                    # sibling. See plans/BUG_0354_boot-kv-restore-plan.md sec 3.3.
+                    # sibling.
                     inst._boot_kv_restore_pending = True
 
         # If log loading failed, create an empty instance so build_state_from_pool() doesn't return None.
@@ -1484,7 +1484,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     # key: session_token (string), value: shared_secret (bytes)
     api_sessions: Dict[str, bytes] = {}
 
-    # ── BUG_0435: register the auth gate here (single source of truth = install_auth_gate),
+    # ── Register the auth gate here (single source of truth = install_auth_gate),
     # after api_sessions exists so the gate can accept the legacy session_token path. Still
     # registered after CORSMiddleware (see above) so the gate is the outermost middleware.
     # _auth is also imported for the /ws/chat handler closure below.
@@ -1645,7 +1645,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         return result
 
     # Monotonic timestamp of the last frame broadcast to clients (0.0 = never).
-    # Drives the quiet-gate for _idle_status_loop (BUG_0142).
+    # Drives the quiet-gate for _idle_status_loop.
     _last_broadcast_mono = 0.0
 
     async def broadcast(data):
@@ -1706,7 +1706,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 logger.debug(f"WebSocket send failed, removing connection: {err}")
                 ws_connections.discard(conn)
 
-    # ── Idle status heartbeat (BUG_0142) ──────────────────────────────────
+    # ── Idle status heartbeat ──────────────────────────────────
 
     def _build_status_frame() -> Dict[str, Any]:
         """Minimal authoritative liveness frame — no history, a few hundred bytes.
@@ -1727,7 +1727,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         return frame
 
     async def _idle_status_loop():
-        """Push a `status` frame whenever the WebSocket has gone quiet (BUG_0142).
+        """Push a `status` frame whenever the WebSocket has gone quiet.
 
         Routed through the shared send queue (not `broadcast` directly) so it is
         ordered behind any in-flight `done`/`stream_update` frames produced by the
@@ -1748,7 +1748,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 logger.debug(f"Idle status frame failed (non-critical): {e}")
 
     async def _afk_nudge_loop():
-        """Re-create the browser's AFK idle auto-reply catch-up (BUG_0172).
+        """Re-create the browser's AFK idle auto-reply catch-up.
 
         The on-run-end trigger (_afk_maybe_nudge in run_agent_thread's finally) only fires when a
         conversation ends. If the agent finishes a nudge's run and sits idle with the 5-minute
@@ -1884,7 +1884,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                                    target_instance_name or session['session_name'], e)
 
     def _retrigger_stranded_message(instance_name: str, loop) -> None:
-        """Start a follow-up run for a user message stranded at run end (BUG_0434).
+        """Start a follow-up run for a user message stranded at run end.
 
         Mirrors the /api/message start path: atomic claim under `session_lock`, then a
         daemon thread running the normal `run_agent_thread` (so WS streaming, state frames
@@ -2062,7 +2062,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
     @app.on_event('startup')
     async def startup():
-        # BUG_0148: take over uvicorn's loggers now that uvicorn has applied its
+        # Take over uvicorn's loggers now that uvicorn has applied its
         # LOGGING_CONFIG (its dictConfig wipes handlers, so this cannot run earlier).
         # Removes uvicorn's stderr/stdout StreamHandlers (whose output AC captures as
         # nameless WARNINGs) and routes its records through the app logger exactly once.
@@ -2076,10 +2076,10 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         _get_send_queue()
         asyncio.create_task(_sender_loop())
         asyncio.create_task(_approval_loop())
-        # BUG_0142: quiet-period status heartbeat so a lost `done` frame cannot leave
+        # Quiet-period status heartbeat so a lost `done` frame cannot leave
         # the UI stuck on "Generating..." until a page refresh.
         asyncio.create_task(_idle_status_loop())
-        # BUG_0172: idle AFK re-nudge catch-up — re-checks the cooldown every tick so an
+        # Idle AFK re-nudge catch-up — re-checks the cooldown every tick so an
         # idle agent is re-nudged on the 5-min cadence, not just once (restores pre-v0.2.81
         # browser behavior). Reuses the same locked _afk_maybe_nudge, so no double-fire.
         asyncio.create_task(_afk_nudge_loop())
@@ -2177,7 +2177,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         """Poll for pending approvals and push to clients."""
         known_ids: Set[str] = set()
         seen_ids: Set[str] = set()  # Cumulative set of all IDs we've ever seen
-        auto_checked: Set[str] = set()  # BUG_0211: approvals already handed to the advisor
+        auto_checked: Set[str] = set()  # Approvals already handed to the advisor
         while True:
             try:
                 await asyncio.sleep(0.3)
@@ -2190,7 +2190,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     known_ids = current_ids.copy()
                     await broadcast({'type': 'approvals', 'approvals': pending})
 
-                # BUG_0211: Auto-Ask Security must not depend on a browser tab. The Web UI's
+                # Auto-Ask Security must not depend on a browser tab. The Web UI's
                 # renderApprovals() loop was the only sender of `ask_security`; headless /
                 # Telegram-only runs had no tab, so approvals sat until the timeout. Drive the
                 # same handler server-side. Duplicate checks (when a tab IS open) are rejected
@@ -2219,7 +2219,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
     @app.get('/api/health')
     async def api_health():
-        """Liveness probe (BUG_0435, OPEN_SET): no credential, no session. For mesh/proxy
+        """Liveness probe: no credential, no session. For mesh/proxy
         health checks and the operator to confirm the server is up without authenticating."""
         return {'status': 'ok'}
 
@@ -2363,14 +2363,14 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
                 try:
                     # Count over the LLM working set (slice_history_for_llm), not the raw
-                    # conversation superset (BUG_0442): the user-facing counter must match the
+                    # conversation superset: the user-facing counter must match the
                     # context the model actually sees. Slice runs on the lock-held snapshot copy.
                     stats = get_history_stats(agent_pool.slice_history_for_llm(conv))
                 except Exception:
                     stats = {'tokens': 0, 'words': 0}
 
                 # Context usage includes the serialized tool schemas sent with every call
-                # (BUG_0136) — they are not in the message list.
+                # — they are not in the message list.
                 schema_tokens = 0
                 try:
                     from agent_cascade.engine.helpers import estimate_instance_tool_schema_tokens
@@ -2416,7 +2416,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             for i, a in enumerate(agents)
         ]
 
-    # ── Skill invalidation endpoints (feature: skill_invalidation, Phase 1) ──
+    # ── Skill invalidation endpoints (feature: skill_invalidation) ──
 
     app.include_router(build_skills_router(agent_pool))
     app.include_router(build_stacks_router(agent_pool))
@@ -2463,7 +2463,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         enum violation → rejected per-key); accepted keys apply to live state, each touched
         bucket persists once, and the shared revision bumps. Returns
         ``{"revision", "applied", "rejected"}``. A stale ``base_revision`` is logged but does
-        not reject the batch (plan §11.3).
+        not reject the batch.
         """
         from agent_cascade.settings_delta import apply_settings_changes, log_stale_revision
 
@@ -2501,7 +2501,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 except Exception as e:
                     logger.debug(f"Logger reset during new session failed (non-critical): {e}")
 
-        # Phase 6: No need to clear session['history'] — pool is the source of truth
+        # No need to clear session['history'] — pool is the source of truth
         _clear_caches_safely()
 
         # Wrap session state modifications with session_lock to prevent race condition
@@ -2540,10 +2540,10 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             return {'status': 'ok', 'message': 'All instances resumed'}
         return {'status': 'error', 'message': 'Agent pool not available'}
 
-    # ── Authenticated command endpoints (Telegram bridge, Phase 1) ──────────
+    # ── Authenticated command endpoints (Telegram bridge) ──────────
     # Each is a thin wrapper reusing an existing internal path. All are gated by the
     # session_token (same check as GET /api/status). approve/reject were formerly
-    # open; as of BUG_0420 SEC-02 they are gated here too, so there is no open
+    # open; they are gated here too, so there is no open
     # pattern left to replicate. Shared stop/auto-security logic lives in
     # ws_handlers.WsMessageHandler so the WS and REST paths cannot drift.
 
@@ -2609,7 +2609,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             except Exception as e:
                 logger.warning('[STACK_SWAP] restart autosave failed (non-fatal): %s', e)
 
-        # BUG_0400 (c): os.execl replaces the process image (no SIGTERM/atexit/finally),
+        # os.execl replaces the process image (no SIGTERM/atexit/finally),
         # so the graceful-shutdown telemetry checkpoint never fires here. Flush the live
         # aggregates to a final checkpoint while they are still in RAM. Guarded so a
         # missing pool can't block the restart; write_checkpoint is best-effort.
@@ -2624,7 +2624,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         if not token or token not in api_sessions:
             return _invalid_token_response()
         enabled = bool((data or {}).get('enabled', False))
-        # BUG_0029 Phase 2 Step 6: call state setter directly (pool wraps with persistence)
+        # Call the state setter directly (pool wraps it with persistence)
         if agent_pool:
             agent_pool.set_auto_security(enabled)
         else:
@@ -2664,7 +2664,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             agent_pool, bool(payload.get('enabled', False)),
             payload.get('message'), payload.get('mode'))
 
-        # BUG_0029 Phase 2 Step 5: read live state for the response (not OM instance)
+        # Read live state for the response (not the OM instance)
         await _broadcast_state()
         return {
             'status': 'ok',
@@ -2854,7 +2854,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     'skill_cache': {}, 'recent_events': [], 'hints': {'hint_stats': {}, 'skill_table': []},
                     'evolution': _empty_skill_evolution_slice()}
         sess_summary = agent_pool.telemetry.get_session_summary()
-        # BUG_0311 "hints" slice — read-only aggregation, no new counters, no schema
+        # The "hints" slice — read-only aggregation, no new counters, no schema
         # change. hint_stats = the hint subset of get_session_summary(); skill_table =
         # per-skill {skill, hints, loads, action_rate} from skill_manager.get_metrics(),
         # EXCLUDING the synthetic 'self-augmentation' entry, sorted by hints desc.
@@ -2874,7 +2874,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             if sm is not None and hasattr(sm, 'get_metrics'):
                 metrics = sm.get_metrics()
                 skill_table = _build_skill_action_table(metrics)
-                # BUG_0312 "evolution" slice — read-only projection of the durable per-skill
+                # The "evolution" slice — read-only projection of the durable per-skill
                 # Gate-B/churn ledger (no new counters written here, no schema change).
                 # pruned_total is a top-level ledger field read off the manager (best-effort).
                 evo_table = _build_skill_evolution_table(metrics)
@@ -3342,7 +3342,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         try:
             _media_gen_config_path.parent.mkdir(parents=True, exist_ok=True)
             # Merge-preserve so fields the UI does not render survive the save
-            # (see the pure module-level _merge_media_gen_config / BUG_0093).
+            # (see the pure module-level _merge_media_gen_config).
             existing = {}
             try:
                 with open(_media_gen_config_path, 'r', encoding='utf-8') as f:
@@ -3406,7 +3406,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
     @app.websocket('/ws/chat')
     async def ws_chat(websocket: WebSocket):
-        # BUG_0435: on loopback binds leave the WebUI control channel open (inert).
+        # On loopback binds leave the WebUI control channel open (inert).
         # On non-loopback/mesh binds require a credential BEFORE accept() — same
         # predicate as REST (session_token query `token` or api_key query/header) —
         # else close with 1008 (policy violation).
@@ -3460,7 +3460,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     logger.warning(f"Malformed WebSocket message received (skipping): {e}")
                     continue
 
-                # ── Dispatch to WsMessageHandler (Phase 2 wiring) ───────────
+                # ── Dispatch to WsMessageHandler ─────────────────────────────────
                 handler = WsMessageHandler(
                     session=session, agent_pool=agent_pool, agents=agents, send_queue=_get_send_queue(),
                     broadcast_fn=broadcast, build_state_fn=build_state, start_gen_fn=start_gen,
@@ -3741,7 +3741,7 @@ if __name__ == '__main__':
         'code_char_limit': 8000,
         'list_dir_char_limit': 8000,
         'read_file_max_chars': 4000,
-        # Memory-hint feature (plan §7) — OFF by default.
+        # Memory-hint feature — OFF by default.
         # memory_hint_threshold is an optional override floor for the adaptive gate;
         # 0 = pure adaptive behavior (the primary gate is self-calibrating).
         'memory_hint_enabled': False,
@@ -3751,9 +3751,9 @@ if __name__ == '__main__':
         'memory_hint_cooldown_seconds': 600,
         # Skill suggestions within memory hints (sub-toggle under memory_hint_enabled).
         'memory_hint_skill_suggestions': True,
-        # Raise-only override floor for the skill sub-pipeline (BUG_0041). 0 = pure adaptive.
+        # Raise-only override floor for the skill sub-pipeline. 0 = pure adaptive.
         'memory_hint_skill_threshold': 0.0,
-        # Auto-load a repeatedly-hinted skill (BUG_0263): master toggle, plus the
+        # Auto-load a repeatedly-hinted skill: master toggle, plus the
         # per-session hint count at which a not-yet-loaded hinted skill auto-loads.
         'memory_hint_skill_autoload_enabled': True,
         'memory_hint_skill_autoload_threshold': 3,
@@ -3765,10 +3765,9 @@ if __name__ == '__main__':
         # Task-aware skill cache — ON by default (full mode: active machinery + commit).
         'skill_cache_active_enabled': True,
         'skill_cache_commit_enabled': True,
-        # Skill-scoring constants (research §5/§7/§18 + D-SAFE). Phase C reads these from llm_cfg
-        # with identical defaults in pool/core.py and manager.py; the full 6-seam exposure
-        # (config handlers, frontend inputs) lands in Phase E — seeding here keeps the keys
-        # visible to any consumer before then. Defaults come from the single source-of-truth table.
+        # Skill-scoring constants read from llm_cfg, with identical defaults in pool/core.py and
+        # manager.py; the config handlers and frontend inputs read the same keys — seeding here
+        # keeps the keys visible to any consumer. Defaults come from the single source-of-truth table.
         **{key: spec['default'] for key, spec in SKILL_SCORE_SETTINGS.items()},
         # Always-protected (unremovable) meta-skill set — STRING setting; seeded via
         # format_skill_always_protected() so the canonical sorted order is enforced everywhere.
@@ -3803,7 +3802,7 @@ if __name__ == '__main__':
 
     operation_mgr.agent_pool = agent_pool
 
-    # BUG_0417: live-apply the persisted skill-hint bandit weight into memory_hint.manager's
+    # Live-apply the persisted skill-hint bandit weight into memory_hint.manager's
     # module namespace (same import-time-copy concern as compression_review_max_retries above).
     from agent_cascade.config_handlers import apply_skill_bandit_weight
     apply_skill_bandit_weight(getattr(agent_pool.settings, 'skill_bandit_weight', 0.0))
@@ -3848,7 +3847,7 @@ if __name__ == '__main__':
 
     # Initialize MCP servers from config/mcp_servers.json at startup (dedicated local file,
     # not sourced from browser/pool_settings). Deferred here because templates' function_map
-    # must exist before tool registration. Deduplicated (BUG_0269) to shared_init so the
+    # must exist before tool registration. Deduplicated to shared_init so the
     # active boot path and this monolithic path share one implementation.
     from agent_cascade.shared_init import initialize_mcp_servers as _init_mcp_servers
     _init_mcp_servers(agent_pool, PROJECT_ROOT)
@@ -3893,7 +3892,7 @@ if __name__ == '__main__':
 
     port = args.port
 
-    # BUG_0435: bind on the SAME host the gate enforces on (single source of truth).
+    # Bind on the SAME host the gate enforces on (single source of truth).
     # The gate's effective_host() reads AGENT_CASCADE_HOST live, so seeding that env
     # var from the CLI --host makes the bind interface and enforcement agree. Without
     # this, `--host 0.0.0.0` with no env would bind non-loopback (REST enforced) while
@@ -3953,7 +3952,7 @@ if __name__ == '__main__':
     if os.name != 'nt':
         signal.signal(signal.SIGTERM, handle_shutdown)
 
-    # (BUG_0435 fail-closed boot guard already ran above, before the ready banner,
+    # (Fail-closed boot guard already ran above, before the ready banner,
     # and seeded AGENT_CASCADE_HOST so the gate and the bind share one host.)
 
     try:
