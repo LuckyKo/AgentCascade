@@ -697,6 +697,14 @@ COMPRESSION_MARKER_PILE_MIN_TOKENS: int = int(
 COMPRESSION_SIZE_TRIGGER_ENABLED: bool = os.getenv('AGENT_CASCADE_COMPRESSION_SIZE_TRIGGER_ENABLED',
                                                    'false').lower() in ('1', 'true', 'yes',
                                                        'on')  # Enable the marker-pile token-budget L2 consolidation trigger (default OFF)
+# Enable the marker-COUNT branch of the L2 consolidation trigger. ON (the default) makes
+# _should_consolidate fire when the L1 marker pile reaches compression_consolidation_threshold;
+# OFF disables the count branch so only the opt-in size trigger can consolidate. Pool-backed
+# (compression_count_trigger_enabled) and UI-editable; the gate live-reads pool.settings so a
+# UI save applies without restart.
+COMPRESSION_COUNT_TRIGGER_ENABLED: bool = os.getenv('AGENT_CASCADE_COMPRESSION_COUNT_TRIGGER_ENABLED',
+                                                    'true').lower() in ('1', 'true', 'yes',
+                                                        'on')  # Enable the marker-count L2 consolidation trigger (default ON)
 COMPRESSION_MAX_CONSOLIDATION_TOKENS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_MAX_CONSOLIDATION_TOKENS',
                                                           100000))  # Max tokens for consolidation input before aborting
 

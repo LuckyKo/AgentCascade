@@ -265,6 +265,10 @@ const POOL_SETTINGS_MAP = [
   { id: '#setting-compression-proactive-threshold', prop: 'value', key: 'compression_proactive_threshold' },
   { id: '#setting-compression-context-reserve-tokens', prop: 'value', key: 'compression_context_reserve_tokens' },
   { id: '#setting-compression-review-max-retries', prop: 'value', key: 'compression_review_max_retries' },
+  { id: '#setting-compression-size-trigger-enabled', prop: 'checked', key: 'compression_size_trigger_enabled' },
+  { id: '#setting-compression-consolidation-threshold', prop: 'value', key: 'compression_consolidation_threshold' },
+  { id: '#setting-compression-count-trigger-enabled', prop: 'checked', key: 'compression_count_trigger_enabled' },
+  { id: '#setting-compression-marker-pile-min-tokens', prop: 'value', key: 'compression_marker_pile_min_tokens' },
   { id: '#setting-skill-bandit-weight', prop: 'value', key: 'skill_bandit_weight' },
   { id: '#setting-compression-fraction', prop: 'value', key: 'compression_fraction' },
   // Image caption mode (auto/always/off) — stored under the underscore key written by saveSettings()/getGenerateCfg()
@@ -7069,6 +7073,10 @@ function getGenerateCfg() {
   if ($('#setting-compression-fraction')) cfg.compression_fraction = Math.min(90, Math.max(10, parseInt($('#setting-compression-fraction').value) || 70));
   // 0 is a legit value (gate off) — do NOT use `|| 2`; empty input → 0, clamp to handler range 0..5.
   if ($('#setting-compression-review-max-retries')) { const _crrRaw = parseInt($('#setting-compression-review-max-retries').value, 10); cfg.compression_review_max_retries = Number.isNaN(_crrRaw) ? 0 : Math.min(5, Math.max(0, _crrRaw)); }
+  if ($('#setting-compression-size-trigger-enabled')) cfg.compression_size_trigger_enabled = $('#setting-compression-size-trigger-enabled').checked;
+  if ($('#setting-compression-consolidation-threshold')) { const _cct = parseInt($('#setting-compression-consolidation-threshold').value, 10); cfg.compression_consolidation_threshold = Number.isNaN(_cct) ? 8 : Math.min(100, Math.max(3, _cct)); }
+  if ($('#setting-compression-count-trigger-enabled')) cfg.compression_count_trigger_enabled = $('#setting-compression-count-trigger-enabled').checked;
+  if ($('#setting-compression-marker-pile-min-tokens')) { const _mpm = parseInt($('#setting-compression-marker-pile-min-tokens').value, 10); cfg.compression_marker_pile_min_tokens = Number.isNaN(_mpm) ? 65000 : Math.max(0, _mpm); }
 
   // Skill bandit weight (BUG_0417): 0.0 = off (byte-identical precision path); >0 enables the
   // rank-only bandit re-rank. Clamp to [0,1]; empty/NaN input → 0.0 (off).

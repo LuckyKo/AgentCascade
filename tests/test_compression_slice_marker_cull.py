@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -96,6 +97,22 @@ def _pile_budget(effective_limit, min_tokens=None):
     )
 
 
+def _pool(size_trigger_enabled=False, pile_min_tokens=None):
+    """SlicePool harness + a pool.settings namespace the gate live-reads (BUG_0464).
+
+    The size branch is opt-in: size-trigger tests must pass ``_pool(True)``.
+    ``pile_min_tokens`` pins the marker-pile token-budget floor on ``pool.settings`` so the
+    gate's live-read picks it up; omit it (None) and the gate falls back to the module
+    constant, exercising the no-pool-value path.
+    """
+    p = SlicePool()
+    p.settings = SimpleNamespace(
+        compression_size_trigger_enabled=size_trigger_enabled,
+        compression_consolidation_threshold=COMPRESSION_CONSOLIDATION_THRESHOLD,
+        compression_marker_pile_min_tokens=pile_min_tokens)
+    return p
+
+
 class TestNoSilentL1Loss:
     """All un-subsumed markers survive in slice_history_for_llm."""
 
@@ -141,7 +158,7 @@ class TestSizeTriggeredConsolidation:
         # Simulate a marker pile strictly above pile_budget tokens
         with patch.object(compression_core, '_count_message_tokens', return_value=pile_budget + 500):
             should_run, reason = compression_core._should_consolidate(
-                SlicePool(), 'agent', hist, marker_indices, effective_limit=effective_limit)
+                _pool(True), 'agent', hist, marker_indices, effective_limit=effective_limit)
         assert should_run is True
         assert 'pile' in reason
 
@@ -153,11 +170,14 @@ class TestSizeTriggeredConsolidation:
         assert should_run is False
 
     def test_disabled_when_budget_pct_zero(self):
+        # Toggle ON so the size branch is entered and the PCT<=0 guard is actually
+        # evaluated; a bare pool defaults the toggle OFF and would short-circuit
+        # before PCT is read (making this test vacuous).
         hist = _stacked_history(3)
         with patch.object(compression_core, 'COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT', 0.0), \
              patch.object(compression_core, '_count_message_tokens', return_value=999_999):
             should_run, _ = compression_core._should_consolidate(
-                SlicePool(), 'agent', hist, [2, 3, 4], effective_limit=20_000)
+                _pool(True), 'agent', hist, [2, 3, 4], effective_limit=20_000)
         assert should_run is False
 
     def test_count_threshold_still_triggers_regardless_of_size(self):
@@ -189,10 +209,11 @@ class TestBigSessionBounded:
     WINDOW = 117_000           # mimics the observed avalanche session
     PER_MARKER_TOKENS = 2_500  # ~1-3k-token L1 summaries
     TURNS = 40
-    # Pin the pile floor to 0 so budget = 10% of WINDOW = 11_700: the original intended size
-    # trigger. This isolates the mechanism from the global COMPRESSION_MARKER_PILE_MIN_TOKENS
-    # (65k under BUG_0464), which would otherwise let the count branch fire before size and
-    # defeat the point of the test.
+    # Pin the pile floor to 0 (supplied via the pool-settings live-read, not the module
+    # constant) so budget = 10% of WINDOW = 11_700: the original intended size trigger. This
+    # isolates the mechanism from the module-global default (65k), which would otherwise let
+    # the count branch fire before size and defeat the point of the test — and it makes the
+    # test exercise the gate's live-read (the floor flows from pool.settings).
     PILE_MIN_TOKENS = 0
 
     def _drive(self, size_trigger_enabled):
@@ -214,12 +235,11 @@ class TestBigSessionBounded:
             hist.extend(_tail())
             indices = list(range(2, 2 + len(resident)))
             with patch.object(compression_core, 'COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT', pct), \
-                 patch.object(compression_core, 'COMPRESSION_MARKER_PILE_MIN_TOKENS',
-                              self.PILE_MIN_TOKENS), \
                  patch.object(compression_core, '_count_message_tokens',
                               lambda msgs: len(msgs) * self.PER_MARKER_TOKENS):
                 should_run, _reason = compression_core._should_consolidate(
-                    SlicePool(), 'agent', hist, indices, effective_limit=self.WINDOW)
+                    _pool(size_trigger_enabled, pile_min_tokens=self.PILE_MIN_TOKENS),
+                    'agent', hist, indices, effective_limit=self.WINDOW)
             if should_run:
                 consolidations += 1
                 # Modelled N->2 shrink: one L2 roll-up (covers the oldest windows) + newest.

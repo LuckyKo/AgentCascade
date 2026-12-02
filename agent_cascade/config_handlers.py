@@ -1106,6 +1106,42 @@ def _handle_compression_review_max_retries(ui_cfg: dict, agent_pool: Optional[An
         agent_pool.settings.compression_review_max_retries = val
 
 
+@register_config_handler('compression_consolidation_threshold')
+def _handle_compression_consolidation_threshold(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Clamp to >=3 (the minimum pile an N->2 consolidation can shrink) and store live.
+
+    _should_consolidate reads pool.settings.compression_consolidation_threshold live,
+    so a UI save takes effect on the next compression check without a restart.
+    """
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.compression_consolidation_threshold = max(3, int(ui_cfg['compression_consolidation_threshold']))
+
+
+@register_config_handler('compression_size_trigger_enabled')
+def _handle_compression_size_trigger_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Toggle the marker-pile token-budget L2 trigger (default OFF = count-only)."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.compression_size_trigger_enabled = bool(ui_cfg['compression_size_trigger_enabled'])
+
+
+@register_config_handler('compression_count_trigger_enabled')
+def _handle_compression_count_trigger_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Toggle the marker-count L2 consolidation trigger (default ON; OFF = size-trigger-only)."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.compression_count_trigger_enabled = bool(ui_cfg['compression_count_trigger_enabled'])
+
+
+@register_config_handler('compression_marker_pile_min_tokens')
+def _handle_compression_marker_pile_min_tokens(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Clamp to >=0 and store the marker-pile token-budget floor live.
+
+    Clamp is 0-tolerant — ``max(0, …)`` NOT ``max(1, …)``: 0 is a legitimate floor meaning
+    "no minimum; the budget is purely the window-percentage slice".
+    """
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.compression_marker_pile_min_tokens = max(0, int(ui_cfg['compression_marker_pile_min_tokens']))
+
+
 def apply_skill_bandit_weight(value: float) -> None:
     """Live-patch the skill-hint bandit weight into its consumer namespace (BUG_0417).
 

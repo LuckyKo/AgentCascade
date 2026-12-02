@@ -1957,7 +1957,6 @@ class TelemetryCollector:
 
         self._write_event(event)
 
-
     def record_hint(
         self,
         instance_name: str,

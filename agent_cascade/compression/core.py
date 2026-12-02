@@ -169,15 +169,39 @@ def _should_consolidate(
 
     Consolidation collapses ``N -> 2`` markers (subsuming ``N - 1`` oldest into 1 L2 and
     keeping the newest), so at least 3 markers are required for the size trigger to shrink
-    the pile. When ``COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT <= 0``, only the count
-    threshold applies.
+    the pile. The count threshold and both enable toggles are live-read from
+    ``pool.settings`` (UI-editable); each falls back to its production default when the pool
+    carries no PoolSettings — the ``isinstance`` guards keep mock/bare pools on those
+    defaults. The count branch is ON by default (``compression_count_trigger_enabled``);
+    the size branch is opt-in (``compression_size_trigger_enabled``, default OFF) — when ON
+    it additionally fires when the pile tokens exceed the budget, and
+    ``COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT <= 0`` disables it too.
     """
     from agent_cascade.settings import COMPRESSION_CONSOLIDATION_THRESHOLD
 
+    pool_settings = getattr(agent_pool, 'settings', None)
+    # Live-read N so UI edits apply without a restart. The isinstance guard keeps
+    # mock/hand-built pools on the module constant (a MagicMock auto-attribute would
+    # otherwise win the ``>=`` comparison with a truthy mock).
+    threshold = getattr(pool_settings, 'compression_consolidation_threshold', None)
+    if not isinstance(threshold, int):
+        threshold = COMPRESSION_CONSOLIDATION_THRESHOLD
+
+    # Live-read the count-branch toggle so UI edits apply without a restart. The isinstance
+    # guard keeps mock/bare pools on the production default (True = ON): a MagicMock
+    # auto-attribute would otherwise be truthy but not a real bool, and must not flip the
+    # gate off when a test pool never sets it.
+    count_enabled = getattr(pool_settings, 'compression_count_trigger_enabled', True)
+    if not isinstance(count_enabled, bool):
+        count_enabled = True
+
     marker_count = len(marker_indices)
-    if marker_count >= COMPRESSION_CONSOLIDATION_THRESHOLD:
-        return True, f"count {marker_count} >= {COMPRESSION_CONSOLIDATION_THRESHOLD}"
-    if marker_count < 3 or COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT <= 0:
+    if count_enabled and marker_count >= threshold:
+        return True, f"count {marker_count} >= {threshold}"
+    # Size trigger is opt-in (default OFF): with the toggle off only the count branch applies.
+    if (marker_count < 3
+            or not getattr(pool_settings, 'compression_size_trigger_enabled', False)
+            or COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT <= 0):
         return False, ''
     try:
         pile_tokens = _count_message_tokens([history[i] for i in marker_indices])
@@ -189,8 +213,14 @@ def _should_consolidate(
             effective_limit = _resolve_effective_limit(agent_pool, target_agent_name)
         except Exception:
             effective_limit = DEFAULT_MAX_INPUT_TOKENS
+    # Live-read the marker-pile token-budget floor so UI edits apply without a restart. The
+    # isinstance guard keeps mock/hand-built pools on the module constant (a MagicMock
+    # auto-attribute would otherwise win the max() comparison with a truthy mock).
+    pile_min_tokens = getattr(pool_settings, 'compression_marker_pile_min_tokens', None)
+    if not isinstance(pile_min_tokens, int):
+        pile_min_tokens = COMPRESSION_MARKER_PILE_MIN_TOKENS
     pile_budget = max(
-        COMPRESSION_MARKER_PILE_MIN_TOKENS,
+        pile_min_tokens,
         int(effective_limit * COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT / 100),
     )
     if pile_tokens > pile_budget:

@@ -477,6 +477,22 @@
                     <span title="Extra consolidation attempts after the L2 compaction reviewer flags a LOSS verdict (each round costs a consolidation + a review). 0 = disabled (no re-consolidation; the reviewer gate is off entirely).">L2 Compression Review Rounds</span>
                     <input autocomplete="off" type="number" id="setting-compression-review-max-retries" min="0" max="5" step="1" value="2" />
                     </label>
+                    <label class="setting-field toggle-field">
+                    <span title="Additionally trigger L2 consolidation when the stacked L1 marker pile exceeds its token budget. Off (default) = consolidate on marker count only.">Size-Triggered L2 Consolidation</span>
+                    <input autocomplete="off" type="checkbox" id="setting-compression-size-trigger-enabled" />
+                    </label>
+                    <label class="setting-field">
+                    <span title="Consolidate the L1 marker pile when it reaches this many markers (N -> 2 roll-up). Minimum 3 = smallest pile a roll-up can shrink.">L2 Consolidation Marker Threshold</span>
+                    <input autocomplete="off" type="number" id="setting-compression-consolidation-threshold" min="3" max="100" step="1" value="8" />
+                    </label>
+                    <label class="setting-field toggle-field">
+                    <span title="Fire L2 consolidation once the L1 marker pile reaches the marker threshold. On (default) = the marker-count trigger applies; Off = the count branch never fires, so consolidation happens only via the opt-in size trigger.">Count-Triggered L2 Consolidation</span>
+                    <input autocomplete="off" type="checkbox" id="setting-compression-count-trigger-enabled" checked />
+                    </label>
+                    <label class="setting-field">
+                    <span title="Floor (tokens) for the marker-pile token budget used by the size trigger. The pile is consolidated once its tokens exceed this floor OR the window-percentage budget, whichever is larger. 0 = no floor. Ignored while the size trigger is off.">Marker-Pile Size Trigger Floor (tokens)</span>
+                    <input autocomplete="off" type="number" id="setting-compression-marker-pile-min-tokens" min="0" max="1000000" step="1000" value="65000" />
+                    </label>
                     <label class="setting-field">
                     <span title="% of conversation history to discard when compressing">Compression Percentage (%)</span>
                     <input autocomplete="off" type="number" id="setting-compression-fraction" min="10" max="90" step="1" value="70" />
@@ -1084,7 +1100,7 @@
                     </div>
                     <div class="telemetry-card">
                       <div class="telemetry-label">Compressions</div>
-                      <div class="telemetry-value" id="telem-compressions">0</div>
+                    <div class="telemetry-value" id="telem-compressions">0</div>
                     </div>
                     <div class="telemetry-card">
                       <div class="telemetry-label" title="Non-empty hint blocks delivered to the model this session">Hints Posted</div>
