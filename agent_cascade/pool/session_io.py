@@ -698,16 +698,13 @@ class SessionIOMixin:
             )
             self._self_heal_restored_metadata(new_inst, cleaned, instance_name)
 
-        # [BUG_0467] Clear any orphaned terminated_instances membership for the
-        # (re)loaded root. A prior termination (DMS holder-pass, or the multi-root
-        # exclude_caller restore at session_io.py:167) can leave the NAME in
-        # pool.terminated_instances while the fresh instance object is clean
-        # (state=IDLE, is_terminated=False). is_instance_terminated's `in_set` term
-        # (pool/slots.py:464) then reports True -> _is_terminal_stop short-circuits
-        # `continue` with no LLM call, leaving the root stuck IDLE. Placed AFTER
-        # _state_lock is released: _pool_lock must never be nested inside
-        # _state_lock (lock-ordering gotcha, see
-        # .agent_lessons/independent-review-lock-ordering-gotcha.md).
+        # Clear any orphaned terminated_instances membership for the (re)loaded root.
+        # A prior termination can leave the NAME in pool.terminated_instances while the
+        # freshly created instance object is clean (state=IDLE, is_terminated=False); the
+        # terminated-check's "name-in-set" term then reports the root terminated, so its
+        # turn loop short-circuits with no LLM call and the root stays stuck IDLE.
+        # Discard AFTER _state_lock is released: _pool_lock must never be nested inside
+        # _state_lock (lock-ordering invariant).
         with self._pool_lock:
             self.terminated_instances.discard(instance_name)
 
@@ -855,7 +852,7 @@ class SessionIOMixin:
         # A session-restored instance must carry _pool_ref,
         # or release_slot_permit's router recovery (_get_router_from_holder) returns None and
         # the single _last_released_endpoint write is skipped — leaving the global marker stale
-        # so Tier 1.5 hands the next endpointless agent a foreign model. Mirrors create_instance()
+        # so the next endpointless agent would be handed a foreign model. Mirrors create_instance()
         # and find_or_create_instance(), which set it on `self` (the AgentPool); done inside the
         # same state lock that installs the instance.
         new_inst._pool_ref = self
@@ -877,20 +874,19 @@ class SessionIOMixin:
             new_inst._discovered_mcp_tools = []
             new_inst._unloaded_mcp_tools = []
 
-        # BUG_0455 (Phase 2 + 4a): restore per-session work folders from the log's
-        # machine-readable metadata dict (see logger.AgentInstanceLogger, which now writes
-        # them at save time). Two planes, both needed (report F5):
-        #   Phase 2 — stash on the instance so the display builder shows the SAVED folders,
+        # Restore per-session work folders from the log's machine-readable metadata dict
+        # (written at save time by logger.AgentInstanceLogger). Two planes, both needed:
+        #   Display — stash on the instance so the display builder shows the SAVED folders,
         #             not the (possibly divergent) current global OM.
-        #   Phase 4a — swap the live operation_manager so enforcement (path_security
-        #             allow-list + code-interpreter mounts, which read the live OM) grants
-        #             the SAME set the prompt claims. A display-only restore would leave the
-        #             restored agent told one folder set while being granted another.
+        #   Enforcement — swap the live operation_manager so path_security's allow-list +
+        #             code-interpreter mounts (which read the live OM) grant the SAME set the
+        #             prompt claims. A display-only restore would leave the restored agent
+        #             told one folder set while being granted another.
         # This runs under self._execution._state_lock (caller contract), which is exactly
         # where mutating the single pool-wide OM singleton is safe. It is the single-active-
         # session enforcement path: with concurrent live sessions holding different folder
-        # sets, this clobbers the global — per-instance folder views (Phase 4b) are the
-        # multi-session-safe future enhancement, flagged here rather than silently ignored.
+        # sets, this clobbers the global; per-instance folder views are the multi-session-safe
+        # future enhancement, noted here rather than silently ignored.
         saved_ro = (metadata or {}).get('extra_work_folders_ro') or []
         saved_rw = (metadata or {}).get('extra_work_folders_rw') or []
         if saved_ro or saved_rw:
@@ -901,30 +897,29 @@ class SessionIOMixin:
                     om.set_extra_work_folders(saved_ro, saved_rw)
                 except Exception as e:  # must never abort a load
                     logger.warning(f'[WORK FOLDERS] global OM swap on load failed for {instance_name}: {e}')
-        # BUG_0456 (Phase 2 + 3a): restore a session's own per-agent-class endpoint fallback
-        # lists. Persisted by logger.AgentInstanceLogger as a normalized {class: [endpoint_id]}
-        # snapshot at save time (see Phase 1). Unlike work folders there is NO display plane
-        # (endpoint lists never render into the Session Metadata block) — this is a two-plane
-        # (persist + enforcement) fix. Two steps:
-        #   Phase 2 — stash the raw snapshot on the instance so callers / a future per-instance
-        #             override (Phase 3b) can see what THIS session actually saved.
-        #   Phase 3a — single-session global swap: for each class, trim the saved list against
-        #             the LIVE api_router.endpoints keys + USE_LAST_ENDPOINT (endpoint ids are
-        #             uuid4s, so a recreated endpoint has a new id and any stale saved id must
-        #             be dropped), then feed it through api_router.set_agent_priorities so the
-        #             normal validation / _agent_types_with_priorities bookkeeping / cursor reset
-        #             / _save run — never poke the dict directly. Opt-in gate: restore a class
-        #             ONLY when its trimmed list EQUALS the current global for that class, i.e.
-        #             the user did NOT change the fallback config since save. If they differ, the
-        #             current global is newer — leave it untouched (prefer current, no clobber).
+        # Restore a session's own per-agent-class endpoint fallback lists. Persisted by
+        # logger.AgentInstanceLogger as a normalized {class: [endpoint_id]} snapshot at save
+        # time. Unlike work folders there is NO display plane (endpoint lists never render into
+        # the Session Metadata block) — this is a persist + enforcement fix. Two steps:
+        #   Stash — keep the raw snapshot on the instance so callers / a future per-instance
+        #           override can see what THIS session actually saved.
+        #   Swap — single-session global: for each class, trim the saved list against the LIVE
+        #           api_router.endpoints keys + USE_LAST_ENDPOINT (endpoint ids are uuid4s, so a
+        #           recreated endpoint has a new id and any stale saved id must be dropped), then
+        #           feed it through api_router.set_agent_priorities so the normal validation /
+        #           _agent_types_with_priorities bookkeeping / cursor reset / _save run — never
+        #           poke the dict directly. Opt-in gate: restore a class ONLY when its trimmed
+        #           list EQUALS the current global for that class, i.e. the user did NOT change
+        #           the fallback config since save. If they differ, the current global is newer —
+        #           leave it untouched (prefer current, no clobber).
         # Like the folder swap above, this mutates the one global router under _state_lock, so
-        # concurrent sessions holding a different snapshot would clobber each other — per-instance
-        # overrides (Phase 3b) are the multi-session-safe future, flagged here not hidden.
+        # concurrent sessions holding a different snapshot would clobber each other; per-instance
+        # overrides are the multi-session-safe future, noted here not hidden.
         saved_priorities = (metadata or {}).get('agent_priorities_snapshot')
         # isinstance(dict) guard: fresh logs carry no key (None) and MagicMock test doubles
         # auto-create a truthy NON-dict attribute; both must fall through to a strict no-op.
         if isinstance(saved_priorities, dict) and saved_priorities:
-            new_inst._saved_agent_priorities = dict(saved_priorities)  # Phase 2 stash
+            new_inst._saved_agent_priorities = dict(saved_priorities)  # stash plane
             api_router = getattr(self, 'api_router', None)
             if api_router is not None:
                 try:
