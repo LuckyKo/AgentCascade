@@ -356,6 +356,18 @@ class ConfigPersistMixin:
                     except (ValueError, TypeError):
                         pass
 
+                # BUG_0469: relevance/recency auto-load gate + band → restore into llm_cfg.
+                val = data.pop('memory_hint_skill_relevance_gate', None)
+                if val is not None:
+                    self.llm_cfg['memory_hint_skill_relevance_gate'] = bool(val)
+
+                val = data.pop('memory_hint_skill_relevance_band', None)
+                if val is not None:
+                    try:
+                        self.llm_cfg['memory_hint_skill_relevance_band'] = max(0.0, min(1.0, float(val)))
+                    except (ValueError, TypeError):
+                        pass
+
                 # ── Skill invalidation (adaptive count-cap) — restore 4 keys into llm_cfg ──
                 val = data.pop('skill_auto_invalidate_enabled', None)
                 if val is not None:

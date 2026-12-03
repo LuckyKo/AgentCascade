@@ -10,7 +10,7 @@ neighbor:
 Each must appear in every derived registry surface at once (source ``_POOL_KEYS``,
 the derived ``POOL_SETTINGS_KEYS`` save-trigger set, the ``SETTINGS_REGISTRY`` spec
 table, the auto-seeded dataclass default, and a registered config handler).
-``validate_registry()`` enforces the count drift-guard (128) and bidirectional
+``validate_registry()`` enforces the count drift-guard (130) and bidirectional
 handler coverage, so it must pass.
 """
 
@@ -120,8 +120,8 @@ class TestHandlerMissingKey:
 class TestRegistryIntegrity:
 
     def test_pinned_count_bumped_for_two_new_keys(self):
-        """The drift guard must have been raised to 128 for the two new keys."""
-        assert _POOL_SETTINGS_KEY_COUNT == 128
+        """The drift guard must have been raised to 130 for the two new keys."""
+        assert _POOL_SETTINGS_KEY_COUNT == 130
         assert len(POOL_SETTINGS_KEYS) == _POOL_SETTINGS_KEY_COUNT
 
     def test_validate_registry_passes(self):

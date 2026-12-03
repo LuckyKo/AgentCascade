@@ -840,6 +840,28 @@ def _handle_memory_hint_skill_autoload_threshold(ui_cfg: dict, agent_pool: Optio
         agent_pool.llm_cfg['memory_hint_skill_autoload_threshold'] = max(1, val)
 
 
+@register_config_handler('memory_hint_skill_relevance_gate')
+def _handle_memory_hint_skill_relevance_gate(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """OFF-by-default toggle (BUG_0469) replacing the fixed count-threshold auto-load with a
+    per-turn relevance/recency gate (score >= band OR count >= REPEAT_BAR). Stored on
+    pool.llm_cfg like the rest of the memory-hint family; read live via _settings()."""
+    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
+        agent_pool.llm_cfg['memory_hint_skill_relevance_gate'] = bool(
+            ui_cfg.get('memory_hint_skill_relevance_gate', False))
+
+
+@register_config_handler('memory_hint_skill_relevance_band')
+def _handle_memory_hint_skill_relevance_band(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Relevance-score threshold in [0,1] the gate uses to auto-load on FIRST relevant hit
+    (BUG_0469). Clamped to [0,1]; default 0.5 (untuned — tune via SKILL_CONVERSION_METRIC)."""
+    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
+        try:
+            val = float(ui_cfg.get('memory_hint_skill_relevance_band', 0.5))
+        except (TypeError, ValueError):
+            val = 0.5
+        agent_pool.llm_cfg['memory_hint_skill_relevance_band'] = max(0.0, min(1.0, val))
+
+
 # ── Skill invalidation handlers (adaptive count-cap, plan §7) ───────────────
 @register_config_handler('skill_auto_invalidate_enabled')
 def _handle_skill_auto_invalidate_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:

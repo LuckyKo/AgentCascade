@@ -75,7 +75,9 @@ _POOL_KEYS: Tuple[str, ...] = (
     'max_auto_rollbacks', 'max_cli_agent_children', 'max_images_for_llm', 'max_nesting_depth', 'max_parallel_agents', 'max_turns',
     'max_workers', 'memory_hint_cooldown_seconds', 'memory_hint_enabled', 'memory_hint_max_entries',
     'memory_hint_query_chars', 'memory_hint_skill_autoload_enabled',
-    'memory_hint_skill_autoload_threshold', 'memory_hint_skill_suggestions', 'memory_hint_skill_threshold',
+    'memory_hint_skill_autoload_threshold',
+    'memory_hint_skill_relevance_band', 'memory_hint_skill_relevance_gate',
+    'memory_hint_skill_suggestions', 'memory_hint_skill_threshold',
     'memory_hint_threshold', 'read_file_max_chars', 'retry_base_delay', 'retry_max_attempts', 'retry_max_delay',
     'safe_mode_auto_ram_floor_mb', 'safe_mode_auto_vram_floor_mb', 'security_check_timeout',
     'shell_char_limit', 'skill_active_max_cap', 'skill_active_min_cap', 'skill_active_target_k',
@@ -139,6 +141,7 @@ _LLM_CFG_SOURCED: FrozenSet[str] = frozenset({
     'memory_hint_query_chars', 'memory_hint_cooldown_seconds', 'memory_hint_skill_suggestions',
     'memory_hint_skill_threshold', 'memory_hint_skill_autoload_enabled',
     'memory_hint_skill_autoload_threshold',
+    'memory_hint_skill_relevance_gate', 'memory_hint_skill_relevance_band',
     'skill_auto_invalidate_enabled', 'skill_active_target_k', 'skill_active_min_cap',
     'skill_active_max_cap',
     'skill_cache_active_enabled', 'skill_cache_commit_enabled',
@@ -230,6 +233,8 @@ _SEED_DEFAULTS: Dict[str, Any] = {
     # at which a not-yet-loaded hinted skill is auto-loaded.
     'memory_hint_skill_autoload_enabled': True,
     'memory_hint_skill_autoload_threshold': 3,
+    'memory_hint_skill_relevance_gate': False,
+    'memory_hint_skill_relevance_band': 0.5,
     'skill_auto_invalidate_enabled': True,
     # Task-aware skill cache — master toggle (active) and commit mode both ON by default.
     'skill_cache_active_enabled': True,
@@ -550,7 +555,7 @@ def spec(key: str) -> SettingSpec:
 
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
-_POOL_SETTINGS_KEY_COUNT: int = 128
+_POOL_SETTINGS_KEY_COUNT: int = 130
 _EXTRA_PERSIST_KEY_COUNT: int = 5
 
 

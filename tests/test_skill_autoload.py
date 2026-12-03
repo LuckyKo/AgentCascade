@@ -14,7 +14,10 @@ exercised here is the same one ``load_skill`` and the memory-hint auto-loader sh
 """
 
 import logging
+import threading
+import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -218,6 +221,195 @@ def test_c1_config_defaults_and_parse():
     CONFIG_HANDLERS['memory_hint_skill_autoload_threshold'](
         {'memory_hint_skill_autoload_threshold': 0}, pool4, [])
     assert pool4.llm_cfg['memory_hint_skill_autoload_threshold'] == 1
+
+    # BUG_0469 relevance-gate keys: registry SSOT + defaults + parse + band clamp.
+    assert 'memory_hint_skill_relevance_gate' in SETTINGS_REGISTRY
+    assert SETTINGS_REGISTRY['memory_hint_skill_relevance_gate'].value_source == 'llm_cfg'
+    assert 'memory_hint_skill_relevance_band' in SETTINGS_REGISTRY
+    assert SETTINGS_REGISTRY['memory_hint_skill_relevance_band'].value_source == 'llm_cfg'
+
+    # defaults when absent: gate False (OFF), band 0.5
+    g_pool = SimpleNamespace(llm_cfg={})
+    CONFIG_HANDLERS['memory_hint_skill_relevance_gate']({}, g_pool, [])
+    CONFIG_HANDLERS['memory_hint_skill_relevance_band']({}, g_pool, [])
+    assert g_pool.llm_cfg['memory_hint_skill_relevance_gate'] is False
+    assert g_pool.llm_cfg['memory_hint_skill_relevance_band'] == 0.5
+
+    # gate parses truthy string to bool; band parses string, clamps to [0,1], bad → default.
+    g2 = SimpleNamespace(llm_cfg={})
+    CONFIG_HANDLERS['memory_hint_skill_relevance_gate'](
+        {'memory_hint_skill_relevance_gate': 'true'}, g2, [])
+    CONFIG_HANDLERS['memory_hint_skill_relevance_band']({'memory_hint_skill_relevance_band': '0.65'}, g2, [])
+    assert g2.llm_cfg['memory_hint_skill_relevance_gate'] is True
+    assert g2.llm_cfg['memory_hint_skill_relevance_band'] == 0.65
+    g3 = SimpleNamespace(llm_cfg={})
+    CONFIG_HANDLERS['memory_hint_skill_relevance_band']({'memory_hint_skill_relevance_band': '1.5'}, g3, [])
+    assert g3.llm_cfg['memory_hint_skill_relevance_band'] == 1.0        # clamped to max
+    g4 = SimpleNamespace(llm_cfg={})
+    CONFIG_HANDLERS['memory_hint_skill_relevance_band']({'memory_hint_skill_relevance_band': 'x'}, g4, [])
+    assert g4.llm_cfg['memory_hint_skill_relevance_band'] == 0.5        # invalid → default
+
+# ── BUG_0469 §4.2: relevance/recency auto-load gate (new toggle, default OFF) ──────────
+# The gate replaces the fixed count-threshold with `score >= band OR count >= REPEAT_BAR`
+# when `skill_relevance_gate` is ON. Settings are read via settings.get(...) — the OFF path
+# (no skill_relevance_gate key) runs the verbatim count-threshold branch, so existing A1-A6
+# above are the byte-identity proof. REPEAT_BAR is the manager module constant (==2).
+
+
+def _gate_settings(band=0.5):
+    """Gate-ON settings dict; band controls the relevance threshold."""
+    return {
+        'skill_autoload_enabled': True,
+        'skill_autoload_threshold': 3,
+        'skill_relevance_gate': True,
+        'skill_relevance_band': band,
+    }
+
+
+def test_gate_on_relevant_skill_loads_even_below_count():
+    """Gate ON, score >= band, count 1 (way below both the old threshold AND REPEAT_BAR):
+    loads. This is the whole point of the gate — a clearly-relevant skill loads immediately
+    instead of waiting for repeat hints."""
+    inst = _inst()
+    enq = []
+    mgr = _mgr_for(_make_inject_pool(inst, enq))
+    mgr._maybe_autoload_skills(
+        inst, 'Main', ['skill-a'], {'skill-a': 1}, set(), _gate_settings(0.5),
+        {'skill-a': 0.80})
+    assert len(enq) == 1, enq
+    assert inst._loaded_skill_names == ['skill-a']
+
+
+def test_gate_on_irrelevant_skill_not_loaded(caplog):
+    """Gate ON, score < band AND count < REPEAT_BAR → NOT loaded, and an INFO skip line
+    records the score/band/counts for band tuning (the off case is now observable)."""
+    inst = _inst()
+    enq = []
+    mgr = _mgr_for(_make_inject_pool(inst, enq))
+    with caplog.at_level(logging.INFO):
+        mgr._maybe_autoload_skills(
+            inst, 'Main', ['skill-a'], {'skill-a': 1}, set(), _gate_settings(0.5),
+            {'skill-a': 0.30})
+    assert enq == []
+    assert inst._loaded_skill_names is None
+    skip = [r.getMessage() for r in caplog.records if 'relevance gate skip' in r.getMessage()]
+    assert len(skip) == 1, skip
+    assert 'skill-a' in skip[0] and 'score=0.300' in skip[0] and 'band=0.50' in skip[0]
+
+
+def test_gate_on_recency_bar_loads_low_score_skill():
+    """Gate ON, score < band (irrelevant this turn) BUT count >= REPEAT_BAR → loads.
+    Recency alone carries the load when the skill keeps being hinted; pins REPEAT_BAR == 2
+    (count exactly 2 crosses the bar)."""
+    from agent_cascade.memory_hint.manager import REPEAT_BAR
+    assert REPEAT_BAR == 2  # the value the test below is calibrated against
+    inst = _inst()
+    enq = []
+    mgr = _mgr_for(_make_inject_pool(inst, enq))
+    mgr._maybe_autoload_skills(
+        inst, 'Main', ['skill-a'], {'skill-a': REPEAT_BAR}, set(), _gate_settings(0.5),
+        {'skill-a': 0.10})
+    assert len(enq) == 1, enq
+    assert inst._loaded_skill_names == ['skill-a']
+
+
+def test_gate_on_no_double_load_real_inst():
+    """BUG_0469 no-double-load guard on a REAL _inst (not a MagicMock, so an auto-created
+    attribute can't mask a missing guard): a skill already in `loaded` is never re-injected
+    even when its score clears the band. Asserts the enqueue list stays empty and
+    inst._loaded_skill_names is untouched."""
+    inst = _inst()
+    inst._loaded_skill_names = ['skill-a']       # already loaded this session (lowercase)
+    enq = []
+    mgr = _mgr_for(_make_inject_pool(inst, enq))
+    mgr._maybe_autoload_skills(
+        inst, 'Main', ['skill-a'], {'skill-a': 1}, {'skill-a'}, _gate_settings(0.5),
+        {'skill-a': 0.99})
+    assert enq == [], 'already-loaded skill must not be re-injected'
+    assert inst._loaded_skill_names == ['skill-a']  # not mutated
+
+
+def test_gate_off_runs_verbatim_count_threshold():
+    """OFF is byte-identical: with the gate key absent, a score-high but count-low skill
+    does NOT load (old threshold rules), and a count-that-crosses skill DOES — i.e. the
+    scores dict is ignored entirely on the OFF path."""
+    inst = _inst()
+    enq = []
+    mgr = _mgr_for(_make_inject_pool(inst, enq))
+    off = {'skill_autoload_enabled': True, 'skill_autoload_threshold': 3}
+    # score 1.0 but count 2 < 3 → OFF path ignores score → no load
+    mgr._maybe_autoload_skills(inst, 'Main', ['skill-a'], {'skill-a': 2}, set(), off,
+                               {'skill-a': 1.0})
+    assert enq == []
+    # count crosses threshold → loads exactly as the pre-gate code did
+    mgr._maybe_autoload_skills(inst, 'Main', ['skill-a'], {'skill-a': 3}, set(), off,
+                               {'skill-a': 1.0})
+    assert len(enq) == 1, enq
+
+
+def test_score_threaded_to_gate_real_process_job_call_site():
+    """Wiring proof: _process_job reads self._last_skill_match_scores and passes it as the
+    scores arg to _maybe_autoload_skills. We patch only the two SUB-PIPELINES + render +
+    deliver + the consumer (to capture args), so the REAL line-1115 read → line-1206/1207
+    pass is exercised. SENTINEL reaches the consumer only through that real wiring, so this
+    fails if the read or the arg is dropped."""
+    SENTINEL = {'skill-a': 0.77}
+    inst = SimpleNamespace(
+        state='READY', _compression_lock=threading.RLock(),
+        _recently_hinted={}, _recently_skill_hinted={}, _skill_hint_counts={},
+        _loaded_skill_names=None, _last_skill_hint_turn=-1, _last_memory_hint_turn=-1)
+    pool = SimpleNamespace(
+        llm_cfg={'memory_hint_enabled': True, 'memory_hint_skill_relevance_gate': True},
+        get_instance=lambda name: inst,
+        skill_manager=None)
+    mgr = MemoryHintManager(pool)
+
+    captured = {}
+
+    def _fake_autoload(i, nm, names, counts, loaded, settings, scores):
+        captured['scores'] = scores
+        captured['names'] = names
+
+    def _fake_match(job, settings, i):
+        # Mirror production's contract: the skill sub-pipeline populates the stash.
+        mgr._last_skill_match_scores = SENTINEL
+        return ['skill-a']
+
+    with patch.object(mgr, '_match_memories', return_value=([], [])), \
+            patch.object(mgr, '_match_skills_for_hint', side_effect=_fake_match), \
+            patch.object(mgr, '_build_combined', return_value='Suggested skill:\n  - skill-a'), \
+            patch.object(mgr, '_finalize_inline_handle'), \
+            patch.object(mgr, '_maybe_autoload_skills', side_effect=_fake_autoload):
+        mgr._process_job({'instance_name': 'Main', 'query': 'q', 'turn': 1,
+                          'submitted_at': time.monotonic()})
+
+    assert captured.get('names') == ['skill-a'], captured
+    assert captured.get('scores') == SENTINEL, (
+        f'stash not threaded to autoload gate: got {captured.get('scores')!r}')
+
+
+def test_settings_hydrates_relevance_keys():
+    """Regression guard for BUG_0469 defect #1: _settings() must map the PREFIXED llm_cfg keys
+    to the UNPREFIXED keys _maybe_autoload_skills reads. If this mapping is dropped the gate is
+    inert — settings.get('skill_relevance_gate', False) returns False forever. Uses a REAL dict
+    for llm_cfg (a MagicMock's .get() auto-creates truthy children and would mask the bug)."""
+    from agent_cascade.memory_hint.manager import MemoryHintManager
+
+    mgr = MemoryHintManager.__new__(MemoryHintManager)  # avoid __init__ side effects
+    mgr._pool = SimpleNamespace(llm_cfg={
+        'memory_hint_enabled': True,
+        'memory_hint_skill_relevance_gate': True,
+        'memory_hint_skill_relevance_band': 0.7,
+    })
+    s = mgr._settings()
+    assert s['skill_relevance_gate'] is True, 'prefixed→unprefixed hydration dropped'
+    assert s['skill_relevance_band'] == 0.7, 'band hydration dropped'
+    # Defaults when keys absent (real dict, not a mock): gate OFF, band 0.5.
+    mgr2 = MemoryHintManager.__new__(MemoryHintManager)
+    mgr2._pool = SimpleNamespace(llm_cfg={})
+    s2 = mgr2._settings()
+    assert s2['skill_relevance_gate'] is False
+    assert s2['skill_relevance_band'] == 0.5
 
 
 if __name__ == '__main__':

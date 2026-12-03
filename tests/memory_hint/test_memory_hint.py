@@ -1316,13 +1316,17 @@ class TestManagerSkillHints:
 
 
 class TestSkillHintRecurrence:
-    """BUG_0225: a skill hinted N+ times recently gets a recurrence marker.
+    """BUG_0225 marker (removed in BUG_0469): a skill hinted repeatedly NO LONGER gets a
+    "hinted Nth time recently, not loaded" suffix on its hint line — that suffix was pure
+    per-tool-call noise and the repetition→load signal it made visible is fully carried by
+    the auto-load gate (BUG_0263/0469), not by hint text. ``_skill_block`` now always renders
+    ``Suggested skill:\n  - <top>``.
 
-    The per-skill counter (``inst._skill_hint_counts``) is incremented on each
-    delivery; the marker (``— hinted Nth time recently, not loaded``) appears on
-    the 3rd+ delivery and is suppressed once the skill is loaded. Cooldown normally
-    gates repeats, so each test clears ``inst._recently_skill_hinted`` between runs to
-    model the cooldown window expiring.
+    Consequence (pinned here): without the marker, repeated hints of the SAME skill that land
+    in one undrained drain window are byte-identical and collapse to a single queued warning
+    via ``_queue_tool_warning``'s identical-string dedup. The per-skill counter
+    (``inst._skill_hint_counts``) is still incremented on every delivery, so the auto-load
+    count bump is independent of this dedup.
     """
 
     @staticmethod
@@ -1370,7 +1374,7 @@ class TestSkillHintRecurrence:
             self._stub_skill_manager([('re-derive-line-ranges', SKILL_HINT_MIN_SCORE + 0.1)]))
 
     def test_single_hint_has_no_marker(self, tmp_path):
-        """A skill hinted once → no recurrence marker; counter is 1."""
+        """A skill hinted once → plain hint line, no recurrence marker; counter is 1."""
         mgr, inst = self._mgr_for(tmp_path)
         mgr._process_job(self._job(1))
         assert len(inst._tool_warnings) == 1
@@ -1379,24 +1383,24 @@ class TestSkillHintRecurrence:
         assert 'time recently' not in hint
         assert inst._skill_hint_counts['re-derive-line-ranges'] == 1
 
-    def test_third_hint_carries_recurrence_marker(self, tmp_path):
-        """Hinted 3× in one session → only the 3rd block carries the marker."""
+    def test_repeat_skill_hint_collapses_after_marker_removal(self, tmp_path):
+        """BUG_0469: with the marker gone, repeated same-skill hints in one undrained window
+        are byte-identical and collapse via _queue_tool_warning's identical-string dedup
+        (at most 2 distinct warnings here), while the counter still climbs to 3."""
         mgr, inst = self._mgr_for(tmp_path)
         for turn in (1, 2, 3):
             mgr._process_job(self._job(turn))
             self._clear_cooldown(inst)
-        assert len(inst._tool_warnings) == 3
-        first, second, third = inst._tool_warnings
-        # 1st and 2nd deliveries carry NO recurrence marker.
-        assert 'time recently' not in first
-        assert 'time recently' not in second
-        # 3rd delivery carries the marker + the not-loaded annotation.
-        assert '3rd time recently' in third
-        assert 'not loaded' in third
+        # The identical 2nd/3rd deliveries collapse — at most 2 distinct warnings survive.
+        assert len(inst._tool_warnings) <= 2
+        for w in inst._tool_warnings:
+            assert 'time recently' not in w
+            assert 'not loaded' not in w
+        # The counter is independent of the dedup collapse.
         assert inst._skill_hint_counts['re-derive-line-ranges'] == 3
 
-    def test_marker_suppressed_once_skill_loaded(self, tmp_path):
-        """A loaded skill is excluded from suggestions (dedup), so no marker appears."""
+    def test_loaded_skill_not_rehinted(self, tmp_path):
+        """A loaded skill is excluded from suggestions (dedup), so no new skill hint appears."""
         mgr, inst = self._mgr_for(tmp_path)
         mgr._process_job(self._job(1))
         self._clear_cooldown(inst)
@@ -1408,54 +1412,23 @@ class TestSkillHintRecurrence:
         mgr._process_job(self._job(3))
         # A loaded skill is dedup'd out of the suggestions (gate excludes it), so the
         # 3rd delivery produces no new skill hint (memory is in cooldown too) → no
-        # 3rd tool warning is created. The count is capped at 2, so no marker appears.
+        # 3rd tool warning is created.
         assert len(inst._tool_warnings) == 2
         for w in inst._tool_warnings:
             assert 'time recently' not in w
         assert inst._skill_hint_counts['re-derive-line-ranges'] == 2
 
-    def test_marker_uses_ordinal_for_higher_counts(self, tmp_path):
-        """The 5th delivery reports '5th time' (ordinal handling)."""
-        mgr, inst = self._mgr_for(tmp_path)
-        for turn in (1, 2, 3, 4, 5):
-            mgr._process_job(self._job(turn))
-            self._clear_cooldown(inst)
-        last = inst._tool_warnings[-1]
-        assert '5th time recently' in last
-        assert inst._skill_hint_counts['re-derive-line-ranges'] == 5
-
-    def test_skill_block_loaded_skill_omits_not_loaded_suffix(self, tmp_path):
-        """Direct _skill_block test: the loaded-set controls the 'not loaded' suffix.
-
-        The gate normally filters loaded skills out of the suggestion list, so this is
-        defense-in-depth: a loaded skill gets the marker WITHOUT the 'not loaded' claim.
-        """
+    def test_noise_suffix_removed(self, tmp_path):
+        """Direct _skill_block test: the recurrence suffix is gone for ANY count — the hint
+        line is exactly 'Suggested skill:\\n  - <top>' regardless of counts/loaded."""
         mgr, _inst = self._mgr_for(tmp_path)
         out = mgr._skill_block(['re-derive-line-ranges'],
                                {'re-derive-line-ranges': 4}, {'re-derive-line-ranges'})
-        assert 'hinted 4th time recently' in out
+        assert 'hinted' not in out
         assert 'not loaded' not in out
-        # Not in the loaded set → the 'not loaded' suffix IS appended.
-        out2 = mgr._skill_block(['re-derive-line-ranges'],
-                                {'re-derive-line-ranges': 4}, set())
-        assert 'hinted 4th time recently, not loaded' in out2
-
-    def test_skill_block_no_marker_below_threshold(self, tmp_path):
-        """A count < 3 → no recurrence marker, even if a count is provided."""
-        mgr, _inst = self._mgr_for(tmp_path)
-        out = mgr._skill_block(['x'], {'x': 2}, set())
-        assert 'time recently' not in out
-        assert out == 'Suggested skill:\n  - x'
-
-    @pytest.mark.parametrize('n,expected', [
-        (1, '1st'), (2, '2nd'), (3, '3rd'), (4, '4th'),
-        (11, '11th'), (12, '12th'), (13, '13th'),
-        (21, '21st'), (22, '22nd'), (23, '23rd'),
-        (100, '100th'), (101, '101st'), (111, '111th'),
-    ])
-    def test_ordinal(self, n, expected):
-        from agent_cascade.memory_hint.manager import _ordinal
-        assert _ordinal(n) == expected
+        assert 'autoload threshold' not in out
+        assert 'Suggested skill:' in out
+        assert out == 'Suggested skill:\n  - re-derive-line-ranges'
 
 
 # ── Worker lifecycle: respawn after stop (todo162 regression) ───────────────

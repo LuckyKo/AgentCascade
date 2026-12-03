@@ -3762,6 +3762,9 @@ if __name__ == '__main__':
         # per-session hint count at which a not-yet-loaded hinted skill auto-loads.
         'memory_hint_skill_autoload_enabled': True,
         'memory_hint_skill_autoload_threshold': 3,
+        # BUG_0469: OFF-by-default relevance/recency auto-load gate + [0,1] relevance band.
+        'memory_hint_skill_relevance_gate': False,
+        'memory_hint_skill_relevance_band': 0.5,
         # Skill invalidation (adaptive count-cap) — the startup rebalance pass runs by default.
         'skill_auto_invalidate_enabled': True,
         'skill_active_target_k': 1.0,

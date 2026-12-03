@@ -854,6 +854,14 @@
                           <span title="How many times a skill must be hinted in a session before it is auto-loaded into context (when Auto-Load is enabled). Clamped 1–10; lower loads sooner, higher is more conservative.">Auto-Load After N Hints</span>
                           <input autocomplete="off" type="number" id="setting-skill-autoload-threshold" min="1" max="10" step="1" value="3" />
                         </label>
+                        <label class="setting-field toggle-field">
+                          <span title="When ON, replaces the fixed 'Auto-Load After N Hints' count with a per-turn relevance/recency gate: auto-load a not-yet-loaded skill when its match relevance ≥ Relevance Band OR it has been hinted REPEAT_BAR (2) times. OFF (default) keeps the count-based rule unchanged.">Relevance-Gated Auto-Load</span>
+                          <input autocomplete="off" type="checkbox" id="setting-skill-relevance-gate" />
+                        </label>
+                        <label class="setting-field">
+                          <span title="Match-relevance threshold [0,1] used only when Relevance-Gated Auto-Load is ON. A skill scoring ≥ this auto-loads on its first relevant hit; otherwise the 2-hint recency bar applies. Lower = more aggressive loading. Default 0.5 (tune via conversion metric).">Relevance Band (0–1)</span>
+                          <input autocomplete="off" type="number" id="setting-skill-relevance-band" min="0" max="1" step="0.05" value="0.5" />
+                        </label>
                         <label class="setting-field">
                           <span title="Skill-hint Thompson-Sampling bandit weight [0,1]. 0 = off (default; unchanged precision re-rank). Values >0 enable the rank-only bandit re-rank LIVE (no restart).">Skill Bandit Weight (0 = off)</span>
                           <input autocomplete="off" type="number" id="setting-skill-bandit-weight" min="0" max="1" step="0.1" value="0.0" />

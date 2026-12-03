@@ -157,14 +157,13 @@ SKILL_JUNK_MIN = 0.0375   # pinned literal; was derived from SKILL_HINT_MIN_SCOR
 # max(memory_hint_cooldown_seconds, that) so a low memory-re-read cooldown can never
 # turn skill suggestions into per-turn spam.
 
+# BUG_0469: recency bar for the relevance/recency auto-load gate (ON path only). A skill
+# with a below-band relevance score is still auto-loaded once its session hint-count
+# reaches this (lower than skill_autoload_threshold) OR-bar. Fixed constant, NOT a new
+# user knob — a follow-up could promote it to a per-instance turn-ring-buffer for true
+# windowed recency (plan §2.5); until then it reuses the cumulative session count.
+REPEAT_BAR = 2
 
-def _ordinal(n: int) -> str:
-    """English ordinal for the recurrence marker (BUG_0225): 1->'1st', 2->'2nd', 3->'3rd'..."""
-    if 10 <= n % 100 <= 20:
-        suffix = 'th'
-    else:
-        suffix = {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')
-    return f'{n}{suffix}'
 
 
 # BUG_0284 (observability): structured counter for the BUG_0263 skill auto-load
@@ -315,6 +314,14 @@ class MemoryHintManager:
         self._hint_queued = 0
         self._hint_stale_dropped = 0
         self._hint_drained_into_result = 0
+
+        # BUG_0469 Option A: transient per-turn per-skill relevance scores from the LAST
+        # _match_skills_for_hint call ({name: score}, score ∈ [0,1]). Read by _process_job
+        # immediately after the call and threaded into _maybe_autoload_skills' relevance gate.
+        # Safe as a plain attribute (no lock): the production worker is single-threaded (one
+        # _run daemon pops jobs serially), so write-then-read never interleaves across jobs.
+        # Initialised to {} so the read never races an unset attribute. Never persisted.
+        self._last_skill_match_scores: Dict[str, float] = {}
 
         # Safety-net rescan trigger (plan §6.2): worker compares this each idle tick.
         self._last_config_version = -1
@@ -586,6 +593,18 @@ class MemoryHintManager:
             skill_autoload_threshold = int(cfg.get('memory_hint_skill_autoload_threshold', 3))
         except (TypeError, ValueError):
             skill_autoload_threshold = 3
+        # BUG_0469: ``skill_relevance_gate`` is the OFF-by-default toggle that replaces the
+        # fixed count-threshold auto-load with a per-turn relevance/recency gate; ``
+        # skill_relevance_band`` is the [0,1] relevance-score threshold the ON path uses.
+        # Both are llm_cfg-sourced (sibling of the autoload_* keys above) and MUST be mapped
+        # to unprefixed names here — _settings() maps every key explicitly, one line per key,
+        # with NO automatic prefix strip, so omitting them makes the consumer's
+        # settings.get('skill_relevance_gate', False) return the default forever (inert toggle).
+        skill_relevance_gate = bool(cfg.get('memory_hint_skill_relevance_gate', False))
+        try:
+            skill_relevance_band = max(0.0, min(1.0, float(cfg.get('memory_hint_skill_relevance_band', 0.5))))
+        except (TypeError, ValueError):
+            skill_relevance_band = 0.5
         return {
             'enabled': bool(cfg.get('memory_hint_enabled', False)),
             'threshold': threshold,
@@ -596,6 +615,8 @@ class MemoryHintManager:
             'skill_threshold': skill_threshold,
             'skill_autoload_enabled': skill_autoload_enabled,
             'skill_autoload_threshold': skill_autoload_threshold,
+            'skill_relevance_gate': skill_relevance_gate,
+            'skill_relevance_band': skill_relevance_band,
             # BUG_0382: same-turn delivery is active iff the module-level sub-toggle AND
             # the master memory_hint_enabled gate are both on. _process_job reads this to
             # decide whether to mark the job's handle ready (the handle only exists when
@@ -1077,6 +1098,13 @@ class MemoryHintManager:
 
         # ── Skill sub-pipeline (NEW independent gate; returns skill names) ──
         skill_names = self._match_skills_for_hint(job, settings, inst)
+        # BUG_0469 Option A: _match_skills_for_hint stashes THIS turn's surviving per-skill
+        # relevance scores on self._last_skill_match_scores just before it returns. Read it
+        # here (same worker thread → race-free) and thread it to the auto-load gate. The
+        # production worker is single-threaded (one _run daemon pops jobs serially), so this
+        # transient side-channel is never read by two jobs concurrently. OFF-path never reads
+        # it inside _maybe_autoload_skills, so default behavior is byte-identical.
+        skill_scores = self._last_skill_match_scores
 
         # Self-adapting bandit: feed THIS processed skill-hint turn's fired-indicator to the
         # in-memory fire-rate controller, so the admission bar θ_min drifts to hold TARGET_FIRE.
@@ -1167,7 +1195,8 @@ class MemoryHintManager:
         # whose established order is to run without the engine-owned compression lock held),
         # and AFTER the counts/loaded snapshot so this delivery reflects prior state. A failure
         # here must never break the hint path — _maybe_autoload_skills swallows all exceptions.
-        self._maybe_autoload_skills(inst, name, skill_names, skill_counts, loaded, settings)
+        self._maybe_autoload_skills(inst, name, skill_names, skill_counts, loaded, settings,
+                                    skill_scores)
 
         self._finalize_inline_handle(job, inst, name, hint_text)
 
@@ -1199,7 +1228,8 @@ class MemoryHintManager:
                                          skill_counts, loaded)
 
     def _maybe_autoload_skills(self, inst, name: str, skill_names: List[str],
-                              skill_counts: Dict[str, int], loaded: set, settings: dict) -> None:
+                              skill_counts: Dict[str, int], loaded: set, settings: dict,
+                              scores: Optional[Dict[str, float]] = None) -> None:
         """BUG_0263: auto-load a skill that keeps getting hinted but was never loaded.
 
         For each skill hinted this turn whose session hint-count has reached
@@ -1208,6 +1238,14 @@ class MemoryHintManager:
         uses — so the skill actually lands in the conversation instead of only being named
         in a warning header. The counts / loaded snapshot came from the locked block in
         ``_process_job``; ``loaded`` is already lower-cased.
+
+        BUG_0469: when the ``skill_relevance_gate`` toggle is ON, the fixed count-threshold
+        is replaced by a per-turn relevance/recency gate — a not-yet-loaded skill is
+        auto-loaded when its matcher relevance score (``scores``, threaded from
+        ``_match_skills_for_hint``) is >= ``skill_relevance_band`` OR its session hint-count
+        has reached ``REPEAT_BAR`` (the recency OR-branch). When the toggle is OFF (the
+        default) the count-threshold path below runs verbatim, so the default deploy is
+        byte-identical. ``scores`` defaults to None and is never read on the OFF path.
 
         Best-effort by design: the whole thing is gated on ``skill_autoload_enabled`` and
         every per-skill ``inject_skill`` call is individually guarded so a single bad skill
@@ -1221,6 +1259,32 @@ class MemoryHintManager:
         """
         if not skill_names or not settings.get('skill_autoload_enabled', True):
             return
+
+        if bool(settings.get('skill_relevance_gate', False)):
+            # BUG_0469 ON path — replaces the count-threshold with relevance/recency.
+            # Band clamped defensively (mirrors _settings() and the config handler) so a bad
+            # value can never widen the gate past [0,1] or raise into the hint path.
+            try:
+                band = max(0.0, min(1.0, float(settings.get('skill_relevance_band', 0.5))))
+            except (TypeError, ValueError):
+                band = 0.5
+            for n in skill_names:
+                if n.lower() in loaded:                       # no-double-load guard #2
+                    logger.info('[MEMORY_HINT] %s: not auto-loading skill %r '
+                                '(relevance gate: already loaded)', name, n)
+                    continue
+                score = (scores or {}).get(n, 0.0)
+                hints = skill_counts.get(n, 0)
+                if score >= band or hints >= REPEAT_BAR:
+                    self._inject_autoloaded_skill(name, n, hints)
+                else:
+                    # INFO (not DEBUG): the band is shipped untuned (0.5) and this line is
+                    # what makes band A/B-tuning observable against SKILL_CONVERSION_METRIC.
+                    logger.info('[MEMORY_HINT] %s: relevance gate skip %r '
+                                '(score=%.3f band=%.2f hints=%d < repeat_bar=%d)',
+                                name, n, score, band, hints, REPEAT_BAR)
+            return
+
         threshold = settings.get('skill_autoload_threshold', 3)
         for n in skill_names:
             if skill_counts.get(n, 0) < threshold or n.lower() in loaded:
@@ -1233,40 +1297,48 @@ class MemoryHintManager:
                              '(hints=%d, threshold=%d, loaded=%s)',
                              name, n, skill_counts.get(n, 0), threshold, n.lower() in loaded)
                 continue
+            self._inject_autoloaded_skill(name, n, skill_counts.get(n, 0))
+
+    def _inject_autoloaded_skill(self, name: str, n: str, hints: int) -> None:
+        """Best-effort inject ONE hinted skill via ``pool.inject_skill``, then classify and
+        log the outcome. Shared by the BUG_0263 count-threshold path and the BUG_0469
+        relevance/recency gate so the two branches carry a single load path (byte-identical
+        behavior). Never raises — every inject_skill failure / status is swallowed and
+        counted so a bad skill cannot break the hint-delivery path."""
+        try:
+            status, _re_enabled = self._pool.inject_skill(name, n)
+        except Exception as e:  # noqa: BLE001 — best-effort, never break the hint path
+            reason = 'exception'
+            with _AUTOLOAD_FAILURE_LOCK:
+                skill_autoload_failed_by_reason[reason] += 1
+            logger.warning('[MEMORY_HINT] %s: skill auto-load FAILED for %r '
+                           '(reason=%s, hints=%d): %s',
+                           name, n, reason, hints, e)
+            return
+        if status == 'failed':
+            # inject_skill returns one 'failed' for several causes (not-found,
+            # disabled-not-loadable, missing skill_manager/instance, and a
+            # load_full_instructions error it swallows internally — full split
+            # documented at the module-level skill_autoload_failed_by_reason
+            # comment). The only distinction readable from the returned status is
+            # disabled-vs-everything-else, via this READ-ONLY skill-manager query
+            # — no load-path or registry change; the query is itself guarded so a
+            # broken skill_manager can never raise into the hint path.
+            reason = 'skill_not_found'
             try:
-                status, _re_enabled = self._pool.inject_skill(name, n)
-            except Exception as e:  # noqa: BLE001 — best-effort, never break the hint path
-                reason = 'exception'
-                with _AUTOLOAD_FAILURE_LOCK:
-                    skill_autoload_failed_by_reason[reason] += 1
-                logger.warning('[MEMORY_HINT] %s: skill auto-load FAILED for %r '
-                               '(reason=%s, hints=%d): %s',
-                               name, n, reason, skill_counts.get(n, 0), e)
-                continue
-            if status == 'failed':
-                # inject_skill returns one 'failed' for several causes (not-found,
-                # disabled-not-loadable, missing skill_manager/instance, and a
-                # load_full_instructions error it swallows internally — full split
-                # documented at the module-level skill_autoload_failed_by_reason
-                # comment). The only distinction readable from the returned status is
-                # disabled-vs-everything-else, via this READ-ONLY skill-manager query
-                # — no load-path or registry change; the query is itself guarded so a
-                # broken skill_manager can never raise into the hint path.
-                reason = 'skill_not_found'
-                try:
-                    sm = getattr(self._pool, 'skill_manager', None)
-                    if sm is not None and sm.is_skill_disabled(n):
-                        reason = 'disabled'
-                except Exception:  # noqa: BLE001 — classification must never raise
-                    pass
-                with _AUTOLOAD_FAILURE_LOCK:
-                    skill_autoload_failed_by_reason[reason] += 1
-                logger.warning('[MEMORY_HINT] %s: skill auto-load FAILED for %r '
-                               '(reason=%s, status=%s, hints=%d)',
-                               name, n, reason, status, skill_counts.get(n, 0))
-            else:
-                logger.info('[MEMORY_HINT] %s: auto-loaded repeatedly-hinted skill %r '
-                            '(status=%s, hints=%d)', name, n, status, skill_counts.get(n, 0))
+                sm = getattr(self._pool, 'skill_manager', None)
+                if sm is not None and sm.is_skill_disabled(n):
+                    reason = 'disabled'
+            except Exception:  # noqa: BLE001 — classification must never raise
+                pass
+            with _AUTOLOAD_FAILURE_LOCK:
+                skill_autoload_failed_by_reason[reason] += 1
+            logger.warning('[MEMORY_HINT] %s: skill auto-load FAILED for %r '
+                           '(reason=%s, status=%s, hints=%d)',
+                           name, n, reason, status, hints)
+        else:
+            logger.info('[MEMORY_HINT] %s: auto-loaded repeatedly-hinted skill %r '
+                        '(status=%s, hints=%d)', name, n, status, hints)
 
     def _record_skill_conversion(self, name: str, turn: int, skill_names: List[str],
                                  skill_counts: Dict[str, int], loaded: set) -> None:
@@ -1551,6 +1623,10 @@ class MemoryHintManager:
         break the memory path (plan §D6).
         """
         name = job['instance_name']
+        # BUG_0469 Option A: clear the per-turn score stash up front. Every early `return []`
+        # below (junk/floor/no-strong/cooldown/noise/content) then correctly leaves it empty
+        # for _process_job's read — never a stale value carried over from a previous turn.
+        self._last_skill_match_scores = {}
         if not settings['skill_suggestions']:          # master sub-toggle (plan §D7)
             return []
         sm = getattr(self._pool, 'skill_manager', None)
@@ -1761,6 +1837,13 @@ class MemoryHintManager:
         max_entries = SKILL_HINT_MAX_ENTRIES            # plan §D3 cap (after dedup/cooldown)
         if max_entries > 0:
             to_hint = to_hint[:max_entries]
+        # BUG_0469 Option A: stash the surviving scores for the caller. Every to_hint name is
+        # a subset of `strong` (dedup/content/cap only ever remove candidates), so the lookup
+        # is exact; .get defaults to 0.0 only as a belt-and-braces guard. The public return
+        # stays a plain List[str], so the 18 existing bandit/precision test call sites (which
+        # unpack a list) remain byte-identical. Read once by _process_job, never persisted.
+        _score_by_name = {n: s for n, s in strong}
+        self._last_skill_match_scores = {n: _score_by_name.get(n, 0.0) for n in to_hint}
         logger.debug('[MEMORY_HINT] %s: skill hint fire → %s', name, to_hint)
         return to_hint
 
@@ -1771,19 +1854,20 @@ class MemoryHintManager:
         """Skill section of a combined hint ('' when empty). Skill names are short
         snake_case strings — no per-entry clipping needed.
 
-        BUG_0225: a skill hinted ≥3× recently (and not loaded) gets a concise
-        recurrence marker appended to its line, so repetition carries weight. "Recently"
-        tracks the per-skill counter, which now resets at L2-compaction boundaries (BUG_0409)
-        in addition to session reset, so it reflects in-context hints only. The marker
-        is advisory-only text — it never changes the delivery mechanism (no user-message
-        injection, preserving the e2e contract).
+        BUG_0469: the "hinted Nth time recently, not loaded" recurrence marker (BUG_0225)
+        has been REMOVED. The suffix was judged pure per-tool-call noise, and the
+        repetition→load signal it made visible is fully carried by the auto-load gate
+        (BUG_0263 / BUG_0469), not by hint text. ``skill_counts`` / ``loaded`` /
+        ``autoload_threshold`` are retained in the signature for call-site stability
+        (``_build_combined`` / ``_process_job`` unchanged) but are now intentionally unused
+        here — pruning them would touch a shared signature for zero functional benefit.
 
-        Side effect on delivery: the marker makes each repeat a DISTINCT string, so
-        ``_queue_tool_warning``'s identical-string dedup no longer collapses repeats —
-        each repeat is re-queued (that is the point: repetition now carries weight).
-        The ``loaded`` set is defense-in-depth: the gate already filters loaded skills
-        out of ``names``, so in production the suffix is always appended; the set is
-        passed so the branch stays correct if that gate ever changes.
+        Delivery note: without the marker, repeated hints of the SAME skill landing in one
+        undrained drain window are byte-identical and collapse to a single queued warning
+        via ``_queue_tool_warning``'s identical-string dedup. That window is ~1 turn and a
+        skill's re-hint floor is SKILL_HINT_ENTRY_COOLDOWN_SECONDS (>= 30 min), so the
+        collapse is only exercised by cooldown-clearing tests; load behavior is unaffected
+        (the auto-load count bump happens before and independent of this dedup).
 
         tier7 §(c) top-1: only the single top-scoring skill (``names[0]`` — the list is
         already sorted by Gate-4 effective score) is rendered. The rest are dropped
@@ -1792,19 +1876,8 @@ class MemoryHintManager:
         """
         if not names:
             return ''
-        counts = skill_counts or {}
-        loaded = loaded or set()
         n = names[0]
-        line = f"  - {n}"
-        c = counts.get(n)
-        if c is not None and c >= 3:
-            suffix = f"hinted {_ordinal(c)} time recently"
-            if n.lower() not in loaded:
-                suffix += ', not loaded'
-                if c < autoload_threshold:
-                    suffix += f" ({c} < autoload threshold {autoload_threshold})"
-            line += f" — {suffix}"
-        return f"Suggested skill:\n{line}"
+        return f"Suggested skill:\n  - {n}"
 
     def _build_combined(self, memory_display: List[str], skill_names: List[str],
                         skill_counts: Optional[Dict[str, int]] = None,

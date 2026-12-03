@@ -243,6 +243,9 @@ const POOL_SETTINGS_MAP = [
   // Skill auto-load (BUG_0263) — underscore keys via getGenerateCfg().
   { id: '#setting-skill-autoload-enabled', prop: 'checked', key: 'memory_hint_skill_autoload_enabled' },
   { id: '#setting-skill-autoload-threshold', prop: 'value', key: 'memory_hint_skill_autoload_threshold' },
+  // Skill relevance/recency auto-load gate (BUG_0469) — underscore keys via getGenerateCfg().
+  { id: '#setting-skill-relevance-gate', prop: 'checked', key: 'memory_hint_skill_relevance_gate' },
+  { id: '#setting-skill-relevance-band', prop: 'value', key: 'memory_hint_skill_relevance_band' },
   // Skill-scoring constants (research §5/§7/§18 + D-SAFE) — underscore keys via getGenerateCfg().
   { id: '#setting-skill-score-q0', prop: 'value', key: 'skill_score_q0' },
   { id: '#setting-skill-score-kq', prop: 'value', key: 'skill_score_kq' },
@@ -1642,6 +1645,9 @@ function saveSettings(sendToServer) {
   // Skill auto-load (BUG_0263): persist toggle + threshold under underscore keys.
   if ($('#setting-skill-autoload-enabled')) s['memory_hint_skill_autoload_enabled'] = $('#setting-skill-autoload-enabled').checked;
   if ($('#setting-skill-autoload-threshold')) s['memory_hint_skill_autoload_threshold'] = $('#setting-skill-autoload-threshold').value;
+  // Skill relevance/recency auto-load gate (BUG_0469): persist under underscore keys.
+  if ($('#setting-skill-relevance-gate')) s['memory_hint_skill_relevance_gate'] = $('#setting-skill-relevance-gate').checked;
+  if ($('#setting-skill-relevance-band')) s['memory_hint_skill_relevance_band'] = $('#setting-skill-relevance-band').value;
   // Skill-scoring constants (research §5/§7/§18 + D-SAFE): persist under underscore keys.
   if ($('#setting-skill-score-q0')) s['skill_score_q0'] = $('#setting-skill-score-q0').value;
   if ($('#setting-skill-score-kq')) s['skill_score_kq'] = $('#setting-skill-score-kq').value;
@@ -7053,6 +7059,9 @@ function getGenerateCfg() {
   // Skill auto-load (BUG_0263) — clamped 1..10 to match the server-side config handler (max(1, val)).
   if ($('#setting-skill-autoload-enabled')) cfg.memory_hint_skill_autoload_enabled = $('#setting-skill-autoload-enabled').checked;
   if ($('#setting-skill-autoload-threshold')) { const _sat = parseInt($('#setting-skill-autoload-threshold').value); cfg.memory_hint_skill_autoload_threshold = Number.isNaN(_sat) ? 3 : Math.min(10, Math.max(1, _sat)); }
+  // Skill relevance/recency auto-load gate (BUG_0469) — band clamped 0..1 to match the server handler.
+  if ($('#setting-skill-relevance-gate')) cfg.memory_hint_skill_relevance_gate = $('#setting-skill-relevance-gate').checked;
+  if ($('#setting-skill-relevance-band')) { const _br = parseFloat($('#setting-skill-relevance-band').value); cfg.memory_hint_skill_relevance_band = Number.isNaN(_br) ? 0.5 : Math.min(1, Math.max(0, _br)); }
   // Skill-scoring constants (research §5/§7/§18 + D-SAFE) — clamps byte-identical to the config handlers.
   if ($('#setting-skill-score-q0')) { const _v = parseFloat($('#setting-skill-score-q0').value); cfg.skill_score_q0 = Number.isNaN(_v) ? 5.0 : Math.min(10.0, Math.max(0.0, _v)); }
   if ($('#setting-skill-score-kq')) { const _v = parseInt($('#setting-skill-score-kq').value); cfg.skill_score_kq = Number.isNaN(_v) ? 5 : Math.min(20, Math.max(0, _v)); }

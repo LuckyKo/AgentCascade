@@ -257,6 +257,39 @@ def test_empty_work_folders_clear_roundtrips(tmp_path):
     assert pool2._pending_work_folders == {'ro': [], 'rw': []}
 
 
+def test_skill_relevance_keys_roundtrip(tmp_path):
+    """BUG_0469: the 2 new relevance-gate pool keys survive save → fresh-load. The save side
+    is registry-driven (LLM_CFG_PERSIST_KEYS); the LOAD side explicitly restores them into
+    llm_cfg with the same [0,1] band clamp the config handlers apply — so disk-restore and
+    UI-update can never disagree on a value."""
+    pool = _make_pool(tmp_path)
+    pool.llm_cfg['memory_hint_skill_relevance_gate'] = True
+    pool.llm_cfg['memory_hint_skill_relevance_band'] = 0.75
+    pool._save_pool_settings()
+
+    on_disk = json.loads(pool._pool_settings_path.read_text())
+    assert on_disk['memory_hint_skill_relevance_gate'] is True
+    assert on_disk['memory_hint_skill_relevance_band'] == 0.75
+
+    # Fresh load restores both into llm_cfg (gate coerced to bool, band to float).
+    pool2 = _make_pool(tmp_path)
+    pool2.llm_cfg = {}                       # simulate a boot that hasn't hydrated these keys
+    pool2._load_pool_settings()
+    assert pool2.llm_cfg['memory_hint_skill_relevance_gate'] is True
+    assert pool2.llm_cfg['memory_hint_skill_relevance_band'] == 0.75
+
+    # Load-side clamp is the discriminating arm: an out-of-range value written to disk is
+    # clamped to [0,1] at boot, byte-identical to the config-handler clamp.
+    pool3 = _make_pool(tmp_path)
+    pool3.llm_cfg['memory_hint_skill_relevance_band'] = 2.0   # illegal, written verbatim
+    pool3._save_pool_settings()
+    assert json.loads(pool3._pool_settings_path.read_text())['memory_hint_skill_relevance_band'] == 2.0
+    pool4 = _make_pool(tmp_path)
+    pool4.llm_cfg = {}
+    pool4._load_pool_settings()
+    assert pool4.llm_cfg['memory_hint_skill_relevance_band'] == 1.0, 'boot clamp not applied'
+
+
 def test_startup_restore_work_folders_into_live_state(tmp_path):
     """A fresh load of pool_settings.json restores extra work folders into the live OM state.
 

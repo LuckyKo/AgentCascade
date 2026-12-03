@@ -98,6 +98,8 @@ llm_cfg = {
     'memory_hint_skill_threshold': 0.0,
     'memory_hint_skill_autoload_enabled': True,
     'memory_hint_skill_autoload_threshold': 3,
+    'memory_hint_skill_relevance_gate': False,
+    'memory_hint_skill_relevance_band': 0.5,
     'skill_always_protected': format_skill_always_protected(SKILL_ALWAYS_PROTECTED_DEFAULT),
 }
 # NOTE: the Tier-4 visibility log for this cfg is emitted in __main__ AFTER

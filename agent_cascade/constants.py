@@ -236,6 +236,8 @@ POOL_SETTINGS_TO_BROADCAST: tuple[str, ...] = (
     # The manager reads pool.llm_cfg live; added alongside memory_hint_skill_threshold for consistency.
     'memory_hint_skill_autoload_enabled',
     'memory_hint_skill_autoload_threshold',
+    'memory_hint_skill_relevance_gate',
+    'memory_hint_skill_relevance_band',
     # Skill invalidation (adaptive count-cap) — propagated so tool-level reads see them.
     'skill_auto_invalidate_enabled',
     'skill_active_target_k',
