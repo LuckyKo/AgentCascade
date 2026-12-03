@@ -338,6 +338,7 @@ class WsMessageHandler:
         ('/help', 'Show this list of WebUI chat commands.', '_ui_cmd_help'),
         ('/models', 'List configured model endpoints.', '_ui_cmd_models'),
         ('/quick', 'Trigger a quick job, e.g. /quick low whats 9+10.', '_ui_cmd_quick'),
+        ('/rewind', 'Rewind the last N log entries and continue (default 1).', '_ui_cmd_rewind'),
     ]
 
     # ── Dispatch table ────────────────────────────────────────────────────
@@ -1141,6 +1142,96 @@ class WsMessageHandler:
         if effort:
             msg += f' (effort={effort})'
         return msg
+
+    def _ui_cmd_rewind(self, args: str = '') -> str:
+        """Build the `/rewind` reply — stop the running agent, trim the last N log
+        entries, re-read the trimmed stack, and continue.
+
+        Ephemeral ghost command: the reply is emitted as a ``ghost_message`` frame and
+        the command text never reaches ``conversation`` (inherited from the
+        ``handle_message`` early return), so it is never persisted or seen by the LLM.
+        It uses a **distinct token** from the in-band ``/rollback`` (handled in the turn
+        loop by ``CompressionHandler``) so the two paths cannot shadow each other. The
+        count parse + clamp below mirrors the in-band count rules, additionally
+        coercing a non-numeric config value to the default.
+
+        Orchestration (stop → trim → continue): this builder holds **no** lock itself.
+        ``do_stop`` acquires ``_session_lock`` internally and ``surgical_rollback``
+        acquires ``inst._compression_lock`` internally, so the three acquisitions are
+        disjoint and sequential (no re-entrant deadlock on the non-reentrant lock). In-memory
+        and JSONL are kept in lockstep by the rollback primitive, so the "reload" step is
+        just a re-read of the trimmed ``inst.conversation`` — no JSONL reload needed.
+        """
+        if self.agent_pool is None:
+            return 'Error: no agent pool available'
+
+        # ── N parse + clamp: mirror in-band detect_and_parse_rollback_command ──
+        # `args` is already token-stripped by _ui_command_reply, so the count is parts[0]
+        # (vs. parts[1] in-band, where the command token itself is still present).
+        parts = args.strip().split()
+        count = 1
+        if parts:
+            try:
+                count = int(parts[0])
+                if count < 1:
+                    count = 1
+            except ValueError:
+                count = 1                      # non-int → default 1 (in-band same fallback)
+        # Clamp with the SAME settings home as in-band (rollback_max_count, default 50).
+        # The int() guard neutralizes a None/non-numeric config value → 50.
+        max_count = getattr(getattr(self.agent_pool, 'settings', None), 'rollback_max_count', 50)
+        try:
+            max_count = int(max_count)
+        except (TypeError, ValueError):
+            max_count = 50
+        count = max(1, min(max_count, count))
+
+        # The builder has no `data`, so it trims/continues the active routing identity
+        # (session['session_name']), consistent with how /quick operates.
+        instance_name = self.session.get('session_name')
+
+        # 1. STOP (staticmethod; acquires _session_lock internally — do NOT hold it here).
+        #    Self-guards when the session is idle (fast-path) → safe no-op mid-generation.
+        WsMessageHandler.do_stop(self.session, self._session_lock, self.agent_pool)
+
+        # 2. TRIM (surgical_rollback acquires inst._compression_lock internally — do NOT
+        #    hold it here). In-memory + JSONL synced in lockstep; caches cleared internally;
+        #    returns actual_removed (0 = no-op: empty / at floor / instance not found).
+        removed = self.agent_pool.surgical_rollback(instance_name, count, reason='WebUI /rewind')
+        if removed == 0:
+            return ('⚠️ Nothing to rewind — nothing to remove (empty / at the SYSTEM+first-USER '
+                    'floor / instance not found, or conversation shorter than requested).')
+
+        # 3. RELOAD = re-read the TRIMMED stack under the lock (separate, sequential
+        #    acquisition, cf. handle_continue). No JSONL reload: in-memory is already synced.
+        inst = self.agent_pool.get_instance(instance_name)
+        if inst is None:
+            return f'⚠️ Instance "{instance_name}" not found after rewind.'
+        with inst._compression_lock:
+            history_copy = list(inst.conversation)
+
+        # 4. CONTINUE on the trimmed stack.
+        self._start_gen_thread(history_copy=history_copy, instance_name=instance_name)
+
+        # Schedule the client generating=True push. This builder is sync, so it cannot
+        # await _broadcast like handle_retry does; hop the push onto the event loop. We are
+        # on the loop thread (handle_message → _ui_command_reply → here), so
+        # get_running_loop() succeeds in production; in a pure off-loop unit-test drive it
+        # raises RuntimeError → skip the push (nothing to push to). Mirrors _ui_cmd_quick's
+        # loop capture + the coro.close()-on-failure idiom to avoid leaking undriven coros.
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None                        # off-loop (pure unit-test drive) → skip the push
+        if loop is not None:
+            coro = self._broadcast(generating=True)
+            try:
+                asyncio.run_coroutine_threadsafe(coro, loop)
+            except Exception:
+                coro.close()                    # don't leak an undriven coroutine
+
+        noun = 'message' if removed == 1 else 'messages'
+        return f'⏪ Rewound {removed} {noun} and continuing.'
 
     async def handle_continue(self, data: dict) -> None:
         """Handle 'continue' — send current stack as-is to the LLM."""

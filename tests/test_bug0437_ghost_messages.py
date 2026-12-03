@@ -15,6 +15,7 @@ All tests are self-contained: no LLM, API server, or network required.
 
 import threading
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent_cascade.ws_handlers import WsMessageHandler, WsEnvelope, MsgType
@@ -70,6 +71,7 @@ class _FakePool:
     def __init__(self, instance, endpoints=None):
         self._inst = instance
         self.enqueued = []  # list of (instance_name, content)
+        self.rollbacks = []  # list of (instance_name, pop_count) — the requested (clamped) N
         self.instance_state = {INSTANCE: {'messages': []}}
         # endpoints=None → no router → /models reports "No models configured".
         # endpoints=list   → router whose to_dict() returns those endpoint dicts.
@@ -81,6 +83,26 @@ class _FakePool:
     def enqueue_message(self, name, content):
         # A ghost command MUST NEVER reach here — the early return is the whole point.
         self.enqueued.append((name, content))
+
+    def surgical_rollback(self, name, pop_count, reason=None):
+        """Mirror _rollback_instance: record the requested N, trim to the keep_at_least
+        floor, and return the number ACTUALLY removed (0 = no-op).
+
+        The recorded pop_count is the CLAMPED request (before the floor is applied),
+        which is what the count/arg-parsing tests assert. The trim honours the
+        SYSTEM+first-USER floor (keep_at_least=2) so the no-op-at-floor and
+        trim-then-continue paths are exercised for real, not vacuously.
+        """
+        self.rollbacks.append((name, pop_count))
+        conv = self._inst.conversation
+        current_len = len(conv)
+        keep_at_least = 2  # SYSTEM + first USER floor (cf. _rollback_instance)
+        new_len = max(keep_at_least, current_len - pop_count)
+        new_len = min(new_len, current_len)
+        if new_len >= current_len:
+            return 0
+        del conv[new_len:]
+        return current_len - new_len
 
     def get_logger(self, name, agent_class=None):
         return None
@@ -526,3 +548,226 @@ def test_quick_on_complete_falls_back_to_root_when_session_gone(monkeypatch):
     ghost = _last_ghost(broadcasts)
     assert ghost[INSTANCE_KEY] == 'root'
     assert refreshes == [{WsEnvelope.INSTANCE: 'root'}]
+
+
+# ──────────────────────────────────────────────
+# Tests — BUG_0466: ephemeral WebUI /rewind ghost command
+# ──────────────────────────────────────────────
+# /rewind is an ephemeral ghost command (stop → trim last N → continue) on a token
+# DISJOINT from the in-band /rollback. These tests reuse the BUG_0437 fixtures.
+
+
+def test_rewind_registered_and_listed_in_help():
+    """/rewind is in the registry, routes to _ui_cmd_rewind, and auto-lists in /help."""
+    entry = next((e for e in WsMessageHandler._UI_COMMANDS if e[0] == '/rewind'), None)
+    assert entry is not None, '/rewind not registered in _UI_COMMANDS'
+    assert entry[2] == '_ui_cmd_rewind', f'/rewind routes to {entry[2]!r}, not _ui_cmd_rewind'
+    assert hasattr(WsMessageHandler, '_ui_cmd_rewind'), 'builder method missing'
+    handler, *_ = _make_handler()
+    assert '/rewind' in handler._ui_cmd_help(''), 'help text missing /rewind (registry drift)'
+
+
+def test_rewind_is_disjoint_from_inband_rollback():
+    """The WS registry never hijacks in-band /rollback, and /rewind never appears there."""
+    tokens = {cmd for cmd, _desc, _b in WsMessageHandler._UI_COMMANDS}
+    assert '/rollback' not in tokens, 'in-band /rollback must not be shadowed by the WS registry'
+    import inspect
+    import agent_cascade.compression.handler as ch
+    assert '/rewind' not in inspect.getsource(ch), \
+        'ghost token leaked into the in-band /rollback source — the two paths must stay disjoint'
+
+
+def test_ui_command_reply_routes_rewind_to_builder():
+    """_ui_command_reply dispatches /rewind to the builder and forwards args verbatim."""
+    handler, *_ = _make_handler()
+    calls = []
+
+    def _spy(args=''):
+        calls.append(args)
+        return 'SENTINEL'
+    handler._ui_cmd_rewind = _spy
+
+    assert handler._ui_command_reply('/rewind') == 'SENTINEL'
+    assert calls == [''], 'bare /rewind must forward empty args'
+    assert handler._ui_command_reply('/rewind 3') == 'SENTINEL'
+    assert calls == ['', '3'], 'trailing count must be forwarded verbatim as the args string'
+
+
+def test_rewind_idle_emits_single_ghost_and_never_persists():
+    """Idle /rewind → exactly one ghost_message frame; nothing enqueued or persisted."""
+    handler, pool, instance, broadcasts, _started = _make_handler()
+
+    _drive(handler.handle_message({'text': '/rewind', 'target_agent': INSTANCE}))
+
+    ghost = _last_ghost(broadcasts)
+    assert ghost[TYPE_KEY] == MsgType.GHOST_MESSAGE == 'ghost_message'
+    assert ghost[INSTANCE_KEY] == INSTANCE
+    assert ghost[MESSAGE_KEY]
+    # Load-bearing: the early return keeps the command out of the conversation entirely.
+    assert pool.enqueued == [], '/rewind enqueued — the ghost early return was bypassed'
+    assert len(instance.conversation) == 1  # command text never appended
+    assert all('/rewind' not in str(m.get('content', '')) for m in instance.conversation)
+
+
+def test_rewind_generating_still_intercepted_and_never_persists(monkeypatch):
+    """While GENERATING, /rewind is still intercepted before the enqueue branch.
+
+    The real do_stop performs heavy pool teardown the _FakePool is not built for, so it
+    is neutralized here to isolate the load-bearing invariant: the handle_message early
+    return fires BEFORE the _is_generating() enqueue even mid-generation. The real stop
+    teardown is covered by handle_stop's own regression tests (BUG_0438).
+    """
+    monkeypatch.setattr(WsMessageHandler, 'do_stop', lambda *a, **k: None)
+    handler, pool, instance, broadcasts, _started = _make_handler()
+    handler.session['generating'] = True
+
+    _drive(handler.handle_message({'text': '/rewind', 'target_agent': INSTANCE}))
+
+    _last_ghost(broadcasts)
+    assert pool.enqueued == [], '/rewind enqueued during generation — the leak invariant broke'
+    assert len(instance.conversation) == 1
+
+
+def _seed_5_msg(instance):
+    instance.conversation = [
+        {'role': 'system', 'content': 'sys'},
+        {'role': 'user', 'content': 'u1'},
+        {'role': 'assistant', 'content': 'a1'},
+        {'role': 'user', 'content': 'u2'},
+        {'role': 'assistant', 'content': 'a2'},
+    ]
+
+
+def test_rewind_trims_then_continues_with_trimmed_stack():
+    """/rewind 2 → surgical_rollback(INSTANCE, 2); continue uses the POST-TRIM stack."""
+    handler, pool, instance, _broadcasts, started = _make_handler()
+    _seed_5_msg(instance)  # 5 messages
+
+    _drive(handler.handle_message({'text': '/rewind 2', 'target_agent': INSTANCE}))
+
+    assert pool.rollbacks == [(INSTANCE, 2)], 'surgical_rollback not called with the requested N'
+    assert len(started) == 1, 'continue (_start_gen_thread) must run exactly once'
+    _args, kwargs = started[0]
+    history = kwargs.get('history_copy')
+    assert history is not None, '_start_gen_thread must be handed the trimmed history_copy'
+    assert len(history) == 3, f'continue must use the post-trim stack (5-2=3), got {len(history)}'
+    assert kwargs.get('instance_name') == INSTANCE
+
+
+def test_rewind_reply_reflects_removed_count():
+    """A real 2-entry trim reports the ACTUAL removed count in the ghost reply."""
+    handler, _pool, instance, broadcasts, _started = _make_handler()
+    _seed_5_msg(instance)  # 5 messages, /rewind 2 removes exactly 2
+
+    _drive(handler.handle_message({'text': '/rewind 2', 'target_agent': INSTANCE}))
+
+    ghost = _last_ghost(broadcasts)
+    assert '2 messages' in ghost[MESSAGE_KEY], f'reply must reflect actual removed count: {ghost}'
+
+
+def test_rewind_schedules_generating_broadcast_under_running_loop(monkeypatch):
+    """On a running loop the builder schedules a _broadcast(generating=True) push.
+
+    Non-vacuous: driving the recorded coro issues a real STATE broadcast, proving the
+    push was actually scheduled (not silently dropped).
+    """
+    import asyncio
+    import agent_cascade.ws_handlers as ws_handlers
+    handler, _pool, instance, broadcasts, _started = _make_handler()
+    instance.conversation = [  # 3 msgs → /rewind 1 removes exactly 1 (floor 2)
+        {'role': 'system', 'content': 'sys'},
+        {'role': 'user', 'content': 'u1'},
+        {'role': 'assistant', 'content': 'a1'},
+    ]
+
+    scheduled = []
+    monkeypatch.setattr(ws_handlers.asyncio, 'run_coroutine_threadsafe',
+                        lambda coro, loop: scheduled.append(coro))
+
+    # Replace _broadcast with a drivable async (no real run_in_executor) so the recorded
+    # push can be driven off-loop and still emit a STATE broadcast.
+    async def _fake_broadcast(generating=None, ws_type=MsgType.STATE):
+        broadcasts.append({TYPE_KEY: ws_type, 'generating': generating})
+    handler._broadcast = _fake_broadcast
+
+    async def _run():
+        return handler._ui_cmd_rewind('1')
+    reply = asyncio.run(_run())
+
+    assert len(scheduled) == 1, 'generating=True push was not scheduled despite a running loop'
+    _drive(scheduled[0])
+    state = [b for b in broadcasts if b.get(TYPE_KEY) == MsgType.STATE]
+    assert state and state[-1]['generating'] is True, 'scheduled coro did not push generating=True'
+    assert '1 message' in reply
+
+
+def test_rewind_off_loop_schedules_nothing_and_does_not_crash(monkeypatch):
+    """Off the loop (pure unit-test drive) it schedules nothing and returns cleanly.
+
+    Mirrors test_ui_cmd_quick_omits_on_complete_without_running_loop: the get_running_loop
+    try/except → None guard must swallow the off-loop RuntimeError.
+    """
+    import agent_cascade.ws_handlers as ws_handlers
+    handler, _pool, instance, _broadcasts, started = _make_handler()
+    instance.conversation = [  # 3 msgs → /rewind 1 removes exactly 1 → continue path reached
+        {'role': 'system', 'content': 'sys'},
+        {'role': 'user', 'content': 'u1'},
+        {'role': 'assistant', 'content': 'a2'},
+    ]
+
+    scheduled = []
+    monkeypatch.setattr(ws_handlers.asyncio, 'run_coroutine_threadsafe',
+                        lambda coro, loop: scheduled.append(coro))
+
+    reply = handler._ui_cmd_rewind('1')  # no running loop here
+
+    assert scheduled == [], 'scheduled a push with no running loop to drive it'
+    assert isinstance(reply, str) and 'Rewound 1 message' in reply
+    assert len(started) == 1, 'the continue path must still run off-loop'
+
+
+def test_rewind_default_n_is_one():
+    """Bare /rewind parses to pop_count 1."""
+    handler, pool, *_ = _make_handler()
+    handler._ui_cmd_rewind('')
+    assert pool.rollbacks and pool.rollbacks[0] == (INSTANCE, 1)
+
+
+def test_rewind_parses_explicit_n():
+    """/rewind 5 passes pop_count 5 through to surgical_rollback."""
+    handler, pool, *_ = _make_handler()
+    handler._ui_cmd_rewind('5')
+    assert pool.rollbacks and pool.rollbacks[0] == (INSTANCE, 5)
+
+
+def test_rewind_nonint_arg_falls_back_to_one():
+    """/rewind abc falls back to pop_count 1 without raising (in-band same fallback)."""
+    handler, pool, *_ = _make_handler()
+    reply = handler._ui_cmd_rewind('abc')
+    assert pool.rollbacks and pool.rollbacks[0] == (INSTANCE, 1)
+    assert isinstance(reply, str)
+
+
+def test_rewind_clamps_to_max():
+    """N above rollback_max_count clamps to the configured maximum.
+
+    Uses SimpleNamespace, NOT MagicMock: int(MagicMock()) coerces to 1 silently, which
+    would clamp EVERY count to 1 and MASK the clamp (magicmock-default-coercion hazard).
+    """
+    handler, pool, *_ = _make_handler()
+    pool.settings = SimpleNamespace(rollback_max_count=50)  # REAL int, not a mock
+    handler._ui_cmd_rewind('999')
+    assert pool.rollbacks and pool.rollbacks[0] == (INSTANCE, 50), \
+        'N=999 must clamp to rollback_max_count=50'
+
+
+def test_rewind_noop_reports_reason_no_continue():
+    """When nothing can be removed (at the SYSTEM+first-USER floor), report and do NOT continue.
+
+    Deleting the `removed == 0` early return would start a generation → started != [].
+    """
+    handler, pool, _instance, _broadcasts, started = _make_handler()
+    # default conversation is a single SYSTEM message → nothing above the floor to remove.
+    reply = handler._ui_cmd_rewind('1')
+    assert 'Nothing to rewind' in reply, f'no-op path must report the reason: {reply!r}'
+    assert started == [], 'must NOT continue after a no-op rollback'
