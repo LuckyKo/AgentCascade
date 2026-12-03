@@ -212,8 +212,11 @@ def update_index(log_dir: Path, *, full: bool = False,
             ``.jsonl`` / knowledge file no longer exists on disk, and reset their
             incremental cursor. Default True.
         max_db_mb: DB size cap in MB for the log corpus (BUG_0470). 0 (default)
-            disables eviction; when > 0 evict oldest-by-timestamp log entries until
-            the DB is under the cap.
+            disables eviction; when > 0 evict oldest-by-timestamp log entries
+            (bounded per pass) and fold the WAL so freed rows and the ``-wal``
+            side-car are reclaimed. This bounds growth but is not a hard cap —
+            returning the main DB's free pages to the OS needs an offline
+            ``VACUUM`` (separate follow-up).
 
     Returns:
         Counts: ``indexed``, ``skipped``, ``rescanned``, ``errors``,
@@ -407,10 +410,16 @@ class LogIndexer:
           pass actually scanned it, so a log-only search never drops coverage it
           could not re-index.
         * **(C) size cap** — when ``max_db_mb > 0``, evict oldest-by-timestamp
-          log rows (rowid tie-break) until the DB is under the cap. Never touches
-          the meta tables, so eviction is permanent (a capped-away row is not
-          re-added by the append cursor). Callers treat any raise as 'skip pruning
-          this pass'; the append and search are unaffected.
+          log rows (rowid tie-break), bounded to ``_PRUNE_MAX_ITER`` passes of
+          ``_PRUNE_EVICT_BATCH`` rows each, committing each batch and folding the
+          WAL (``wal_checkpoint(TRUNCATE)``) afterward so freed rows and the
+          ``-wal`` side-car are reclaimed. This bounds growth but is NOT a hard
+          cap: the main DB's free pages only return to the OS via an offline
+          ``VACUUM``, so the on-disk file can still exceed ``max_db_mb`` after a
+          pass. Never touches the meta tables, so eviction is permanent (a
+          capped-away row is not re-added by the append cursor). Callers treat
+          any raise as 'skip pruning this pass'; the append and search are
+          unaffected.
         """
         stats = {'pruned_log_files': 0, 'pruned_knowledge_files': 0,
                  'evicted_log_rows': 0}
@@ -440,8 +449,10 @@ class LogIndexer:
         # (C) size cap (opt-in; 0 = disabled). NEVER touches meta → permanent.
         if max_db_mb and max_db_mb > 0:
             target = max_db_mb * 1024 * 1024
+            reached_target = False
             for _ in range(self._PRUNE_MAX_ITER):
                 if self._db_size_bytes() <= target:
+                    reached_target = True
                     break
                 cur = con.execute(
                     'DELETE FROM log_entries WHERE rowid IN ('
@@ -451,15 +462,28 @@ class LogIndexer:
                 if evicted == 0:  # nothing left to evict
                     break
                 stats['evicted_log_rows'] += evicted
-                # Fold the WAL so the measured file size can drop. Guarded: with
-                # uncommitted deletes this connection holds the write lock, and
-                # wal_checkpoint(TRUNCATE) then raises "database table is locked"
-                # (verified) — unguarded it would abort the pass and roll back the
-                # eviction we just did. Best-effort: skip the fold this batch.
+                # Commit the batch FIRST to release this connection's write lock,
+                # THEN fold the WAL outside the transaction. wal_checkpoint(TRUNCATE)
+                # run inside an open write transaction (the uncommitted DELETEs hold
+                # the lock) raises "database table is locked" and never folds, so the
+                # -wal side-car never shrinks and the size test above can never pass
+                # (verified). Committing first makes the fold effective; still guarded
+                # so a fold failure never aborts the pass — the eviction is already
+                # committed. The loop is bounded to _PRUNE_MAX_ITER passes x
+                # _PRUNE_EVICT_BATCH rows per pass.
+                con.commit()
                 try:
                     con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
                 except sqlite3.Error:
                     pass
+            if not reached_target:
+                logger.warning(
+                    '[LOG_INDEX] size-cap target %d MB not reached this pass: '
+                    'evicted %d oldest log rows (bounded to %d passes x %d rows) '
+                    'but the index still exceeds the cap — a hard on-disk cap '
+                    'requires an offline VACUUM',
+                    max_db_mb, stats['evicted_log_rows'],
+                    self._PRUNE_MAX_ITER, self._PRUNE_EVICT_BATCH)
 
         return stats
 

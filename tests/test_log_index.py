@@ -619,6 +619,72 @@ class TestRetentionPrune:
         assert survived_ts > '2026-01-01T00:00:0000'
         assert _meta_count(db) == 1                      # size cap never touches meta
 
+    def test_size_cap_folds_wal_via_commit_then_checkpoint(self, log_dir):
+        """(C-on) Each eviction batch commits BEFORE folding the WAL, so
+        wal_checkpoint(TRUNCATE) runs OUTSIDE the write transaction and actually
+        truncates the -wal side-car. Driven through _prune_stale directly so the
+        WAL can be read at loop exit while con is open — update()'s close-time
+        auto-checkpoint would otherwise mask a still-unfolded WAL. Before the fix
+        the checkpoint ran inside the open BEGIN, always raised 'database table is
+        locked', and the -wal stayed full of uncommitted DELETE frames."""
+        f = log_dir / 'big.jsonl'
+        lines = [json.dumps(METADATA)]
+        for i in range(6000):
+            lines.append(_entry('user', 'filler ' + ('x' * 400),
+                                ts=f'2026-01-01T00:00:{i:06d}'))
+        _write_log(f, lines)
+        update_index(log_dir, sync=True)                 # build (cap off)
+        db = index_path_for(log_dir)
+
+        idx = LogIndexer(log_dir)
+        con = idx._connect()
+        con.execute('BEGIN')                             # mirror update()'s prune txn
+        pstats = idx._prune_stale(con, prune_dead_files=False,
+                                  max_db_mb=1, scanned_knowledge=False)
+        wal_path = str(db) + '-wal'
+        wal = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
+        con.close()
+
+        assert pstats['evicted_log_rows'] > 0
+        assert _meta_count(db) == 1                      # size cap never touches meta
+        # Effective fold = the -wal is truncated to 0 with the connection still open.
+        assert wal == 0
+
+    def test_size_cap_warns_when_target_not_reached(self, log_dir, monkeypatch):
+        """(C-on, finding 2) If bounded eviction cannot bring the DB under the cap,
+        emit exactly ONE WARNING naming the target MB, rows evicted, and the offline
+        VACUUM caveat. The size probe is pinned just above the target so 'not
+        reached' is deterministic, isolating the warning branch from filesystem state."""
+        from unittest.mock import MagicMock
+        from agent_cascade import log as ac_log
+
+        fake = MagicMock()                               # _AppLoggerProxy re-resolves this
+        monkeypatch.setattr(ac_log, 'logger', fake)
+        monkeypatch.setattr(LogIndexer, '_db_size_bytes',
+                            lambda self: 1024 * 1024 + 1)   # always 1 byte over target
+        monkeypatch.setattr(LogIndexer, '_PRUNE_MAX_ITER', 3)
+        monkeypatch.setattr(LogIndexer, '_PRUNE_EVICT_BATCH', 100)
+
+        f = log_dir / 'orch.jsonl'
+        lines = [json.dumps(METADATA)]
+        for i in range(500):
+            lines.append(_entry('user', 'filler ' + ('x' * 200),
+                                ts=f'2026-01-01T00:00:{i:04d}'))
+        _write_log(f, lines)
+        update_index(log_dir, sync=True)                 # build (cap off)
+        db = index_path_for(log_dir)
+        baseline = _row_count(db)
+
+        counts = update_index(log_dir, sync=True, max_db_mb=1)
+        assert counts['evicted_log_rows'] > 0
+        assert counts['evicted_log_rows'] <= 300         # bounded: MAX_ITER x BATCH
+        assert _row_count(db) < baseline
+
+        warns = [c.args[0] for c in fake.warning.call_args_list
+                 if 'not reached this pass' in str(c.args[0])]
+        assert len(warns) == 1
+        assert 'VACUUM' in warns[0] and 'MB' in warns[0]
+
     def test_prune_failure_is_best_effort(self, log_dir, monkeypatch):
         """A prune that raises must not undo the append or propagate past update()."""
         f = log_dir / 'orch.jsonl'

@@ -1204,8 +1204,10 @@ class PoolSettings:
     log_index_prune_dead_files: bool = True
 
     # DB size cap for log_index.db in MB (BUG_0470). 0 (default) = disabled. When
-    # > 0, evict oldest-by-timestamp log_entries until the DB is under the cap.
-    # Opt-in only; freeing rows does not shrink the file without an offline VACUUM.
+    # > 0, evict oldest-by-timestamp log_entries (bounded per pass) and fold the
+    # WAL so freed rows and the -wal side-car are reclaimed. This bounds growth
+    # but is not a hard cap — the main DB's free pages only return to the OS via
+    # an offline VACUUM (separate follow-up). Opt-in only.
     log_index_max_db_mb: int = 0
 
     # When True, edit_file's tool-XML tag guard (_FORBIDDEN_FRAGMENTS) is bypassed,
