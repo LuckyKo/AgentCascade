@@ -232,8 +232,9 @@ class TestSetupTurnRestoreGate:
 
         load_urls = _recorded_load_urls(post_mock)
         assert load_urls == [], f"no state/load may fire without a held slot: {load_urls}"
-        # Router must not even be consulted for restore when no slot is held.
-        pool.api_router.get_effective_slot_info.assert_not_called()
+        # Router IS consulted once for the needs_slot check (router-fallback), but the
+        # no-slot guard short-circuits before any restore — so zero state/load fire (above).
+        pool.api_router.get_effective_slot_info.assert_called_once()
 
     def test_slot_held_restores_to_held_endpoint_not_stale(self):
         """Instance holds the conc=0 slot on autoloader X but its
@@ -619,8 +620,9 @@ class TestBootKvRestore:
 
     def test_no_slot_held_skips_boot_restore(self):
         """Eviction-safety at boot: the no-slot guard precedes the boot branch, so
-        an armed instance holding NO slot issues ZERO state/load and the router is
-        never consulted for restore."""
+        an armed instance holding NO slot issues ZERO state/load. The router is
+        consulted only for the needs_slot check (router-fallback), never for a
+        restore."""
         inst = make_instance(label=None)
         inst._slot_release = None  # no slot held
         self._arm(inst)
@@ -633,7 +635,8 @@ class TestBootKvRestore:
 
         assert _recorded_load_urls(post_mock) == [], \
             f'no state/load may fire without a held slot: {_recorded_load_urls(post_mock)}'
-        pool.api_router.get_effective_slot_info.assert_not_called()
+        # Router consulted once for the needs_slot check only — no restore was issued.
+        pool.api_router.get_effective_slot_info.assert_called_once()
         # No attempt was made, so the one-shot flag is NOT consumed - it remains
         # pending for a later turn that actually holds a slot.
         assert inst._boot_kv_restore_pending is True

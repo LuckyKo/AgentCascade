@@ -53,7 +53,7 @@ def test_trigger_queues_and_worker_runs_job(monkeypatch, tmp_path):
     monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
     ran = []
     monkeypatch.setattr(job_driver, 'run_job',
-                        lambda pool, jd, payload, ui_cfg=None, effort=None, on_complete=None: ran.append((jd['job_id'], payload)))
+                        lambda pool, jd, payload, ui_cfg=None, effort=None, on_complete=None, **kw: ran.append((jd['job_id'], payload)))
 
     pool = SimpleNamespace()
     depth = trigger_job(pool, 'quick', 'hello')
@@ -68,7 +68,7 @@ def test_trigger_threads_effort_to_run_job(monkeypatch, tmp_path):
     monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
     seen = []
     monkeypatch.setattr(job_driver, 'run_job',
-                        lambda pool, jd, payload, ui_cfg=None, effort=None, on_complete=None: seen.append(effort))
+                        lambda pool, jd, payload, ui_cfg=None, effort=None, on_complete=None, **kw: seen.append(effort))
     pool = SimpleNamespace()
     trigger_job(pool, 'quick', 'hi', effort='high')
     assert _wait_until(lambda: seen == ['high']), f'worker did not pass effort: {seen}'
@@ -81,7 +81,7 @@ def test_trigger_without_effort_passes_none(monkeypatch, tmp_path):
     monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
     seen = []
     monkeypatch.setattr(job_driver, 'run_job',
-                        lambda pool, jd, payload, ui_cfg=None, effort=None, on_complete=None: seen.append(effort))
+                        lambda pool, jd, payload, ui_cfg=None, effort=None, on_complete=None, **kw: seen.append(effort))
     pool = SimpleNamespace()
     trigger_job(pool, 'quick', 'hi')
     assert _wait_until(lambda: seen == [None]), f'worker passed {seen}'
@@ -115,7 +115,7 @@ def test_trigger_overflow_raises_stack_full(monkeypatch, tmp_path):
     gate = threading.Event()
     entered = threading.Event()
 
-    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None, on_complete=None):
+    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None, on_complete=None, **kw):
         if payload == 'block':
             entered.set()
             gate.wait(5)
@@ -141,7 +141,7 @@ def test_two_triggers_run_lifo_second_first(monkeypatch, tmp_path):
     gate = threading.Event()
     entered = threading.Event()
 
-    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None, on_complete=None):
+    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None, on_complete=None, **kw):
         jid = jd['job_id']
         if jid == 'block':
             entered.set()
@@ -168,7 +168,7 @@ def test_worker_runs_jobs_serially(monkeypatch, tmp_path):
     lock = threading.Lock()
     state = {'running': 0, 'max': 0}
 
-    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None, on_complete=None):
+    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None, on_complete=None, **kw):
         with lock:
             state['running'] += 1
             state['max'] = max(state['max'], state['running'])
@@ -203,7 +203,7 @@ def test_concurrent_triggers_spawn_single_worker(monkeypatch, tmp_path):
     processed = []
     rec_lock = threading.Lock()
 
-    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None, on_complete=None):
+    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None, on_complete=None, **kw):
         with rec_lock:
             processed.append(payload)
         return {'status': 'ok'}
@@ -276,7 +276,7 @@ def test_worker_forwards_on_complete_to_run_job(monkeypatch, tmp_path):
     monkeypatch.setattr(job_driver, '_ensure_job_registry', lambda pool: reg)
     seen = {}
 
-    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None, on_complete=None):
+    def fake_run_job(pool, jd, payload, ui_cfg=None, effort=None, on_complete=None, **kw):
         seen['job'] = jd['job_id']
         seen['payload'] = payload
         seen['on_complete'] = on_complete

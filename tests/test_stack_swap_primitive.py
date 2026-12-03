@@ -261,26 +261,35 @@ def test_grace_window_force_halt_and_kill(pool, tmp_path, monkeypatch):
 
 
 def test_grace_window_does_not_reject_with_timeout(pool, tmp_path, monkeypatch):
-    """The old SnapshotTimeoutError rejection is gone: an over-grace park force-halts and returns."""
+    """The old SnapshotTimeoutError rejection is gone: an over-grace park force-halts and returns.
+
+    The wedged turn is a NON-ancestor leaf (the worker) with its ancestors settled to IDLE:
+    a blocked ancestor (ROOT, which has active children on the active stack) is captured
+    RUNNING intact under the BUG_0465 blocked-ancestor rule, so it must not be the turn we
+    assert force-halt on.
+    """
     from agent_cascade.llm.schema import ASSISTANT, FunctionCall, Message
     p = PoolDouble(log_dir=tmp_path)
     make_fleet(p, tmp_path, monkeypatch, streaming_names=())
     _write_source_logs(tmp_path)
-    root = p.instances[ROOT]
-    root.state = AgentState.RUNNING
-    root.conversation = [
+    worker = p.instances[WORKER]
+    worker.state = AgentState.RUNNING
+    worker.conversation = [
         Message(role=ASSISTANT, content='working',
                 function_call=FunctionCall(name='shell_cmd', arguments='{"command":"sleep 999"}'),
                 extra={'function_id': 'call_root1'}),
     ]
+    # Settle the ancestors/siblings at turn boundaries so only the worker is in-flight.
+    for name in (ROOT, PARKED, PLAIN):
+        p.instances[name].state = AgentState.IDLE
     monkeypatch.setattr('agent_cascade.settings.SNAPSHOT_GRACE_SECONDS', 0)
     # Default grace reads settings.SNAPSHOT_GRACE_SECONDS (0) -> force-halt, no raise.
     env = park_active_stack(p, stack_id=ROOT, kv_saver=_saver)
     assert env is not None
     assert ROOT in env.instances
-    # Force-halt genuinely happened (not merely "no rejection"): wedged turn idled + close paired.
-    assert root.state == AgentState.IDLE
-    fn_msgs = [m for m in root.conversation
+    # Force-halt genuinely happened (not merely "no rejection"): wedged leaf idled + close paired.
+    assert worker.state == AgentState.IDLE
+    fn_msgs = [m for m in worker.conversation
                if (m.get('role') if isinstance(m, dict) else getattr(m, 'role', None)) == 'function']
     assert len(fn_msgs) == 1
     assert ((fn_msgs[0].get('extra') if isinstance(fn_msgs[0], dict)
