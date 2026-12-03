@@ -24,6 +24,7 @@ def create_main_agent_instance(
     system_message_content: str,
     conversation: Optional[List[Message]] = None,
     max_turns: Optional[int] = None,
+    agent_class: str = 'orchestrator',
 ) -> AgentInstance:
     """Create the main agent (orchestrator) as just another instance in the pool.
 
@@ -69,7 +70,7 @@ def create_main_agent_instance(
 
     instance = pool.create_instance(
         instance_name=instance_name,
-        agent_class='orchestrator',
+        agent_class=agent_class or 'orchestrator',
         parent_instance=None,  # Root agent — no parent
         max_turns=max_turns,
         conversation=conversation,

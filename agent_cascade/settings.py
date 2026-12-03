@@ -1206,6 +1206,13 @@ def _parse_job_stack_depth() -> int:
 # ENABLE_STACK_SWAP is on.
 JOB_STACK_DEPTH: int = _parse_job_stack_depth()
 
+# Default agent class used for /quick tasks when the job definition does not specify
+# an ``agent_class``. Env-backed via AGENT_CASCADE_QUICK_JOB_AGENT_CLASS; empty/unset
+# falls back to 'generalist'.
+QUICK_JOB_AGENT_CLASS: str = (
+    os.getenv('AGENT_CASCADE_QUICK_JOB_AGENT_CLASS', 'generalist') or 'generalist'
+).strip() or 'generalist'
+
 
 def _parse_stream_tail() -> int:
     """Defensively parse AGENT_CASCADE_STREAM_TAIL; fall back to 1 on bad values.

@@ -62,9 +62,10 @@ def calls(monkeypatch):
     def activate(pool, envelope, *, gate_checked=False, normalize_states=False):
         rec['activate'].append((envelope, gate_checked, normalize_states))
 
-    def create(pool, instance_name, system_message_content, max_turns=None):
-        rec['create'].append((instance_name, system_message_content, max_turns))
+    def create(pool, instance_name, system_message_content, max_turns=None, agent_class=None):
+        rec['create'].append((instance_name, system_message_content, max_turns, agent_class))
         inst = FakeInstance(instance_name)
+        inst.agent_class = agent_class
         pool.instances[instance_name] = inst
         return inst
 
@@ -408,8 +409,9 @@ def _stub_job_seams(monkeypatch, *, run_impl=None, main_sid='MainMain'):
     def activate(pool, envelope, *, gate_checked=False, normalize_states=False):
         order.append(('activate', envelope, gate_checked, normalize_states))
 
-    def create(pool, instance_name, system_message_content, max_turns=None):
+    def create(pool, instance_name, system_message_content, max_turns=None, agent_class=None):
         inst = FakeInstance(instance_name)
+        inst.agent_class = agent_class
         pool.instances[instance_name] = inst
         return inst
 

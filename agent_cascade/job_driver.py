@@ -461,12 +461,20 @@ def run_job(
         # An empty (or absent) system prompt makes the engine build the default
         # orchestrator system prompt from the agent class, so a job runs as a full
         # agent rather than being pinned to a bespoke prompt.
-        created = create_main_agent_instance(
-            pool=pool,
-            instance_name=_job_instance_name(job_id or 'job'),
-            system_message_content=(job_def.get('system_prompt') or ''),
-            max_turns=job_def.get('max_turns'),
-        )
+        job_agent_class = (
+            job_def.get('agent_class')
+            or getattr(settings, 'QUICK_JOB_AGENT_CLASS', 'orchestrator')
+            or 'orchestrator'
+        ).strip() or 'orchestrator'
+        mint_kwargs = {
+            'pool': pool,
+            'instance_name': _job_instance_name(job_id or 'job'),
+            'system_message_content': (job_def.get('system_prompt') or ''),
+            'max_turns': job_def.get('max_turns'),
+        }
+        if job_agent_class != 'orchestrator':
+            mint_kwargs['agent_class'] = job_agent_class
+        created = create_main_agent_instance(**mint_kwargs)
         if created is None:
             logger.error('[JOB] failed to mint instance for job %r', job_id)
             result['reason'] = 'mint-failed'
