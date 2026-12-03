@@ -297,6 +297,13 @@ class AgentInstance:
     _token_warned_90: bool = False  # 90% token warning already emitted this run
     _token_final_fired: bool = False  # Final token-budget cut already fired this run
     _token_last_warn_past: int = 0  # Last logged token "past" count (debounce for warnings)
+    # BUG_0471: swap-park / ancestor-preservation runtime state, written by run_loop
+    # (_run_preflight reset + swap-gate / clean-exit sets). MUST be declared here — the
+    # write sites assign to them directly, so undeclared attributes raise AttributeError
+    # on this slotted dataclass (a fresh AgentInstance crashes at _run_preflight).
+    # Default False → flag-off / no-swap paths are byte-identical.
+    _run_interrupted_by_swap: bool = False  # set True at the swap gate when a nested call_agent child is parked mid-run
+    _preserve_waiting_ancestor: bool = False  # set True on the swap-interrupt clean-exit so _run_finalize preserves the ancestor SLEEPING
     _current_turn: int = field(default=0)  # Current turn number during execution (for system_info display)
     _turn_consumed: bool = field(
         default=False
