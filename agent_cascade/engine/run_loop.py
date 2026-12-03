@@ -90,6 +90,9 @@ class RunLoopMixin:
         response = None
         early_exit = False  # Set True on empty-conversation early exit so the finally block does not double-drain the queue.
         try:
+            # BUG_0471: lazily bind the swap-interrupt exception (matching child_runner's
+            # cycle-avoidance convention) so the clean-exit handler below can reference it.
+            from agent_cascade.child_runner import ChildAgentInterruptedBySwap
             if not self._run_acquire_initial_slot(instance):
                 return
 
@@ -167,6 +170,10 @@ class RunLoopMixin:
                     if (_swap_pending is not None and _swap_pending.is_set()) or _identity_lost:
                         logger.debug('[STACK_SWAP] %s stopping at turn boundary '
                                      '(swap pending or identity lost)', inst_name)
+                        # BUG_0471 Change 1: mark this run as swap-truncated so run_child_core
+                        # knows a harvest here is not a completed child (see ChildAgentInterruptedBySwap).
+                        # Gated by the ENABLE_STACK_SWAP wrapper at this gate, so flag-off is inert.
+                        instance._run_interrupted_by_swap = True
                         break
 
                 # Track current turn on instance for system_info tool access
@@ -267,6 +274,17 @@ class RunLoopMixin:
             # Clean abort from termination during tool execution or slot acquire.
             # Don't log as error, don't yield error message — just exit cleanly.
             logger.debug(f"[DISMISSAL] Aborting run() for {instance.instance_name}: terminated")
+        except ChildAgentInterruptedBySwap:
+            # BUG_0471 Change 2: a nested sync child truncated at the swap gate left THIS
+            # parent's call_agent unanswered. Exit cleanly (no error log, no yield) so run()'s
+            # finally finalizes with the open call intact — mirrors AgentTerminatedError above.
+            logger.debug(f"[BUG_0471] Aborting run() for {instance.instance_name}: child "
+                         f"interrupted by swap; call_agent left open for restore continuation")
+            # BUG_0471 Fix A: flag so _run_finalize lands SLEEPING (waiting), not IDLE — the
+            # ancestor has real work behind its open call_agent. ENABLE_STACK_SWAP-gated, so
+            # the marker is never set when swap is off → flag-off byte-identity.
+            if _ac_settings.ENABLE_STACK_SWAP:
+                instance._preserve_waiting_ancestor = True
         except Exception as e:
             # C4 fix: Catch unhandled exceptions — log and yield error state
             logger.error('EXCEPTION - %s: %s: %s', instance.instance_name, type(e).__name__, e, exc_info=True)
@@ -741,6 +759,17 @@ class RunLoopMixin:
         self._discard_stale_permit(instance, instance.instance_name,
                                    context='run() entry stale permit', action='drop-stale-guard')
         instance._compression_suspended_at = 0.0  # Reset per-run suspension marker (BUG-4/8 exit-finally)
+        # BUG_0471 Change 1: clear the swap-interrupt marker at run start so a reused/re-run
+        # instance never carries a stale marker. Gated like the swap gate for flag-off byte-identity:
+        # it is only ever SET under ENABLE_STACK_SWAP, and all readers use getattr(..., False), so a
+        # missing attribute reads False — consistent to leave gated.
+        if _ac_settings.ENABLE_STACK_SWAP:
+            instance._run_interrupted_by_swap = False
+        # BUG_0471 POLISH: _run_finalize READS _preserve_waiting_ancestor unconditionally, so the
+        # run-start reset must ALSO be unconditional. A live ENABLE_STACK_SWAP ON->OFF toggle on a
+        # persisted instance would otherwise leave a stale True and mis-finalize a later run to
+        # SLEEPING. Setting it False is inert when swap is off (nothing ever sets it True then).
+        instance._preserve_waiting_ancestor = False
 
     def _run_acquire_initial_slot(self, instance: AgentInstance) -> bool:
         """Check for a terminal stop and acquire the initial concurrency slot.
@@ -999,7 +1028,13 @@ class RunLoopMixin:
 
         # BUG-8 FIX: preserve wakeups ONLY when a suspension-driven exit left real
         # work behind. Normal completions and terminal stops behave exactly as before.
-        preserve = suspended_this_run and not terminated and outstanding
+        # BUG_0471 Fix A: a swap-interrupted ancestor (Change 2 clean-exit set the marker)
+        # has real work behind it — its open call_agent — even though nothing is queued, so
+        # it must preserve to SLEEPING (waiting), NOT collapse to IDLE. The marker is set
+        # only under ENABLE_STACK_SWAP at the swap gate, so the left term is False on every
+        # existing path → inert flag-off and for any run without a swap break.
+        preserve = getattr(instance, '_preserve_waiting_ancestor', False) or (
+            suspended_this_run and not terminated and outstanding)
 
         # Early-exit (empty conversation) runs already drained the message queue
         # in their safety drain — draining again here would silently discard any

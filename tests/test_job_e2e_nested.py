@@ -1048,3 +1048,178 @@ def test_run_job_suspends_leaf_with_sleeping_intermediate_parent(monkeypatch, tm
         f'PARENT3 call_agent force-closed (trashed ancestor); conv={parent_conv}'
     assert pool.instances[PARENT3].state != AgentState.IDLE, \
         f'PARENT3 (blocked ancestor) collapsed to IDLE; state={pool.instances[PARENT3].state}'
+
+
+# ── BUG_0471 Fix A/B — swap-interrupted waiting-ancestor preservation (park side) ──
+# The swap-broken child pops itself off active_stack before capture (F3), so the
+# on_stack edge is lost and the ancestor collapses to IDLE. Fix B emits the edge from
+# the child's parent_instance when _run_interrupted_by_swap is set; combined with Fix A
+# (run-side SLEEPING) the ancestor is restored WAITING, call_agent OPEN, byte-identical.
+# Both fire only on the swap marker → every existing byte-identity test is unchanged.
+def _swap_interrupt_fleet(tmp_path, *, parent_state=AgentState.RUNNING):
+    """MAIN -> LEAF with a CLEANLY swap-broken leaf (flagged + off active_stack + tail is
+    an already-answered tool result with NO final prose) and MAIN carrying an OPEN
+    call_agent in its log.
+
+    ``parent_state`` models the two run-side outcomes of Fix A: RUNNING (an in-flight
+    blocked ancestor that, without Fix B, would be force-halted to IDLE at park) or
+    SLEEPING (the post-Fix-A waiting state that, without Fix B, would be collapsed to
+    IDLE by Phase 5e on restore).
+    """
+    p = _PoolDouble(log_dir=tmp_path)
+    main = make_instance(MAIN, agent_class='orchestrator', display='Maine', depth=0, cfg=None)
+    leaf = make_instance(LEAF, parent=MAIN, depth=1, cfg=None)
+    main.state = parent_state
+    register(p, main)                      # parent on-stack (root of the chain)
+    register(p, leaf, on_stack=False)      # leaf popped off the stack before capture (F3)
+    leaf.state = AgentState.RUNNING        # still inflight at the swap gate
+    # Swap-broken signature: marked truncated, tail = answered tool result, no final prose.
+    leaf._run_interrupted_by_swap = True
+    leaf.conversation = [
+        Message(role=ASSISTANT, content='',
+                function_call=FunctionCall(name=PENDING_TOOL, arguments=PENDING_ARGS),
+                extra={'function_id': PENDING_FID}),
+        Message(role=FUNCTION, name=PENDING_TOOL, content='answered tool result',
+                extra={'function_id': PENDING_FID, 'tool_success': True}),
+    ]
+    p.children = {MAIN: [LEAF]}
+    # MAIN's log round-trips an OPEN call_agent(LEAF) so restore rebuilds the dangling call.
+    _open_call_jsonl(tmp_path, 'main.jsonl', MAIN, [
+        {'role': 'user', 'content': 'do the task'},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'call_agent',
+                           'arguments': json.dumps({'instance_name': LEAF})},
+         'extra': {'function_id': OPEN_PARENT_FID}},
+    ])
+    write_jsonl(tmp_path / 'leaf.jsonl', LEAF, 2)
+    p.instance_loggers = {
+        MAIN: LoggerDouble(str(tmp_path / 'main.jsonl')),
+        LEAF: LoggerDouble(str(tmp_path / 'leaf.jsonl')),
+    }
+    p._async_shell_tracker = MagicMock()
+    p._cli_agent_tracker = MagicMock()
+    p._async_registry = MagicMock()
+    p.stopped = False
+    return p
+
+
+def test_run_job_preserves_swap_interrupted_ancestor_running_byte_identical(monkeypatch, tmp_path):
+    """BUG_0471 e2e: a 2-level chain whose LEAF is swap-broken (flagged, off-stack, tail =
+    answered tool + no prose). The RUNNING ancestor must stay WAITING (non-IDLE), its
+    call_agent OPEN, and its persisted state byte-identical — no "terminated with a tool
+    result" harvest, nothing injected, leaf-only kick.
+
+    Non-vacuity: without Fix B the off-stack child emits no edge → MAIN (RUNNING) is
+    force-halted to IDLE and its open call_agent killed-closed → the state and byte-identity
+    assertions below fail.
+    """
+    monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', True)
+    pool = _swap_interrupt_fleet(tmp_path, parent_state=AgentState.RUNNING)
+    recorded = {}
+    _stub_midtool_seams(monkeypatch, pool, tmp_path, recorded)
+
+    # Pre-park baseline: MAIN's EXACT persisted state (log-verbatim conv + state + KV).
+    pre = _ancestor_snapshot(pool.instances[MAIN], _load_log_msgs(tmp_path / 'main.jsonl'))
+
+    result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
+    assert result['status'] == 'ok', result
+
+    main_inst = pool.instances[MAIN]
+    # (1) Fix B: the ancestor is NOT collapsed to IDLE despite the swap-broken (off-stack) leaf.
+    assert main_inst.state != AgentState.IDLE, \
+        f'MAIN (swap-broken ancestor) collapsed to IDLE; state={main_inst.state}'
+
+    # (2) MAIN's call_agent stays OPEN: no call_agent FUNCTION result was force-injected.
+    main_conv = main_inst.conversation
+    parent_close = [m for m in main_conv
+                    if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                    and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+    assert not parent_close, \
+        f'MAIN call_agent force-closed (trashed ancestor); main_conv={main_conv}'
+
+    # (3) The swap-truncated leaf was NOT harvested with the "terminated with a tool result"
+    # WARNING (Change 2/2d): the string appears nowhere in the leaf's rebuilt conversation.
+    leaf_texts = [m.get('content') if isinstance(m, dict) else m.content
+                  for m in pool.instances[LEAF].conversation]
+    assert not any('terminated with a tool result' in (t or '') for t in leaf_texts), \
+        f'"terminated with a tool result" leaked into leaf conv; texts={leaf_texts}'
+
+    # (4) Byte-identity: MAIN restored EXACTLY as before the swap (state + conv + KV).
+    post = _ancestor_snapshot(main_inst, getattr(main_inst, 'conversation', None))
+    if post != pre:
+        diff = {k: (pre[k], post[k]) for k in pre if pre[k] != post[k]}
+        raise AssertionError(f'MAIN NOT byte-identical after swap-back (restore leaked); diffs={diff}')
+
+    # (5) Leaf-only kick: the ancestor was never driven.
+    kicked = recorded.get('kicked', [])
+    assert LEAF in kicked and MAIN not in kicked, \
+        f'expected only the leaf kicked; kicked={kicked}'
+
+
+def test_run_job_preserves_swap_interrupted_ancestor_as_waiting_sleeping(monkeypatch, tmp_path):
+    """BUG_0471 e2e (contract-correct restore outcome): the swap-interrupted ancestor is
+    restored WAITING — SLEEPING (non-IDLE) with its open call_agent — and byte-identical;
+    only the leaf is kicked. Models the post-Fix-A SLEEPING state; Fix B keeps it out of the
+    Phase 5e IDLE-collapse. This deliberately does NOT assert any FUNCTION injected into the
+    ancestor (the forbidden 3b) and does NOT assert leaf->parent delivery.
+
+    Non-vacuity: without Fix B the edge is absent → Phase 5e collapses the SLEEPING ancestor
+    to IDLE → the state assertion fails.
+    """
+    monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', True)
+    pool = _swap_interrupt_fleet(tmp_path, parent_state=AgentState.SLEEPING)
+    recorded = {}
+    _stub_midtool_seams(monkeypatch, pool, tmp_path, recorded)
+
+    pre = _ancestor_snapshot(pool.instances[MAIN], _load_log_msgs(tmp_path / 'main.jsonl'))
+    assert pre['state'] == AgentState.SLEEPING, f'baseline not SLEEPING; got {pre['state']}'
+
+    result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
+    assert result['status'] == 'ok', result
+
+    main_inst = pool.instances[MAIN]
+    # (1) Restored WAITING: still SLEEPING (non-IDLE), its call_agent open.
+    assert main_inst.state == AgentState.SLEEPING, \
+        f'MAIN (swap-broken ancestor) not preserved as waiting SLEEPING; state={main_inst.state}'
+
+    # (2) Nothing injected into the ancestor — call_agent stays OPEN (no forbidden 3b append).
+    main_conv = main_inst.conversation
+    parent_close = [m for m in main_conv
+                    if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                    and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+    assert not parent_close, \
+        f'MAIN call_agent force-closed (trashed ancestor); main_conv={main_conv}'
+
+    # (3) Byte-identity: MAIN restored EXACTLY as before the swap.
+    post = _ancestor_snapshot(main_inst, getattr(main_inst, 'conversation', None))
+    if post != pre:
+        diff = {k: (pre[k], post[k]) for k in pre if pre[k] != post[k]}
+        raise AssertionError(f'MAIN NOT byte-identical after swap-back; diffs={diff}')
+
+    # (4) Leaf-only kick — the SLEEPING ancestor is never driven / relaunched.
+    kicked = recorded.get('kicked', [])
+    assert LEAF in kicked and MAIN not in kicked, \
+        f'expected only the leaf kicked; kicked={kicked}'
+
+
+def test_run_job_swap_interrupt_flag_off_is_inert(monkeypatch, tmp_path):
+    """BUG_0471 byte-identity guard: with ENABLE_STACK_SWAP OFF the whole swap machinery is
+    inert (park returns None, run_job skips, pool untouched) so the swap marker carries NO
+    Fix A/B effect — MAIN's state and persisted log are byte-identical to the baseline.
+    """
+    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
+    pool = _swap_interrupt_fleet(tmp_path, parent_state=AgentState.RUNNING)
+    recorded = {}
+    _stub_midtool_seams(monkeypatch, pool, tmp_path, recorded)
+
+    pre_state = pool.instances[MAIN].state
+    main_log = (tmp_path / 'main.jsonl').read_bytes()
+    leaf_log = (tmp_path / 'leaf.jsonl').read_bytes()
+
+    result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
+    # Swap disabled -> nothing parkable -> skipped, no swap-back, pool untouched.
+    assert result['status'] == 'skipped', result
+    assert pool.instances[MAIN].state == pre_state, 'flag-off mutated MAIN state'
+    assert (tmp_path / 'main.jsonl').read_bytes() == main_log, 'flag-off mutated MAIN log'
+    assert (tmp_path / 'leaf.jsonl').read_bytes() == leaf_log, 'flag-off mutated leaf log'
+    assert recorded.get('kicked', []) == [], f'flag-off must not run any turn; kicked={recorded}'

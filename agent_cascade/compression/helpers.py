@@ -848,6 +848,35 @@ def rebuild_working_set(
         pass
 
 
+def _has_prose_text(msg) -> bool:
+    """True when ``msg`` is an ASSISTANT message carrying non-empty prose text.
+
+    Single source of truth for "does this message contain final assistant prose",
+    shared by ``extract_instance_output`` (to pick the result message) and
+    ``child_runner`` (BUG_0471 swap-interrupt guard, to decide whether a truncated
+    child run already produced its final answer). Handles dict and object messages,
+    and str vs list-of-parts content."""
+    if isinstance(msg, dict):
+        role = msg.get('role', '')
+        content = msg.get('content', '')
+    else:
+        role = getattr(msg, 'role', '')
+        content = getattr(msg, 'content', '')
+
+    if role != ASSISTANT:
+        return False
+
+    if isinstance(content, list):
+        for item in content:
+            txt = item.get('text', '') if isinstance(item, dict) else getattr(item, 'text', '')
+            if isinstance(txt, str) and txt.strip():
+                return True
+        return False
+    elif isinstance(content, str):
+        return bool(content.strip())
+    return False
+
+
 def extract_instance_output(
         messages: list[Any],
         instance_name: str,
@@ -911,32 +940,6 @@ def extract_instance_output(
             return f"Sub-agent {instance_name} was terminated by user. Check log for details: {log_hint}"
         return f"Sub-agent {instance_name} finished but provided no text output."
 
-    def _has_prose_text(msg) -> bool:
-        if isinstance(msg, dict):
-            role = msg.get('role', '')
-            content = msg.get('content', '')
-        else:
-            role = getattr(msg, 'role', '')
-            content = getattr(msg, 'content', '')
-
-        if role != ASSISTANT:
-            return False
-
-        if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict):
-                    txt = item.get('text', '')
-                    if isinstance(txt, str) and txt.strip():
-                        return True
-                else:
-                    txt = getattr(item, 'text', '')
-                    if isinstance(txt, str) and txt.strip():
-                        return True
-            return False
-        elif isinstance(content, str):
-            return bool(content.strip())
-        return False
-
     # First check if the very last message has prose text
     last_msg = messages[-1]
     if _has_prose_text(last_msg):
@@ -958,6 +961,13 @@ def extract_instance_output(
         msg_role = getattr(last_msg, 'role', '')
 
     if msg_role == FUNCTION:
+        # BUG_0471 Change 2d (defense-in-depth): a child parked at an answered-tool boundary
+        # by a session swap is NOT "terminated with a tool result" — its run was truncated
+        # and its parent's call_agent is being continued on restore. Suppress the WARNING so
+        # any caller that still reaches here under the swap marker gets a neutral empty result.
+        # Marker is ENABLE_STACK_SWAP-gated, so this is inert when swap is off.
+        if getattr(instance, '_run_interrupted_by_swap', False):
+            return ''
         log_hint = _get_log_path_hint()
         return (f"WARNING: Sub-agent {instance_name} terminated with a tool result "
                 f"(no final text output). Check log for details: {log_hint}")

@@ -190,6 +190,10 @@ class AsyncToolRegistry:
         Args:
             entry: BackgroundToolEntry to execute.
         """
+        # BUG_0471 POLISH #3: lazily bind the swap-interrupt exception (cycle-avoidance,
+        # matching this file's other in-function imports) so the except clause below can
+        # distinguish it from a genuine tool failure.
+        from agent_cascade.child_runner import ChildAgentInterruptedBySwap
         try:
             # Check if the owning instance was terminated before starting execution.
             if self.pool and getattr(self.pool, 'is_instance_terminated', None):
@@ -207,6 +211,19 @@ class AsyncToolRegistry:
                     from agent_cascade.exceptions import AgentTerminatedError
                     raise AgentTerminatedError(entry.child_instance_name)
             entry.result = entry.tool_call()
+        except ChildAgentInterruptedBySwap:
+            # BUG_0471 POLISH #3: an async child truncated at the session-swap gate has no
+            # final answer. Letting the broad except below turn this into a
+            # "[Background Tool Error]" would close the parent's still-open call_agent with
+            # the very error this swap-interrupt path exists to prevent. Mark the entry
+            # abandoned instead: the finally block keys BOTH delivery and the idle relaunch
+            # on `not entry.abandoned`, so nothing is enqueued and no relaunch fires — the
+            # parked chain is continued on restore. (Park's _drain_async_tasks only shuts the
+            # executor; it does NOT call abandon_child, so suppression must happen right here.)
+            logger.debug(
+                f"[BUG_0471] async child '{entry.child_instance_name or entry.agent_instance_name}' "
+                f"interrupted by swap at an answered-tool boundary; entry abandoned (no delivery)")
+            entry.abandoned = True
         except Exception as e:
             # C-fix-3 (plan §3 C): format_crash walks to the ROOT cause, so a slot-queue
             # timeout that the scheduler re-wrapped still carries the holder name and the

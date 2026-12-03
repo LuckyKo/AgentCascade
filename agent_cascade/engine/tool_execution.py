@@ -656,6 +656,9 @@ class ToolExecMixin:
         try:
             # Set current instance name in thread-local for _resolve_path warnings
             set_current_instance_name(inst_name)
+            # BUG_0471: bind the swap-interrupt exception lazily (matching child_runner's
+            # cycle-avoidance convention) so the inner try can re-raise it ahead of Exception.
+            from agent_cascade.child_runner import ChildAgentInterruptedBySwap
 
             try:
                 # Delegate to ToolDispatcher. call_agent / media_gen / shell_cmd-guard
@@ -690,6 +693,13 @@ class ToolExecMixin:
                 # reflects a failure, not a spurious success, then re-raise for the caller.
                 _tool_success = False
                 _tool_error = 'terminated'
+                raise
+            except ChildAgentInterruptedBySwap:
+                # BUG_0471 (load-bearing): re-raise AHEAD of the broad except below, which would
+                # turn it into a tool_result and re-materialize the call_agent close. See the
+                # ChildAgentInterruptedBySwap docstring.
+                _tool_success = False
+                _tool_error = 'swap_interrupted'
                 raise
             except ToolArgumentValidationError as e:
                 # Argument-gate rejection (dispatcher arg-gate or a tool's validate_args):

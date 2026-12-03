@@ -951,7 +951,7 @@ class ToolDispatcher:
         Returns:
             Result string from child agent
         """
-        from agent_cascade.child_runner import run_child_core
+        from agent_cascade.child_runner import ChildAgentInterruptedBySwap, run_child_core
 
         sync_path_start = time.monotonic()
 
@@ -997,6 +997,12 @@ class ToolDispatcher:
                 f"[SLOT_SYNC_CHILD_COMPLETE] Sync child '{instance_name}' completed in {time.monotonic() - sync_path_start:.2f}s"
             )
             return result
+
+        except ChildAgentInterruptedBySwap:
+            # BUG_0471: re-raise, do NOT convert to a result string (would close the parent's
+            # open call_agent). See ChildAgentInterruptedBySwap; the finally still re-acquires
+            # the caller slot, as in the AgentTerminatedError path below.
+            raise
 
         except AgentTerminatedError as e:
             # Clean abort from termination — don't log as error, return dismiss notice.

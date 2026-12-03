@@ -8,10 +8,11 @@ and api_integration.py (root agent recovery).
 import re
 import time
 
-from agent_cascade.compression.helpers import extract_instance_output
+from agent_cascade.compression.helpers import _has_prose_text, extract_instance_output
 from agent_cascade.utils.utils import extract_text_from_message
 from agent_cascade.log import logger
 from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
+from agent_cascade.llm.schema import FUNCTION
 
 
 class ChildAgentFailedError(Exception):
@@ -19,6 +20,34 @@ class ChildAgentFailedError(Exception):
     or termination notice. Propagates through slots.py to async_tools.py
     so the parent receives [Background Tool Error] instead of [Background Tool Result]."""
     pass
+
+
+class ChildAgentInterruptedBySwap(Exception):
+    """BUG_0471: raised by run_child_core when a child's run was truncated at the
+    session-swap gate (instance._run_interrupted_by_swap) AND the child has no final
+    assistant answer — it ends on an already-answered tool result.
+
+    Harvesting such a truncated run would close the parent's still-open ``call_agent``
+    with the "terminated with a tool result" WARNING and lose the real answer. Raising
+    instead leaves the parent's ``call_agent`` OPEN so the parked chain is continued on
+    restore (see BUG_0471 corrected plan Change 3b). Dispatchers must NOT catch this as a
+    generic failure — they re-raise so the parent winds down at its own swap gate."""
+    pass
+
+
+def _conv_ends_on_answered_tool_no_prose(messages) -> bool:
+    """True iff the conversation tail is an already-answered FUNCTION (tool) result with
+    NO final assistant prose anywhere — the exact BUG_0471 boundary extract_instance_output
+    would emit its WARNING for. Used to decide whether a swap-interrupted child is a
+    truncated mid-tool run (raise, keep parent's call open) vs. one that already produced
+    its final answer (harvest normally)."""
+    if not messages:
+        return False
+    last = messages[-1]
+    last_role = last.get('role', '') if isinstance(last, dict) else getattr(last, 'role', '')
+    if last_role != FUNCTION:
+        return False
+    return not any(_has_prose_text(m) for m in messages)
 
 
 # AFK Admin [TASK]…[END] block parser. The AFK Admin prompt requires the final message to
@@ -417,6 +446,25 @@ def run_child_core(
 
     # Check stopped/terminated/halted status
     was_stopped, was_terminated = _check_status(pool, instance_name)
+
+    # BUG_0471 Change 2: if this child's run was truncated at the session-swap gate and it
+    # has NOT yet produced a final answer (tail is an already-answered tool result), do NOT
+    # harvest it as completed. Harvesting would close the parent's still-open call_agent with
+    # extract_instance_output's "terminated with a tool result" WARNING and lose the real
+    # answer. Raise so the dispatcher leaves the parent's call open for restore continuation.
+    # If the child DID produce final assistant prose, fall through and harvest it normally.
+    # Guard (BUG_0471 POLISH #1): a USER-stopped or TERMINATED child is dead — restore will
+    # never continue it — so it must NOT raise here (that would strand the parent on an open
+    # call_agent against a dead child). Fall through to the was_terminated/was_stopped
+    # ChildAgentFailedError dismiss path below, exactly as before this fix.
+    if (not (was_stopped or was_terminated)
+            and getattr(inst, '_run_interrupted_by_swap', False)
+            and _conv_ends_on_answered_tool_no_prose(conv)):
+        logger.info(
+            f"{prefix} child '{instance_name}' interrupted by session swap at an answered-tool "
+            f"boundary — not harvesting; parent call_agent left open for restore continuation."
+        )
+        raise ChildAgentInterruptedBySwap(instance_name)
 
     # Extract and format result. Passing the live instance lets an auto-skill
     # extended run return its pre-reflection task output snapshot instead of the

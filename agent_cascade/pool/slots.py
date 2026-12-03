@@ -151,7 +151,9 @@ class SlotsMixin:
             Acquiring before AND inside would deadlock on Semaphore(1) (same thread,
             same semaphore). The child's engine.run() handles all concurrency control.
             """
-            from agent_cascade.child_runner import ChildAgentFailedError, run_child_core
+            from agent_cascade.child_runner import (ChildAgentFailedError,
+                                                    ChildAgentInterruptedBySwap,
+                                                    run_child_core)
             from agent_cascade.execution_engine import ExecutionEngine
 
             engine = ExecutionEngine(self)
@@ -179,6 +181,14 @@ class SlotsMixin:
                     logger.debug(f"Failed to save async child state for {child_instance_name}: {e}")
 
                 return result
+            except ChildAgentInterruptedBySwap:
+                # BUG_0471: re-raise (do NOT dismiss / return a '[Failed]' string, which would
+                # close the parent's open call_agent). The raise reaches async_tools._execute,
+                # which marks the entry abandoned for a swap-interrupt → no [Background Tool
+                # Error] is enqueued and no idle relaunch fires; restore continues the chain.
+                logger.debug(f"[BUG_0471] async child '{child_instance_name}' interrupted by swap "
+                             f"at an answered-tool boundary; propagating to registry for abandonment")
+                raise
             except ChildAgentFailedError:
                 # The child's only output was a system error or termination notice.
                 # Re-raise so async_tools._execute sets entry.error → the parent receives
