@@ -87,6 +87,34 @@ class TestSearch:
         assert hit['role'] == 'user'
         assert '[quantum]' in hit['snippet']
 
+    def test_prune_keeps_on_disk_log_searchable(self, tmp_path):
+        """BUG_0470: the REST path returns correct hits for on-disk logs post-prune.
+
+        Indexes two logs, rotates one away, re-queries (prune runs on the update
+        before search) and confirms only the surviving log is returned.
+        """
+        pool = _pool(tmp_path, enabled=True)
+        log_dir = get_session_log_dir(pool)
+        _write_log(pool, 'keep.jsonl', [
+            '{"metadata": {"instance_name": "keep"}}',
+            '{"role": "user", "content": "quantum kept widget", "timestamp": "2026-01-01T00:00:00"}',
+        ])
+        _write_log(pool, 'gone.jsonl', [
+            '{"metadata": {"instance_name": "gone"}}',
+            '{"role": "user", "content": "quantum doomed widget", "timestamp": "2026-01-01T00:00:00"}',
+        ])
+        client = _client(pool)
+        first = client.get('/api/logs/search', params={'q': 'quantum'})
+        assert first.status_code == 200 and first.json()['count'] == 2  # both present
+        (log_dir / 'gone.jsonl').unlink()                               # log rotated away
+        r = client.get('/api/logs/search', params={'q': 'quantum'})     # prune + search
+        assert r.status_code == 200
+        body = r.json()
+        assert body['count'] == 1
+        hit = body['hits'][0]
+        assert hit['name'] == 'keep'                    # on-disk log still returned
+        assert 'doomed' not in hit['snippet']           # dead log's row is gone
+
     def test_source_filter_memory_only(self, tmp_path):
         pool = _pool(tmp_path, enabled=True)
         vault = pool.operation_manager.base_dir / '.agent_lessons'

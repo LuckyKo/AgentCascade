@@ -188,7 +188,9 @@ def update_index(log_dir: Path, *, full: bool = False,
                  vault_roots: list[Path] | None = None,
                  skill_root: Path | None = None,
                  include_knowledge: bool = True,
-                 sync: bool = False) -> dict[str, int]:
+                 sync: bool = False,
+                 prune_dead_files: bool = True,
+                 max_db_mb: int = 0) -> dict[str, int]:
     """Build/update the FTS5 index for ``log_dir`` plus the knowledge corpus.
 
     First-time build creates the DB and FTS5 tables; subsequent calls are
@@ -206,6 +208,12 @@ def update_index(log_dir: Path, *, full: bool = False,
         include_knowledge: When False, skip the knowledge scan entirely (fast
             path for log-only searches). Default True.
         sync: Accepted for API compatibility; builds are always synchronous.
+        prune_dead_files: Retention (BUG_0470): drop index rows whose source
+            ``.jsonl`` / knowledge file no longer exists on disk, and reset their
+            incremental cursor. Default True.
+        max_db_mb: DB size cap in MB for the log corpus (BUG_0470). 0 (default)
+            disables eviction; when > 0 evict oldest-by-timestamp log entries until
+            the DB is under the cap.
 
     Returns:
         Counts: ``indexed``, ``skipped``, ``rescanned``, ``errors``,
@@ -215,8 +223,12 @@ def update_index(log_dir: Path, *, full: bool = False,
         ``log_files_total`` / ``log_files_done`` and ``knowledge_files_total`` /
         ``knowledge_files_done`` report how many files that corpus found and how
         many were reached this pass, so a partial build can show progress.
+        ``pruned_log_files`` / ``pruned_knowledge_files`` / ``evicted_log_rows``
+        report the best-effort retention pass (BUG_0470); a prune failure is
+        swallowed so the append/search are unaffected and these stay 0.
     """
-    indexer = LogIndexer(log_dir, vault_roots=vault_roots, skill_root=skill_root)
+    indexer = LogIndexer(log_dir, vault_roots=vault_roots, skill_root=skill_root,
+                         prune_dead_files=prune_dead_files, max_db_mb=max_db_mb)
     return indexer.update(full=full, include_knowledge=include_knowledge)
 
 
@@ -228,11 +240,14 @@ class LogIndexer:
     """
 
     def __init__(self, log_dir: Path, vault_roots: list[Path] | None = None,
-                 skill_root: Path | None = None):
+                 skill_root: Path | None = None, prune_dead_files: bool = True,
+                 max_db_mb: int = 0):
         self.log_dir = Path(log_dir)
         self.db_path = index_path_for(self.log_dir)
         self.vault_roots = [Path(v) for v in (vault_roots or [])]
         self.skill_root = Path(skill_root) if skill_root is not None else None
+        self.prune_dead_files = prune_dead_files
+        self.max_db_mb = max_db_mb
 
     def _connect(self) -> sqlite3.Connection:
         """Open a fresh connection with the busy timeout and schema ensured.
@@ -280,7 +295,9 @@ class LogIndexer:
                     'log_files_total': 0, 'log_files_done': 0,
                     'knowledge_indexed': 0, 'knowledge_skipped': 0,
                     'knowledge_partial': False,
-                    'knowledge_files_total': 0, 'knowledge_files_done': 0}
+                    'knowledge_files_total': 0, 'knowledge_files_done': 0,
+                    'pruned_log_files': 0, 'pruned_knowledge_files': 0,
+                    'evicted_log_rows': 0}
 
         con = self._connect()
         try:
@@ -309,6 +326,40 @@ class LogIndexer:
                     # nothing — the next call rebuilds the skipped work.
                     con.rollback()
                     raise
+
+                # Retention pass (BUG_0470): a SEPARATE best-effort transaction
+                # AFTER the append commit, still inside _INDEX_LOCK. Its own
+                # try/except is the load-bearing guarantee: a prune failure can
+                # never roll back the just-committed append, and never propagates
+                # past update() — both consumers run update_index BEFORE
+                # search_all, so a leak would abort a search that could succeed.
+                pstats = {'pruned_log_files': 0, 'pruned_knowledge_files': 0,
+                          'evicted_log_rows': 0}
+                try:
+                    con.execute('BEGIN')
+                    pstats = self._prune_stale(
+                        con,
+                        prune_dead_files=self.prune_dead_files,
+                        max_db_mb=self.max_db_mb,
+                        scanned_knowledge=include_knowledge,
+                    )
+                    con.commit()
+                except Exception as e:  # noqa: BLE001 — best-effort; never undo the append
+                    try:
+                        con.rollback()
+                    except sqlite3.Error:
+                        pass
+                    # The rollback above undid every prune DELETE, so re-zero the
+                    # stats: the prune took no effect, and reporting the pre-rollback
+                    # counts would mislead log-triage (phantom "freed" rows).
+                    pstats = {'pruned_log_files': 0, 'pruned_knowledge_files': 0,
+                              'evicted_log_rows': 0}
+                    # WARNING, not DEBUG: the app logger's default level is INFO, so
+                    # a DEBUG line would hide a *permanent* prune failure — i.e. the
+                    # silent DB growth this ticket exists to prevent. Prune only
+                    # raises on real DB corruption/lock (Path.exists OSError and the
+                    # WAL checkpoint are individually guarded), so this never spams.
+                    logger.warning('[LOG_INDEX] prune skipped this pass: %s', e)
         finally:
             con.close()
 
@@ -325,7 +376,107 @@ class LogIndexer:
             'knowledge_partial': knowledge_counts.get('partial', False),
             'knowledge_files_total': knowledge_counts['files_total'],
             'knowledge_files_done': knowledge_counts['files_done'],
+            'pruned_log_files': pstats['pruned_log_files'],
+            'pruned_knowledge_files': pstats['pruned_knowledge_files'],
+            'evicted_log_rows': pstats['evicted_log_rows'],
         }
+
+    # ── Retention (BUG_0470) ──────────────────────────────────────────────────
+
+    #: Rows deleted per size-cap eviction batch. Bounding the DELETE keeps each
+    #: transaction small and lets the loop stop cleanly.
+    _PRUNE_EVICT_BATCH = 1000
+    #: Upper bound on size-cap eviction passes. With free pages + WAL growth the
+    #: on-disk file may not shrink (no VACUUM), so this bounds the work rather
+    #: than trusting the size test alone to terminate the loop.
+    _PRUNE_MAX_ITER = 20
+
+    def _prune_stale(self, con: sqlite3.Connection, *, prune_dead_files: bool,
+                     max_db_mb: int, scanned_knowledge: bool) -> dict[str, int]:
+        """One best-effort retention pass. Returns counts of removed rows/files.
+
+        Two independent behaviours, both opt-in via arguments (the indexer stays
+        config-agnostic):
+
+        * **(A) dead-file prune** — drop ``log_entries`` / ``knowledge_entries``
+          rows whose source file no longer exists on disk, and delete the pruned
+          file's meta cursor row so a reappearing file re-scans from scratch.
+          Operates on the ``*_meta`` tables (the single source of truth for what
+          is indexed), NOT a re-glob of the filesystem — a glob would miss exactly
+          the deleted files we want to drop. Knowledge is pruned only when this
+          pass actually scanned it, so a log-only search never drops coverage it
+          could not re-index.
+        * **(C) size cap** — when ``max_db_mb > 0``, evict oldest-by-timestamp
+          log rows (rowid tie-break) until the DB is under the cap. Never touches
+          the meta tables, so eviction is permanent (a capped-away row is not
+          re-added by the append cursor). Callers treat any raise as 'skip pruning
+          this pass'; the append and search are unaffected.
+        """
+        stats = {'pruned_log_files': 0, 'pruned_knowledge_files': 0,
+                 'evicted_log_rows': 0}
+
+        # (A) dead-file prune — meta tables are the source of truth.
+        if prune_dead_files:
+            for (fp,) in con.execute('SELECT file_path FROM log_index_meta'):
+                try:
+                    gone = not Path(fp).exists()
+                except OSError:
+                    gone = False  # cannot confirm → conservatively KEEP (transient FS)
+                if gone:
+                    con.execute('DELETE FROM log_entries WHERE file_path = ?', (fp,))
+                    con.execute('DELETE FROM log_index_meta WHERE file_path = ?', (fp,))
+                    stats['pruned_log_files'] += 1
+            if scanned_knowledge:
+                for (kp,) in con.execute('SELECT path FROM knowledge_meta'):
+                    try:
+                        gone = not Path(kp).exists()
+                    except OSError:
+                        gone = False
+                    if gone:
+                        con.execute('DELETE FROM knowledge_entries WHERE path = ?', (kp,))
+                        con.execute('DELETE FROM knowledge_meta WHERE path = ?', (kp,))
+                        stats['pruned_knowledge_files'] += 1
+
+        # (C) size cap (opt-in; 0 = disabled). NEVER touches meta → permanent.
+        if max_db_mb and max_db_mb > 0:
+            target = max_db_mb * 1024 * 1024
+            for _ in range(self._PRUNE_MAX_ITER):
+                if self._db_size_bytes() <= target:
+                    break
+                cur = con.execute(
+                    'DELETE FROM log_entries WHERE rowid IN ('
+                    '  SELECT rowid FROM log_entries ORDER BY timestamp ASC, rowid ASC LIMIT ?)',
+                    (self._PRUNE_EVICT_BATCH,))
+                evicted = cur.rowcount or 0
+                if evicted == 0:  # nothing left to evict
+                    break
+                stats['evicted_log_rows'] += evicted
+                # Fold the WAL so the measured file size can drop. Guarded: with
+                # uncommitted deletes this connection holds the write lock, and
+                # wal_checkpoint(TRUNCATE) then raises "database table is locked"
+                # (verified) — unguarded it would abort the pass and roll back the
+                # eviction we just did. Best-effort: skip the fold this batch.
+                try:
+                    con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                except sqlite3.Error:
+                    pass
+
+        return stats
+
+    def _db_size_bytes(self) -> int:
+        """On-disk footprint = main DB + WAL.
+
+        Between checkpoints the DB grows mostly in the ``-wal`` side-car, so the
+        main file's ``st_size`` alone under-measures the real footprint.
+        """
+        total = 0
+        for suffix in ('', '-wal'):
+            p = Path(str(self.db_path) + suffix)
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+        return total
 
     # ── Log corpus ──────────────────────────────────────────────────────────
 

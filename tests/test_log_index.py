@@ -25,6 +25,7 @@ from agent_cascade.log_index import (
     search_logs,
     update_index,
 )
+from agent_cascade.log_index.indexer import LogIndexer
 
 METADATA = {'metadata': {'instance_name': 'orch', 'agent_class': 'orchestrator'}}
 
@@ -153,7 +154,9 @@ class TestIncremental:
                           'log_files_total': 1, 'log_files_done': 1,
                           'knowledge_indexed': 0, 'knowledge_skipped': 0,
                           'knowledge_partial': False,
-                          'knowledge_files_total': 0, 'knowledge_files_done': 0}
+                          'knowledge_files_total': 0, 'knowledge_files_done': 0,
+                          'pruned_log_files': 0, 'pruned_knowledge_files': 0,
+                          'evicted_log_rows': 0}
         assert _row_count(index_path_for(log_dir)) == 2
 
     def test_append_indexes_only_the_new_line(self, log_dir):
@@ -478,3 +481,161 @@ class TestFileProgressCounts:
         counts = update_index(log_dir, sync=True)
         assert (counts['log_files_total'], counts['log_files_done']) == (0, 0)
         assert (counts['knowledge_files_total'], counts['knowledge_files_done']) == (0, 0)
+
+
+def _meta_count(db, table='log_index_meta'):
+    con = sqlite3.connect(str(db))
+    try:
+        return con.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+    finally:
+        con.close()
+
+
+class TestRetentionPrune:
+    """BUG_0470 bounded retention: dead-file prune (default ON) + opt-in size cap.
+
+    Mirrors the incremental fixtures above; every case runs under ``tmp_path``.
+    """
+
+    def test_prune_removes_rows_for_absent_file(self, log_dir):
+        """(A-on) A rotated-away log's rows and meta cursor are both dropped."""
+        f = log_dir / 'gone.jsonl'
+        _write_log(f, [json.dumps(METADATA), _entry('user', 'one'),
+                       _entry('user', 'two'), _entry('user', 'three')])
+        update_index(log_dir, sync=True)
+        db = index_path_for(log_dir)
+        assert _row_count(db) == 3
+        assert _meta_count(db) == 1
+        f.unlink()
+        counts = update_index(log_dir, sync=True, prune_dead_files=True)
+        assert counts['pruned_log_files'] == 1
+        assert _row_count(db) == 0          # dead file's rows gone
+        assert _meta_count(db) == 0         # its cursor reset (reappear → full scan)
+
+    def test_prune_keeps_rows_for_present_file(self, log_dir):
+        """(A-on) Only the dead file's rows/meta go; the present file stays searchable."""
+        keep = log_dir / 'keep.jsonl'
+        gone = log_dir / 'gone.jsonl'
+        _write_log(keep, [json.dumps(METADATA), _entry('user', 'keeper quantum')])
+        _write_log(gone, [json.dumps(METADATA), _entry('user', 'doomed quantum')])
+        update_index(log_dir, sync=True)
+        db = index_path_for(log_dir)
+        assert _row_count(db) == 2
+        gone.unlink()
+        update_index(log_dir, sync=True, prune_dead_files=True)
+        assert _row_count(db) == 1
+        assert _meta_count(db) == 1
+        hits = search_logs(db, 'quantum')
+        assert len(hits) == 1 and 'keeper' in hits[0].snippet  # present hit intact
+
+    def test_prune_noop_when_prune_disabled(self, log_dir):
+        """(A-off) With pruning disabled, a dead file's rows/meta survive unchanged."""
+        f = log_dir / 'gone.jsonl'
+        _write_log(f, [json.dumps(METADATA), _entry('user', 'one')])
+        update_index(log_dir, sync=True)
+        db = index_path_for(log_dir)
+        f.unlink()
+        counts = update_index(log_dir, sync=True, prune_dead_files=False)
+        assert counts['pruned_log_files'] == 0
+        assert _row_count(db) == 1
+        assert _meta_count(db) == 1
+
+    def test_dead_file_reappearing_reindexes_from_scratch(self, log_dir):
+        """Prune's meta-cursor reset heals a file that reappears (no stale cursor)."""
+        f = log_dir / 'a.jsonl'
+        _write_log(f, [json.dumps(METADATA), _entry('user', 'one')])
+        update_index(log_dir, sync=True)
+        f.unlink()
+        update_index(log_dir, sync=True, prune_dead_files=True)   # meta reset
+        assert _meta_count(index_path_for(log_dir)) == 0
+        # Reappear with the SAME first entry plus an extra one → full re-scan.
+        _write_log(f, [json.dumps(METADATA), _entry('user', 'one'), _entry('user', 'two')])
+        counts = update_index(log_dir, sync=True, prune_dead_files=True)
+        db = index_path_for(log_dir)
+        assert _row_count(db) == 2          # both lines re-indexed
+        assert counts['pruned_log_files'] == 0
+
+    def test_prune_does_not_drop_knowledge_on_log_only_pass(self, log_dir, tmp_path):
+        """Scope guard: a log-only pass (include_knowledge=False) never prunes knowledge."""
+        vault = tmp_path / 'vault'
+        vault.mkdir()
+        mem = vault / 'm1.md'
+        mem.write_text('# M\nquantum note\n', encoding='utf-8')
+        update_index(log_dir, vault_roots=[vault], sync=True)
+        db = index_path_for(log_dir)
+        assert _row_count(db, 'knowledge_entries') == 1
+        assert _meta_count(db, 'knowledge_meta') == 1
+        mem.unlink()
+        # include_knowledge=False → scanned_knowledge False → knowledge left intact.
+        counts = update_index(log_dir, vault_roots=[vault], include_knowledge=False,
+                              sync=True, prune_dead_files=True)
+        assert counts['pruned_knowledge_files'] == 0
+        assert _row_count(db, 'knowledge_entries') == 1
+        assert _meta_count(db, 'knowledge_meta') == 1
+        # A knowledge-scanning pass DOES drop the now-dead knowledge row.
+        counts = update_index(log_dir, vault_roots=[vault], sync=True,
+                              prune_dead_files=True)
+        assert counts['pruned_knowledge_files'] == 1
+        assert _row_count(db, 'knowledge_entries') == 0
+
+    def test_size_cap_off_by_default(self, log_dir):
+        """(C-off) max_db_mb=0 performs no eviction — rows survive untouched."""
+        f = log_dir / 'orch.jsonl'
+        _write_log(f, [json.dumps(METADATA), _entry('user', 'one'), _entry('user', 'two')])
+        update_index(log_dir, sync=True)
+        db = index_path_for(log_dir)
+        counts = update_index(log_dir, sync=True, max_db_mb=0)
+        assert counts['evicted_log_rows'] == 0
+        assert _row_count(db) == 2
+
+    def test_size_cap_evicts_oldest_first(self, log_dir, monkeypatch):
+        """(C-on) Oldest-by-timestamp rows go first; the loop is bounded and stops."""
+        # Shrink the batch/iteration bounds so eviction is deterministic and small.
+        monkeypatch.setattr(LogIndexer, '_PRUNE_EVICT_BATCH', 200)
+        monkeypatch.setattr(LogIndexer, '_PRUNE_MAX_ITER', 5)   # evict <= 1000 rows
+        f = log_dir / 'big.jsonl'
+        # Distinct ascending timestamps; padded content pushes the DB over the 1 MB floor.
+        lines = [json.dumps(METADATA)]
+        for i in range(2500):
+            ts = f'2026-01-01T00:00:{i:04d}'
+            lines.append(_entry('user', 'filler ' + ('x' * 400), ts=ts))
+        _write_log(f, lines)
+        update_index(log_dir, sync=True)                 # build (cap off)
+        db = index_path_for(log_dir)
+        baseline = _row_count(db)
+        counts = update_index(log_dir, sync=True, max_db_mb=1)
+        assert counts['evicted_log_rows'] > 0
+        assert counts['evicted_log_rows'] <= 1000        # bounded by MAX_ITER × BATCH
+        assert _row_count(db) < baseline                 # something was evicted
+        assert _row_count(db) > 0                        # did NOT delete everything
+        # Survivors must be the NEWEST rows (highest timestamps), oldest evicted first.
+        con = sqlite3.connect(str(db))
+        try:
+            survived_ts = con.execute(
+                'SELECT min(timestamp) FROM log_entries').fetchone()[0]
+        finally:
+            con.close()
+        # The earliest timestamp written is '2026-01-01T00:00:0000' — it must be gone.
+        assert survived_ts > '2026-01-01T00:00:0000'
+        assert _meta_count(db) == 1                      # size cap never touches meta
+
+    def test_prune_failure_is_best_effort(self, log_dir, monkeypatch):
+        """A prune that raises must not undo the append or propagate past update()."""
+        f = log_dir / 'orch.jsonl'
+        _write_log(f, [json.dumps(METADATA), _entry('user', 'alpha')])
+        update_index(log_dir, sync=True)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError('forced prune failure')
+        monkeypatch.setattr(LogIndexer, '_prune_stale', boom)
+
+        _append_log(f, [_entry('user', 'beta')])         # new row to append this pass
+        counts = update_index(log_dir, sync=True)
+        # Append committed despite the prune blowing up; prune stats report no-op.
+        assert counts['indexed'] == 1
+        assert counts['pruned_log_files'] == 0
+        assert counts['pruned_knowledge_files'] == 0
+        assert counts['evicted_log_rows'] == 0
+        db = index_path_for(log_dir)
+        assert _row_count(db) == 2                        # both rows intact
+        assert len(search_logs(db, 'beta')) == 1          # append searchable

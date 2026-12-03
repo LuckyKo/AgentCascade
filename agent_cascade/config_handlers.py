@@ -1308,6 +1308,20 @@ def _handle_enable_log_index(ui_cfg: dict, agent_pool: Optional[Any], agents: li
         agent_pool.settings.enable_log_index = bool(ui_cfg['enable_log_index'])
 
 
+@register_config_handler('log_index_prune_dead_files')
+def _handle_log_index_prune_dead_files(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Toggle dead-file prune for log_index.db (default ON — drop rows for gone files)."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.log_index_prune_dead_files = bool(ui_cfg['log_index_prune_dead_files'])
+
+
+@register_config_handler('log_index_max_db_mb')
+def _handle_log_index_max_db_mb(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """DB size cap for log_index.db in MB (0 = disabled); clamped to >= 0."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.log_index_max_db_mb = max(0, int(ui_cfg['log_index_max_db_mb']))
+
+
 @register_config_handler('effort_level')
 def _handle_effort_level(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Set the effort preset ('low'|'medium'|'high'|'ultra').

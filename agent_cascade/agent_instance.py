@@ -1197,6 +1197,17 @@ class PoolSettings:
     # opt in.
     enable_log_index: bool = False
 
+    # Dead-file prune for log_index.db (BUG_0470): when True (default), drop index
+    # rows whose source .jsonl / knowledge file no longer exists on disk and reset
+    # their incremental cursor so a reappearing file re-scans from scratch. On-disk
+    # logs stay fully searchable (near-zero fidelity loss).
+    log_index_prune_dead_files: bool = True
+
+    # DB size cap for log_index.db in MB (BUG_0470). 0 (default) = disabled. When
+    # > 0, evict oldest-by-timestamp log_entries until the DB is under the cap.
+    # Opt-in only; freeing rows does not shrink the file without an offline VACUUM.
+    log_index_max_db_mb: int = 0
+
     # When True, edit_file's tool-XML tag guard (_FORBIDDEN_FRAGMENTS) is bypassed,
     # allowing edits whose content legitimately mentions tool-call tag fragments
     # (e.g. documentation about the guard itself, bug reports quoting tag text).

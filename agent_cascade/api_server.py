@@ -2804,11 +2804,16 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             log_dir = get_session_log_dir(agent_pool)
             # Skip the (potentially large) knowledge scan when only logs are
             # requested — mirrors the read_logs tool path.
+            settings = getattr(agent_pool, 'settings', None)
             update_index(
                 log_dir,
                 vault_roots=resolve_vault_roots(agent_pool),
                 skill_root=resolve_skill_root(agent_pool),
                 include_knowledge=(source != 'log'),
+                # Retention (BUG_0470): mirror the read_logs tool path; default if
+                # the attribute is absent so a stub pool in tests uses defaults.
+                prune_dead_files=getattr(settings, 'log_index_prune_dead_files', True),
+                max_db_mb=getattr(settings, 'log_index_max_db_mb', 0),
             )
             return [asdict(h) for h in search_all(
                 index_path_for(log_dir), q, source=source, instance=instance,

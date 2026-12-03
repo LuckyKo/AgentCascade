@@ -523,11 +523,16 @@ class ReadLogs(BaseTool):
             source = params.get('source')
             # Skip the (potentially large) knowledge scan when only logs are requested.
             include_knowledge = source != 'log'
+            settings = getattr(self.agent_pool, 'settings', None)
             idx_result = update_index(
                 log_dir,
                 vault_roots=resolve_vault_roots(self.agent_pool),
                 skill_root=resolve_skill_root(self.agent_pool),
                 include_knowledge=include_knowledge,
+                # Retention (BUG_0470): read from the pool, defaulting if absent
+                # (e.g. a stub pool in tests) so the indexer stays config-agnostic.
+                prune_dead_files=getattr(settings, 'log_index_prune_dead_files', True),
+                max_db_mb=getattr(settings, 'log_index_max_db_mb', 0),
             )
             db_path = index_path_for(log_dir)
             # Mirror search._clamp_limit's [1, 200] bound so the "capped" note below

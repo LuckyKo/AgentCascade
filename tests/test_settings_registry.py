@@ -294,8 +294,8 @@ def test_stack_swap_keys_registry_coverage():
         _POOL_SETTINGS_KEY_COUNT,
     )
 
-    # Counts are pinned: pool is now 126 (compression_count_trigger_enabled + compression_marker_pile_min_tokens pool keys added), extra persist is 5.
-    assert _POOL_SETTINGS_KEY_COUNT == 126, 'pool key count must stay 126'
+    # Counts are pinned: pool is now 128 (log_index_prune_dead_files + log_index_max_db_mb pool keys added for BUG_0470), extra persist is 5.
+    assert _POOL_SETTINGS_KEY_COUNT == 128, 'pool key count must stay 128'
     assert _EXTRA_PERSIST_KEY_COUNT == 5, 'extra-persist key count must be 5'
 
     for key in ('enable_stack_swap', 'stack_restore_on_boot'):

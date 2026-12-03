@@ -119,6 +119,29 @@ class TestSearchMode:
         assert 'USER' in result          # role upper-cased
         assert '[quantum]' in result     # snippet brackets the match
 
+    def test_prune_keeps_on_disk_log_searchable(self, pool):
+        """BUG_0470: after a dead-file prune pass, on-disk logs still hit correctly.
+
+        Indexes two logs, rotates one away, re-runs the index (prune is ON by
+        default), and confirms the surviving on-disk log is still the only hit.
+        """
+        log_dir = _log_dir(pool)
+        _write_jsonl(log_dir / 'keep.jsonl', [
+            '{"metadata": {"instance_name": "keep"}}',
+            '{"role": "user", "content": "quantum kept widget", "timestamp": "2026-01-01T00:00:00"}',
+        ])
+        _write_jsonl(log_dir / 'gone.jsonl', [
+            '{"metadata": {"instance_name": "gone"}}',
+            '{"role": "user", "content": "quantum doomed widget", "timestamp": "2026-01-01T00:00:00"}',
+        ])
+        self._prebuild(pool)                     # both logs indexed
+        (log_dir / 'gone.jsonl').unlink()        # log rotated away
+        self._prebuild(pool)                     # prune pass drops the dead log
+        result = _tool(pool).call({'search': 'quantum'})
+        assert 'hits 1' in result.splitlines()[0]  # only the present log remains
+        assert 'keep' in result                    # on-disk log still searchable
+        assert 'doomed' not in result              # dead log's row is gone
+
     def test_source_memory_hit(self, pool):
         vault = pool.operation_manager.base_dir / '.agent_lessons'
         vault.mkdir(parents=True, exist_ok=True)

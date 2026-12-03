@@ -69,7 +69,7 @@ _POOL_KEYS: Tuple[str, ...] = (
     'dismiss_thread_join_timeout', 'effort_level', 'enable_agent_budgeting', 'enable_approval_timeout',
     'enable_async_shell_console_window', 'enable_log_index', 'endpoint_max_retries', 'grep_char_limit', 'grep_spillover',
     'idle_check_interval', 'idle_timeout_seconds', 'image_caption_mode', 'inner_loop_detect_enabled',
-    'list_dir_char_limit', 'loop_char_run_enabled', 'loop_char_run_limit', 'loop_confirm_required',
+    'list_dir_char_limit', 'log_index_max_db_mb', 'log_index_prune_dead_files', 'loop_char_run_enabled', 'loop_char_run_limit', 'loop_confirm_required',
     'loop_cooldown_feeds', 'loop_exact_rollback_enabled', 'loop_fuzzy_warning_enabled', 'loop_max_chars',
     'loop_max_chars_enabled', 'loop_min_chars', 'loop_suspicion_threshold', 'loop_two_phase_enabled',
     'max_auto_rollbacks', 'max_cli_agent_children', 'max_images_for_llm', 'max_nesting_depth', 'max_parallel_agents', 'max_turns',
@@ -550,7 +550,7 @@ def spec(key: str) -> SettingSpec:
 
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
-_POOL_SETTINGS_KEY_COUNT: int = 126
+_POOL_SETTINGS_KEY_COUNT: int = 128
 _EXTRA_PERSIST_KEY_COUNT: int = 5
 
 
