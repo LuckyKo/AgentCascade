@@ -52,6 +52,29 @@ def _log_dir(pool):
 
 def _write_jsonl(path, lines):
     path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    _mint_manifest(path.parent, path.stem)
+
+
+def _mint_manifest(log_dir, stem):
+    """Mint a sessions/ manifest pointing at ``<log_dir>/<stem>.jsonl`` (BUG_0476).
+
+    The FTS indexer enumerates logs via the session-file manifests, so a bare
+    ``*.jsonl`` with no manifest is not indexed. The production path mints a
+    manifest at session creation; these tests mint one directly so the
+    manifest-only indexer picks up the log they write.
+    """
+    from agent_cascade.session_file import (
+        SessionFile, session_files_dir_for_log_dir, write_session_file,
+    )
+    write_session_file(
+        SessionFile(
+            session_id=stem,
+            agent_class='',
+            instance_name='',
+            active_log_path=str(log_dir / f'{stem}.jsonl'),
+        ),
+        session_files_dir_for_log_dir(log_dir),
+    )
 
 
 def _rebuild(pool, **kwargs):

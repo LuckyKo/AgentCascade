@@ -42,6 +42,28 @@ def _row_count(db, table, path):
         con.close()
 
 
+def _mint_manifest(log_dir, stem):
+    """Mint a sessions/ manifest pointing at ``<log_dir>/<stem>.jsonl`` (BUG_0476).
+
+    The FTS indexer enumerates logs via the session-file manifests, so a bare
+    ``*.jsonl`` with no manifest is not indexed. The production path mints a
+    manifest at session creation; these tests mint one directly so the
+    manifest-only indexer picks up the log they write.
+    """
+    from agent_cascade.session_file import (
+        SessionFile, session_files_dir_for_log_dir, write_session_file,
+    )
+    write_session_file(
+        SessionFile(
+            session_id=stem,
+            agent_class='',
+            instance_name='',
+            active_log_path=str(log_dir / f'{stem}.jsonl'),
+        ),
+        session_files_dir_for_log_dir(log_dir),
+    )
+
+
 def _log(tmp_path, term):
     log_dir = tmp_path / 'logs'
     log_dir.mkdir(exist_ok=True)
@@ -49,6 +71,7 @@ def _log(tmp_path, term):
         '\n'.join([json.dumps({'metadata': {'instance_name': 'orch'}}),
                    json.dumps({'role': 'user', 'content': term, 'timestamp': 't'})]) + '\n',
         encoding='utf-8')
+    _mint_manifest(log_dir, 'orch')
     return log_dir
 
 
@@ -193,6 +216,7 @@ class TestSourceFilterAndInterleave:
             json.dumps({'role': 'user', 'content': 'flux in log one', 'timestamp': 't'}),
             json.dumps({'role': 'assistant', 'content': 'flux in log two', 'timestamp': 't'}),
         ]) + '\n', encoding='utf-8')
+        _mint_manifest(log_dir, 'orch')
         vault = tmp_path / '.agent_lessons'
         vault.mkdir()
         (vault / 'm1.md').write_text('# M1\nflux in memory one', encoding='utf-8')
