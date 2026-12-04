@@ -1304,9 +1304,11 @@ function renderImportLogs() {
     const captionRow = s.caption
       ? `<div class="session-item-caption" title="${escapeHtml(s.caption)}">${escapeHtml(s.caption)}</div>`
       : '';
-    const sel = state.selectedImportPath === s.path.replace(/\\/g, '/') ? ' is-selected' : '';
+    // Compare separator-insensitively so a typed Windows path still highlights its row.
+    const itemPath = s.path.replace(/\\/g, '/');
+    const sel = (state.selectedImportPath || '').replace(/\\/g, '/') === itemPath ? ' is-selected' : '';
     return `
-    <div class="session-item${sel}" data-path="${escapeHtml(s.path.replace(/\\/g, '/'))}">
+    <div class="session-item${sel}" data-path="${escapeHtml(itemPath)}">
       <div class="session-item-header">
         <span class="session-item-name">${escapeHtml(s.name)}</span>
         <span class="session-item-agent">${escapeHtml(s.agent)}</span>
@@ -1321,11 +1323,48 @@ function renderImportLogs() {
   }).join('');
 
   importList.querySelectorAll('.session-item').forEach(item => {
-    item.addEventListener('click', () => {
-      state.selectedImportPath = item.dataset.path;
-      renderImportLogs();
-    });
+    item.addEventListener('click', () => setImportPath(item.dataset.path));
   });
+}
+
+// ── Import a log from an arbitrary path (BUG_0477) ─────────────────────────
+// The server already accepts any readable path; the old UI only offered the
+// /api/sessions listing. Keep ONE selected path for both entry points: typing a
+// path (or clicking "Use path") writes it into the input and mirrors it into the
+// list highlight; clicking a listed row writes it back into the input.
+function setImportPath(path) {
+  state.selectedImportPath = (path || '').trim();
+  const input = $('#importPathInput');
+  if (input) input.value = state.selectedImportPath;
+  renderImportPathStatus();
+  renderImportLogs();
+}
+
+function renderImportPathStatus() {
+  const el = $('#importPathStatus');
+  if (!el) return;
+  const path = state.selectedImportPath;
+  el.textContent = path ? `Selected: ${path}` : '';
+  el.style.display = path ? 'block' : 'none';
+}
+
+function applyImportPathInput() {
+  const input = $('#importPathInput');
+  const value = (input ? input.value : '').trim();
+  if (!value) {
+    if (input) input.focus();
+    return;
+  }
+  setImportPath(value);
+}
+
+/** True when an import path is selected; otherwise focus the input and say why not. */
+function requireImportPath() {
+  if (state.selectedImportPath) return true;
+  const input = $('#importPathInput');
+  if (input) input.focus();
+  showInSystemToastBar('⚠️ Pick a log from the list or enter a file path first.');
+  return false;
 }
 
 // ── Sessions Panel (stack-swap, BUG_0345) ───────────────────────────────────
@@ -1469,9 +1508,24 @@ if (refreshSessionsBtn) {
 if ($('#importFilter')) {
   $('#importFilter').addEventListener('input', renderImportLogs);
 }
+if ($('#importPathUseBtn')) {
+  $('#importPathUseBtn').addEventListener('click', applyImportPathInput);
+}
+if ($('#importPathInput')) {
+  $('#importPathInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      applyImportPathInput();
+    }
+  });
+}
 if ($('#openImportBtn')) {
   $('#openImportBtn').addEventListener('click', () => {
-    state.selectedImportPath = '';
+    // Keep the last selected path (list row OR typed path) so a failed import can be
+    // corrected and retried without retyping it.
+    const pathInput = $('#importPathInput');
+    if (pathInput) pathInput.value = state.selectedImportPath || '';
+    renderImportPathStatus();
     fetchImportLogs();
     $('#import-modal').style.display = 'block';
   });
@@ -1483,14 +1537,14 @@ if ($('#import-modal-close')) {
 }
 if ($('#importAddBtn')) {
   $('#importAddBtn').addEventListener('click', () => {
-    if (!state.selectedImportPath) return;
+    if (!requireImportPath()) return;
     $('#import-modal').style.display = 'none';
     loadSession(state.selectedImportPath, 'add');
   });
 }
 if ($('#importNewBtn')) {
   $('#importNewBtn').addEventListener('click', () => {
-    if (!state.selectedImportPath) return;
+    if (!requireImportPath()) return;
     if (!confirm('Park the current session and open this log as a new session?')) return;
     $('#import-modal').style.display = 'none';
     loadSession(state.selectedImportPath, state.stackSwapEnabled ? 'new_stack' : 'replace');

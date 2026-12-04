@@ -156,6 +156,28 @@ class SessionIOMixin:
             logger.debug(f'[SESSION_FILE] manifest resolution failed for {log_input}: {e}')
             return log_input
 
+    def missing_log_path_error(self, log_input: str) -> Optional[str]:
+        """Return an actionable error when a path-like ``log_input`` cannot be read.
+
+        ``None`` means the input is either not path-like (inline JSON/JSONL, decided by the
+        normal parse path) or resolves to an existing file. Used by the import modal
+        (BUG_0477) to reject a typo BEFORE the current stack is parked — parking first would
+        record a spurious snapshot of the live session for a load that cannot succeed.
+        """
+        candidate = (log_input or '').strip()
+        if not candidate:
+            return None
+        looks_like_path = ('/' in candidate or '\\' in candidate
+                           or candidate.lower().endswith(('.jsonl', '.json', '.session.json')))
+        if not looks_like_path:
+            return None
+        # A *.session.json manifest resolves to the *.jsonl it references; both are valid.
+        resolved = self._resolve_manifest_input(candidate)
+        path = self._resolve_log_path(resolved)
+        if path.is_file():
+            return None
+        return f'Error: Log file not found: {path}'
+
     @staticmethod
     def _filter_dicts(items: list, source_tag: str) -> list:
         """Keep only dict items; log a debug message if any non-dict items were dropped."""
@@ -662,7 +684,11 @@ class SessionIOMixin:
             # parses (even with a '/' inside its content, e.g. a URL in a message body) is
             # consumed by _parse_json_input and never misrouted here.
             _p = self._resolve_log_path(log_input)
-            if (not _p.exists()) and ('/' in log_input or '\\' in log_input
+            if _p.is_file():
+                # A real file that yielded no messages: say so explicitly — a user-typed
+                # import path (BUG_0477) must not get the vague "no valid messages" text.
+                return f'Error: Not a valid AC session log (no messages found): {_p}'
+            if ('/' in log_input or '\\' in log_input
                     or log_input.lower().endswith(('.jsonl', '.json'))):
                 return f'Error: Log file not found: {_p}'
             return 'Error: No valid messages found in log input.'

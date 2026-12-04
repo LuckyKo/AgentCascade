@@ -513,6 +513,12 @@ new_stack}` (default `replace`):
 - `add` — loads the log as an **additional** root (`clear_sub_agents_before_load=False`), keeping the current fleet; `session_name` is left unchanged.
 - `new_stack` — parks the active stack first (trigger `import`), then loads the imported log as the new active stack. Coerced to `replace` when `ENABLE_STACK_SWAP` is off.
 
+The import window also accepts a **full path typed by the user** (`#importPathInput`, BUG_0477), not
+just the server's `/api/sessions` listing — the `load_session` handler takes any path the server process
+can read (local-trust model, no allowed-roots restriction). A missing or non-log file is rejected with
+an actionable error (`Log file not found: <path>` / `Not a valid AC session log (no messages found)`)
+**before** the active stack is parked, so a typo cannot record a spurious snapshot of the live session.
+
 ### 4.4.1 Fleet Snapshot & Stack Swap
 
 Everything below is gated on `settings.ENABLE_STACK_SWAP`. Precedence of that gate (top wins):
@@ -1513,7 +1519,7 @@ When `ENABLE_STACK_SWAP` is on, the Settings sidebar and Sessions area render fr
 | `#sessionsList` | Newest-first saved-session list (caption / trigger / time per row) | rendered from `details` |
 | `#activeSessionCard` | Active-session card + **Save now** | `stacks_snapshot` |
 | `#new-session-modal` | New Session name dialog (empty → `Maine`) | sends `stacks_new` |
-| `#import-modal` | Import window (list logs; `replace`/`add`/`new_stack`) | `POST /api/session/restore` |
+| `#import-modal` | Import window (session list **or** a typed full path — `#importPathInput`; `replace`/`add`/`new_stack`) | `POST /api/session/restore` / WS `load_session` |
 | `#setting-enable-stack-swap`, `#setting-stack-restore-on-boot` | Settings toggles | `POOL_SETTINGS_MAP` entries → `saveSettings`; hydrated from the `pool_settings` snapshot each frame |
 
 Row **Open** sends `stacks_swap` (`{target_stack_id[, target_snapshot_id]}`); row **Delete** sends

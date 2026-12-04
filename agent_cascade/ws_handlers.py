@@ -2743,6 +2743,17 @@ class WsMessageHandler:
         if not path or not self.agent_pool:
             return
 
+        # A path typed into the import modal (BUG_0477) can be a typo. Reject it BEFORE
+        # parking the current stack: parking first records a snapshot of the live session
+        # and perturbs it for a load that cannot succeed. Non-path inputs (inline JSON) and
+        # existing files return None and continue to the normal parse/error path.
+        # getattr: light pool doubles in tests may not mix in SessionIOMixin.
+        check_missing = getattr(self.agent_pool, 'missing_log_path_error', None)
+        missing = check_missing(path) if callable(check_missing) else None
+        if missing:
+            await self.broadcast_fn({WsEnvelope.TYPE: MsgType.ERROR, WsEnvelope.MESSAGE: missing})
+            return
+
         mode = data.get('mode', 'replace')
         if not settings.ENABLE_STACK_SWAP and mode == 'new_stack':
             mode = 'replace'

@@ -2572,6 +2572,38 @@ button.cli-agent-oauth-placeholder {
   border-color: var(--accent);
 }
 
+/* Import modal: full-path entry for a log outside the server's session folder (BUG_0477). */
+.import-path-row {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.import-path-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--bg-elevated);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.2s;
+}
+
+.import-path-row input:focus {
+  border-color: var(--accent);
+}
+
+.import-path-status {
+  display: none;
+  padding: 0 2px 8px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  word-break: break-all;
+}
+
 .sessions-list {
   display: flex;
   flex-direction: column;

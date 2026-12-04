@@ -1306,6 +1306,15 @@
         <button id="import-modal-close" class="btn-icon-sm">✕</button>
       </div>
       <div class="session-search"><input type="text" id="importFilter" placeholder="Filter logs..." autocomplete="off" /></div>
+      <!-- Import a log that is not in the server's session folder (BUG_0477). The server
+           already reads any path it can access; this is the UI seam that supplies it. -->
+      <div class="import-path-row">
+        <input type="text" id="importPathInput"
+               placeholder="…or import a file from disk: D:\logs\session.jsonl"
+               autocomplete="off" spellcheck="false" />
+        <button type="button" id="importPathUseBtn" class="btn btn-secondary btn-xs">Use path</button>
+      </div>
+      <div id="importPathStatus" class="import-path-status"></div>
       <div id="importList" class="sessions-list" style="overflow:auto;flex:1;"></div>
       <div class="modal-actions">
         <button id="importAddBtn" class="btn btn-secondary">Add to current session</button>
