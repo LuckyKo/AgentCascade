@@ -19,6 +19,7 @@ import ctypes
 import os
 import re
 import threading
+import time
 
 import pytest
 
@@ -369,3 +370,56 @@ class TestSignalDumpHook:
         i_log = src.find('Initiating graceful shutdown')
         assert i_dump != -1, 'handle_shutdown must call crash_forensics.dump_all_threads'
         assert i_dump < i_log, 'the dump must run BEFORE the graceful-shutdown path'
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  T7 — BUG_0353 heartbeat / last-state marker (start_heartbeat + descriptor).
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestHeartbeatLastState:
+
+    def _wait_for_heartbeat(self, forensic_path, timeout=3.0):
+        """Poll until a HEARTBEAT line appears (or timeout). Returns the raw text."""
+        deadline = time.time() + timeout
+        raw = ''
+        while time.time() < deadline:
+            try:
+                raw = forensic_path.read_text(encoding='utf-8')
+            except OSError:
+                raw = ''
+            if '[FOR] HEARTBEAT' in raw:
+                return raw
+            time.sleep(0.02)
+        return raw
+
+    def test_heartbeat_writes_state_descriptor(self, forensic_path):
+        """(a) With a short interval and a state descriptor, a '[FOR] HEARTBEAT' line
+        carrying the descriptor value is written to the forensic file."""
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        cf.set_state_descriptor(lambda: 'restore=MainAC_20261202_135034 inst=3')
+        cf.start_heartbeat(interval_s=0.05)
+        raw = self._wait_for_heartbeat(forensic_path)
+        assert '[FOR] HEARTBEAT' in raw, 'heartbeat marker must be written to the forensic file'
+        assert 'state=restore=MainAC_20261202_135034' in raw, \
+            'the descriptor value must appear in the heartbeat marker'
+
+    def test_start_heartbeat_idempotent_single_daemon(self, forensic_path):
+        """(b) start_heartbeat() is idempotent: a second call spawns no new thread,
+        and the heartbeat thread is a daemon (never blocks interpreter exit)."""
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        cf.start_heartbeat(interval_s=0.05)
+        first = cf._HEARTBEAT_THREAD
+        assert cf._HEARTBEAT_STARTED is True
+        assert first is not None and first.daemon is True, 'heartbeat thread must be a daemon'
+        cf.start_heartbeat(interval_s=0.05)          # idempotent no-op
+        assert cf._HEARTBEAT_THREAD is first, 'second start_heartbeat must not spawn a new thread'
+
+    def test_state_descriptor_noncallable_is_ignored(self, forensic_path):
+        """(c) set_state_descriptor is None-safe/guarded: a non-callable is ignored,
+        the heartbeat still runs, and no bogus state field is written."""
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        cf.set_state_descriptor(42)                  # non-callable -> cleared (None)
+        cf.start_heartbeat(interval_s=0.05)
+        raw = self._wait_for_heartbeat(forensic_path)
+        assert '[FOR] HEARTBEAT' in raw, 'heartbeat must still run without a valid descriptor'
+        assert 'state=' not in raw, 'a cleared descriptor must not emit a state field'

@@ -20,9 +20,11 @@ test monkeypatches that module global to a temp capturing logger — no
 write to a real file under a ``tmp_path``, never the production ``logs/``.
 """
 import asyncio
+import builtins
 import gc
 import io
 import logging
+import os
 import sys
 
 import pytest
@@ -157,3 +159,43 @@ def test_stderr_tee_noop_when_stderr_already_redirected(tmp_path, monkeypatch):
     assert text.count('BUG0353_NOOP_MARKER') == 1, \
         'the write must reach the file exactly once (no tee double-write)'
     fh.close()
+
+
+def test_stderr_tee_falls_back_to_per_pid_when_shared_locked(tmp_path, monkeypatch):
+    """(e) If the shared logs/server_stderr.log open fails (a PermissionError from a
+    second process holding the lock — the BUG_0353 recurrence), the tee falls back to
+    a per-PID logs/server_stderr_<pid>.log and STILL wraps stderr (graceful degrade)."""
+    (tmp_path / 'logs').mkdir()
+    monkeypatch.setattr(sas, 'PROJECT_ROOT', str(tmp_path))
+    sink = io.StringIO()                 # stand-in console stderr (NOT the capture file)
+    monkeypatch.setattr(sys, 'stderr', sink)
+
+    real_open = builtins.open
+
+    def locked_open(file, *args, **kwargs):
+        # Simulate the shared capture file being held exclusively by another process;
+        # the per-PID file (different basename) opens fine.
+        if os.path.basename(str(file)) == 'server_stderr.log':
+            raise PermissionError(13, 'another process holds the lock', str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, 'open', locked_open)
+
+    sas._install_stderr_tee()
+    assert isinstance(sys.stderr, sas._StderrTee), 'per-PID fallback must still tee stderr'
+
+    pid_name = 'server_stderr_%d.log' % os.getpid()
+    pid_path = tmp_path / 'logs' / pid_name
+    assert pid_path.exists(), 'per-PID fallback file must be created'
+
+    handle = sys.stderr._file
+    assert os.path.basename(str(handle.name)) == pid_name, \
+        'the active tee handle must be the per-PID file, not the locked shared one'
+
+    print('BUG0353_PERPID_MARKER', file=sys.stderr)
+    sys.stderr.flush()
+    handle.close()                       # release the tmp handle before reading back
+    assert 'BUG0353_PERPID_MARKER' in pid_path.read_text(encoding='utf-8'), \
+        'marker must land in the per-PID file'
+    assert 'BUG0353_PERPID_MARKER' in sink.getvalue(), \
+        'the original stream must still receive it (tee, not replace)'

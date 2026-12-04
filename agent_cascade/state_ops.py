@@ -14,6 +14,7 @@ import concurrent.futures.thread
 import logging
 import logging.handlers
 import threading
+import time
 import weakref
 
 import httpx
@@ -40,6 +41,30 @@ _legacy_cleanup_done_instances: set[str] = set()
 # never-returns stall reaches the executor deadline. +5s is negligible against the
 # default 120s budget while leaving a grace window.
 _RESTORE_TIMEOUT_MARGIN_S = 5.0
+
+
+# BUG_0353 heartbeat last-state marker: the KV restore currently in flight, so the
+# forensic heartbeat (crash_forensics.start_heartbeat) can report EXACTLY which
+# restore was running at the moment of a silent TerminateProcess. Set at entry to
+# restore_state and cleared in its finally; None == no restore in flight.
+# NOTE: single-in-flight by design — restores are serialized on the single-worker
+# _RESTORE_EXECUTOR, so one label is correct here. If a future refactor ever runs
+# restore_state concurrently, this needs to become per-thread (e.g. a ContextVar);
+# otherwise one call's finally would clear another's marker (a brief, harmless
+# forensic mis-report only — never affects restore correctness).
+_CURRENT_RESTORE = None
+
+
+def current_restore_label() -> Optional[str]:
+    """Label of the KV restore currently in flight, or None. Never raises.
+
+    Single source of truth for the BUG_0353 heartbeat state descriptor.
+    """
+    try:
+        marker = _CURRENT_RESTORE
+        return marker['label'] if marker else None
+    except Exception:
+        return None
 
 
 class _DaemonThreadPoolExecutor(concurrent.futures.ThreadPoolExecutor):
@@ -438,6 +463,8 @@ def restore_state(api_base: str, model: str, label: str) -> bool:
     round-trip that never returns. No caller change; fully reversible — delete the
     executor wrapper to revert.
     """
+    global _CURRENT_RESTORE
+    _CURRENT_RESTORE = {'label': label, 'since': time.time()}
     try:
         base = _normalize_api_base(api_base)
         url = f"{base}/v1/models/{model}/state/load"
@@ -520,6 +547,11 @@ def restore_state(api_base: str, model: str, label: str) -> bool:
         # caller will warn that the label was cleared — so this must name the failure.
         _warn_restore_failure(label, e)
         return False
+    finally:
+        # BUG_0353: ALWAYS clear the in-flight marker. A finally runs on every exit
+        # path (all three branches return, and a raise still runs it), so the
+        # heartbeat can never report a stale restore label after this call completes.
+        _CURRENT_RESTORE = None
 
 
 def unload_all_models(api_base: str) -> bool:

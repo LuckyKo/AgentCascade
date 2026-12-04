@@ -7,7 +7,7 @@ rely on, see the BUG_0295 addendum). Because it flushes per line and never route
 through ``logging``, a bracket ``ENTER`` with no matching ``COMPLETE`` pinpoints a
 death to a bracketed line range even when every other log is lost.
 
-Five additive, guarded mechanisms (capture only — no supervisor, no service, no
+Six additive, guarded mechanisms (capture only — no supervisor, no service, no
 watchdog, no auto-restart):
 
   1. A line-buffered, flush-per-write forensic file + ``mark()`` checkpoints that
@@ -24,8 +24,13 @@ watchdog, no auto-restart):
   5. ``dump_all_threads()`` stack snapshots, driven by the EXISTING SIGINT path
      (the console guard already funnels Ctrl+C / Ctrl+Break / window-close /
      OS-shutdown into ``handle_shutdown`` -> ``SIGINT``; we add no new signal).
+  6. A last-state ``HEARTBEAT``: ``start_heartbeat()`` (daemon, idempotent) writes
+     the in-flight state descriptor (e.g. restore label + live instance count) so a
+     silent hard kill that leaves only a dangling bracket still has a WHAT-WAS-I
+     record on disk (a bracket alone cannot say WHAT the server was doing).
 
-The module is zero-dependency (stdlib only) and import-safe: it can be imported
+The module is zero-dependency (stdlib-only; ``psutil`` is an optional, guarded
+import for the heartbeat RSS field) and import-safe: it can be imported
 and called from anywhere with no ordering guarantee. NOTHING in here may raise —
 a forensic failure disables diagnostics, never crashes or hangs the server
 (mirrors ``_install_stderr_tee`` and ``_emit_critical_to_file_handler``).
@@ -68,6 +73,18 @@ _NATIVE_FILTER_REF = None       # ctypes callback object (the only strong ref th
 _NATIVE_FILTER_RAW = None       # raw Python callable behind it (test hook / introspection)
 _NATIVE_FILTER_INSTALLED = False
 _NATIVE_FILTER_IS_REAL = False   # True iff registered via the real ctypes.windll.kernel32
+
+# BUG_0353 heartbeat (item 6): a last-state marker. set_state_descriptor() stores a
+# zero-arg callable returning a short state string; start_heartbeat() spawns a DAEMON
+# thread that periodically writes '[FOR] HEARTBEAT state=<descriptor> rss_kb=…' via
+# _write_line, so the last known state is on disk at the moment of a silent hard kill
+# (a dangling bracket alone cannot say WHAT the server was doing right before a clean
+# TerminateProcess). All guarded; reset by _reset_state (test teardown).
+_STATE_DESCRIPTOR = None         # zero-arg callable -> short state string, or None
+_HEARTBEAT_STARTED = False       # idempotency guard for start_heartbeat()
+_HEARTBEAT_THREAD = None         # strong ref so the daemon thread is not GC'd mid-life
+_HEARTBEAT_STOP = None           # threading.Event gating the current heartbeat loop
+
 
 # Default log name + directory resolver (mirrors log.py logs-dir resolver).
 _DEFAULT_LOG_NAME = 'crash_forensic.log'
@@ -508,6 +525,88 @@ def dump_all_threads(reason: str) -> None:
         pass
 
 
+def set_state_descriptor(fn) -> None:
+    """Register a zero-arg callable returning a short state string for the heartbeat.
+
+    The heartbeat reports whatever this returns, so a descriptor can surface the
+    in-flight KV restore label etc. (see agent_cascade.state_ops.current_restore_label).
+    None-safe and guarded: a non-callable (or None) clears the descriptor, this never
+    raises, and it is just a replace (idempotent in effect).
+    """
+    global _STATE_DESCRIPTOR
+    try:
+        _STATE_DESCRIPTOR = fn if callable(fn) else None
+    except Exception:
+        pass
+
+
+def _current_rss_kb():
+    """Best-effort process RSS in KB, or None if psutil is unavailable. Never raises."""
+    try:
+        import psutil
+        return psutil.Process().memory_info().rss // 1024
+    except Exception:
+        return None
+
+
+def _heartbeat_loop(stop, interval_s) -> None:
+    """Heartbeat thread body: emit one HEARTBEAT line every ``interval_s`` until
+    ``stop`` is set. Each tick is fully guarded — a descriptor or psutil failure just
+    drops that field (``_format_line`` omits None values), it never breaks the loop.
+    """
+    try:
+        while not stop.is_set():
+            try:
+                desc = None
+                fn = _STATE_DESCRIPTOR
+                if fn is not None:
+                    try:
+                        desc = fn()
+                    except Exception:
+                        desc = None
+                _write_line(_format_line(
+                    'HEARTBEAT', {'state': desc, 'rss_kb': _current_rss_kb()}))
+            except Exception:
+                pass
+            # Event.wait() is a sleep that wakes immediately on stop (no busy spin).
+            if stop.wait(interval_s):
+                break
+    except Exception:
+        pass
+
+
+def start_heartbeat(interval_s: float = 5.0) -> None:
+    """Start a DAEMON heartbeat thread (BUG_0353 last-state marker).
+
+    Idempotent: a second call is a no-op. The thread is a daemon so it never blocks
+    interpreter exit, and each tick does minimal work (format one line, write, flush)
+    with no blocking allocation. Never raises: a bad interval falls back to the
+    default, and any handle failure is swallowed inside _write_line. The thread is
+    stopped by _reset_state (test teardown).
+    """
+    global _HEARTBEAT_STARTED, _HEARTBEAT_THREAD, _HEARTBEAT_STOP
+    try:
+        with _LOG_LOCK:
+            if _HEARTBEAT_STARTED:
+                return
+            try:
+                interval_s = float(interval_s)
+            except Exception:
+                interval_s = 5.0
+            if not interval_s > 0:
+                interval_s = 5.0
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=_heartbeat_loop, args=(stop, interval_s),
+                name='crash_forensics_heartbeat', daemon=True)
+            _HEARTBEAT_STOP = stop
+            thread.start()
+            _HEARTBEAT_THREAD = thread
+            _HEARTBEAT_STARTED = True
+    except Exception:
+        pass
+
+
 def _atexit_marker() -> None:
     try:
         _write_line(_format_line('PROCESS_EXIT', {}))
@@ -522,7 +621,29 @@ def _reset_state() -> None:
     global _INSTALLED, _HANDLE, _FAULTHANDLER_HANDLE, _LOG_PATH, _FAULTHANDLER_ARMED
     global _PREV_THREADING_HOOK, _THREADING_HOOK_INSTALLED
     global _NATIVE_FILTER_REF, _NATIVE_FILTER_RAW, _NATIVE_FILTER_INSTALLED, _NATIVE_FILTER_IS_REAL
+    global _STATE_DESCRIPTOR, _HEARTBEAT_STARTED, _HEARTBEAT_THREAD, _HEARTBEAT_STOP
+    # Stop the BUG_0353 heartbeat OUTSIDE the forensic lock first and wait (bounded)
+    # for the tick loop to exit, so no heartbeat write races with — or reopens — the
+    # handle we are about to close (Windows file-in-use). The loop's stop-check and
+    # Event.wait are outside the lock, so this cannot deadlock; the join is capped at
+    # 1s so teardown can never hang.
+    stop = _HEARTBEAT_STOP
+    thread = _HEARTBEAT_THREAD
+    if stop is not None:
+        try:
+            stop.set()
+        except Exception:
+            pass
+    if thread is not None:
+        try:
+            thread.join(timeout=1.0)
+        except Exception:
+            pass
     with _LOG_LOCK:
+        _HEARTBEAT_STARTED = False
+        _HEARTBEAT_THREAD = None
+        _HEARTBEAT_STOP = None
+        _STATE_DESCRIPTOR = None
         # Detach faulthandler from our fd BEFORE closing it: otherwise faulthandler
         # writes to a closed descriptor at worker exit (xdist 'Not properly terminated').
         try:

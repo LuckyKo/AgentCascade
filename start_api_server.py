@@ -301,8 +301,28 @@ def _install_stderr_tee():
                 return                           # fd 2 -> file we can't stat by path
 
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
-        handle = open(log_path, 'a', encoding='utf-8', errors='backslashreplace',
-                      buffering=1)  # buffering=1 == line-buffered text (flush per line)
+
+        # BUG_0353 (recurrence 2026-12-04): if the SHARED capture file cannot be
+        # opened (e.g. another instance/process holds logs/server_stderr.log ->
+        # PermissionError, the live recurrence cause), fall back to a per-PID file
+        # so THIS process still records its own stderr/traceback. Only if the
+        # per-PID open ALSO fails does the exception reach the outer handler and
+        # disable the tee (graceful degrade — logging setup must never crash).
+        try:
+            handle = open(log_path, 'a', encoding='utf-8', errors='backslashreplace',
+                          buffering=1)  # buffering=1 == line-buffered text (flush per line)
+        except Exception as shared_err:
+            fallback_path = os.path.join(
+                os.path.dirname(log_path), 'server_stderr_%d.log' % os.getpid())
+            handle = open(fallback_path, 'a', encoding='utf-8',
+                          errors='backslashreplace', buffering=1)
+            # Best-effort notice of the degrade-to-fallback (never fatal).
+            try:
+                sys.stderr.write('[WARN] shared stderr log unavailable (%s); using per-PID '
+                                 'file %s\n' % (shared_err, fallback_path))
+            except Exception:
+                pass
+
         sys.stderr = _StderrTee(orig, handle)
     except Exception as e:
         # Graceful degradation: never crash the server over logging setup.
@@ -368,6 +388,27 @@ if __name__ == '__main__':
     try:
         from agent_cascade import crash_forensics
         crash_forensics.install()
+        # BUG_0353 last-state marker: a daemon heartbeat writes the in-flight KV
+        # restore label (plus the live agent-instance count once the pool exists) to
+        # the forensic file, so a silent hard kill that leaves only a dangling bracket
+        # still has a WHAT-WAS-I record. agent_pool is a __main__ global assigned later
+        # (after initialize_agents), so the descriptor reads it lazily at tick time and
+        # omits the count until it exists. Best-effort — guarded by this same try/except.
+        from agent_cascade import state_ops as _state_ops
+
+        def _state_descriptor():
+            label = _state_ops.current_restore_label()
+            desc = ('restore=' + label) if label else 'restore=-'
+            try:
+                pool = globals().get('agent_pool')
+                if pool is not None:
+                    desc += ' inst=%d' % len(pool.instances)
+            except Exception:
+                pass
+            return desc
+
+        crash_forensics.set_state_descriptor(_state_descriptor)
+        crash_forensics.start_heartbeat()
     except Exception:
         pass
 
