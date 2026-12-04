@@ -296,26 +296,20 @@ def _scan_sessions_sync(log_dir: Path) -> list[dict]:
     return sessions
 
 
-def _resolve_active_log(active_log_path: str, log_dir: Path, session_id: str):
-    """Resolve a manifest's ``active_log_path`` to an existing ``*.jsonl`` on disk, or None.
+def _resolve_active_log(sf, log_dir: Path):
+    """Resolve a manifest's active log to an existing ``*.jsonl`` on disk, or ``None`` (BUG_0473 P3).
 
-    P0 mints it as an absolute path; a hand-materialized or future rotated manifest may store
-    it relative to the workspace, so absolute, log_dir-relative and log_dir-parent-relative are
-    all accepted. Falls back to the P0 co-location (``log_dir/<session_id>.jsonl`` — the log was
-    written beside the manifest's parent). Returns None only when nothing resolves to a file.
+    Base semantics are delegated to :func:`agent_cascade.session_file.resolve_active_log_path` (the
+    single source of truth: absolute / ``log_dir``-relative / co-location). The P2 listing only
+    needs the existence filter, so that stays here — a manifest whose pointer resolves to nothing
+    on disk yields ``None`` exactly as before, so the stale/rotated-log paths are unaffected.
     """
-    if active_log_path:
-        p = Path(active_log_path)
-        if p.is_absolute():
-            if p.exists():
-                return p
-        else:
-            for base in (log_dir, log_dir.parent):
-                cand = base / p
-                if cand.exists():
-                    return cand
-    fallback = log_dir / f'{session_id}.jsonl'   # P0 co-located the log with its manifest
-    return fallback if fallback.exists() else None
+    from agent_cascade.session_file import resolve_active_log_path
+    resolved = resolve_active_log_path(sf, log_dir)
+    if not resolved:
+        return None
+    p = Path(resolved)
+    return p if p.is_file() else None
 
 
 def _session_from_manifest(sf, log_dir: Path, manifest_path: Path) -> dict:
@@ -328,7 +322,7 @@ def _session_from_manifest(sf, log_dir: Path, manifest_path: Path) -> dict:
     still points at a loadable ``*.jsonl`` because ``load_session_from_log`` is not
     session-file-aware until P3.
     """
-    active = _resolve_active_log(sf.active_log_path, log_dir, sf.session_id)
+    active = _resolve_active_log(sf, log_dir)
     if active is not None:
         st = active.stat(follow_symlinks=False)
         size = st.st_size

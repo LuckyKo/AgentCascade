@@ -944,7 +944,15 @@ def capture_fleet_snapshot(
     log_refs: Dict[str, Dict[str, Any]] = {}
     kv_blocks: Dict[str, Optional[Dict[str, Any]]] = {}
     for name, inst in instances.items():
-        log_refs[name] = _capture_log_reference(_resolve_instance_log_path(pool, name))
+        log_path = _resolve_instance_log_path(pool, name)
+        log_ref = _capture_log_reference(log_path)
+        # BUG_0473 P3: record the stable session_id alongside path/offset/hash so the
+        # envelope↔log join (X6/X7/X8) survives a copy/rotation. Absent when the flag is OFF
+        # or no manifest references this log → the envelope is byte-for-byte the legacy shape.
+        sid = _session_id_for_log_path(log_path)
+        if sid:
+            log_ref['session_id'] = sid
+        log_refs[name] = log_ref
         endpoint_cfg = kv_configs[name]['endpoint_cfg']
         save_kv = _is_streaming(pool, inst, endpoint_cfg, retain_cell=name in selected)
         if save_kv:
@@ -1058,18 +1066,41 @@ def load_snapshot_from_disk(snapshot_path: Path) -> SnapshotEnvelope:
         raise ValueError(f'snapshot {path} does not match schema: {exc}') from exc
 
 
-def _envelope_log_snapshots(raw, target: str):
-    """Yield each instance-snapshot dict in parsed envelope ``raw`` whose log-file
-    basename equals ``target`` (the proven log-basename join key — path-spelling-
-    independent, since the JSONL filename timestamp is immutable and unique)."""
+def _session_id_for_log_path(log_path) -> Optional[str]:
+    """Return the immutable ``session_id`` for ``log_path`` via its session-file manifest, else ``None``.
+
+    BUG_0473 P3: thin wrapper over :func:`agent_cascade.session_file.resolve_session_file` (the
+    single rotation-aware manifest resolver — one disk read, one base). Returns ``None`` when the
+    flag is OFF or nothing references the log, so callers fall back to the legacy basename join and
+    the flag-OFF path stays byte-for-byte legacy. Kept as a module function so the capture producer
+    and the envelope-join helpers call it unchanged.
+    """
+    from agent_cascade.session_file import resolve_session_file
+    sf = resolve_session_file(log_path)
+    return sf.session_id if sf is not None else None
+
+
+def _envelope_log_snapshots(raw, target: str, *, session_id: Optional[str] = None):
+    """Yield each instance-snapshot dict in parsed envelope ``raw`` whose log matches.
+
+    Primary key (BUG_0473 P3): the stable ``session_id`` recorded on the captured log block —
+    a session's snapshots are found even after its log was copied or rotated (the basename
+    changed). Fallback: the legacy ``normcase(basename(snap['log']['path'])) == target`` join,
+    kept verbatim so envelopes captured before session files (and the flag-OFF path) still
+    resolve. When ``session_id`` is ``None`` (flag OFF / no manifest) the behavior is
+    byte-for-byte the old basename-only join.
+    """
     instances = raw.get('instances') if isinstance(raw, dict) else None
     if not isinstance(instances, dict):
         return
     for snap in instances.values():
         if not isinstance(snap, dict):
             continue
-        p = (snap.get('log') or {}).get('path')
-        if p and os.path.normcase(os.path.basename(str(p))) == target:
+        log = snap.get('log') or {}
+        p = log.get('path')
+        if session_id and log.get('session_id') == session_id:
+            yield snap
+        elif p and os.path.normcase(os.path.basename(str(p))) == target:
             yield snap
 
 
@@ -1096,6 +1127,9 @@ def find_birth_ts_for_log(pool, log_path) -> Optional[str]:
     target = os.path.normcase(os.path.basename(str(log_path)))
     if not target:
         return None
+    # BUG_0473 P3: also resolve the stable session_id so the join survives a log copy or
+    # rotation (the basename changes). None when the flag is OFF / no manifest → basename only.
+    session_id = _session_id_for_log_path(log_path)
     try:
         snap_dir = get_snapshot_dir(pool)
     except Exception:  # snapshot-dir resolution must never abort a load
@@ -1111,7 +1145,7 @@ def find_birth_ts_for_log(pool, log_path) -> Optional[str]:
             raw = json.loads(f.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
-        for snap in _envelope_log_snapshots(raw, target):
+        for snap in _envelope_log_snapshots(raw, target, session_id=session_id):
             ts = (snap.get('clocks') or {}).get('kv_birth_ts')
             if not ts:
                 continue
@@ -1151,6 +1185,9 @@ def retire_snapshots_for_log(pool, log_path, *, registry: Optional[StackRegistry
     target = os.path.normcase(os.path.basename(str(log_path)))
     if not target:
         return 0
+    # BUG_0473 P3: resolve the stable session_id so retirement follows the log across a
+    # copy/rotation. None when the flag is OFF / no manifest → basename-only (legacy).
+    session_id = _session_id_for_log_path(log_path)
     reg = _ensure_registry(pool, registry)
 
     # Resolve matching (stack_id, snapshot_id) pairs up front: delete_snapshot mutates
@@ -1162,7 +1199,7 @@ def retire_snapshots_for_log(pool, log_path, *, registry: Optional[StackRegistry
                 raw = json.loads(Path(path_str).read_text(encoding='utf-8'))
             except (OSError, ValueError):
                 continue  # unreadable / bad envelope: leave it for the boot scan to handle
-            if any(_envelope_log_snapshots(raw, target)):
+            if any(_envelope_log_snapshots(raw, target, session_id=session_id)):
                 matches.append((stack_id, sid))
 
     retired = 0

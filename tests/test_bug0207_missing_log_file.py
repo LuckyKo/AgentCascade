@@ -132,6 +132,7 @@ class FakePool:
     load_session_from_log = SessionIOMixin.load_session_from_log
     _parse_json_input = SessionIOMixin._parse_json_input
     _resolve_log_path = SessionIOMixin._resolve_log_path
+    _resolve_manifest_input = SessionIOMixin._resolve_manifest_input  # BUG_0473 P3 (called by load_session_from_log)
     # _parse_json_line / _extract_last_session are @staticmethod on SessionIOMixin;
     # re-wrap them so instance access does NOT inject `self` (a plain-function class
     # attribute would be re-bound as a method and receive an extra arg).

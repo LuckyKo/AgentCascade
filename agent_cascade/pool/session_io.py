@@ -129,6 +129,33 @@ class SessionIOMixin:
             p = ws / p
         return p
 
+    def _resolve_manifest_input(self, log_input: str) -> str:
+        """Resolve a session-file manifest path to the ``*.jsonl`` it references (BUG_0473 P3).
+
+        When ``SESSION_FILES_ENABLED`` and ``log_input`` points at a ``*.session.json`` manifest,
+        return the ``*.jsonl`` it points at via ``active_log_path`` so the rest of
+        ``load_session_from_log`` parses a JSONL exactly as always. With the flag OFF this returns
+        ``log_input`` unchanged (the P2 listing never offers a manifest path), so the legacy path
+        is byte-for-byte identical. Relative pointers resolve against the log dir (the manifest's
+        own parent's parent). Returns ``log_input`` unchanged whenever nothing usable resolves, so
+        the caller's existing parse/error handling applies — it never mints a false load.
+        """
+        if not settings.SESSION_FILES_ENABLED:
+            return log_input
+        p = self._resolve_log_path(log_input)
+        if p.suffix != '.json' or not p.name.endswith('.session.json') or not p.is_file():
+            return log_input
+        try:
+            from agent_cascade.session_file import load_session_file, resolve_active_log_path
+            sf = load_session_file(p)
+            if sf is None:
+                return log_input
+            # Single source of truth for base semantics (absolute / log_dir-relative / co-location).
+            return resolve_active_log_path(sf, p.parent.parent) or log_input
+        except Exception as e:  # never let manifest resolution abort a load
+            logger.debug(f'[SESSION_FILE] manifest resolution failed for {log_input}: {e}')
+            return log_input
+
     @staticmethod
     def _filter_dicts(items: list, source_tag: str) -> list:
         """Keep only dict items; log a debug message if any non-dict items were dropped."""
@@ -623,6 +650,10 @@ class SessionIOMixin:
         log_input = log_input.strip()
         if not log_input:
             return 'Error: Empty log input.'
+
+        # BUG_0473 P3: a session-file manifest (*.session.json) is now loadable — resolve it to
+        # its active *.jsonl before parsing. Flag OFF returns log_input unchanged (byte-for-byte).
+        log_input = self._resolve_manifest_input(log_input)
 
         messages, metadata = self._parse_json_input(log_input)
         if not messages:
@@ -1149,14 +1180,17 @@ class SessionIOMixin:
                 except Exception as e:
                     logger.debug(f'[FLEET_RESTORE] closing stale logger for {instance.instance_name}: {e}')
             try:
-                # Hydrate the reopened logger's metadata from the origin log's line-1 metadata
-                # so the l2_spine manifest (and caption/display_name) survive the restart.
-                # base_metadata=None (the old behavior) dropped them, blanking the spine ToC
-                # after every restore. __init__ re-asserts current_log_path to the
-                # new copy and carries the old path to original_log_path.
+                # Hydrate the reopened logger's metadata so the l2_spine manifest (and
+                # caption/display_name) survive the restart. base_metadata=None (the old
+                # behavior) dropped them, blanking the spine ToC after every restore. With
+                # SESSION_FILES_ENABLED ON and a manifest present, the manifest is the
+                # authoritative source (BUG_0473 R6) and line-1 metadata is the per-field
+                # fallback; flag OFF / no manifest → line-1 exactly as before. __init__ re-asserts
+                # current_log_path to the new copy and carries the old path to original_log_path.
+                base_metadata = self._hydrate_metadata_from_session_file(metadata, origin)
                 self._logger._loggers[key] = AgentInstanceLogger(
                     agent_class, instance.instance_name, log_dir,
-                    base_metadata=metadata if metadata else None, log_path=new_path)
+                    base_metadata=base_metadata, log_path=new_path)
                 # The fresh logger starts with empty tracked history, but the conversation was
                 # just rebuilt from the full (materialised) log. Reconcile them so FINAL_SYNC's
                 # already_logged_count == len(conversation) and it stops re-logging the entire
@@ -1173,6 +1207,38 @@ class SessionIOMixin:
             instance._mcp_unload_seq = int(mcp_block.get('mcp_unload_seq') or 0)
 
         return len(msg_objects)
+
+    def _hydrate_metadata_from_session_file(self, metadata, log_path):
+        """Hydrate ``l2_spine`` / ``caption`` / ``display_name`` from the session-file manifest.
+
+        BUG_0473 R6: when ``SESSION_FILES_ENABLED`` is ON and a manifest exists for ``log_path``'s
+        session, the manifest is authoritative for these three fields and overlays the line-1
+        ``metadata`` dict. Per-field fallback: a field empty/absent in the manifest keeps its
+        line-1 value, so a manifest never blanks a field the legacy path would have filled. Flag
+        OFF, no manifest, or any resolution failure returns ``metadata`` unchanged — the legacy
+        line-1 hydrate stays byte-for-byte. Rotation-aware: ``resolve_session_file`` maps the
+        (possibly rotated) log to its manifest — a single disk read from a single base (the log's
+        own parent, already instance-scoped); ``None`` when the flag is OFF or nothing references
+        the log.
+        """
+        if not settings.SESSION_FILES_ENABLED:
+            return metadata
+        try:
+            from agent_cascade.session_file import resolve_session_file
+            sf = resolve_session_file(log_path)  # single base = Path(log_path).parent, one read
+            if sf is None:
+                return metadata
+            base = dict(metadata) if metadata else {}
+            if sf.display_name:
+                base['display_name'] = sf.display_name
+            if sf.caption:
+                base['caption'] = sf.caption
+            if sf.l2_spine:
+                base['l2_spine'] = list(sf.l2_spine)
+            return base
+        except Exception as e:  # never let manifest hydration break a reattach; keep line-1
+            logger.debug(f'[FLEET_RESTORE] session-file hydrate failed, keeping line-1: {e}')
+            return metadata
 
 
 # ── Pure working-set builder (shared: load_session_from_log + _reattach_instance_log) ──

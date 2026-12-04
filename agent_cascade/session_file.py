@@ -184,3 +184,83 @@ def load_session_file(path) -> Optional[SessionFile]:
     if not isinstance(raw, dict):
         return None
     return SessionFile.from_dict(raw)
+
+
+def resolve_active_log_path(sf: SessionFile, log_dir) -> str:
+    """Resolve a manifest's ``active_log_path`` to a concrete ``*.jsonl`` path (BUG_0473 P3).
+
+    The single source of truth for "where is the session's active log", so the P0 mint, the P2
+    listing (``api_server``) and the loader (``session_io``) can never drift on base semantics:
+
+    - absolute pointer  -> used as-is;
+    - relative pointer  -> resolved against ``log_dir`` (the instance log dir the manifest's
+      ``sessions/`` subdir hangs off);
+    - empty pointer     -> the P0 co-location fallback ``log_dir/<session_id>.jsonl``.
+
+    Returns a path string; existence is the caller's decision (the listing needs it, the loader
+    does not). Returns ``''`` only when there is no pointer and no resolvable base.
+    """
+    base = Path(log_dir) if log_dir is not None else None
+    active = (sf.active_log_path or '')
+    if active:
+        p = Path(active)
+        if p.is_absolute():
+            return str(p)
+        return str(base / p) if base is not None else str(p)
+    if base is not None and sf.session_id:
+        return str(base / f'{sf.session_id}.jsonl')   # P0 co-located the log beside its manifest
+    return ''
+
+
+def _log_ref_matches(active_log_path, target_name_normcase: str) -> bool:
+    """True when ``active_log_path`` (manifest pointer) names the same file as ``target_name``.
+
+    Compares basenames so absolute-vs-relative pointer spelling does not matter — the same
+    spelling-invariance the legacy basename join relied on.
+    """
+    if not active_log_path:
+        return False
+    return os.path.normcase(Path(active_log_path).name) == target_name_normcase
+
+
+def resolve_session_file(log_path) -> Optional[SessionFile]:
+    """Resolve the session-file manifest for ``log_path`` (its immutable ``session_id`` manifest).
+
+    BUG_0473 P3: the single rotation-aware manifest resolver. Returns the ``SessionFile`` or
+    ``None``, so callers get one disk read from one base (the log path's own parent, which is
+    already instance-scoped — per-instance isolation is inherited, never hardcoded). Returns
+    ``None`` when the flag is OFF, the path is empty, or nothing references it, so callers fall
+    back to the legacy basename join and the flag-OFF path stays byte-for-byte legacy. Never
+    raises. This is the shared primitive behind ``snapshot._session_id_for_log_path`` and the
+    reattach metadata hydrate.
+
+    Resolution order (fast first): the manifest named ``<stem>.session.json`` whose
+    ``active_log_path`` points at this log (the common case — session_id == the active log's
+    filename stem), else a scan for a manifest whose ``active_log_path`` references this log (the
+    post-rotation case, where the active log's stem differs from the immutable session_id).
+    """
+    from agent_cascade import settings
+    if not settings.SESSION_FILES_ENABLED or not log_path:
+        return None
+    try:
+        lp = Path(log_path)
+        target_name = os.path.normcase(lp.name)
+        if not target_name:
+            return None
+        sessions_dir = session_files_dir_for_log_dir(lp.parent)
+        # Fast path: manifest co-located under its own session_id (== active log stem), pointing
+        # at this log. Hits whenever the log has not been rotated.
+        sf = load_session_file(session_file_path(sessions_dir, lp.stem))
+        if sf is not None and sf.session_id and _log_ref_matches(sf.active_log_path, target_name):
+            return sf
+        # Rotated: active log's stem differs from the immutable session_id, so the manifest lives
+        # under the original id and reaches here via active_log_path.
+        if not sessions_dir.is_dir():
+            return None
+        for cand in sessions_dir.glob('*.session.json'):
+            c = load_session_file(cand)
+            if c is not None and c.session_id and _log_ref_matches(c.active_log_path, target_name):
+                return c
+        return None
+    except Exception:  # best-effort identity resolution — never abort capture/load
+        return None
