@@ -1049,6 +1049,16 @@ ENABLE_STACK_SWAP_FROM_ENV: bool = _ENABLE_STACK_SWAP_ENV in os.environ
 ENABLE_STACK_SWAP: bool = os.getenv(_ENABLE_STACK_SWAP_ENV,
                                     'true').strip().lower() in ('true', '1', 'yes')
 
+# Session files as a manifest (BUG_0473 P0+P1). When ON, each newly created session also mints a
+# <log_dir>/sessions/<stem>.session.json manifest — the single source of truth for a session's
+# identity and log pointers — and a boot/crash re-attach reopens the referenced log IN PLACE
+# instead of copying a fresh timestamped file on every restore (the "log multiplies on restart"
+# fix, == BUG_0472 P1). This is a storage-format gate: it is global and evaluated at scan time,
+# NOT per-pool, so it lives here rather than on PoolSettings. OFF (the default) is byte-for-byte
+# legacy behavior — no sessions/ dir is created and re-attach keeps copying as before.
+SESSION_FILES_ENABLED: bool = os.getenv('AGENT_CASCADE_SESSION_FILES',
+                                        '0').strip().lower() in ('true', '1', 'yes')
+
 # Restore the last active saved session at server start. On by default (user decision).
 # Off = fall back to the legacy "load newest log" boot path; saves still happen, and the
 # newest log is the live one (there is no log rotation), so nothing is lost either way.

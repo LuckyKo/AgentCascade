@@ -405,6 +405,40 @@ class AgentInstanceLogger:
 
         self._append_line({'metadata': self.data['metadata']})
         self._initialized = True
+        # Session-file manifest (BUG_0473 P0): mint alongside the freshly created log. This runs
+        # only on the creation path — the two early-returns above (externally-provided log_path,
+        # or a file that already has line-1 metadata) never reach here, so a reused/loaded log can
+        # never orphan a manifest. Gated OFF by default: when the flag is off nothing is minted and
+        # the on-disk layout is byte-for-byte legacy.
+        if settings.SESSION_FILES_ENABLED:
+            self._mint_session_file()
+
+    def _mint_session_file(self) -> None:
+        """Write ``sessions/<stem>.session.json`` for this freshly created log (best-effort).
+
+        The manifest is the single source of truth for identity + log pointers; the line-1
+        ``metadata`` just written is the legacy mirror. ``session_id`` is the immutable log filename
+        stem, ``active_log_path`` is this logger's path, and identity/metadata are seeded from
+        ``self.data['metadata']`` via ``SessionFile.from_metadata``. The dir comes from the
+        already-resolved (instance-scoped) log dir, so isolation is inherited. Never raises: a
+        manifest failure must not abort session creation (the log is already usable).
+        """
+        try:
+            from pathlib import Path
+            from agent_cascade.session_file import (
+                SessionFile,
+                session_files_dir_for_log_dir,
+                write_session_file,
+            )
+            log_path = Path(self.log_path)
+            manifest = SessionFile.from_metadata(
+                session_id=log_path.stem,
+                metadata=self.data['metadata'],
+                active_log_path=self.log_path,
+            )
+            write_session_file(manifest, session_files_dir_for_log_dir(log_path.parent))
+        except Exception as e:
+            logger.warning(f"Session-file mint (non-critical) for {self.instance_name}: {e}")
 
     def update_timestamp(self):
         """Update the last_update metadata timestamp."""

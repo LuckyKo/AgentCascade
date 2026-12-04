@@ -1,0 +1,186 @@
+"""
+Session-file manifest (BUG_0473) — a session's single source of truth.
+
+A *session file* (``<instance-log-dir>/sessions/<stem>.session.json``) holds a session's
+identity (``session_id`` + ``agent_class`` / ``instance_name`` / ``display_name`` / ``caption``),
+its log pointers (``active_log_path`` + ``chapter_log_paths`` + ``l2_spine``) and the runtime
+metadata that used to live only in the JSONL's line-1 ``metadata`` block. With this file present
+it is authoritative; the line-1 metadata becomes a legacy mirror read only when no session file
+exists. It deliberately does NOT carry integrity/cryptographic data — the checkpoint is a
+*pointer* only (``snapshot_id`` / ``envelope_path``); the envelope stays the integrity source of
+truth in :mod:`agent_cascade.snapshot`.
+
+This module is schema-versioned and additive. It lives next to the instance logs (a ``sessions/``
+subdir) so the non-recursive top-level ``*.jsonl`` scans — boot-scan, FTS index, retention — never
+see it, and the retention ``*.jsonl`` globs never match ``.session.json`` (a manifest cannot be
+aged away). All reads/writes route through the instance-aware resolver in :mod:`agent_cascade.instance_id`,
+so per-instance isolation is inherited, never hardcoded.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+# The per-instance log dir already carries the instance suffix (it is the output of
+# ``make_instance_dir``), so hanging the manifest dir off it inherits isolation for free.
+# This is the single definition of the subdir name — the resolver in instance_id.py and the
+# minting site in agent_instance_logger.py both funnel through here, so they can never drift.
+SESSION_FILES_SUBDIR = 'sessions'
+
+# On-disk schema version. Bump only on a breaking field change; readers must stay tolerant of
+# older versions (``from_dict`` ignores unknown keys and defaults missing ones).
+SCHEMA_VERSION = 1
+
+
+def session_files_dir_for_log_dir(log_dir) -> Path:
+    """Return the session-files dir for an already-resolved (instance-scoped) log dir.
+
+    Kept separate from :func:`agent_cascade.instance_id.get_session_files_dir` (which takes a
+    pool) so callers that only have a log directory — e.g. the logger minting a manifest next to
+    the log it just created — share the exact same derivation without importing a pool.
+    """
+    return Path(log_dir) / SESSION_FILES_SUBDIR
+
+
+@dataclass
+class SessionFile:
+    """A versioned session manifest: identity + pointers + runtime metadata.
+
+    ``checkpoint`` is a POINTER to the newest valid envelope (``{'snapshot_id', 'envelope_path'}``)
+    — never a copy of the envelope's log-offset/hash integrity data, which stays in snapshot.py.
+    """
+
+    session_id: str
+    agent_class: str
+    instance_name: str
+    schema_version: int = SCHEMA_VERSION
+    display_name: str = ''
+    caption: str = ''
+    created_at: str = ''
+    last_update: str = ''
+    active_log_path: str = ''
+    chapter_log_paths: List[str] = field(default_factory=list)
+    checkpoint: Dict[str, Any] = field(default_factory=dict)
+    working_dir: str = ''
+    supervisor: str = 'System'
+    extra_work_folders_ro: List[str] = field(default_factory=list)
+    extra_work_folders_rw: List[str] = field(default_factory=list)
+    agent_priorities_snapshot: Dict[str, Any] = field(default_factory=dict)
+    l2_spine: List[Any] = field(default_factory=list)
+
+    @classmethod
+    def from_metadata(cls, *, session_id: str, metadata: Optional[Dict[str, Any]],
+                      active_log_path: str) -> 'SessionFile':
+        """Build a manifest by mapping the JSONL line-1 ``metadata`` block onto the schema.
+
+        The mapping is the single authority for "manifest matches line-1 metadata
+        field-for-field" (tested explicitly). ``session_id`` comes from the immutable log
+        filename stem; ``active_log_path`` from the logger's current path (mirrors
+        ``metadata['current_log_path']``); ``created_at`` from ``start_timestamp``.
+        """
+        meta = metadata or {}
+        return cls(
+            session_id=session_id,
+            agent_class=meta.get('agent_class', ''),
+            instance_name=meta.get('instance_name', ''),
+            display_name=meta.get('display_name', ''),
+            caption=meta.get('caption', ''),
+            created_at=meta.get('start_timestamp', ''),
+            last_update=meta.get('last_update', ''),
+            active_log_path=active_log_path or meta.get('current_log_path', ''),
+            working_dir=meta.get('working_dir', ''),
+            supervisor=meta.get('supervisor', 'System'),
+            extra_work_folders_ro=list(meta.get('extra_work_folders_ro', [])),
+            extra_work_folders_rw=list(meta.get('extra_work_folders_rw', [])),
+            agent_priorities_snapshot=dict(meta.get('agent_priorities_snapshot', {})),
+            l2_spine=list(meta.get('l2_spine', [])),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serializable dict (includes ``schema_version``)."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> 'SessionFile':
+        """Reconstruct tolerantly from an on-disk dict — unknown keys ignored, missing ones default.
+
+        Fail-soft on type mismatches: a malformed list/dict field degrades to the default rather
+        than raising, so one bad value never blanks a whole listing.
+        """
+        def _str(key: str, default: str = '') -> str:
+            v = raw.get(key, default)
+            return v if isinstance(v, str) else default
+
+        def _list(key: str) -> List[Any]:
+            v = raw.get(key)
+            return list(v) if isinstance(v, list) else []
+
+        def _dict(key: str) -> Dict[str, Any]:
+            v = raw.get(key)
+            return dict(v) if isinstance(v, dict) else {}
+
+        sv = raw.get('schema_version', SCHEMA_VERSION)
+        return cls(
+            session_id=_str('session_id'),
+            agent_class=_str('agent_class'),
+            instance_name=_str('instance_name'),
+            schema_version=sv if isinstance(sv, int) else SCHEMA_VERSION,
+            display_name=_str('display_name'),
+            caption=_str('caption'),
+            created_at=_str('created_at'),
+            last_update=_str('last_update'),
+            active_log_path=_str('active_log_path'),
+            chapter_log_paths=_list('chapter_log_paths'),
+            checkpoint=_dict('checkpoint'),
+            working_dir=_str('working_dir'),
+            supervisor=_str('supervisor', 'System'),
+            extra_work_folders_ro=_list('extra_work_folders_ro'),
+            extra_work_folders_rw=_list('extra_work_folders_rw'),
+            agent_priorities_snapshot=_dict('agent_priorities_snapshot'),
+            l2_spine=_list('l2_spine'),
+        )
+
+
+def session_file_path(sessions_dir, session_id: str) -> Path:
+    """Canonical on-disk path for a session file under ``sessions_dir``."""
+    return Path(sessions_dir) / f'{session_id}.session.json'
+
+
+def write_session_file(session_file: SessionFile, sessions_dir) -> Path:
+    """Atomically write ``session_file`` as ``<sessions_dir>/<session_id>.session.json``.
+
+    Mirrors ``snapshot.write_snapshot_to_disk``: write to a ``.tmp`` sibling, fsync, then
+    ``os.replace`` so a crash mid-write leaves the previous file (or nothing) intact, never a
+    truncated manifest. Returns the final path.
+    """
+    sessions_dir = Path(sessions_dir)
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    final_path = session_file_path(sessions_dir, session_file.session_id)
+    tmp_path = final_path.with_suffix('.tmp')
+    payload = session_file.to_dict()
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, final_path)
+    return final_path
+
+
+def load_session_file(path) -> Optional[SessionFile]:
+    """Load a session file, returning ``None`` on any read/parse failure (fail-soft).
+
+    A missing/corrupt manifest is treated as "no session file here" so callers fall back to the
+    legacy ``*.jsonl`` path, never crash a scan.
+    """
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            raw = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    return SessionFile.from_dict(raw)

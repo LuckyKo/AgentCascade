@@ -111,3 +111,17 @@ def get_session_log_dir(agent_pool):
     else:
         base = Path(DEFAULT_WORKSPACE) / 'logs'
     return Path(make_instance_dir(str(base)))
+
+
+def get_session_files_dir(agent_pool) -> Path:
+    """Return the instance-aware session-file (manifest) directory for the given pool.
+
+    ``<session-log-dir>/sessions`` — a subdir of :func:`get_session_log_dir`, so it inherits the
+    ``make_instance_dir`` per-instance isolation for free and every read path that wants to honor
+    isolation routes through here (never hardcode ``.../'logs'/'sessions'``). Being a subdir keeps
+    session files invisible to the non-recursive top-level ``*.jsonl`` scans (boot-scan, FTS,
+    retention), and ``.session.json`` is never matched by the retention ``*.jsonl`` globs, so a
+    manifest cannot be aged away.
+    """
+    from agent_cascade.session_file import session_files_dir_for_log_dir
+    return session_files_dir_for_log_dir(get_session_log_dir(agent_pool))

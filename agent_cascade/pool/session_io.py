@@ -1067,15 +1067,16 @@ class SessionIOMixin:
     def _reattach_instance_log(self, instance: AgentInstance, log_ref: dict,
                                *, mcp_block: Optional[dict] = None,
                                snapshot_id: Optional[str] = None) -> int:
-        """Materialise the full referenced log into a fresh log and re-attach (append-tolerant restore).
+        """Re-attach an instance to its referenced log (append-tolerant restore).
 
         Unlike :meth:`load_session_from_log` this does NOT dismiss siblings or recreate
         the instance. It validates the snapshot's log reference (``validate_log_reference``),
-        copies the full referenced log (origin, up to its current EOF) into a NEW log file
-        (leaving the origin untouched), writes a provenance event marker, parses the copy to
-        rebuild the in-memory conversation, and reopens the logger on the new path in append
-        mode. Because the copy runs to the origin's live EOF, a restore lands at the current
-        message count, not the checkpoint's.
+        writes a provenance event marker, parses the log to rebuild the in-memory conversation,
+        and reopens the logger in append mode. How the referenced log is landed depends on
+        ``SESSION_FILES_ENABLED``: with the flag ON it is reopened IN PLACE (stable identity,
+        no top-level *.jsonl growth per restore); with it OFF the full log is copied to a NEW
+        timestamped file (legacy path). Either way the log is read to its live EOF, so a restore
+        lands at the current message count, not the checkpoint's.
 
         Raises :class:`SnapshotIntegrityError` if the referenced log diverged from
         the snapshot's recorded offset/hash. Returns the message count restored.
@@ -1092,14 +1093,19 @@ class SessionIOMixin:
         agent_class = agent_class.strip().lower()
         log_dir = str(self._logger.log_dir)
 
-        # copy_session_file (shutil.copy2) already materialised the FULL current origin as a
-        # new log (never touching the origin). The legacy code truncated that copy to the
-        # checkpoint offset, silently dropping every event written after the last periodic
-        # checkpoint. We keep the full copy so a boot/crash restore lands at the live message
-        # count. NB: that makes a restore NOT point-in-time — a deliberate rollback to an older
-        # state must use an ARCHIVED origin copy, never the live log.
-        new_path = AgentInstanceLogger.copy_session_file(origin, log_dir, agent_class,
-                                                         instance.instance_name)
+        # Reattach strategy (BUG_0473 P1, == BUG_0472 P1). With SESSION_FILES_ENABLED ON, reopen
+        # the referenced log IN PLACE — the filename is its stable identity, so re-keying stays
+        # sound and "restore a session twice" never multiplies top-level *.jsonl (copying on every
+        # boot was the root cause of the log growing on each restart). This is safe because
+        # validate_log_reference is append-tolerant (prefix hash is append-invariant, size >= offset
+        # is accepted), so the appended provenance marker below and any later writes never invalidate
+        # an existing snapshot reference. With the flag OFF (default), keep the legacy unconditional
+        # copy-to-a-new-timestamped-file path byte-for-byte.
+        if settings.SESSION_FILES_ENABLED:
+            new_path = origin
+        else:
+            new_path = AgentInstanceLogger.copy_session_file(
+                origin, log_dir, agent_class, instance.instance_name)
         offset = int(log_ref['offset'])
         with open(new_path, 'a', encoding='utf-8') as fh:
             fh.write(json.dumps({
