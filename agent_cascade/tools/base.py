@@ -338,6 +338,13 @@ class BaseTool(ABC):
                     elif missing:
                         msg += (f"  | If you meant to send the value under another name, "
                                 f"re-issue with the exact keys {sorted(missing)}.")
+                    if not params_json:
+                        # BUG_0480: empty arguments reaching the gate usually mean the
+                        # backend emitted no parameters (stale daemon serving a
+                        # degenerate grammar) — make the error self-describing.
+                        msg += ('  | NOTE: arguments arrived empty ({}), which typically means '
+                                'the backend emitted no parameters (possible stale-daemon / '
+                                'degenerate-grammar emission).')
                     raise ToolArgumentValidationError(msg, tool_name=self.name, reason='missing_required', received=received) from e
                 raise
         else:

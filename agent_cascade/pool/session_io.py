@@ -20,6 +20,7 @@ from agent_cascade.llm.schema import CONTENT, ROLE, SYSTEM, USER, FUNCTION, Mess
 from agent_cascade.log import logger
 from agent_cascade.prompts.dna import COMPRESSION_MARKER
 from agent_cascade.settings import DEFAULT_WORKSPACE
+from agent_cascade.shared_init import maybe_check_stale_tool_modules
 
 from ..agent_instance import AgentInstance
 
@@ -664,6 +665,12 @@ class SessionIOMixin:
             caller_name: Optional instance name to preserve during dismissal (prevents
                 the caller from being dismissed, which would cause UI tab loss).
         """
+        # BUG_0480 stale-daemon guard (throttled re-check): this is the moment a session
+        # comes back to life and will use the code. If the daemon has been left alive
+        # while tool-module files were edited on disk, warn here instead of only at boot.
+        # Non-fatal; at most one mtime scan per STALE_RECHECK_INTERVAL (throttled).
+        maybe_check_stale_tool_modules()
+
         # --- 1. Parse log early to determine target_instance name -------------
         log_input = log_input.strip()
         if not log_input:
@@ -1143,6 +1150,11 @@ class SessionIOMixin:
         Raises :class:`SnapshotIntegrityError` if the referenced log diverged from
         the snapshot's recorded offset/hash. Returns the message count restored.
         """
+        # BUG_0480: snapshot/stack-swap restore is the OTHER session-revival site — it
+        # creates fresh instances without going through load_session_from_log, so the
+        # throttled re-check covers it here too. Non-fatal.
+        maybe_check_stale_tool_modules()
+
         from agent_cascade.logger.agent_instance_logger import AgentInstanceLogger
         from agent_cascade.snapshot import SnapshotIntegrityError, validate_log_reference
 

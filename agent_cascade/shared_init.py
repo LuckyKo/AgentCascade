@@ -10,12 +10,75 @@ Issue: C2 - Extract shared initialization code
 import json
 import os
 import signal as _signal_mod  # internal alias — avoids polluting module namespace with bare 'signal'
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List
 
 from agent_cascade.log import logger
 from agent_cascade.telemetry import TelemetryCollector
 from agent_cascade.utils import boot_timing
+
+# BUG_0480 stale-daemon guard: captured once at import of this daemon-init module.
+# Tool modules (propose_skill's schema, dna.py's TOOL_METADATA, ...) bind model-facing
+# code at IMPORT time; a daemon left alive while those files are edited on disk keeps
+# serving the OLD in-memory code — the stale-daemon class behind BUG_0480's recurring
+# empty propose_skill payloads. check_stale_tool_modules() below compares on-disk
+# mtimes against this timestamp and warns loudly so the operator restarts: it detects
+# on-disk tool-module code NEWER than the process boot (stale daemon → restart
+# required). It is not boot-only: maybe_check_stale_tool_modules() re-checks it
+# (throttled) at session-load so post-boot edits are caught too.
+_PROCESS_BOOT_TIME = time.time()
+
+
+def check_stale_tool_modules(files: Optional[List[str]] = None) -> List[str]:
+    """Warn when tool-module source files are NEWER than this process's boot time.
+
+    Returns the list of stale file paths (empty in a healthy fresh process). Non-fatal:
+    any internal error is swallowed — but logged at WARNING with the [STALE] tag, so a
+    broken check can never crash daemon boot and can never hide silently either.
+    Unthrottled mtime comparison; the throttled session-load re-check lives in
+    maybe_check_stale_tool_modules() below.
+    """
+    stale: List[str] = []
+    try:
+        pkg_root = Path(__file__).resolve().parent
+        if files is None:
+            files = [pkg_root / 'prompts' / 'dna.py']
+            files += sorted((pkg_root / 'tools').rglob('*.py'))
+        for path in files:
+            path = Path(path)
+            if path.exists() and path.stat().st_mtime > _PROCESS_BOOT_TIME:
+                stale.append(str(path))
+                logger.warning(
+                    '[STALE] AgentCascade daemon is running STALE code — %s was modified '
+                    'after process start; restart the daemon to load the current on-disk code.',
+                    path)
+    except Exception as e:
+        # WARNING (not DEBUG): the app logger drops DEBUG at the default INFO level, so a
+        # debug-level swallow here would silently kill the exact signal this guard exists
+        # to raise (crash-launderer). Keep the [STALE] tag greppable.
+        logger.warning('[STALE] staleness check failed (non-fatal): %s', e, exc_info=True)
+    return stale
+
+
+# BUG_0480: throttled re-check wrapper. The boot-only check can only see edits made in
+# the sub-second import→check window; the real stale-daemon failure mode is an edit
+# AFTER boot (timeline: import 12:35 → disk edit 19:33 → failure 20:51). Session-load
+# paths call this so post-boot staleness surfaces at the moment a session comes back to
+# life and will use the code. The mtime scan runs at most once per interval; every other
+# call is a single float comparison — no per-call filesystem walk.
+_LAST_STALE_CHECK = 0.0
+STALE_RECHECK_INTERVAL = 300.0
+
+
+def maybe_check_stale_tool_modules() -> None:
+    """Throttled wrapper around check_stale_tool_modules() (see _LAST_STALE_CHECK)."""
+    global _LAST_STALE_CHECK
+    now = time.time()
+    if now - _LAST_STALE_CHECK < STALE_RECHECK_INTERVAL:
+        return
+    check_stale_tool_modules()
+    _LAST_STALE_CHECK = now
 
 
 def _env_float(name: str) -> Optional[float]:
@@ -304,6 +367,10 @@ def initialize_infrastructure(project_root: Path, llm_cfg):
     tuple[OperationManager, AgentPool]
         (operation_manager, agent_pool)
     """
+    # BUG_0480 defense-in-depth: boot-once staleness check (warn-only, non-fatal) —
+    # alerts the operator when tool-module code on disk is newer than this process.
+    check_stale_tool_modules()
+
     workspace_dir = detect_workspace_dir(project_root)
     ensure_workspace(workspace_dir)
 
