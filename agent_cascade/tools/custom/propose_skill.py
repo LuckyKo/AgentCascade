@@ -357,20 +357,18 @@ class ProposeSkill(BaseTool):
             },
             'rating': TOOL_METADATA['propose_skill']['parameters']['rating'],
         },
-        # 'name' is always required. Two valid modes, each a branch of anyOf:
-        #   rate-only   = name + rating (no content)
+        # 'name' is always required. Two valid call modes (enforced by the in-tool guard in
+        # call(), which is authoritative — the model-facing schema is deliberately FLAT, not an
+        # anyOf):
+        #   rate-only     = name + rating (no content)
         #   create/update = name + skill_content + justification
-        # The in-tool guard in call() is authoritative and slightly stricter than this
-        # schema: call() uses parse_tool_params (not _verify_json_format_args), so the
-        # anyOf is advisory-only (the model-facing subset). Known divergence — e.g.
-        # {name, skill_content, rating} (no 'justification') satisfies anyOf branch 1
-        # (name+rating) so it is schema-valid, but the guard rejects it because a create
-        # needs 'justification'.
+        # BUG_0480: this schema previously carried a top-level `anyOf` (branches required-only)
+        # as a sibling of `properties`. Strata's schema->grammar compiler early-returns on
+        # anyOf and discards the sibling type/properties/required, degenerating the argument
+        # grammar to unconstrained any-JSON that permits {} — so the model occasionally emitted
+        # an empty payload. The flat object schema (additionalProperties:false) forces the
+        # fields; the call() guard still enforces create-vs-rate.
         required=['name'],
-        anyOf=[
-            {'required': ['name', 'rating']},
-            {'required': ['name', 'skill_content', 'justification']},
-        ],
     )
 
     def __init__(self, agent_pool=None, **kwargs):

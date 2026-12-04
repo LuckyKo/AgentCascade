@@ -1069,16 +1069,16 @@ TOOL_METADATA = {
             },
         },
         'required': [],
-        # Three valid call modes (jsonschema anyOf — the engine dispatch path is not
-        # jsonschema-validated, this shapes the schema shown to the model):
+        # Three valid call modes (enforced by the in-tool dispatch, which is not
+        # jsonschema-validated — the schema shown to the model is deliberately FLAT, not an
+        # anyOf):
         #   introspect = status (harness/task ignored)
         #   control    = tool_id + task ('__status' / '__kill' on a background run)
         #   launch     = harness + task
-        'anyOf': [
-            {'required': ['status']},
-            {'required': ['tool_id', 'task']},
-            {'required': ['harness', 'task']},
-        ],
+        # BUG_0480: a top-level anyOf (required-only branches) as a sibling of `properties`
+        # makes Strata's schema->grammar compiler discard the sibling properties, degenerating
+        # the argument grammar to unconstrained any-JSON that permits {}. The flat object
+        # schema (additionalProperties:false) forces the fields.
     },
     'dismiss_agent': {
         'description': ("End a sub-agent instance's current task and clear its conversation context. "

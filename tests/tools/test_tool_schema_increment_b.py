@@ -1,16 +1,22 @@
 """BUG_0329 (Increment B) — conditional-`required` schema branch tests.
 
-Increment B tightens four tool schemas with JSON-Schema conditionals so that the
-schema enforces the rule the in-tool guard already enforces:
+Increment B tightened four tool schemas. Two still use JSON-Schema conditionals, so the
+schema enforces the rule the in-tool guard/dispatch already enforces:
 
   * edit_file     : ``delete_and_insert`` needs ``range``; every other mode needs ``old_content``
   * media_gen     : ``backend`` is required for generation UNLESS ``prompt`` is ``__help``
-  * propose_skill : rate-only (``name``+``rating``) OR create/update (``name``+``skill_content``+``justification``)
-  * call_cli_agent: introspect (``status``) OR control (``tool_id``+``task``) OR launch (``harness``+``task``)
+
+Two were FLATTENED to permissive flat object schemas under BUG_0480 (a top-level anyOf with
+required-only branches degenerates Strata's schema->grammar compiler into unconstrained
+any-JSON that permits {}); the in-tool guard/dispatch is authoritative, NOT the schema:
+
+  * propose_skill : only ``name`` is required; create-vs-rate is enforced by the ``call()`` guard
+  * call_cli_agent: no field required; the three call modes are enforced by the dispatch
 
 For each schema we assert BOTH directions of the quality bar:
   (a) a previously-valid call still validates,
-  (b) the documented-invalid call (missing the branch-required field) is rejected.
+  (b) the documented-invalid call (missing the branch-required field) is rejected — for the
+      two conditional tools, by the schema; for the two flattened tools, by the guard/dispatch.
 
 These validate the schema DIRECTLY (``jsonschema``) rather than driving ``.call()``:
 several of these tools build their schema for the model but do not run
@@ -158,28 +164,30 @@ def test_media_gen_runtime_validation_enforces_anyof():
 
 
 # ── propose_skill: rate-only OR create/update; NO multipleOf (coerce only bounds) ──
-def test_propose_skill_rate_or_create_anyof():
+def test_propose_skill_rate_or_create_flat_schema():
     schema = _schema('propose_skill')
 
-    # (a) rate-only
+    # BUG_0480: the model-facing schema is FLAT (no top-level anyOf) so Strata's
+    # schema->grammar compiler forces the fields. Only 'name' is required; the
+    # create-vs-rate modes are enforced by the authoritative in-tool guard, NOT the schema.
+    assert schema.get('type') == 'object'
+    assert 'anyOf' not in schema and 'oneOf' not in schema
+    assert schema.get('required') == ['name']
+
+    # All well-formed calls are schema-valid (the flat schema only forces 'name').
     assert _is_valid(schema, {'name': 's', 'rating': 7.5})
-    # (a) create/update
     assert _is_valid(schema, {'name': 's', 'skill_content': '...md', 'justification': 'why'})
-    # (a) create + rate together
     assert _is_valid(schema, {'name': 's', 'skill_content': '...md', 'justification': 'why', 'rating': 8})
-    # (b) create WITHOUT justification → rejected by the schema's create/update branch
-    assert not _is_valid(schema, {'name': 's', 'skill_content': '...md'})
-    # (b) neither content nor rating → rejected by both anyOf branches
-    assert not _is_valid(schema, {'name': 's'})
+    # Permissive: create-without-justification and name-only are schema-valid now
+    # (the guard, not the schema, enforces the modes).
+    assert _is_valid(schema, {'name': 's', 'skill_content': '...md'})
+    assert _is_valid(schema, {'name': 's'})
     # no multipleOf: _coerce_rating enforces only [0,10], not 0.5 steps
     assert 'multipleOf' not in schema['properties']['rating']
-    # so a non-half-step rating is still schema-valid (coerce handles range only)
     assert _is_valid(schema, {'name': 's', 'rating': 7.3})
 
-    # FINDING-3 divergence: the anyOf admits {name, skill_content, rating} (no
-    # 'justification') via branch 1 (name+rating), so it is schema-VALID — but a create
-    # needs 'justification', so the authoritative in-tool guard REJECTS it. propose_skill
-    # uses parse_tool_params (not _verify_json_format_args), so the schema is advisory-only.
+    # The authoritative in-tool guard rejects a create missing 'justification' (the schema is
+    # advisory-only; propose_skill uses parse_tool_params, not _verify_json_format_args).
     assert _is_valid(schema, {'name': 's', 'skill_content': '...md', 'rating': 8})
     from types import SimpleNamespace
     guard_result = TOOL_REGISTRY['propose_skill'](
@@ -195,8 +203,15 @@ def _call_cli_agent_schema():
     )['parameters']
 
 
-def test_call_cli_agent_launch_status_control_anyof():
+def test_call_cli_agent_launch_status_control_flat_schema():
     schema = _call_cli_agent_schema()
+
+    # BUG_0480: the model-facing schema is FLAT (no top-level anyOf) so Strata's
+    # schema->grammar compiler forces the fields. 'required' is empty; the three call
+    # modes (introspect / control / launch) are enforced by the in-tool dispatch, NOT the schema.
+    assert schema.get('type') == 'object'
+    assert 'anyOf' not in schema and 'oneOf' not in schema
+    assert schema.get('required') == []
 
     # (a) introspection
     assert _is_valid(schema, {'status': True})
@@ -208,22 +223,17 @@ def test_call_cli_agent_launch_status_control_anyof():
     assert _is_valid(schema, {
         'harness': 'claude_code', 'task': 'build the thing', 'extra_paths': ['/a', '/b'],
     })
+    # Permissive: the flat schema forces no field, so partial calls are schema-valid now
+    # (the in-tool dispatch enforces the modes).
+    assert _is_valid(schema, {'harness': 'claude_code'})
+    assert _is_valid(schema, {'tool_id': 5})
+    assert _is_valid(schema, {})
     # extra_paths must be an array of strings, not a scalar
     assert not _is_valid(schema, {
         'harness': 'claude_code', 'task': 'x', 'extra_paths': '/a',
     })
-    # (a) permission_posture was removed from the LLM-facing schema (was a deprecated constant);
-    #     it is now an unknown key → rejected (additionalProperties:false).
+    # permission_posture was removed from the LLM-facing schema (was a deprecated constant);
+    # it is now an unknown key -> rejected (additionalProperties:false).
     assert not _is_valid(schema, {
         'harness': 'claude_code', 'task': 'x', 'permission_posture': 'acceptEdits',
-    })
-    # (b) launch missing task → rejected (no branch matches)
-    assert not _is_valid(schema, {'harness': 'claude_code'})
-    # (b) control missing task → rejected
-    assert not _is_valid(schema, {'tool_id': 5})
-    # (b) empty → rejected
-    assert not _is_valid(schema, {})
-    # the posture argument no longer exists in the schema: any value is rejected
-    assert not _is_valid(schema, {
-        'harness': 'claude_code', 'task': 'x', 'permission_posture': 'bypass',
     })
