@@ -230,7 +230,20 @@ def _scan_sessions_sync(log_dir: Path) -> list[dict]:
 
     Uses os.scandir instead of glob+stat to get file attributes from the directory
     listing itself — avoids a separate stat() syscall per file (~1.7x faster on Windows).
+
+    With ``SESSION_FILES_ENABLED`` ON (BUG_0473 P2) the scan prefers the session-file
+    manifests under ``<log_dir>/sessions/``: if any readable manifest is present, the
+    listing is built from them (:func:`_scan_session_files_sync`) and returned. If none
+    exist, it falls through to the legacy ``*.jsonl`` scan below, unchanged — this is the
+    "old files still load" dual-read guarantee, so a not-yet-migrated tree lists exactly as
+    before. Flag OFF (default) skips the whole block: byte-for-byte legacy behavior.
     """
+    if settings.SESSION_FILES_ENABLED:
+        from agent_cascade.session_file import session_files_dir_for_log_dir
+        sessions = _scan_session_files_sync(session_files_dir_for_log_dir(log_dir), log_dir)
+        if sessions:
+            return sessions
+
     sessions = []
     if not log_dir.exists():
         return sessions
@@ -281,6 +294,160 @@ def _scan_sessions_sync(log_dir: Path) -> list[dict]:
 
     sessions.sort(key=lambda x: x['mtime'], reverse=True)
     return sessions
+
+
+def _resolve_active_log(active_log_path: str, log_dir: Path, session_id: str):
+    """Resolve a manifest's ``active_log_path`` to an existing ``*.jsonl`` on disk, or None.
+
+    P0 mints it as an absolute path; a hand-materialized or future rotated manifest may store
+    it relative to the workspace, so absolute, log_dir-relative and log_dir-parent-relative are
+    all accepted. Falls back to the P0 co-location (``log_dir/<session_id>.jsonl`` — the log was
+    written beside the manifest's parent). Returns None only when nothing resolves to a file.
+    """
+    if active_log_path:
+        p = Path(active_log_path)
+        if p.is_absolute():
+            if p.exists():
+                return p
+        else:
+            for base in (log_dir, log_dir.parent):
+                cand = base / p
+                if cand.exists():
+                    return cand
+    fallback = log_dir / f'{session_id}.jsonl'   # P0 co-located the log with its manifest
+    return fallback if fallback.exists() else None
+
+
+def _session_from_manifest(sf, log_dir: Path, manifest_path: Path) -> dict:
+    """Build a legacy-shaped session listing entry from a manifest (BUG_0473 P2).
+
+    Identity (agent / instance / display name / timestamp / caption) comes from the manifest —
+    the single source of truth — while the referenced active log supplies size/mtime and the
+    stale-caption fallback. The dict keys match :func:`_scan_sessions_sync`'s exactly so
+    api_list_sessions / the import route / _load_session_history need no shape change. ``path``
+    still points at a loadable ``*.jsonl`` because ``load_session_from_log`` is not
+    session-file-aware until P3.
+    """
+    active = _resolve_active_log(sf.active_log_path, log_dir, sf.session_id)
+    if active is not None:
+        st = active.stat(follow_symlinks=False)
+        size = st.st_size
+        mtime = st.st_mtime
+        loadable = False
+        if size > 0:
+            try:
+                with open(active, 'r', encoding='utf-8', errors='replace') as f:
+                    line1 = f.readline()
+                    if line1:
+                        json.loads(line1)
+                        loadable = True
+            except Exception:
+                loadable = False
+        # Stale-field fallback (dual-write staleness window until P3+ mints are updated):
+        # P0 only writes the caption at creation, so a present-but-stale manifest can have an
+        # empty caption while the legacy path would compute one fresh. Never show a blank that
+        # the legacy path could have filled — fall back to the content-derived caption.
+        caption = sf.caption or _read_session_caption(active, mtime=mtime, size=size)
+    else:
+        # Referenced log is gone (not yet written / aged away): still list the session (a
+        # manifest is a session), but non-loadable, sizing off the manifest's own mtime.
+        size = 0
+        mtime = manifest_path.stat().st_mtime
+        loadable = False
+        caption = sf.caption
+
+    session = {
+        'path': str(active) if active is not None else str(log_dir / f'{sf.session_id}.jsonl'),
+        'name': sf.instance_name,
+        'agent': sf.agent_class,
+        'timestamp': _parse_session_stem(sf.session_id)[2],   # session_id IS the log stem
+        'size': size,
+        'mtime': mtime,
+        'caption': caption,
+        'loadable': loadable,
+    }
+    if settings.ENABLE_STACK_SWAP:
+        display_name = strip_birth_stamp(sf.instance_name)
+        session['display_name'] = display_name
+        session['instance_name'] = sf.instance_name
+        session['name'] = display_name
+    return session
+
+
+def _scan_session_files_sync(sessions_dir: Path, log_dir: Path) -> list[dict]:
+    """List sessions from the ``*.session.json`` manifests under ``sessions_dir`` (BUG_0473 P2).
+
+    ``sessions_dir`` is derived from the already-instance-resolved ``log_dir``, so isolation is
+    inherited (never hardcoded). Returns ``[]`` when the dir is absent/unreadable or holds no
+    readable manifest, letting the caller fall back to the legacy ``*.jsonl`` scan. A corrupt
+    manifest is skipped (fail-soft, per ``load_session_file``) so one bad file never blanks the
+    whole listing.
+    """
+    if not sessions_dir.exists():
+        return []
+    try:
+        entries = list(os.scandir(sessions_dir))
+    except OSError as e:
+        logger.debug(f"Failed to scan session-files dir {sessions_dir}: {e}")
+        return []
+    from agent_cascade.session_file import load_session_file
+    sessions = []
+    for entry in entries:
+        if not entry.name.endswith('.session.json'):
+            continue
+        manifest_path = Path(entry.path)
+        sf = load_session_file(manifest_path)
+        if sf is None:
+            continue
+        try:
+            sessions.append(_session_from_manifest(sf, log_dir, manifest_path))
+        except Exception as e:
+            logger.debug(f"Failed to parse session file info: {e}")
+            continue
+    # mtime is drawn from two clocks (see _session_from_manifest): the active log's mtime when
+    # the manifest resolves to a loadable log, else the manifest file's own mtime.
+    sessions.sort(key=lambda x: x['mtime'], reverse=True)
+    return sessions
+
+
+def _ensure_session_file_for_log(log_path: str, log_dir: Path) -> None:
+    """Materialize ``sessions/<stem>.session.json`` for a legacy ``*.jsonl`` being loaded.
+
+    Lazy dual-read upgrade (BUG_0473 §3.4): when the flag is ON and a legacy log is opened or
+    loaded but has no manifest, seed one from its line-1 metadata (``active_log_path`` set to the
+    log being loaded — ``str(p)`` — with identity/metadata copied via ``SessionFile.from_metadata``)
+    so the next
+    boot-scan lists it via the session-file path. Idempotent (skip if the manifest already
+    exists) and a no-op when the flag is OFF, so the write path stays byte-for-byte legacy.
+    Best-effort: a failure is logged and swallowed — it must never break a session load.
+    """
+    if not settings.SESSION_FILES_ENABLED:
+        return
+    try:
+        from agent_cascade.session_file import (
+            SessionFile,
+            session_file_path,
+            session_files_dir_for_log_dir,
+            write_session_file,
+        )
+        p = Path(log_path)
+        sessions_dir = session_files_dir_for_log_dir(log_dir)
+        if session_file_path(sessions_dir, p.stem).exists():
+            return
+        with open(p, 'r', encoding='utf-8', errors='replace') as f:
+            line1 = f.readline()
+        if not line1:
+            return
+        metadata = json.loads(line1).get('metadata')
+        if not isinstance(metadata, dict):
+            return
+        write_session_file(
+            SessionFile.from_metadata(session_id=p.stem, metadata=metadata,
+                                      active_log_path=str(p)),
+            sessions_dir,
+        )
+    except Exception as e:
+        logger.debug(f"Lazy session-file upgrade skipped for {log_path}: {e}")
 
 
 # ── AFK idle auto-reply (server-side; replaces the browser's checkAfkAutoReply) ──
@@ -1344,6 +1511,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
             # Use the AgentPool's standardized loading logic to handle slicing
             # and system message preservation
+            _ensure_session_file_for_log(str(path), log_dir)
             status = agent_pool.load_session_from_log(str(path), target_instance=name)
             if status.startswith('Error'):
                 logger.error(f"Failed to load session {name} via pool: {status}")
@@ -2694,6 +2862,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         if not matches:
             return JSONResponse(status_code=404, content={'message': f"No session found with name '{name}'"})
         path = matches[0]['path']  # _scan_sessions_sync sorts newest-first
+        _ensure_session_file_for_log(path, log_dir)
 
         mode = ((data or {}).get('mode') or 'replace').strip().lower()
         if not settings.ENABLE_STACK_SWAP and mode == 'new_stack':
