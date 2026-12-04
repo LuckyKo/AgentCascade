@@ -405,13 +405,11 @@ class AgentInstanceLogger:
 
         self._append_line({'metadata': self.data['metadata']})
         self._initialized = True
-        # Session-file manifest (BUG_0473 P0): mint alongside the freshly created log. This runs
-        # only on the creation path — the two early-returns above (externally-provided log_path,
-        # or a file that already has line-1 metadata) never reach here, so a reused/loaded log can
-        # never orphan a manifest. Gated OFF by default: when the flag is off nothing is minted and
-        # the on-disk layout is byte-for-byte legacy.
-        if settings.SESSION_FILES_ENABLED:
-            self._mint_session_file()
+        # Session-file manifest (BUG_0473 P0, unconditional since BUG_0476): mint alongside the
+        # freshly created log. This runs only on the creation path — the two early-returns above
+        # (externally-provided log_path, or a file that already has line-1 metadata) never reach
+        # here, so a reused/loaded log can never orphan a manifest.
+        self._mint_session_file()
 
     def _mint_session_file(self) -> None:
         """Write ``sessions/<stem>.session.json`` for this freshly created log (best-effort).

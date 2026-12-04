@@ -248,18 +248,16 @@ def resolve_session_file(log_path) -> Optional[SessionFile]:
     BUG_0473 P3: the single rotation-aware manifest resolver. Returns the ``SessionFile`` or
     ``None``, so callers get one disk read from one base (the log path's own parent, which is
     already instance-scoped — per-instance isolation is inherited, never hardcoded). Returns
-    ``None`` when the flag is OFF, the path is empty, or nothing references it, so callers fall
-    back to the legacy basename join and the flag-OFF path stays byte-for-byte legacy. Never
-    raises. This is the shared primitive behind ``snapshot._session_id_for_log_path`` and the
-    reattach metadata hydrate.
+    ``None`` when the path is empty or nothing references it, so callers fall back to the
+    legacy basename join. Never raises. This is the shared primitive behind
+    ``snapshot._session_id_for_log_path`` and the reattach metadata hydrate.
 
     Resolution order (fast first): the manifest named ``<stem>.session.json`` whose
     ``active_log_path`` points at this log (the common case — session_id == the active log's
     filename stem), else a scan for a manifest whose ``active_log_path`` references this log (the
     post-rotation case, where the active log's stem differs from the immutable session_id).
     """
-    from agent_cascade import settings
-    if not settings.SESSION_FILES_ENABLED or not log_path:
+    if not log_path:
         return None
     try:
         lp = Path(log_path)

@@ -38,9 +38,7 @@ def _is_live_active_log(f: Path) -> bool:
     Conservative by construction — a false "live" only defers cleanup, whereas a false "dead"
     deletes referenced data:
 
-    - ``SESSION_FILES_ENABLED`` OFF (default): returns ``False`` immediately and touches nothing,
-      so the reaper behaves byte-for-byte as before (no manifest lookup, no skip).
-    - ON: delegates to the single rotation-aware resolver
+    - Unconditional since BUG_0476: delegates to the single rotation-aware resolver
       :func:`agent_cascade.session_file.resolve_session_file`, which finds the manifest whose
       ``active_log_path`` names ``f``. Instance isolation is inherited: the resolver derives the
       ``sessions/`` dir from ``f``'s own parent (the instance-scoped log dir), never a hardcoded
@@ -54,9 +52,6 @@ def _is_live_active_log(f: Path) -> bool:
       is not detected here — accepted residual. The outer ``except`` backstops faults in the probe
       itself as LIVE.
     """
-    from agent_cascade import settings
-    if not settings.SESSION_FILES_ENABLED:
-        return False  # flag OFF -> byte-for-byte legacy behavior, no manifest lookup
     try:
         from agent_cascade.session_file import (
             resolve_session_file,
@@ -128,7 +123,7 @@ def _sweep_root(
             if Path(str(f) + '.lock').exists():
                 continue  # a sibling lock implies a possibly active writer
             if _is_live_active_log(f):
-                continue  # BUG_0473 P5: a live session's active log is never aged (flag OFF = no-op)
+                continue  # BUG_0473 P5: a live session's active log is never aged
 
             bytes_freed = st.st_size
             if archive:
@@ -165,8 +160,7 @@ def archive_old_logs(
       - its mtime is at/after the cutoff (fresh, likely still being written), or
       - a sibling ``<file>.lock`` exists (an active telemetry writer may still hold it), or
       - it is a live session's ``active_log_path`` referenced by a session-file manifest
-        (BUG_0473 P5 — a referenced active log is never aged; a flag-gated no-op when
-        ``SESSION_FILES_ENABLED`` is OFF, so the default path is byte-for-byte legacy).
+        (BUG_0473 P5, unconditional since BUG_0476 — a referenced active log is never aged).
 
     Args:
         retention_days: Logs modified more than this many days ago are archived/deleted.
@@ -301,8 +295,8 @@ def _collect_root_candidates_7z(root: Path, cutoff: float, min_keep: int, result
     L2 spines at any depth are covered while ``archive/``/``backups/``/etc. — which contain no
     ``spine/`` dir — are never matched). A file is skipped when its mtime is at/after ``cutoff``
     (likely still being written), a sibling ``<name>.jsonl.lock`` exists (an active writer may
-    still hold it), or it is a live session's ``active_log_path`` (BUG_0473 P5 — a referenced
-    active log is never packed, flag-gated no-op when SESSION_FILES_ENABLED is OFF). Per-file
+    still hold it), or it is a live session's ``active_log_path`` (BUG_0473 P5, unconditional
+    since BUG_0476 — a referenced active log is never packed). Per-file
     ``OSError``s are collected into ``result['errors']`` and never abort.
 
     After the guards, the survivors (candidates) are the only files age-eligible to pack. The
@@ -327,7 +321,7 @@ def _collect_root_candidates_7z(root: Path, cutoff: float, min_keep: int, result
             if Path(str(f) + '.lock').exists():
                 continue  # a sibling lock implies a possibly active writer
             if _is_live_active_log(f):
-                continue  # BUG_0473 P5: never pack a live session's active log (flag OFF = no-op)
+                continue  # BUG_0473 P5: never pack a live session's active log
             candidates.append((f, st.st_mtime, st.st_size))
         except OSError as e:
             result['errors'].append(f"Failed to process {f}: {e}")

@@ -513,8 +513,9 @@ class LogIndexer:
     def _index_logs(self, con: sqlite3.Connection) -> dict[str, int | bool]:
         """Index the session logs and update ``log_entries``. Returns log counts.
 
-        The file set comes from ``_enumerate_log_files`` (``log_dir/*.jsonl`` on the
-        default flag-OFF path; session-pointered logs when the flag is ON).
+        The file set comes from ``_enumerate_log_files``: the session-file manifests'
+        ``active_log_path`` + ``chapter_log_paths``, resolved against ``log_dir``. A
+        manifest-free tree enumerates nothing.
         ``partial`` is True when the time budget was hit and the remaining files
         are deferred to the next pass.
         """
@@ -532,7 +533,7 @@ class LogIndexer:
         # Materialize once so files_total and files_done are derived from the same
         # enumerated set: files_done counts every file the loop reached (before a
         # budget break), so it equals files_total whenever the pass is not partial.
-        # Flag OFF → legacy glob; flag ON → session-pointer files (BUG_0473 P4).
+        # Session-pointer files from manifests; a manifest-free tree enumerates nothing (BUG_0476).
         files = self._enumerate_log_files()
         counts['files_total'] = len(files)
         deadline = _time.monotonic() + self._LOG_TIME_BUDGET_S
@@ -557,19 +558,15 @@ class LogIndexer:
         return counts
 
     def _enumerate_log_files(self) -> list[Path]:
-        """Enumerate the log files to index for one pass (BUG_0473 P4).
+        """Enumerate the log files to index for one pass (BUG_0473 P4, manifest-only per BUG_0476).
 
-        Dual-read gated on ``SESSION_FILES_ENABLED`` (default OFF):
-
-        * **OFF** — ``sorted(log_dir.glob('*.jsonl'))``: the non-recursive top-level
-          scan, byte-for-byte legacy. Session files and chapter subdirs are invisible.
-        * **ON** — the files the session-file manifests reference: each manifest's
-          ``active_log_path`` plus every ``chapter_log_paths`` entry, resolved against
-          ``log_dir``. Because chapters are enumerated *by the session file*, a chapter
-          in a subdir is indexed by construction — the top-level glob is never consulted,
-          and a sealed chapter packed away simply stops appearing so ``_prune_stale``
-          reaps its rows. With the flag ON but no manifests materialized yet, fall back
-          to the legacy glob so indexing never silently empties during a rollout.
+        The files enumerated are the ones the session-file manifests reference: each manifest's
+        ``active_log_path`` plus every ``chapter_log_paths`` entry, resolved against ``log_dir``.
+        Because chapters are enumerated *by the session file*, a chapter in a subdir is indexed
+        by construction, and a sealed chapter packed away simply stops appearing so
+        ``_prune_stale`` reaps its rows. There is no ``*.jsonl`` glob fallback (removed in
+        BUG_0476): a tree with no manifests enumerates **nothing** (``[]``), and indexing such
+        a tree is a no-op, not an error.
 
         ``self.log_dir`` is the instance-scoped log dir handed in by the caller
         (``instance_id.get_session_log_dir``); the ``sessions/`` subdir hangs off it, so
@@ -577,10 +574,6 @@ class LogIndexer:
         resolve to a present file are still returned (the caller's ``is_file`` check
         skips them) — a missing referenced log is a no-op, not an error.
         """
-        from agent_cascade import settings
-        if not settings.SESSION_FILES_ENABLED:
-            return sorted(self.log_dir.glob('*.jsonl'))   # legacy: byte-for-byte
-
         from agent_cascade.session_file import (
             load_session_file, resolve_active_log_path, resolve_log_pointer,
             session_files_dir_for_log_dir,
@@ -588,7 +581,7 @@ class LogIndexer:
         sessions_dir = session_files_dir_for_log_dir(self.log_dir)
         manifests = sorted(sessions_dir.glob('*.session.json')) if sessions_dir.is_dir() else []
         if not manifests:
-            return sorted(self.log_dir.glob('*.jsonl'))   # dual-read: nothing minted yet
+            return []
 
         files: list[Path] = []
         seen: set[str] = set()

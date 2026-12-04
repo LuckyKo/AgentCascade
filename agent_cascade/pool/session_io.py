@@ -132,16 +132,12 @@ class SessionIOMixin:
     def _resolve_manifest_input(self, log_input: str) -> str:
         """Resolve a session-file manifest path to the ``*.jsonl`` it references (BUG_0473 P3).
 
-        When ``SESSION_FILES_ENABLED`` and ``log_input`` points at a ``*.session.json`` manifest,
-        return the ``*.jsonl`` it points at via ``active_log_path`` so the rest of
-        ``load_session_from_log`` parses a JSONL exactly as always. With the flag OFF this returns
-        ``log_input`` unchanged (the P2 listing never offers a manifest path), so the legacy path
-        is byte-for-byte identical. Relative pointers resolve against the log dir (the manifest's
+        When ``log_input`` points at a ``*.session.json`` manifest, return the ``*.jsonl`` it
+        points at via ``active_log_path`` so the rest of ``load_session_from_log`` parses a
+        JSONL exactly as always. Relative pointers resolve against the log dir (the manifest's
         own parent's parent). Returns ``log_input`` unchanged whenever nothing usable resolves, so
         the caller's existing parse/error handling applies — it never mints a false load.
         """
-        if not settings.SESSION_FILES_ENABLED:
-            return log_input
         p = self._resolve_log_path(log_input)
         if p.suffix != '.json' or not p.name.endswith('.session.json') or not p.is_file():
             return log_input
@@ -673,8 +669,8 @@ class SessionIOMixin:
         if not log_input:
             return 'Error: Empty log input.'
 
-        # BUG_0473 P3: a session-file manifest (*.session.json) is now loadable — resolve it to
-        # its active *.jsonl before parsing. Flag OFF returns log_input unchanged (byte-for-byte).
+        # BUG_0473 P3: a session-file manifest (*.session.json) is loadable — resolve it to its
+        # active *.jsonl before parsing. A non-manifest (or unresolvable) input is returned unchanged.
         log_input = self._resolve_manifest_input(log_input)
 
         messages, metadata = self._parse_json_input(log_input)
@@ -1129,11 +1125,9 @@ class SessionIOMixin:
         Unlike :meth:`load_session_from_log` this does NOT dismiss siblings or recreate
         the instance. It validates the snapshot's log reference (``validate_log_reference``),
         writes a provenance event marker, parses the log to rebuild the in-memory conversation,
-        and reopens the logger in append mode. How the referenced log is landed depends on
-        ``SESSION_FILES_ENABLED``: with the flag ON it is reopened IN PLACE (stable identity,
-        no top-level *.jsonl growth per restore); with it OFF the full log is copied to a NEW
-        timestamped file (legacy path). Either way the log is read to its live EOF, so a restore
-        lands at the current message count, not the checkpoint's.
+        and reopens the logger in append mode. The referenced log is reopened IN PLACE (stable
+        identity, no top-level *.jsonl growth per restore). The log is read to its live EOF, so
+        a restore lands at the current message count, not the checkpoint's.
 
         Raises :class:`SnapshotIntegrityError` if the referenced log diverged from
         the snapshot's recorded offset/hash. Returns the message count restored.
@@ -1150,19 +1144,14 @@ class SessionIOMixin:
         agent_class = agent_class.strip().lower()
         log_dir = str(self._logger.log_dir)
 
-        # Reattach strategy (BUG_0473 P1, == BUG_0472 P1). With SESSION_FILES_ENABLED ON, reopen
+        # Reattach strategy (BUG_0473 P1, == BUG_0472 P1; unconditional since BUG_0476): reopen
         # the referenced log IN PLACE — the filename is its stable identity, so re-keying stays
         # sound and "restore a session twice" never multiplies top-level *.jsonl (copying on every
         # boot was the root cause of the log growing on each restart). This is safe because
         # validate_log_reference is append-tolerant (prefix hash is append-invariant, size >= offset
         # is accepted), so the appended provenance marker below and any later writes never invalidate
-        # an existing snapshot reference. With the flag OFF (default), keep the legacy unconditional
-        # copy-to-a-new-timestamped-file path byte-for-byte.
-        if settings.SESSION_FILES_ENABLED:
-            new_path = origin
-        else:
-            new_path = AgentInstanceLogger.copy_session_file(
-                origin, log_dir, agent_class, instance.instance_name)
+        # an existing snapshot reference.
+        new_path = origin
         offset = int(log_ref['offset'])
         with open(new_path, 'a', encoding='utf-8') as fh:
             fh.write(json.dumps({
@@ -1209,9 +1198,9 @@ class SessionIOMixin:
                 # Hydrate the reopened logger's metadata so the l2_spine manifest (and
                 # caption/display_name) survive the restart. base_metadata=None (the old
                 # behavior) dropped them, blanking the spine ToC after every restore. With
-                # SESSION_FILES_ENABLED ON and a manifest present, the manifest is the
-                # authoritative source (BUG_0473 R6) and line-1 metadata is the per-field
-                # fallback; flag OFF / no manifest → line-1 exactly as before. __init__ re-asserts
+                # a manifest present, the manifest is the authoritative source
+                # (BUG_0473 R6) and line-1 metadata is the per-field
+                # fallback; no manifest → line-1 exactly as before. __init__ re-asserts
                 # current_log_path to the new copy and carries the old path to original_log_path.
                 base_metadata = self._hydrate_metadata_from_session_file(metadata, origin)
                 self._logger._loggers[key] = AgentInstanceLogger(
@@ -1237,18 +1226,15 @@ class SessionIOMixin:
     def _hydrate_metadata_from_session_file(self, metadata, log_path):
         """Hydrate ``l2_spine`` / ``caption`` / ``display_name`` from the session-file manifest.
 
-        BUG_0473 R6: when ``SESSION_FILES_ENABLED`` is ON and a manifest exists for ``log_path``'s
+        BUG_0473 R6: when a manifest exists for ``log_path``'s
         session, the manifest is authoritative for these three fields and overlays the line-1
         ``metadata`` dict. Per-field fallback: a field empty/absent in the manifest keeps its
-        line-1 value, so a manifest never blanks a field the legacy path would have filled. Flag
-        OFF, no manifest, or any resolution failure returns ``metadata`` unchanged — the legacy
-        line-1 hydrate stays byte-for-byte. Rotation-aware: ``resolve_session_file`` maps the
+        line-1 value, so a manifest never blanks a field the legacy path would have filled. No
+        manifest or any resolution failure returns ``metadata`` unchanged — the line-1
+        hydrate stays as before. Rotation-aware: ``resolve_session_file`` maps the
         (possibly rotated) log to its manifest — a single disk read from a single base (the log's
-        own parent, already instance-scoped); ``None`` when the flag is OFF or nothing references
-        the log.
+        own parent, already instance-scoped); ``None`` when nothing references the log.
         """
-        if not settings.SESSION_FILES_ENABLED:
-            return metadata
         try:
             from agent_cascade.session_file import resolve_session_file
             sf = resolve_session_file(log_path)  # single base = Path(log_path).parent, one read

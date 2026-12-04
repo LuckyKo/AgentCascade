@@ -5,11 +5,9 @@ The destructive retention sweeps in ``agent_cascade.utils.log_retention``
 any ``*.jsonl`` a live session manifest still points at as its ``active_log_path`` — even if the
 log is old — while still packing a sealed chapter and honouring the ``min_keep`` floor.
 
-Behind ``SESSION_FILES_ENABLED`` (default OFF):
-* **OFF** — byte-for-byte legacy: no manifest lookup, so an old active log IS aged (the control
-  arm / guard non-vacuity — removing the guard cannot make these tests pass any other way).
-* **ON** — the single ``resolve_session_file`` reference check protects the active log; a sealed
-  chapter under ``spine/`` (not any manifest's active log) is still packed.
+Since BUG_0476 the reaper is manifest-only: the single ``resolve_session_file`` reference check
+protects the active log; a sealed chapter under ``spine/`` (not any manifest's active log) is
+still packed.
 
 Everything runs under ``tmp_path`` with backdated mtimes; the background schedulers are never
 started and no real archive is written outside the temp root.
@@ -92,9 +90,8 @@ def _names(archive: Path) -> list[str]:
 class TestActiveLogIsProtected:
     """Z1 (gzip) and Z2 (7z) both skip a manifest-referenced active log, even when old."""
 
-    def test_gzip_path_does_not_archive_referenced_active_log(self, tmp_path, monkeypatch):
-        """ON → an old active log referenced by a manifest survives the gzip sweep untouched."""
-        monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+    def test_gzip_path_does_not_archive_referenced_active_log(self, tmp_path):
+        """An old active log referenced by a manifest survives the gzip sweep untouched."""
         root = tmp_path
         active = _write_log(root / 'active.jsonl', age_days=40)        # OLD but referenced
         unreferenced = _write_log(root / 'old.jsonl', age_days=40)     # OLD, not referenced
@@ -111,9 +108,8 @@ class TestActiveLogIsProtected:
         assert result['errors'] == []
 
     @pytest.mark.usefixtures('_feature_enabled')
-    def test_7z_path_does_not_pack_referenced_active_log(self, tmp_path, monkeypatch):
-        """ON → an old active log referenced by a manifest is never packed by the 7z sweep."""
-        monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+    def test_7z_path_does_not_pack_referenced_active_log(self, tmp_path):
+        """An old active log referenced by a manifest is never packed by the 7z sweep."""
         root = tmp_path
         archive = root / 'logs_archive.7z'
         active = _write_log(root / 'active.jsonl', age_days=40)        # OLD but referenced
@@ -128,10 +124,9 @@ class TestActiveLogIsProtected:
         assert result['errors'] == []
 
     @pytest.mark.usefixtures('_feature_enabled')
-    def test_protection_is_by_reference_not_path(self, tmp_path, monkeypatch):
-        """ON, no manifest → the same old file IS packed, proving the reference (not the stem)
+    def test_protection_is_by_reference_not_path(self, tmp_path):
+        """No manifest → the same old file IS packed, proving the reference (not the stem)
         is what protects it (the resolver is consulted only when a manifest points at the log)."""
-        monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
         root = tmp_path
         archive = root / 'logs_archive.7z'
         stale = _write_log(root / 'active.jsonl', age_days=40)
@@ -149,13 +144,12 @@ class TestActiveLogIsProtected:
 
 class TestSealedChapterPacked:
     @pytest.mark.usefixtures('_feature_enabled')
-    def test_sealed_chapter_in_spine_is_packed_active_not(self, tmp_path, monkeypatch):
-        """ON → a sealed chapter under spine/ (not any active log) IS packed; the active log is not.
+    def test_sealed_chapter_in_spine_is_packed_active_not(self, tmp_path):
+        """A sealed chapter under spine/ (not any active log) IS packed; the active log is not.
 
         Confirms the chapter-dir decision (chapters live under ``spine/``, matched by the existing
         Z2 ``*/spine/*.jsonl`` rglob): chapter gets aged, the referenced active log does not.
         """
-        monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
         root = tmp_path
         archive = root / 'logs_archive.7z'
         active = _write_log(root / 'sid1.jsonl', age_days=40)          # referenced → protected
@@ -175,15 +169,14 @@ class TestSealedChapterPacked:
 
 class TestMinKeepFloorHolds:
     @pytest.mark.usefixtures('_feature_enabled')
-    def test_floor_and_reference_guard_are_independent(self, tmp_path, monkeypatch):
-        """ON → an old referenced active log survives by the GUARD (not the floor), while the
+    def test_floor_and_reference_guard_are_independent(self, tmp_path):
+        """An old referenced active log survives by the GUARD (not the floor), while the
         floor keeps exactly the ``min_keep`` newest of the remaining (unreferenced) candidates.
 
         The active log is the OLDEST file, so the floor would never keep it — if it survives, it
         survived because of the reference guard, proving the two mechanisms are independent and
         the floor still governs the non-referenced survivors.
         """
-        monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
         root = tmp_path
         archive = root / 'logs_archive.7z'
         # Ages: active=50 (oldest, referenced) ; s3=10, s2=12, s1=14 (newest=10).
@@ -207,40 +200,6 @@ class TestMinKeepFloorHolds:
         assert packed_basenames == {'s2.jsonl', 's1.jsonl'}
 
 
-# ── OFF regression: byte-for-byte legacy (an old active log WOULD be aged) ──────────────
-
-class TestFlagOffIsLegacy:
-    def test_gzip_path_ages_active_log_when_flag_off(self, tmp_path, monkeypatch):
-        """OFF → a manifest-referenced old active log IS archived (the flag-flip control arm:
-        identical ON fixture is protected, so the guard is proven to be the only cause)."""
-        monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', False)
-        root = tmp_path
-        active = _write_log(root / 'active.jsonl', age_days=40)
-        _reference_manifest(root, session_id='active', active_log=active)
-
-        result = log_retention.archive_old_logs(
-            retention_days=30, archive=True, log_dir=root)
-
-        assert not active.exists()                                     # aged — legacy behavior
-        assert (root / 'archive' / 'active.jsonl.gz').exists()
-        assert result['archived'] == 1
-
-    @pytest.mark.usefixtures('_feature_enabled')
-    def test_7z_path_packs_active_log_when_flag_off(self, tmp_path, monkeypatch):
-        """OFF → the same referenced active log IS packed (legacy), mirroring the ON guard test."""
-        monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', False)
-        root = tmp_path
-        archive = root / 'logs_archive.7z'
-        active = _write_log(root / 'active.jsonl', age_days=40)
-        _reference_manifest(root, session_id='active', active_log=active)
-
-        result = log_retention.archive_old_logs_7z(
-            retention_days=30, min_keep=0, archive_path=archive, roots=[root])
-
-        assert result['packed'] == 1
-        assert not active.exists()
-
-
 # ── Fault safety: a present-but-CORRUPT manifest still protects the active log ───────────
 
 class TestCorruptManifestIsStillLive:
@@ -254,9 +213,8 @@ class TestCorruptManifestIsStillLive:
     _CORRUPT = b'{"active_log_path": "'  # truncated before the value/closing brace
 
     @pytest.mark.usefixtures('_feature_enabled')
-    def test_corrupt_manifest_does_not_pack_active_log(self, tmp_path, monkeypatch):
-        """ON → an old active log with a corrupt `<stem>.session.json` is never packed."""
-        monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+    def test_corrupt_manifest_does_not_pack_active_log(self, tmp_path):
+        """An old active log with a corrupt `<stem>.session.json` is never packed."""
         root = tmp_path
         archive = root / 'logs_archive.7z'
         active = _write_log(root / 'active.jsonl', age_days=40)        # OLD but referenced (corrupt)
@@ -273,9 +231,8 @@ class TestCorruptManifestIsStillLive:
         assert not archive.exists()                                    # nothing packed → no archive
         assert result['errors'] == []
 
-    def test_corrupt_manifest_does_not_archive_active_log(self, tmp_path, monkeypatch):
-        """ON, gzip(Z1) path → the corrupt-referenced active log survives; an unreferenced old log ages."""
-        monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+    def test_corrupt_manifest_does_not_archive_active_log(self, tmp_path):
+        """gzip(Z1) path → the corrupt-referenced active log survives; an unreferenced old log ages."""
         root = tmp_path
         active = _write_log(root / 'active.jsonl', age_days=40)        # corrupt-referenced → live
         unreferenced = _write_log(root / 'old.jsonl', age_days=40)     # not referenced → ages
@@ -298,10 +255,9 @@ class TestReferencePredicateIsolation:
     """
 
     @pytest.mark.usefixtures('_feature_enabled')
-    def test_one_log_named_by_two_manifests_is_protected(self, tmp_path, monkeypatch):
-        """ON → a single old log referenced as active_log_path by TWO manifests is protected;
+    def test_one_log_named_by_two_manifests_is_protected(self, tmp_path):
+        """A single old log referenced as active_log_path by TWO manifests is protected;
         an unreferenced co-located old log is still packed (the reference, not the stem, protects)."""
-        monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
         root = tmp_path
         archive = root / 'logs_archive.7z'
         shared = _write_log(root / 'shared.jsonl', age_days=40)        # named by BOTH manifests
@@ -319,10 +275,9 @@ class TestReferencePredicateIsolation:
         assert not orphan.exists()
 
     @pytest.mark.usefixtures('_feature_enabled')
-    def test_manifest_naming_a_missing_log_does_not_protect_others(self, tmp_path, monkeypatch):
-        """ON → a valid manifest whose active log is MISSING must not blanket-protect any co-located
+    def test_manifest_naming_a_missing_log_does_not_protect_others(self, tmp_path):
+        """A valid manifest whose active log is MISSING must not blanket-protect any co-located
         file; an unrelated old log with no manifest naming it is still packed."""
-        monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
         root = tmp_path
         archive = root / 'logs_archive.7z'
         # X.session.json names X.jsonl, which does not exist on disk.

@@ -947,8 +947,8 @@ def capture_fleet_snapshot(
         log_path = _resolve_instance_log_path(pool, name)
         log_ref = _capture_log_reference(log_path)
         # BUG_0473 P3: record the stable session_id alongside path/offset/hash so the
-        # envelope↔log join (X6/X7/X8) survives a copy/rotation. Absent when the flag is OFF
-        # or no manifest references this log → the envelope is byte-for-byte the legacy shape.
+        # envelope↔log join (X6/X7/X8) survives a copy/rotation. Absent when no manifest
+        # references this log → the envelope keeps the legacy basename-only shape.
         sid = _session_id_for_log_path(log_path)
         if sid:
             log_ref['session_id'] = sid
@@ -1070,10 +1070,9 @@ def _session_id_for_log_path(log_path) -> Optional[str]:
     """Return the immutable ``session_id`` for ``log_path`` via its session-file manifest, else ``None``.
 
     BUG_0473 P3: thin wrapper over :func:`agent_cascade.session_file.resolve_session_file` (the
-    single rotation-aware manifest resolver — one disk read, one base). Returns ``None`` when the
-    flag is OFF or nothing references the log, so callers fall back to the legacy basename join and
-    the flag-OFF path stays byte-for-byte legacy. Kept as a module function so the capture producer
-    and the envelope-join helpers call it unchanged.
+    single rotation-aware manifest resolver — one disk read, one base). Returns ``None`` when
+    nothing references the log, so callers fall back to the legacy basename join. Kept as a
+    module function so the capture producer and the envelope-join helpers call it unchanged.
     """
     from agent_cascade.session_file import resolve_session_file
     sf = resolve_session_file(log_path)
@@ -1086,9 +1085,9 @@ def _envelope_log_snapshots(raw, target: str, *, session_id: Optional[str] = Non
     Primary key (BUG_0473 P3): the stable ``session_id`` recorded on the captured log block —
     a session's snapshots are found even after its log was copied or rotated (the basename
     changed). Fallback: the legacy ``normcase(basename(snap['log']['path'])) == target`` join,
-    kept verbatim so envelopes captured before session files (and the flag-OFF path) still
-    resolve. When ``session_id`` is ``None`` (flag OFF / no manifest) the behavior is
-    byte-for-byte the old basename-only join.
+    kept verbatim so envelopes captured before session files still
+    resolve. When ``session_id`` is ``None`` (no manifest) the behavior is
+    the old basename-only join.
     """
     instances = raw.get('instances') if isinstance(raw, dict) else None
     if not isinstance(instances, dict):
@@ -1128,7 +1127,7 @@ def find_birth_ts_for_log(pool, log_path) -> Optional[str]:
     if not target:
         return None
     # BUG_0473 P3: also resolve the stable session_id so the join survives a log copy or
-    # rotation (the basename changes). None when the flag is OFF / no manifest → basename only.
+    # rotation (the basename changes). None when no manifest references the log → basename only.
     session_id = _session_id_for_log_path(log_path)
     try:
         snap_dir = get_snapshot_dir(pool)
@@ -1186,7 +1185,7 @@ def retire_snapshots_for_log(pool, log_path, *, registry: Optional[StackRegistry
     if not target:
         return 0
     # BUG_0473 P3: resolve the stable session_id so retirement follows the log across a
-    # copy/rotation. None when the flag is OFF / no manifest → basename-only (legacy).
+    # copy/rotation. None when no manifest references the log → basename-only (legacy).
     session_id = _session_id_for_log_path(log_path)
     reg = _ensure_registry(pool, registry)
 

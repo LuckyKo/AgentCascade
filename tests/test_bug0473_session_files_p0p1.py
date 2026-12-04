@@ -1,22 +1,20 @@
-"""BUG_0473 P0+P1: session-file manifest + in-place reattach dedup (flag-gated).
+"""BUG_0473 P0+P1: session-file manifest + in-place reattach dedup (manifest-only, BUG_0476).
 
-Covers the two landable phases, both gated behind ``SESSION_FILES_ENABLED`` (default OFF):
+Covers the two landable phases, both unconditional since the session-files gate was removed
+in BUG_0476:
 
 * P0 — a freshly created session also mints ``sessions/<stem>.session.json`` whose identity and
-  metadata match the JSONL line-1 block field-for-field; with the flag OFF no ``sessions/`` dir is
-  created (byte-for-byte legacy, the non-vacuity guard).
+  metadata match the JSONL line-1 block field-for-field.
 * P1 — ``_reattach_instance_log`` reopens the referenced log IN PLACE so restoring twice leaves the
-  top-level ``*.jsonl`` count unchanged; with the flag OFF it still copies (legacy). The append
-  tolerance of ``validate_log_reference`` keeps the origin's snapshot reference (and therefore its
-  basename-keyed birth-TS join) valid across an in-place restore.
+  top-level ``*.jsonl`` count unchanged. The append tolerance of ``validate_log_reference`` keeps
+  the origin's snapshot reference (and therefore its basename-keyed birth-TS join) valid across an
+  in-place restore.
 """
 
 import json
 from pathlib import Path
 
-import pytest
-
-from agent_cascade import settings, snapshot
+from agent_cascade import snapshot
 from agent_cascade.instance_id import get_session_files_dir
 from agent_cascade.logger.agent_instance_logger import AgentInstanceLogger
 from agent_cascade.session_file import (
@@ -29,28 +27,19 @@ from tests._snapshot_fleet_double import PoolDouble, ROOT, make_instance, write_
 
 # ── P0 — manifest mint (creation path) ──────────────────────────────────────
 
-def _new_logger(tmp_path, *, monkeypatch, flag):
+def _new_logger(tmp_path):
     """Create a real AgentInstanceLogger with a fresh log under tmp_path; return it.
 
     ``log_dir`` has no pool dependency for the mint (it derives the sessions dir from the log
     path's already-resolved parent), so the test stays hermetic and instance-isolated.
     """
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', flag)
     log_dir = tmp_path / 'logs'
     return AgentInstanceLogger('orchestrator', 'Maine', str(log_dir))
 
 
-def test_flag_off_mints_no_sessions_dir(tmp_path, monkeypatch):
-    """Flag OFF (default) → no sessions/ dir, no manifest: byte-for-byte legacy."""
-    log = _new_logger(tmp_path, monkeypatch=monkeypatch, flag=False)
-    sessions_dir = session_files_dir_for_log_dir(Path(log.log_path).parent)
-    assert not sessions_dir.exists()
-    assert list(tmp_path.rglob('*.session.json')) == []
-
-
-def test_flag_on_mints_manifest_field_for_field(tmp_path, monkeypatch):
-    """Flag ON → a new session writes a manifest matching line-1 metadata field-for-field."""
-    log = _new_logger(tmp_path, monkeypatch=monkeypatch, flag=True)
+def test_mints_manifest_field_for_field(tmp_path):
+    """A new session writes a manifest matching line-1 metadata field-for-field."""
+    log = _new_logger(tmp_path)
     meta = log.data['metadata']
     sessions_dir = session_files_dir_for_log_dir(Path(log.log_path).parent)
     manifest_path = sessions_dir / f'{Path(log.log_path).stem}.session.json'
@@ -76,9 +65,8 @@ def test_flag_on_mints_manifest_field_for_field(tmp_path, monkeypatch):
     assert sf.checkpoint == {}         # pointer only; P0 has no snapshot yet
 
 
-def test_reused_log_path_does_not_mint(tmp_path, monkeypatch):
+def test_reused_log_path_does_not_mint(tmp_path):
     """An externally-provided (load/reuse) log must NOT mint a manifest (no orphan on reuse)."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     log_dir = tmp_path / 'logs'
     log_dir.mkdir(parents=True)
     existing = log_dir / 'orchestrator_Maine_existing.jsonl'
@@ -123,9 +111,8 @@ def _top_level_jsonl_count(d):
     return len(list(Path(d).glob('*.jsonl')))
 
 
-def test_reattach_in_place_restores_twice_count_unchanged(tmp_path, monkeypatch):
-    """Flag ON → restoring twice reopens in place: top-level *.jsonl count stays constant."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+def test_reattach_in_place_restores_twice_count_unchanged(tmp_path):
+    """Restoring twice reopens in place: top-level *.jsonl count stays constant."""
     origin = tmp_path / 'tail_origin.jsonl'
     write_jsonl(origin, ROOT, 4)
     log_ref = snapshot._capture_log_reference(str(origin))   # pins offset + prefix_sha256
@@ -142,10 +129,9 @@ def test_reattach_in_place_restores_twice_count_unchanged(tmp_path, monkeypatch)
     assert _top_level_jsonl_count(tmp_path) == count_after_first
 
 
-def test_reattach_in_place_keeps_original_ref_and_birth_ts_valid(tmp_path, monkeypatch):
+def test_reattach_in_place_keeps_original_ref_and_birth_ts_valid(tmp_path):
     """Append tolerance keeps the ORIGIN's original snapshot reference (and its basename-keyed
     birth-TS join) resolvable to the same, unchanged log path after an in-place restore."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     origin = tmp_path / 'birth_ts.jsonl'
     write_jsonl(origin, ROOT, 5)
     log_ref = snapshot._capture_log_reference(str(origin))   # captured BEFORE any restore
@@ -155,16 +141,3 @@ def test_reattach_in_place_keeps_original_ref_and_birth_ts_valid(tmp_path, monke
     # unchanged — this is exactly what preserves the KV birth-TS lookup across restores.
     assert snapshot.validate_log_reference(log_ref) is None
     assert log_ref['path'] == str(origin)
-
-
-def test_reattach_off_copies_legacy(tmp_path, monkeypatch):
-    """Flag OFF twin (non-vacuity): reattach copies to a new file; count grows (legacy behavior)."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', False)
-    origin = tmp_path / 'legacy_origin.jsonl'
-    write_jsonl(origin, ROOT, 4)
-    log_ref = snapshot._capture_log_reference(str(origin))
-    p = PoolDouble(log_dir=tmp_path)
-
-    _, _, logger1 = _reattach(p, log_ref)
-    assert logger1.log_path != str(origin)                   # legacy: materialised a copy
-    assert _top_level_jsonl_count(tmp_path) > 1

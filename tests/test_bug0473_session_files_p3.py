@@ -1,24 +1,23 @@
-"""BUG_0473 P3: snapshot/integrity re-key to ``session_id`` (flag-gated).
+"""BUG_0473 P3: snapshot/integrity re-key to ``session_id`` (manifest-only since BUG_0476).
 
 The integrity join that today keys off a log's FILENAME basename is re-keyed to the stable
 ``session_id`` (the immutable log stem, never changed by a copy/rotation), with the legacy
-basename kept as a fallback. Everything is behind ``SESSION_FILES_ENABLED`` (default OFF):
+basename kept as a fallback:
 
 * the resolver ``_session_id_for_log_path`` reads the session-file manifest (no pool needed —
   the manifest dir hangs off the log's own already-instance-scoped parent);
 * the shared join primitive ``_envelope_log_snapshots`` matches by ``session_id`` primarily,
-  basename secondarily, and is byte-for-byte the old basename-only join when ``session_id`` is
-  ``None`` (flag OFF / no manifest) — that is the non-vacuity guard: reverting the re-key to
+  basename secondarily, and is the old basename-only join when ``session_id`` is ``None``
+  (no manifest) — that is the non-vacuity guard: reverting the re-key to
   basename-only makes the rotation tests fail;
-* the loader ``_resolve_manifest_input`` turns a ``*.session.json`` path into its ``active_log_path``
-  when the flag is ON, and is the identity function when OFF (the P2 listing never offers a
-  manifest path, so the legacy path is byte-for-byte unchanged).
+* the loader ``_resolve_manifest_input`` turns a ``*.session.json`` path into its
+  ``active_log_path`` unconditionally.
 """
 
 import json
 import os
 
-from agent_cascade import settings, snapshot
+from agent_cascade import snapshot
 from agent_cascade.session_file import (
     SessionFile,
     resolve_active_log_path,
@@ -40,9 +39,8 @@ TS = '20260101_143022'  # kv_birth_ts carried by the fixture envelope
 
 # ── P3.1 — the loader accepts a manifest (resolves to active_log_path) ───────
 
-def test_resolve_manifest_input_on_resolves_to_active_log(tmp_path, monkeypatch):
-    """Flag ON → a manifest path resolves to the *.jsonl it points at (loadable)."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+def test_resolve_manifest_input_resolves_to_active_log(tmp_path):
+    """A manifest path resolves to the *.jsonl it points at (loadable)."""
     log_dir = tmp_path / 'logs'
     log_dir.mkdir(parents=True)
     active = log_dir / 'orchestrator_M_20260101_000000000000.jsonl'
@@ -55,30 +53,14 @@ def test_resolve_manifest_input_on_resolves_to_active_log(tmp_path, monkeypatch)
     assert p._resolve_manifest_input(str(mpath)) == str(active)
 
 
-def test_resolve_manifest_input_off_is_identity(tmp_path, monkeypatch):
-    """Flag OFF (default) → a manifest path is returned UNCHANGED: byte-for-byte legacy."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', False)
-    log_dir = tmp_path / 'logs'
-    log_dir.mkdir(parents=True)
-    active = log_dir / 'a.jsonl'
-    active.write_text('{}\n', encoding='utf-8')
-    sf = SessionFile(session_id='a', agent_class='o', instance_name='M',
-                     active_log_path=str(active))
-    mpath = write_session_file(sf, session_files_dir_for_log_dir(log_dir))
-    p = PoolDouble(log_dir=log_dir)
-    # OFF: no resolution happens, so a manifest path stays a manifest path (not loadable today).
-    assert p._resolve_manifest_input(str(mpath)) == str(mpath)
-
-
 # ── P3.2 — the shared join primitive keys by session_id and survives rename ──
 
-def test_envelope_join_matches_by_session_id_across_rename(tmp_path, monkeypatch):
+def test_envelope_join_matches_by_session_id_across_rename(tmp_path):
     """A rotated log (new basename) still finds its envelope via the stable session_id.
 
     Non-vacuity: the same envelope does NOT match the rotated basename when session_id is None,
     so a re-key that drops the session_id branch would make the positive assertion fail.
     """
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     old = tmp_path / 'sid_oldstem.jsonl'
     raw = {'instances': {ROOT: {'log': {'path': str(old), 'session_id': SID},
                                 'clocks': {'kv_birth_ts': TS}}}}
@@ -86,15 +68,14 @@ def test_envelope_join_matches_by_session_id_across_rename(tmp_path, monkeypatch
     target = os.path.normcase(new.name)
     hits = list(_envelope_log_snapshots(raw, target, session_id=SID))
     assert hits and hits[0]['log']['session_id'] == SID
-    # basename-only (the flag-OFF shape) cannot see the rotated name → proves the hit is from
-    # the session_id branch, not an accidental basename match.
+    # basename-only (the no-session_id shape) cannot see the rotated name → proves the hit is
+    # from the session_id branch, not an accidental basename match.
     assert list(_envelope_log_snapshots(raw, target, session_id=None)) == []
 
 
-def test_session_id_for_log_path_resolves_through_rotation(tmp_path, monkeypatch):
+def test_session_id_for_log_path_resolves_through_rotation(tmp_path):
     """_session_id_for_log_path (used by all three helpers + capture) maps a rotated log to its
-    immutable session_id via the manifest; OFF it is inert (None → basename fallback)."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+    immutable session_id via the manifest (None → basename fallback when unresolved)."""
     log_dir = tmp_path / 'logs'
     log_dir.mkdir()
     rotated = log_dir / f'{SID}_rotated_999999.jsonl'   # stem != session_id
@@ -106,8 +87,6 @@ def test_session_id_for_log_path_resolves_through_rotation(tmp_path, monkeypatch
     )
     # fast path (co-located <stem>.session.json) misses; the active_log_path scan finds SID.
     assert _session_id_for_log_path(str(rotated)) == SID
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', False)
-    assert _session_id_for_log_path(str(rotated)) is None   # OFF: inert → basename fallback
 
 
 # ── P3.3 — find_birth_ts_for_log (X7) resolves by session_id across a copy ───
@@ -125,9 +104,7 @@ def _write_env(snap_dir, log_path, *, session_id=None, ts=TS):
 
 def test_find_birth_ts_resolves_by_session_id_across_rename(tmp_path, monkeypatch):
     """X7 end-to-end: envelope captured under the ORIGINAL name + session_id; the active log was
-    rotated (new name, manifest points at it under the same session_id) → birth TS still carried.
-    Flag-OFF twin (non-vacuity): no session resolution → basename miss → None."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+    rotated (new name, manifest points at it under the same session_id) → birth TS still carried."""
     log_dir = tmp_path / 'logs'
     log_dir.mkdir()
     snap_dir = tmp_path / 'snaps'
@@ -142,21 +119,18 @@ def test_find_birth_ts_resolves_by_session_id_across_rename(tmp_path, monkeypatc
         session_files_dir_for_log_dir(log_dir),
     )
     p = PoolDouble(log_dir=log_dir)
+    # A basename join (rotated != old) would miss → the hit proves session_id resolution.
     assert find_birth_ts_for_log(p, str(rotated)) == TS
-    # OFF: basename join (rotated != old) misses → None (the rotation test only passes on session_id).
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', False)
-    assert find_birth_ts_for_log(p, str(rotated)) is None
 
 
-# ── P3.4 — dual-read: a legacy basename-only envelope still resolves ─────────
+# ── P3.4 — basename fallback: a legacy basename-only envelope still resolves ──
 
-def test_dual_read_legacy_basename_only_envelope_still_resolves(tmp_path, monkeypatch):
+def test_legacy_basename_only_envelope_still_resolves(tmp_path, monkeypatch):
     """Backwards-compat: a pre-session-file envelope (no session_id) still resolves by basename.
 
-    Flag is ON but no manifest exists for this log → session_id is None → the legacy basename
-    join runs unchanged, proving dual-read (the re-key did not break old envelopes).
+    No manifest exists for this log → session_id is None → the legacy basename
+    join runs unchanged, proving the re-key did not break old envelopes.
     """
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     log_dir = tmp_path / 'logs'
     log_dir.mkdir()
     snap_dir = tmp_path / 'snaps'
@@ -183,7 +157,7 @@ def _raw_instance_snapshot(log_block):
 
 def test_envelope_session_id_roundtrips_through_from_dict():
     """session_id lives in the opaque log block, so it round-trips with no schema change, and an
-    OLD envelope (without the field) still loads — the dual-read at the envelope level."""
+    OLD envelope (without the field) still loads — the permanent basename fallback at the envelope level."""
     snap = InstanceSnapshot.from_dict(_raw_instance_snapshot(
         {'path': 'x.jsonl', 'offset': 0, 'prefix_sha256': '', 'message_count': 0}))
     snap.log['session_id'] = SID
@@ -212,11 +186,10 @@ def _manifest_for(tmp_path, *, session_id, active_log, display_name='', caption=
     return log_dir, write_session_file(sf, session_files_dir_for_log_dir(log_dir))
 
 
-def test_hydrate_metadata_reads_manifest_not_line1(tmp_path, monkeypatch):
-    """Flag ON + manifest present → l2_spine/caption/display_name come from the manifest, not
+def test_hydrate_metadata_reads_manifest_not_line1(tmp_path):
+    """Manifest present → l2_spine/caption/display_name come from the manifest, not
     line-1. Non-vacuity: the manifest values are planted DIVERGENT from line-1, so a helper that
     ignored the manifest (reading line-1) would fail these exact-string asserts."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     log = tmp_path / 'logs' / f'{SID}.jsonl'
     log_dir, _ = _manifest_for(
         tmp_path, session_id=SID, active_log=log,
@@ -231,24 +204,9 @@ def test_hydrate_metadata_reads_manifest_not_line1(tmp_path, monkeypatch):
     assert out['other'] == 'keep'          # an unrelated line-1 field is preserved
 
 
-def test_hydrate_metadata_off_is_identity(tmp_path, monkeypatch):
-    """Flag OFF (default) → metadata returned UNCHANGED even with a manifest present: byte-for-byte
-    legacy line-1 hydrate."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', False)
-    log = tmp_path / 'logs' / f'{SID}.jsonl'
-    log_dir, _ = _manifest_for(
-        tmp_path, session_id=SID, active_log=log,
-        display_name='ManifestName', caption='C', l2_spine=[{'t': 1}])
-    line1 = {'display_name': 'Line1Name', 'caption': 'Line1C', 'l2_spine': [{'t': 0}]}
-    p = PoolDouble(log_dir=log_dir)
-    out = p._hydrate_metadata_from_session_file(line1, str(log))
-    assert out == line1   # OFF: manifest ignored
-
-
-def test_hydrate_metadata_per_field_fallback_on_empty_manifest_field(tmp_path, monkeypatch):
+def test_hydrate_metadata_per_field_fallback_on_empty_manifest_field(tmp_path):
     """Per-field fallback: a field EMPTY in the manifest keeps its line-1 value (a manifest must
     never blank a field the legacy path would have filled)."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     log = tmp_path / 'logs' / f'{SID}.jsonl'
     log_dir, _ = _manifest_for(          # display_name only; caption + l2_spine empty
         tmp_path, session_id=SID, active_log=log,
@@ -261,10 +219,9 @@ def test_hydrate_metadata_per_field_fallback_on_empty_manifest_field(tmp_path, m
     assert out['l2_spine'] == [{'t': 7}]            # empty in manifest → line-1 kept
 
 
-def test_hydrate_metadata_no_manifest_falls_back_to_line1(tmp_path, monkeypatch):
-    """Flag ON but NO manifest for this session → unchanged line-1 (the reattach of a session predating
+def test_hydrate_metadata_no_manifest_falls_back_to_line1(tmp_path):
+    """NO manifest for this session → unchanged line-1 (the reattach of a session predating
     session files is unaffected)."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     log_dir = tmp_path / 'logs'
     log_dir.mkdir()
     log = log_dir / 'coder_M_20260101_000000000000.jsonl'
@@ -281,8 +238,7 @@ def test_hydrate_metadata_no_manifest_falls_back_to_line1(tmp_path, monkeypatch)
 # DIFFERENT, empty dir, yet R6 still hydrates because the manifest lives under origin.parent.
 # ============================================================================
 
-def test_hydrate_metadata_uses_origin_parent_not_logger_logdir(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+def test_hydrate_metadata_uses_origin_parent_not_logger_logdir(tmp_path):
     log_a = tmp_path / 'logA'
     log_a.mkdir()
     log = log_a / f'{SID}.jsonl'
@@ -319,10 +275,9 @@ def test_resolve_active_log_path_three_bases(tmp_path):
         SessionFile(session_id=SID, agent_class='c', instance_name='M', active_log_path=''), log_dir) == str(log_dir / f'{SID}.jsonl')
 
 
-def test_resolve_manifest_input_relative_active_log(tmp_path, monkeypatch):
+def test_resolve_manifest_input_relative_active_log(tmp_path):
     """A manifest storing a RELATIVE active_log_path resolves against the log dir (previously
     only absolute was exercised)."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     log_dir = tmp_path / 'logs'
     log_dir.mkdir()
     (log_dir / f'{SID}.jsonl').write_text('{}\n')

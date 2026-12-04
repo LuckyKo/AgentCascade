@@ -1,17 +1,14 @@
-"""BUG_0473 P2: session-file-first boot-scan + listing (flag-gated).
+"""BUG_0473 P2: session-file boot-scan + listing (manifest-only since BUG_0476).
 
-All new behavior sits behind ``SESSION_FILES_ENABLED`` (default OFF):
-
-* ON  → ``_scan_sessions_sync`` lists sessions from ``<log_dir>/sessions/*.session.json``
-  manifests (identity from the manifest; size/mtime from ``stat`` of the referenced active
-  log). A present-but-stale manifest with an EMPTY caption falls back to the content-derived
-  caption, never showing blank data (the dual-write staleness window until P3+ updates mints).
-* OFF → the ``os.scandir('*.jsonl')`` log-as-session path runs byte-for-byte unchanged.
+``_scan_sessions_sync`` lists sessions exclusively from ``<log_dir>/sessions/*.session.json``
+manifests (identity from the manifest; size/mtime from ``stat`` of the referenced active log).
+A present-but-stale manifest with an EMPTY caption falls back to the content-derived caption,
+never showing blank data.
 
 The scan derives the sessions dir from the already-instance-resolved ``log_dir``, so named
-instances read ``logs_<id>/sessions/`` and never plain ``logs/``. A legacy dir with only
-``*.jsonl`` (flag ON but nothing migrated, or flag OFF) still lists identically via the
-legacy fallback — the "old files still load" dual-read guarantee.
+instances read ``logs_<id>/sessions/`` and never plain ``logs/``. The legacy ``*.jsonl``
+boot-scan fallback was removed in BUG_0476: a tree with no manifests lists EMPTY; pre-manifest
+logs stay on disk and are opened via the load-from-disk feature (BUG_0477).
 """
 
 import json
@@ -58,15 +55,14 @@ def _write_manifest(sessions_dir: Path, *, active_log_path: str, caption: str = 
     write_session_file(sf, sessions_dir)
 
 
-# ── ON: session-file-first listing ──────────────────────────────────────────
+# ── Manifest-only listing ───────────────────────────────────────────────────
 
-def test_on_lists_session_from_manifest_only(tmp_path, monkeypatch):
-    """Flag ON, a dir holding ONLY sessions/<x>.session.json (no top-level *.jsonl) is listed.
+def test_lists_session_from_manifest_only(tmp_path, monkeypatch):
+    """A dir holding ONLY sessions/<x>.session.json (no top-level *.jsonl) is listed.
 
-    With no top-level *.jsonl, the legacy scan would return nothing, so a non-empty result
-    proves the session-file-first branch ran (non-vacuity by construction).
+    With no top-level *.jsonl, the old legacy scan would have returned nothing, so a non-empty
+    result proves the session-file branch ran (non-vacuity by construction).
     """
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', False)   # base shape (no display alias)
     log_dir = tmp_path / 'logs'
     sessions_dir = session_files_dir_for_log_dir(log_dir)
@@ -86,9 +82,8 @@ def test_on_lists_session_from_manifest_only(tmp_path, monkeypatch):
     assert s['path'] == str(log_dir / f'{SID}.jsonl')
 
 
-def test_on_lists_identity_from_manifest_stat_from_active_log(tmp_path, monkeypatch):
-    """Flag ON: caption/size/mtime come from the manifest + referenced active log (stat)."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+def test_lists_identity_from_manifest_stat_from_active_log(tmp_path):
+    """Caption/size/mtime come from the manifest + referenced active log (stat)."""
     log_dir = tmp_path / 'logs'
     log_dir.mkdir(parents=True)
     active = log_dir / f'{SID}.jsonl'
@@ -104,14 +99,13 @@ def test_on_lists_identity_from_manifest_stat_from_active_log(tmp_path, monkeypa
     assert s['path'] == str(active)                    # path still points at the loadable log
 
 
-def test_on_stale_empty_caption_falls_back_to_content(tmp_path, monkeypatch):
+def test_stale_empty_caption_falls_back_to_content(tmp_path):
     """Carried-forward staleness fix: an EMPTY manifest caption falls back to the content caption.
 
     P0 only mints caption at creation and nothing updates it until later phases, so a
-    present-but-stale manifest can have an empty caption while the legacy path would compute
-    one fresh. The listing must show the content-derived caption, never a blank.
+    present-but-stale manifest can have an empty caption while the content-derived path would
+    compute one fresh. The listing must show the content-derived caption, never a blank.
     """
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     log_dir = tmp_path / 'logs'
     log_dir.mkdir(parents=True)
     active = log_dir / f'{SID}.jsonl'
@@ -124,41 +118,24 @@ def test_on_stale_empty_caption_falls_back_to_content(tmp_path, monkeypatch):
         f"blank caption leaked to the listing: {s['caption']!r}"
 
 
-# ── OFF / legacy fallback: backwards-compat regression ──────────────────────
+# ── Zero-manifest guard (manifest-only, BUG_0476) ───────────────────────────
 
-def test_off_lists_legacy_jsonl_unchanged(tmp_path, monkeypatch):
-    """Flag OFF (default): only *.jsonl → listed via the untouched legacy path."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', False)
-    log_dir = tmp_path / 'logs'
-    log_dir.mkdir(parents=True)
-    _write_log(log_dir / f'{SID}.jsonl', caption='legacy')
+def test_lists_empty_when_no_manifests(tmp_path):
+    """Only *.jsonl, no manifests → the scan returns [] (the legacy glob fallback is gone).
 
-    sessions = _scan_sessions_sync(log_dir)
-    assert [s['name'] for s in sessions] == ['Maine']
-    # OFF mints nothing.
-    assert not session_files_dir_for_log_dir(log_dir).exists()
-
-
-def test_on_falls_back_to_legacy_when_no_manifests(tmp_path, monkeypatch):
-    """ON but not yet migrated (only *.jsonl, no sessions/) → legacy scan still lists them.
-
-    The dual-read "old files still load" guarantee: session-file-first only wins when at
-    least one readable manifest exists.
+    Manifest-only end-state (BUG_0476): a top-level-``*.jsonl``-only tree lists EMPTY — no
+    crash, no fallback. Old logs stay on disk, reachable via load-from-disk (BUG_0477).
     """
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     log_dir = tmp_path / 'logs'
     log_dir.mkdir(parents=True)
     _write_log(log_dir / f'{SID}.jsonl', caption='legacy-only')
     (log_dir / 'sessions').mkdir()   # sessions dir exists but is empty
 
-    sessions = _scan_sessions_sync(log_dir)
-    assert [s['name'] for s in sessions] == ['Maine']
-    assert sessions[0]['caption'] == 'legacy-only'
+    assert _scan_sessions_sync(log_dir) == []
 
 
-def test_on_ignores_session_json_in_top_level(tmp_path, monkeypatch):
-    """The legacy top-level scan must never pick up *.session.json as a session."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+def test_ignores_session_json_in_top_level(tmp_path):
+    """The listing must never pick up a stray top-level *.session.json as a session."""
     log_dir = tmp_path / 'logs'
     log_dir.mkdir(parents=True)
     # Session file placed at top level (wrong place) — not a *.jsonl, must be ignored.
@@ -181,14 +158,13 @@ def _make_pool(workspace: Path):
                      workspace_dir=str(workspace), operation_manager=_StubOperationManager())
 
 
-def test_on_named_instance_reads_suffixed_sessions_dir(tmp_path, monkeypatch):
+def test_named_instance_reads_suffixed_sessions_dir(tmp_path):
     """With AGENT_CASCADE_INSTANCE_ID set, sessions in logs_<id>/sessions/ are listed.
 
     Drives the real get_session_log_dir / get_session_files_dir resolvers under the env var.
     The session lives ONLY in the suffixed dir; plain logs/ (with a decoy manifest) must be
     ignored — proving every new read path is instance-isolated, not hardcoded.
     """
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     instance_id = 'p2inst'
     saved = os.environ.get('AGENT_CASCADE_INSTANCE_ID')
     os.environ['AGENT_CASCADE_INSTANCE_ID'] = instance_id
@@ -221,9 +197,8 @@ def test_on_named_instance_reads_suffixed_sessions_dir(tmp_path, monkeypatch):
 
 # ── Lazy upgrade on open/load ───────────────────────────────────────────────
 
-def test_lazy_upgrade_materializes_manifest_from_line1(tmp_path, monkeypatch):
-    """Flag ON: loading a legacy log with no manifest materializes sessions/<stem>.session.json."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
+def test_lazy_upgrade_materializes_manifest_from_line1(tmp_path):
+    """Loading a legacy log with no manifest materializes sessions/<stem>.session.json."""
     log_dir = tmp_path / 'logs'
     log_dir.mkdir(parents=True)
     log = log_dir / f'{SID}.jsonl'
@@ -241,9 +216,8 @@ def test_lazy_upgrade_materializes_manifest_from_line1(tmp_path, monkeypatch):
     assert sf.caption == 'from line1'
 
 
-def test_lazy_upgrade_is_idempotent(tmp_path, monkeypatch):
+def test_lazy_upgrade_is_idempotent(tmp_path):
     """A second call with an existing manifest must NOT overwrite it (skip-if-exists)."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     log_dir = tmp_path / 'logs'
     log_dir.mkdir(parents=True)
     log = log_dir / f'{SID}.jsonl'
@@ -256,28 +230,15 @@ def test_lazy_upgrade_is_idempotent(tmp_path, monkeypatch):
     assert manifest.read_text(encoding='utf-8') == first
 
 
-def test_lazy_upgrade_off_is_a_noop(tmp_path, monkeypatch):
-    """Flag OFF (non-vacuity twin): the legacy path mints nothing on load."""
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', False)
-    log_dir = tmp_path / 'logs'
-    log_dir.mkdir(parents=True)
-    log = log_dir / f'{SID}.jsonl'
-    _write_log(log)
-
-    _ensure_session_file_for_log(str(log), log_dir)
-    assert not session_files_dir_for_log_dir(log_dir).exists()
-
-
 # ── Shape-swap under ENABLE_STACK_SWAP ──────────────────────────────────────
 
-def test_on_stack_swap_shape_swap(tmp_path, monkeypatch):
+def test_stack_swap_shape_swap(tmp_path, monkeypatch):
     """Finding #3: under ENABLE_STACK_SWAP the manifest listing swaps name/display_name/instance_name.
 
     The suite normally runs with ENABLE_STACK_SWAP=False, so the shape-swap branch in
     _session_from_manifest is otherwise uncovered. Drives _session_from_manifest directly with a
     stamped instance_name so strip_birth_stamp genuinely changes the displayed name.
     """
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
     try:
         stamped = 'Maine_20261203_141000'             # birth-stamped (YYYYMMDD_HHMMSS) → strips to 'Maine'
@@ -306,12 +267,11 @@ def test_on_stack_swap_shape_swap(tmp_path, monkeypatch):
 
 # ── Fail-soft: bad line-1 during lazy upgrade ───────────────────────────────
 
-def test_lazy_upgrade_bad_line1_is_failsoft(tmp_path, monkeypatch):
+def test_lazy_upgrade_bad_line1_is_failsoft(tmp_path):
     """Finding #4: a bad line-1 (non-JSON / empty / metadata-not-dict) must never raise nor mint.
 
     Each case uses a fresh subdir so the skip-if-exists guard can't mask a spurious earlier mint.
     """
-    monkeypatch.setattr(settings, 'SESSION_FILES_ENABLED', True)
     bad_line1s = ['not valid json', '', json.dumps({'nope': 1}), json.dumps({'metadata': 'str'})]
     for i, line1 in enumerate(bad_line1s):
         sid = f'orchestrator_Bad_{i}_20260101_000000000000'
