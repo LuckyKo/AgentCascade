@@ -27,6 +27,64 @@ from agent_cascade.log import logger
 from agent_cascade.settings import DEFAULT_WORKSPACE
 
 
+def _is_live_active_log(f: Path) -> bool:
+    """True when ``f`` is referenced as a live session's ``active_log_path`` (BUG_0473 P5).
+
+    The retention reaper is destructive (it gzips/packs/deletes ``*.jsonl``), so it must never
+    remove a log a live session still points at, no matter how old that log's mtime is. This is
+    the single guard both sweeps (:func:`_sweep_root` Z1 and :func:`_collect_root_candidates_7z`
+    Z2) consult before processing a file.
+
+    Conservative by construction — a false "live" only defers cleanup, whereas a false "dead"
+    deletes referenced data:
+
+    - ``SESSION_FILES_ENABLED`` OFF (default): returns ``False`` immediately and touches nothing,
+      so the reaper behaves byte-for-byte as before (no manifest lookup, no skip).
+    - ON: delegates to the single rotation-aware resolver
+      :func:`agent_cascade.session_file.resolve_session_file`, which finds the manifest whose
+      ``active_log_path`` names ``f``. Instance isolation is inherited: the resolver derives the
+      ``sessions/`` dir from ``f``'s own parent (the instance-scoped log dir), never a hardcoded
+      root, so a chapter in a subdir — whose ``<parent>/sessions/`` does not exist — is correctly
+      NOT treated as a live active log and is left eligible for packing.
+    - ``resolve_session_file`` never raises (it swallows a corrupt/unreadable manifest to ``None``),
+      so a ``None`` is ambiguous. We probe the fast-path manifest ``<stem>.session.json`` with
+      ``.stat()``: present (even unreadable) => LIVE; a clean ``FileNotFoundError`` => unreferenced,
+      may age; any other ``OSError`` (can't tell) => conservative LIVE. Absent => unreferenced via
+      the FAST PATH only; a corrupt manifest stored under a non-stem ``session_id`` (post-rotation)
+      is not detected here — accepted residual. The outer ``except`` backstops faults in the probe
+      itself as LIVE.
+    """
+    from agent_cascade import settings
+    if not settings.SESSION_FILES_ENABLED:
+        return False  # flag OFF -> byte-for-byte legacy behavior, no manifest lookup
+    try:
+        from agent_cascade.session_file import (
+            resolve_session_file,
+            session_file_path,
+            session_files_dir_for_log_dir,
+        )
+        if resolve_session_file(f) is not None:
+            return True  # a readable manifest names f as its active log -> live, do not age
+        # resolve_session_file NEVER raises (it swallows a corrupt/unreadable manifest and
+        # transient OSError to None), so a None is ambiguous: "no manifest" (age it) vs
+        # "manifest present but failed to load" (must NOT age). Probe the fast-path manifest
+        # the resolver would load for an unrotated log, <stem>.session.json. .stat() not
+        # .exists() on purpose: .exists() swallows OSError and reads a transient I/O fault as
+        # absent/dead; the conservative contract wants a fault to read LIVE. Only a clean
+        # FileNotFoundError means unreferenced. Residual: a corrupt POST-ROTATION manifest keyed
+        # by a different session_id than f.stem is not detected by this fast path.
+        try:
+            session_file_path(session_files_dir_for_log_dir(f.parent), f.stem).stat()
+            return True       # present (maybe unreadable) -> live
+        except FileNotFoundError:
+            return False      # genuinely absent -> may age
+        except OSError:
+            return True       # cannot tell -> conservative live
+    except Exception as e:  # backstop: any fault in the check itself -> treat as live (no delete)
+        logger.debug(f"log_retention: live-active-log check failed for {f}, treating as live: {e}")
+        return True
+
+
 def _default_sweep_roots() -> list[Path]:
     """Return the default top-level directories to sweep: session logs + telemetry.
 
@@ -69,6 +127,8 @@ def _sweep_root(
                 continue  # fresh file — likely still being written
             if Path(str(f) + '.lock').exists():
                 continue  # a sibling lock implies a possibly active writer
+            if _is_live_active_log(f):
+                continue  # BUG_0473 P5: a live session's active log is never aged (flag OFF = no-op)
 
             bytes_freed = st.st_size
             if archive:
@@ -101,9 +161,12 @@ def archive_old_logs(
     ad-hoc callers). Only the top level of each root is scanned, so archives and
     unrelated subdirs are never re-processed.
 
-    A file is skipped when either:
+    A file is skipped when any of:
       - its mtime is at/after the cutoff (fresh, likely still being written), or
-      - a sibling ``<file>.lock`` exists (an active telemetry writer may still hold it).
+      - a sibling ``<file>.lock`` exists (an active telemetry writer may still hold it), or
+      - it is a live session's ``active_log_path`` referenced by a session-file manifest
+        (BUG_0473 P5 — a referenced active log is never aged; a flag-gated no-op when
+        ``SESSION_FILES_ENABLED`` is OFF, so the default path is byte-for-byte legacy).
 
     Args:
         retention_days: Logs modified more than this many days ago are archived/deleted.
@@ -237,8 +300,10 @@ def _collect_root_candidates_7z(root: Path, cutoff: float, min_keep: int, result
     Scans the top level ``*.jsonl`` plus every ``*/spine/*.jsonl`` under the root (recursive, so
     L2 spines at any depth are covered while ``archive/``/``backups/``/etc. — which contain no
     ``spine/`` dir — are never matched). A file is skipped when its mtime is at/after ``cutoff``
-    (likely still being written) or a sibling ``<name>.jsonl.lock`` exists (an active writer may
-    still hold it). Per-file ``OSError``s are collected into ``result['errors']`` and never abort.
+    (likely still being written), a sibling ``<name>.jsonl.lock`` exists (an active writer may
+    still hold it), or it is a live session's ``active_log_path`` (BUG_0473 P5 — a referenced
+    active log is never packed, flag-gated no-op when SESSION_FILES_ENABLED is OFF). Per-file
+    ``OSError``s are collected into ``result['errors']`` and never abort.
 
     After the guards, the survivors (candidates) are the only files age-eligible to pack. The
     floor keeps the ``min_keep`` most-recent of them (hard floor, regardless of age) and packs the
@@ -250,6 +315,8 @@ def _collect_root_candidates_7z(root: Path, cutoff: float, min_keep: int, result
         ``min_keep``; the returned tail is the oldest survivors, which is the batch to pack).
     """
     candidates = []  # (path, st_mtime, st_size)
+    # Chapters reuse the existing */spine/*.jsonl pattern (no new dir); a chapter is never a live
+    # active log — see _is_live_active_log.
     for f in list(root.glob('*.jsonl')) + list(root.rglob('spine/*.jsonl')):
         try:
             if not f.is_file():
@@ -259,6 +326,8 @@ def _collect_root_candidates_7z(root: Path, cutoff: float, min_keep: int, result
                 continue  # fresh file — likely still being written
             if Path(str(f) + '.lock').exists():
                 continue  # a sibling lock implies a possibly active writer
+            if _is_live_active_log(f):
+                continue  # BUG_0473 P5: never pack a live session's active log (flag OFF = no-op)
             candidates.append((f, st.st_mtime, st.st_size))
         except OSError as e:
             result['errors'].append(f"Failed to process {f}: {e}")
