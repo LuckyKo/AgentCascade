@@ -1045,27 +1045,38 @@ class SessionIOMixin:
     ) -> None:
         """Reattach an AgentInstanceLogger to the restored session (best-effort, never raises).
 
-        Reuses the source log in-place when the load restores it into its own identity
-        (same instance name, modulo birth-stamp); copies only for clone/legacy import
-        where the source is loaded under a different instance name. The log retains the
-        FULL conversation history (``cleaned``), never the LLM-transient working set.
+        Reuses the source log IN PLACE by default (BUG_0472 P1): the filename is the
+        session's stable identity, so a restart of the same logical instance reuses the
+        file and "load a session twice" never mints a new top-level *.jsonl. A copy is made
+        ONLY on positive evidence of a cross-identity clone/import — the source's recorded
+        instance_name is present AND differs (modulo birth-stamp) from the name loaded
+        under. An empty/stale recorded name falls back to in-place reuse. The log retains
+        the FULL conversation history (``cleaned``), never the LLM-transient working set.
         """
         try:
             from agent_cascade.logger.agent_instance_logger import AgentInstanceLogger
 
             src = metadata.get('current_log_path')
             if src and Path(src).exists():
-                same_identity = (strip_birth_stamp(instance_name).lower()
-                                 == strip_birth_stamp(metadata.get('instance_name', '')).lower())
-                if same_identity:
-                    new_log_path = src
-                else:
+                # Reattach IN PLACE by default (BUG_0472 P1): the source log's filename is
+                # the session's stable identity, so a restart of the same logical instance
+                # reuses the file and "load a session twice" never mints a new top-level
+                # *.jsonl (copying on every load was the root cause of the log multiplying).
+                # Copy only on POSITIVE evidence of a cross-identity clone/import: the
+                # source's recorded instance_name is present AND differs (modulo birth-stamp)
+                # from the name we are loading under. An empty/stale recorded name (the
+                # common restart case) means we cannot prove a clone, so we reuse in place.
+                src_name = strip_birth_stamp(metadata.get('instance_name', '')).lower()
+                cur_name = strip_birth_stamp(instance_name).lower()
+                if src_name and src_name != cur_name:
                     new_log_path = AgentInstanceLogger.copy_session_file(
                         source_path=src,
                         log_dir=str(self._logger.log_dir),
                         agent_class=normalized_agent_class,
                         instance_name=instance_name,
                     )
+                else:
+                    new_log_path = src
             else:
                 new_log_path = None
 
