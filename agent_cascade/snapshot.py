@@ -1842,14 +1842,22 @@ def _inject_killed_tool_result(pool, inst, name: str, *, skip_call_agent: bool =
     boot/restore path (``restore_fleet_snapshot`` Phase 5f: a log left dangling by a SIGKILL
     mid-tool). Either way it is a no-op when every trailing call is already answered.
 
-    Mirrors ``tool_execution._handle_orphaned_tool_calls`` in SHAPE: for every trailing
-    assistant ``function_call`` (this codebase uses the legacy single-call model — the id
-    lives in ``extra.function_id``) that has NO matching FUNCTION result yet, append one
+    Mirrors ``tool_execution._handle_orphaned_tool_calls`` in SHAPE: for every assistant
+    ``function_call`` (this codebase uses the legacy single-call model — the id lives in
+    ``extra.function_id``) in the ACTIVE TAIL (after the last compression marker) that has
+    NO matching FUNCTION result yet, append one
     ``Message(role=FUNCTION, name=call.name, content=<standard text>,
     extra={'function_id': <call id>, 'tool_success': False})``. Pairing by ``function_id``
     is what keeps the half-discarded turn free of orphaned call ids on the next restored
     LLM call. If the turn has no unpaired call, nothing is appended — a lone FUNCTION
     result with no matching call is itself an invalid shape and would 400 on replay.
+
+    Calls BEFORE the last compression marker are subsumed (never sent to the LLM) and are
+    deliberately left alone: appending their close at the conversation end puts it far from
+    the call, so the LLM working set (which slices the call away) cannot pair it and the
+    send-time sanitizer drops it on every request — the phantom re-emitted on each reload
+    (BUG_0475). The whole conversation is still scanned for already-answered ids, so a real
+    earlier result keeps a same-id call closed.
 
     This is a best-effort coherence close. On the park path it repairs a turn whose engine
     thread is wedged in a blocking tool and may never reach the live orphan handler; on the
@@ -1890,7 +1898,8 @@ def _inject_killed_tool_result(pool, inst, name: str, *, skip_call_agent: bool =
             # an agents<->snapshot load-time cycle; resolved at call time. See BUG_0415.
             from agent_cascade.agents.message_sanitize import ORPHAN_TOOL_CALL_ID
 
-            # Collect ids/names already answered by a FUNCTION result.
+            # Collect ids/names already answered by a FUNCTION result. This scan spans the
+            # WHOLE conversation (an earlier real result still counts as the answer).
             answered_ids, answered_names = set(), set()
             for m in msgs:
                 if _msg_get(m, 'role') == FUNCTION:
@@ -1900,8 +1909,26 @@ def _inject_killed_tool_result(pool, inst, name: str, *, skip_call_agent: bool =
                     if _msg_get(m, 'name'):
                         answered_names.add(_msg_get(m, 'name'))
 
-            # Close every trailing assistant function_call that has no matching result.
-            for m in msgs:
+            # Only the ACTIVE TAIL (messages after the last compression marker) is sent to
+            # the LLM; everything before it is subsumed by the summary. A dangling call from
+            # that subsumed region needs no close and MUST NOT get one: appending its close at
+            # the conversation end (far from the call) produced a stray FUNCTION result the
+            # LLM working set could not pair (the call is sliced away), so the send-time
+            # sanitizer dropped it on every call while the UI kept rendering it — the
+            # "Tool execution skipped" phantom (BUG_0475). No markers -> full history is the
+            # tail, so every call is in scope (unchanged behaviour).
+            from agent_cascade.prompts.dna import COMPRESSION_MARKER
+            last_marker_idx = -1
+            for i, m in enumerate(msgs):
+                content = _msg_get(m, 'content')
+                if (_msg_get(m, 'role') == 'user' and isinstance(content, str)
+                        and content.startswith(COMPRESSION_MARKER)):
+                    last_marker_idx = i
+
+            # Close every tail assistant function_call that has no matching result.
+            for i, m in enumerate(msgs):
+                if i <= last_marker_idx:
+                    continue
                 if _msg_get(m, 'role') != 'assistant':
                     continue
                 fc = _msg_get(m, 'function_call')
@@ -1943,6 +1970,13 @@ def _inject_killed_tool_result(pool, inst, name: str, *, skip_call_agent: bool =
     # Mirror the injected closes to the on-disk JSONL so the restored log is coherent.
     # Mirrors only what THIS call appended (``injected``), kept OUTSIDE the compression
     # lock so disk IO never holds it; best-effort, never raises.
+    #
+    # NO per-message ``metadata`` key: a record carrying ``metadata`` is the JSONL's
+    # header-line shape, so every reader (``_parse_json_line``, the logger's history
+    # loaders and marker sync/consolidation) treated the close as metadata and skipped it.
+    # The close was then invisible on the next restore -> the same call looked unanswered
+    # -> a fresh placeholder was re-injected on every reload (BUG_0475). Keep the record a
+    # plain FUNCTION message so it round-trips like any real tool result.
     loggers = getattr(pool, 'instance_loggers', None)
     try:
         logger_obj = loggers.get(name) if (loggers is not None and hasattr(loggers, 'get')) else None
@@ -1952,7 +1986,6 @@ def _inject_killed_tool_result(pool, inst, name: str, *, skip_call_agent: bool =
                     'role': FUNCTION, 'name': _msg_get(m, 'name'),
                     'content': _msg_get(m, 'content'),
                     'extra': _msg_get(m, 'extra'),
-                    'metadata': {'instance_name': name},
                 })
     except Exception as e:  # noqa: BLE001 — logging the discarded turn is non-critical
         logger.debug('[STACK_OPS] could not log killed-tool result for %s: %s', name, e)

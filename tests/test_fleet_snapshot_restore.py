@@ -606,6 +606,77 @@ def test_restore_closes_dangling_call_after_earlier_same_name_answer(pool, tmp_p
     assert _extra(mirror.logged[0]).get('function_id') == trailing_id
 
 
+def _write_subsumed_dangling_log(path, instance_name):
+    """Write a log whose dangling call sits BEFORE a compression marker (subsumed region),
+    followed by a tail with no open calls. The old whole-conversation close appended a
+    placeholder at the end for this subsumed call — a stray the working set can never pair.
+    Returns ``(message_count, dangling_function_id)``."""
+    dangling_id = 'subsumed-dangling-1'
+    messages = [
+        {'role': 'user', 'content': 'early work'},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'shell_cmd', 'arguments': '{"command":"sleep 999"}'},
+         'extra': {'function_id': dangling_id}},
+        {'role': 'assistant', 'content': 'carried on without recording a result'},
+        {'role': 'user', 'content': '--- CONTEXT COMPRESSED (L1) ---\n'
+                                    '<context_summary>earlier work</context_summary>'},
+        {'role': 'user', 'content': 'after the marker'},
+        {'role': 'assistant', 'content': 'all good'},
+    ]
+    _write_raw_jsonl(path, instance_name, messages)
+    return len(messages), dangling_id
+
+
+def test_restore_does_not_close_subsumed_dangling_call(pool, tmp_path, monkeypatch):
+    """BUG_0475: a dangling call BEFORE the last compression marker is subsumed — the LLM
+    working set slices it away, so its close would be an unpaired stray at the conversation
+    end (the "Tool execution skipped" phantom re-emitted on every reload). Phase 5f must
+    leave it alone; only the active tail needs closing."""
+    from agent_cascade.llm.schema import FUNCTION
+
+    make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
+    _write_all(tmp_path, pool, count=2)
+    n, dangling_id = _write_subsumed_dangling_log(tmp_path / 'worker.jsonl', WORKER)
+    mirror = _MirrorLogger(tmp_path / 'worker.jsonl')
+    pool.instance_loggers[WORKER] = mirror
+
+    env = capture_fleet_snapshot(pool)
+    _dismiss(pool)
+    restore_fleet_snapshot(pool, env)
+
+    conv = pool.instances[WORKER].conversation
+    assert len(conv) == n, 'a subsumed dangling call must not gain a close'
+    assert not any(_role(m) == FUNCTION and _extra(m).get('function_id') == dangling_id
+                   for m in conv), 'no synthetic result for the subsumed call'
+    assert mirror.logged == [], 'nothing to mirror for a subsumed call'
+
+
+def test_phase5f_mirror_round_trips_as_plain_message(pool, tmp_path, monkeypatch):
+    """BUG_0475: the mirrored close must NOT carry a per-message ``metadata`` key. The JSONL
+    header line is ``{'metadata': {...}}``; every reader treats a record with ``metadata`` as
+    that header and drops it, so the close vanished on the next restore and the same call was
+    re-closed on every reload. The mirrored record must round-trip as a FUNCTION message."""
+    from agent_cascade.pool.session_io import SessionIOMixin
+
+    make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
+    _write_all(tmp_path, pool, count=2)
+    n, func_id = _write_dangling_call_log(tmp_path / 'worker.jsonl', WORKER)
+    mirror = _MirrorLogger(tmp_path / 'worker.jsonl')
+    pool.instance_loggers[WORKER] = mirror
+
+    env = capture_fleet_snapshot(pool)
+    _dismiss(pool)
+    restore_fleet_snapshot(pool, env)
+
+    assert len(mirror.logged) == 1, 'Phase 5f mirrors the one injected close'
+    entry = mirror.logged[0]
+    assert 'metadata' not in entry, (
+        'a per-message metadata key is read as the JSONL header line -> close is dropped')
+    parsed = SessionIOMixin._parse_json_line(json.dumps(entry))
+    assert len(parsed['messages']) == 1, 'the mirrored close must round-trip as a message'
+    assert _extra(parsed['messages'][0]).get('function_id') == func_id
+
+
 def test_validate_refuses_same_size_rewritten_prefix(pool, tmp_path, monkeypatch):
     """BUG_0345: a same-size, in-place rewrite of the captured prefix is corruption —
     it is refused by the prefix-hash comparison (size >= offset, so the truncation guard

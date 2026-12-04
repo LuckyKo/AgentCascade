@@ -611,6 +611,16 @@ restore, `pool._reattach_instance_log` **materialises a NEW log file from the ca
 to `offset`) and writes a `restored_from` provenance event, leaving the origin untouched — it never
 restores onto a live log, which also removes the older-snapshot-after-newer-restore desync hazard.
 
+**Dangling-call close on restore (Phase 5f):** a hard-killed log can end in an assistant
+`function_call` with no matching result. `_inject_killed_tool_result` closes such calls in the
+**active tail** (messages after the last compression marker) with a paired `Tool execution
+skipped…` FUNCTION result, mirrored to the JSONL as a plain message. Calls *before* the last
+marker are subsumed (never sent to the LLM) and are deliberately left open: closing them at the
+conversation end produces a stray result the working set cannot pair, so the send-time sanitizer
+drops it on every request (BUG_0475). The mirrored close must never carry a per-message
+`metadata` key — that is the JSONL header-line shape, so readers would skip it as metadata and
+the call would look unanswered again on the next reload.
+
 **Corruption filtering + registry rebuild:** `ensure_registry_loaded` walks `snapshots/*.json`, and
 `snapshot_problem` flags anything unsafe to restore (unreadable envelope/schema, or the log gate failing).
 Corrupt files are **quarantined** to `snapshots/_corrupt/` with a `.reason.txt` sidecar (never deleted) and

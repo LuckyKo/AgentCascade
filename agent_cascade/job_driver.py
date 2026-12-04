@@ -250,9 +250,12 @@ def _redispatch_pending_tool(pool, inst, pending) -> bool:
         if loggers is not None and hasattr(loggers, 'get'):
             logger_obj = loggers.get(inst.instance_name)
             if logger_obj is not None and hasattr(logger_obj, 'log_message'):
+                # No per-message ``metadata`` key: that is the JSONL header-line shape, so
+                # readers treat the record as metadata and drop the real result on the next
+                # restore/rewrite (BUG_0475). Keep it a plain FUNCTION message.
                 logger_obj.log_message({
                     'role': FUNCTION, 'name': name, 'content': result,
-                    'extra': fn_msg.extra, 'metadata': {'instance_name': inst.instance_name},
+                    'extra': fn_msg.extra,
                 })
     except Exception:  # noqa: BLE001 — logging the recovered result is non-critical
         logger.debug('[JOB] failed to log re-dispatched tool result for %s', inst.instance_name, exc_info=True)
