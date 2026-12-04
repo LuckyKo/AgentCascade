@@ -63,6 +63,44 @@ def normalize_disabled_tools(raw: Optional[Union[Dict, List, Set, tuple]]) -> Se
     return set()
 
 
+def apply_class_read_only_floor(disabled: Set[str], cls) -> Set[str]:
+    """Apply the read-only oversight-class floor to a disabled_tools set.
+
+    Single source of truth for the admin/reviewer → read-only-floor-set mapping
+    that was previously copy-pasted at the three gate sites (engine/helpers.py,
+    engine/system_agent.py, engine/tool_execution.py). Behavior-neutral: returns
+    ``disabled | floor`` for admin/reviewer and an equivalent copy of ``disabled``
+    for every other class (or a non-str / empty token).
+
+    Args:
+        disabled: A set (or iterable) of tool names — callers pass the
+                  already-normalized set.
+        cls:      The agent class token (e.g. 'admin', 'reviewer', 'coder'). May
+                  be None or a non-str; those apply no floor.
+
+    Returns:
+        A new set: ``disabled`` unioned with the class's read-only floor.
+    """
+    floor = _class_read_only_floor(cls)
+    if not floor:
+        return set(disabled)
+    return set(disabled) | floor
+
+
+def _class_read_only_floor(cls) -> frozenset:
+    """Map a class token to its read-only floor set (empty for non-oversight)."""
+    if not isinstance(cls, str):
+        return frozenset()
+    c = cls.lower()
+    if c == 'admin':
+        from agent_cascade.constants import ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS
+        return ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS
+    if c == 'reviewer':
+        from agent_cascade.constants import REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS
+        return REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS
+    return frozenset()
+
+
 def resolve_disabled_tools_for_agent(
     instance_override: Optional[Dict] = None,
     template_cfg: Optional[Dict] = None,

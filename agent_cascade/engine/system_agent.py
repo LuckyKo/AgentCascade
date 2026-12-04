@@ -427,19 +427,15 @@ class SystemAgentMixin:
         # This re-runs on every create AND reuse — so a warm, session-continuing AFK Admin
         # stays consistent (initialize_conversation nulls the override, propagate_settings
         # re-bakes it, and this merge follows).
-        _fc = agent_class.lower()
-        _floor = None
-        if _fc == 'admin':
-            from agent_cascade.constants import ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS
-            _floor = ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS
-        elif _fc == 'reviewer':
-            from agent_cascade.constants import REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS
-            _floor = REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS
-        if _floor:
-            from agent_cascade.utils.disabled_tools import normalize_disabled_tools
-            cfg = getattr(inst, '_generate_cfg_override', None) or {}
-            cfg['disabled_tools'] = list(
-                normalize_disabled_tools(cfg.get('disabled_tools')) | _floor)
+        from agent_cascade.utils.disabled_tools import (
+            apply_class_read_only_floor,
+            normalize_disabled_tools,
+        )
+        cfg = getattr(inst, '_generate_cfg_override', None) or {}
+        _base = normalize_disabled_tools(cfg.get('disabled_tools'))
+        _floored = apply_class_read_only_floor(_base, agent_class)
+        if _floored != _base:
+            cfg['disabled_tools'] = list(_floored)
             inst._generate_cfg_override = cfg
         self._boot_system_agent(inst, instance_name, agent_class, caller, conv,
                                 nest_depth=getattr(inst, '_nest_depth', 0))

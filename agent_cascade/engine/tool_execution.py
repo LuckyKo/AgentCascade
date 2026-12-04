@@ -821,14 +821,8 @@ class ToolExecMixin:
             # instance.agent_class when the template lacks agent_type, matching the helpers gate.
             # Class-scoped to 'admin' + 'reviewer'.
             floor_class = (agent_type or (getattr(instance, 'agent_class', '') or ''))
-            if isinstance(floor_class, str):
-                _fc = floor_class.lower()
-                if _fc == 'admin':
-                    from agent_cascade.constants import ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS
-                    disabled_tools |= ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS
-                elif _fc == 'reviewer':
-                    from agent_cascade.constants import REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS
-                    disabled_tools |= REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS
+            from agent_cascade.utils.disabled_tools import apply_class_read_only_floor
+            disabled_tools = apply_class_read_only_floor(disabled_tools, floor_class)
 
             function_map = getattr(template, 'function_map', {})
         return template, disabled_tools, function_map

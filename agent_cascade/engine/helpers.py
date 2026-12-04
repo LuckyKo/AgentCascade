@@ -244,15 +244,8 @@ def _get_active_functions_from_template(template, instance=None, pool=None) -> l
     # gate reads it. This union re-applies the floor from the already-resolved agent_type/class
     # every call, so enforcement no longer depends on the carrier surviving. Class-scoped to
     # 'admin' + 'reviewer'.
-    from agent_cascade.constants import (
-        ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS,
-        REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS,
-    )
-    _fc = (agent_type or '').lower()
-    if _fc == 'admin':
-        disabled |= ADMIN_CLASS_READ_ONLY_DISABLED_TOOLS
-    elif _fc == 'reviewer':
-        disabled |= REVIEWER_CLASS_READ_ONLY_DISABLED_TOOLS
+    from agent_cascade.utils.disabled_tools import apply_class_read_only_floor
+    disabled = apply_class_read_only_floor(disabled, agent_type)
 
     # Defensive: template.function_map may be None for templates without tools
     func_map = getattr(template, 'function_map', None)
