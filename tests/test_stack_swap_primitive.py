@@ -18,17 +18,15 @@ import pytest
 
 from agent_cascade import snapshot
 from agent_cascade.agent_instance import AgentState
+from agent_cascade.session_state_store import load_active_stack_id, save_active_stack_id
 from agent_cascade.snapshot import (
     KILLED_TOOL_RESULT_TEXT,
     SnapshotIntegrityError,
-    StackRegistry,
-    _ensure_registry,
     _force_halt_turn,
     park_active_stack,
     swap_stack,
     capture_fleet_snapshot,
     restore_fleet_snapshot,
-    write_snapshot_to_disk,
 )
 from tests._snapshot_fleet_double import (
     PoolDouble,
@@ -36,7 +34,9 @@ from tests._snapshot_fleet_double import (
     LoggerDouble,
     make_fleet,
     make_instance,
+    point_sessions_dir,
     register,
+    seed_root_manifest,
     write_jsonl,
 )
 
@@ -76,14 +76,19 @@ def _write_source_logs(tmp_path):
 
 
 def _build_active_source(tmp_path, monkeypatch):
-    """Pool + registry pointing at an active source fleet with intact on-disk logs."""
+    """Pool + persisted active-stack pointer at an active source fleet with intact logs.
+
+    Seeds the source's ROOT manifest (BUG_0478: the session file is the durable artifact,
+    so park has somewhere to embed its ``stack_state``) and points the active stack at it.
+    """
     p = PoolDouble(log_dir=tmp_path)
     make_fleet(p, tmp_path, monkeypatch, streaming_names=())   # no streaming -> kv None
     _write_source_logs(tmp_path)
-    reg = _ensure_registry(p)
-    reg.register(ROOT)
-    reg.set_active(ROOT)
-    return p, reg
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
+    seed_root_manifest(sessions_dir, session_id='maine', instance_name=ROOT,
+                       active_log_path=tmp_path / 'maine.jsonl')
+    save_active_stack_id(ROOT)
+    return p
 
 
 def _logger_for(path):
@@ -92,12 +97,12 @@ def _logger_for(path):
 
 
 def _make_target_snapshot(tmp_path, monkeypatch):
-    """Build an independent parked-target snapshot on disk (its own log dir).
+    """Build an independent parked-target snapshot and seed its ROOT manifest.
 
     Captures a two-instance stack (cfg=None -> non-capable -> kv None, so no KV seam
-    is needed on restore) and writes it to disk. Returns ``(snapshot_id, path_str)``.
+    is needed on restore) and embeds the envelope dict as the target's ``stack_state``.
     Logs are written first so the captured references match what the restore-time
-    integrity gate re-counts.
+    integrity gate re-counts. Returns the target's ``snapshot_id``.
     """
     tdir = tmp_path / 'target'
     tdir.mkdir(parents=True, exist_ok=True)
@@ -113,23 +118,26 @@ def _make_target_snapshot(tmp_path, monkeypatch):
     write_jsonl(tdir / 'a.jsonl', 'target_a', 3)
     write_jsonl(tdir / 'b.jsonl', 'target_b', 2)
     env = capture_fleet_snapshot(tp, stack_id=TARGET, kv_saver=_saver)
-    path = write_snapshot_to_disk(env, tmp_path / 'reg')
-    return env.snapshot_id, str(path)
+    return env.snapshot_id, env
 
 
-def _registered_target(pool, reg, tmp_path, monkeypatch):
-    sid, path = _make_target_snapshot(tmp_path, monkeypatch)
-    reg.register(TARGET)
-    reg.add_snapshot(TARGET, sid, path)
-    return sid, path
+def _registered_target(pool, tmp_path, monkeypatch):
+    """Seed the target's ROOT manifest (with embedded stack_state) into the live pool's
+    sessions dir, so ``_prevalidate_target`` resolves it through the pool."""
+    sid, env = _make_target_snapshot(tmp_path, monkeypatch)
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
+    seed_root_manifest(sessions_dir, session_id='target_root', instance_name=TARGET,
+                       active_log_path=tmp_path / 'target' / 'a.jsonl',
+                       stack_state=env.to_dict())
+    return sid
 
 
 # ── 9.4a pre-validation rejection (M2) ──────────────────────────────────────
 
 def test_atomic_swap_prevalidation_rejection(pool, tmp_path, monkeypatch):
     """Corrupt a target log -> swap raises BEFORE parking -> active stack untouched."""
-    p, reg = _build_active_source(tmp_path, monkeypatch)
-    _registered_target(p, reg, tmp_path, monkeypatch)
+    p = _build_active_source(tmp_path, monkeypatch)
+    _registered_target(p, tmp_path, monkeypatch)
 
     # Truncate the target's 'target_b' log after the snapshot was taken -> integrity fail.
     b_log = tmp_path / 'target' / 'b.jsonl'
@@ -140,7 +148,7 @@ def test_atomic_swap_prevalidation_rejection(pool, tmp_path, monkeypatch):
 
     # Source pool must be EXACTLY as it was: never parked, never latched.
     assert set(p.instances) == {ROOT, WORKER, PARKED, PLAIN}
-    assert reg.active_stack_id == ROOT
+    assert load_active_stack_id() == ROOT
     ev = getattr(p, '_pending_swap_event', None)
     assert ev is None or not ev.is_set()
     # And the target was never activated.
@@ -148,20 +156,20 @@ def test_atomic_swap_prevalidation_rejection(pool, tmp_path, monkeypatch):
 
 
 def test_swap_rejects_missing_target_snapshot(pool, tmp_path, monkeypatch):
-    """A target with no registered snapshot is rejected pre-park (ValueError)."""
-    p, reg = _build_active_source(tmp_path, monkeypatch)
+    """A target with no embedded stack_state is rejected pre-park (ValueError)."""
+    p = _build_active_source(tmp_path, monkeypatch)
     with pytest.raises(ValueError):
         swap_stack(p, 'never_registered')
     assert set(p.instances) == {ROOT, WORKER, PARKED, PLAIN}
-    assert reg.active_stack_id == ROOT
+    assert load_active_stack_id() == ROOT
 
 
 # ── 9.4b activation failure -> rollback to source (M2) ──────────────────────
 
 def test_atomic_swap_activation_failure_rollback(pool, tmp_path, monkeypatch):
     """Inject a failure during target activation -> source restored, pool non-empty."""
-    p, reg = _build_active_source(tmp_path, monkeypatch)
-    _registered_target(p, reg, tmp_path, monkeypatch)
+    p = _build_active_source(tmp_path, monkeypatch)
+    _registered_target(p, tmp_path, monkeypatch)
 
     real_restore = snapshot.restore_fleet_snapshot
 
@@ -176,16 +184,16 @@ def test_atomic_swap_activation_failure_rollback(pool, tmp_path, monkeypatch):
         swap_stack(p, TARGET, grace_seconds=0.0)
 
     # Rollback must have re-activated the source: pool non-empty, source instances
-    # present under the SAME names, registry back on the source.
+    # present under the SAME names, active pointer back on the source.
     assert set(p.instances) == {ROOT, WORKER, PARKED, PLAIN}
-    assert reg.active_stack_id == ROOT
+    assert load_active_stack_id() == ROOT
     assert 'target_a' not in p.instances
 
 
 def test_swap_rollback_never_leaves_pool_empty_even_with_partial_state(pool, tmp_path, monkeypatch):
     """A target that half-populates then fails still rolls back to a non-empty pool."""
-    p, reg = _build_active_source(tmp_path, monkeypatch)
-    _registered_target(p, reg, tmp_path, monkeypatch)
+    p = _build_active_source(tmp_path, monkeypatch)
+    _registered_target(p, tmp_path, monkeypatch)
 
     real_restore = snapshot.restore_fleet_snapshot
 
@@ -205,7 +213,7 @@ def test_swap_rollback_never_leaves_pool_empty_even_with_partial_state(pool, tmp
     # No target residue survives the rollback clear + re-activation.
     assert 'target_a' not in p.instances
     assert set(p.instances) == {ROOT, WORKER, PARKED, PLAIN}
-    assert reg.active_stack_id == ROOT
+    assert load_active_stack_id() == ROOT
 
 
 # ── 9.4c grace window: force-halt + discard + killed-result (D-GRACE/D-KILLED) ──
@@ -457,35 +465,38 @@ def test_real_tracker_kill_all_invoked(pool, tmp_path, monkeypatch):
 
 def test_swap_happy_path_reenters_target(pool, tmp_path, monkeypatch):
     """A valid swap parks the source and rehydrates the target; latch is cleared."""
-    p, reg = _build_active_source(tmp_path, monkeypatch)
-    _registered_target(p, reg, tmp_path, monkeypatch)
+    p = _build_active_source(tmp_path, monkeypatch)
+    _registered_target(p, tmp_path, monkeypatch)
 
     swap_stack(p, TARGET, grace_seconds=0.0, kv_saver=_saver)
 
     assert set(p.instances) == {'target_a', 'target_b'}
-    assert reg.active_stack_id == TARGET
+    assert load_active_stack_id() == TARGET
     assert p._pending_swap_event.is_set() is False
-    # The source stack is retained (still listed) for a future swap back.
-    assert reg.list_snapshots(ROOT)
+    # The source stack is retained (embedded stack_state on its root manifest) so a
+    # future swap back can re-hydrate it.
+    _path, sf = snapshot._find_root_session_for_stack(p, ROOT)
+    assert sf is not None and sf.stack_state.get('stack_id') == ROOT
 
 
 def test_swap_back_to_parked_source_roundtrip(pool, tmp_path, monkeypatch):
     """Swap A -> B -> A: the source snapshot the first swap parked re-hydrates A intact.
 
-    The first swap parks ROOT and auto-registers ROOT's snapshot, so swapping back
-    needs no manual registration -- the registry already points at ROOT's latest file.
+    The first swap parks ROOT and embeds its stack_state on ROOT's root manifest, so
+    swapping back needs no manual registration — the manifest already carries A's state.
     """
-    p, reg = _build_active_source(tmp_path, monkeypatch)
-    _registered_target(p, reg, tmp_path, monkeypatch)
+    p = _build_active_source(tmp_path, monkeypatch)
+    _registered_target(p, tmp_path, monkeypatch)
 
     swap_stack(p, TARGET, grace_seconds=0.0, kv_saver=_saver)
     assert set(p.instances) == {'target_a', 'target_b'}
-    assert reg.list_snapshots(ROOT)  # source parked + registered by the swap
+    _path, sf = snapshot._find_root_session_for_stack(p, ROOT)
+    assert sf is not None and sf.stack_state  # source parked + embedded by the swap
 
-    # Swap back to the parked source (default = latest snapshot of ROOT).
+    # Swap back to the parked source (the single embedded state IS the latest).
     swap_stack(p, ROOT, grace_seconds=0.0, kv_saver=_saver)
     assert set(p.instances) == {ROOT, WORKER, PARKED, PLAIN}
-    assert reg.active_stack_id == ROOT
+    assert load_active_stack_id() == ROOT
 
 
 # ── flag-off inertness ────────────────────────────────────────────────────────
@@ -500,25 +511,31 @@ def test_swap_primitives_are_noop_when_flag_off(pool, tmp_path, monkeypatch):
 
     assert park_active_stack(p, stack_id=ROOT) is None
     assert swap_stack(p, TARGET) is None
-    # Nothing was parked or mutated, and no swap machinery was ever attached (M1).
+    # Nothing was parked or mutated, no swap latch was ever attached (M1), and the
+    # active-stack pointer was never touched.
     assert set(p.instances) == snapshot_before
     assert getattr(p, '_pending_swap_event', None) is None or not p._pending_swap_event.is_set()
-    assert getattr(p, '_swap_registry', None) is None
+    assert load_active_stack_id() == ''
 
 
-def test_stack_registry_resolves_latest_and_specific(pool):
-    """StackRegistry.resolve_path defaults to the latest snapshot, honors explicit ids."""
-    reg = StackRegistry()
-    reg.register('s1')
-    reg.add_snapshot('s1', 'snap-old', '/p/old.json')
-    reg.add_snapshot('s1', 'snap-new', '/p/new.json')
-    assert reg.resolve_path('s1') == '/p/new.json'
-    assert reg.resolve_path('s1', 'snap-old') == '/p/old.json'
-    assert reg.resolve_path('s1', 'missing') is None
-    assert reg.resolve_path('unknown') is None
-    assert reg.list_snapshots('s1') == ['snap-old', 'snap-new']
-    reg.set_active('s1')
-    assert reg.active_stack_id == 's1'
+def test_list_stacks_reports_single_embedded_state(tmp_path, monkeypatch):
+    """Single-state model: a stack's ``snapshots`` wire list carries exactly one entry."""
+    p = PoolDouble(log_dir=tmp_path)
+    make_fleet(p, tmp_path, monkeypatch, streaming_names=())
+    _write_source_logs(tmp_path)
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
+    env = capture_fleet_snapshot(p, stack_id=ROOT, kv_saver=_saver)
+    seed_root_manifest(sessions_dir, session_id='maine', instance_name=ROOT,
+                       active_log_path=tmp_path / 'maine.jsonl',
+                       stack_state=env.to_dict())
+    save_active_stack_id(ROOT)
+
+    listing = snapshot.list_stacks(p)
+    assert listing['active_stack_id'] == ROOT
+    assert listing['stacks'][ROOT] == [env.snapshot_id]
+    snaps = listing['details'][ROOT]['snapshots']
+    assert len(snaps) == 1
+    assert snaps[0]['snapshot_id'] == env.snapshot_id
 
 
 def test_run_loop_reads_swap_gate_live_not_frozen():
@@ -541,8 +558,8 @@ def test_run_loop_reads_swap_gate_live_not_frozen():
 
 def test_swap_aborts_cleanly_when_park_cannot_snapshot(pool, tmp_path, monkeypatch):
     """If park can't capture a source envelope, swap aborts + un-latches + pool intact (M2)."""
-    p, reg = _build_active_source(tmp_path, monkeypatch)
-    _registered_target(p, reg, tmp_path, monkeypatch)
+    p = _build_active_source(tmp_path, monkeypatch)
+    _registered_target(p, tmp_path, monkeypatch)
     snapshot_before = set(p.instances)
 
     # Force the park's capture to fail (simulates a mid-swap gate flip or capture error).
@@ -551,10 +568,10 @@ def test_swap_aborts_cleanly_when_park_cannot_snapshot(pool, tmp_path, monkeypat
     with pytest.raises(SnapshotIntegrityError):
         swap_stack(p, TARGET, grace_seconds=0.0)
 
-    # Source never cleared, latch released, registry untouched.
+    # Source never cleared, latch released, active pointer untouched.
     assert set(p.instances) == snapshot_before
     assert p._pending_swap_event.is_set() is False
-    assert reg.active_stack_id == ROOT
+    assert load_active_stack_id() == ROOT
 
 
 # ── BUG_0377: transient park force-halt must not wedge the restored stack ──────

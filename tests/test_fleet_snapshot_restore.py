@@ -27,14 +27,13 @@ import pytest
 
 from agent_cascade import settings, snapshot, state_ops
 from agent_cascade.agent_instance import AgentState
+from agent_cascade.session_file import load_session_file
 from agent_cascade.snapshot import (
     SnapshotIntegrityError,
     capture_fleet_snapshot,
-    load_snapshot_from_disk,
     monotonic_to_wall,
     restore_fleet_snapshot,
     wall_to_monotonic,
-    write_snapshot_to_disk,
 )
 from tests._snapshot_fleet_double import (
     CAPABLE_CFG,
@@ -44,7 +43,9 @@ from tests._snapshot_fleet_double import (
     ROOT,
     make_fleet,
     make_instance,
+    point_sessions_dir,
     register,
+    seed_root_manifest,
     write_jsonl,
 )
 
@@ -184,8 +185,10 @@ def test_roundtrip_rehydrates_fleet(pool, tmp_path, monkeypatch):
     pool.message_queues[WORKER] = ['ping', 'pong']
 
     env = capture_fleet_snapshot(pool, kv_saver=_saver)
-    path = write_snapshot_to_disk(env, tmp_path / 'snap')
-    reloaded = load_snapshot_from_disk(path)
+    # BUG_0478: state persists as the ROOT manifest's embedded ``stack_state``; the
+    # JSON round-trip through _envelope_from_stack_state covers the serialization
+    # leg the old write_snapshot_to_disk/load_snapshot_from_disk pair covered.
+    reloaded = snapshot._envelope_from_stack_state(json.loads(json.dumps(env.to_dict())))
 
     names_before = set(pool.instances)
     _dismiss(pool)
@@ -255,8 +258,7 @@ def test_clean_identity_fleet_restores_verbatim(pool, tmp_path, monkeypatch):
     pool.message_queues[clean_worker] = ['hi']
 
     env = capture_fleet_snapshot(pool, kv_saver=_saver)
-    path = write_snapshot_to_disk(env, tmp_path / 'snap')
-    reloaded = load_snapshot_from_disk(path)
+    reloaded = snapshot._envelope_from_stack_state(json.loads(json.dumps(env.to_dict())))
 
     names_before = set(pool.instances)
     _dismiss(pool)
@@ -864,35 +866,43 @@ def test_name_collision_refused(pool, tmp_path, monkeypatch):
     assert pool._execution.active_stack == []
 
 
-# ── loader fail-closed (plan §10.5) ──────────────────────────────────────────
+# ── stack_state load fail-closed (plan §10.5) ────────────────────────────────
 
-def test_load_snapshot_from_disk_fail_closed(pool, tmp_path, monkeypatch):
-    # Every bad input on the load path must raise ValueError: corrupt JSON, an
-    # out-of-window schema version, and structural damage (not a dict / missing key).
+def test_load_stack_state_fail_closed(pool, tmp_path, monkeypatch):
+    # BUG_0478: the fail-closed contract moved from load_snapshot_from_disk to the
+    # embedded-state loader _envelope_from_stack_state (same validation chain:
+    # migrate_envelope version window, then from_dict). Every bad input must raise
+    # ValueError. The corrupt-JSON case is pinned via a JSONDecodeError subclass
+    # check because json.loads now runs at the CALLER (state arrives as a dict).
     make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
     _write_all(tmp_path, pool, count=2)
     good = capture_fleet_snapshot(pool).to_dict()
 
-    def _refuses(name, payload):
-        path = tmp_path / name
-        path.write_text(payload, encoding='utf-8')
-        with pytest.raises(ValueError):
-            load_snapshot_from_disk(path)
-
-    # (a) corrupt JSON — json.loads fails before any schema logic
-    _refuses('bad_a.json', '{"schema_version": "1.0.0",,,}')
-    # (b) out-of-window schema version — migrate_envelope rejects before the reader
+    # (a) out-of-window schema version — migrate_envelope rejects before the reader
     versioned = dict(good)
     versioned['schema_version'] = '99.0.0'
-    _refuses('bad_b.json', json.dumps(versioned))
-    # (c) structural damage: instances is not a dict
+    with pytest.raises(ValueError):
+        snapshot._envelope_from_stack_state(versioned)
+    # (b) structural damage: instances is not a dict
     instances_bad = dict(good)
     instances_bad['instances'] = 'not-a-dict'
-    _refuses('bad_c.json', json.dumps(instances_bad))
-    # (d) structural damage: a required top-level key is missing
+    with pytest.raises(ValueError):
+        snapshot._envelope_from_stack_state(instances_bad)
+    # (c) structural damage: a required top-level key is missing
     missing_key = dict(good)
     missing_key.pop('snapshot_id')
-    _refuses('bad_d.json', json.dumps(missing_key))
+    with pytest.raises(ValueError):
+        snapshot._envelope_from_stack_state(missing_key)
+    # (d) empty / non-dict state is refused
+    for bad in (None, {}, 'not-a-dict'):
+        with pytest.raises(ValueError):
+            snapshot._envelope_from_stack_state(bad)
+    # (e) a corrupt raw JSON file can no longer even be parsed into a state —
+    # the manifest reader surfaces the raw text; json.loads fails closed.
+    path = tmp_path / 'bad.json'
+    path.write_text('{"schema_version": "1.0.0",,,}', encoding='utf-8')
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(path.read_text(encoding='utf-8'))
 
 
 def test_load_refuses_null_or_unknown_state(pool, tmp_path, monkeypatch):
@@ -907,10 +917,8 @@ def test_load_refuses_null_or_unknown_state(pool, tmp_path, monkeypatch):
     for bad_state in (None, 'NOT_A_STATE'):
         payload = json.loads(json.dumps(good))
         payload['instances'][ROOT]['state']['state'] = bad_state
-        path = tmp_path / f'bad_state_{bad_state}.json'
-        path.write_text(json.dumps(payload), encoding='utf-8')
         with pytest.raises(ValueError):
-            load_snapshot_from_disk(path)
+            snapshot._envelope_from_stack_state(payload)
 
 
 # ── BUG_0403 boot-restart tail replay (direct _reattach_instance_log seam) ────
@@ -999,12 +1007,12 @@ def test_reattach_raises_on_diverged_prefix_no_partial_replay(tmp_path):
     assert p._logger._loggers == {}
 
 
-# ── BUG_0402: compaction-aware retirement + bounded _corrupt/ backlog ─────────
+# ── BUG_0402: compaction-aware retirement (BUG_0478 embedded-state semantics) ──
 #
 # These cover the compaction false-positive fix: an in-place log rewrite invalidates a
-# pinned prefix BY DESIGN, so the in-flight snapshot is RETIRED (not quarantined), and the
-# _corrupt/ quarantine backlog is bounded. The validator/quarantine gate is left untouched
-# and is still pinned by test_validate_refuses_same_size_rewritten_prefix above.
+# pinned prefix BY DESIGN, so retire_snapshots_for_log CLEARS the matching embedded
+# ``stack_state`` (no quarantine machinery exists any more). The validator gate is left
+# untouched and is still pinned by test_validate_refuses_same_size_rewritten_prefix above.
 
 
 def _rewrite_jsonl(path, meta_instance_name, message_count):
@@ -1020,148 +1028,81 @@ def _rewrite_jsonl(path, meta_instance_name, message_count):
     Path(path).write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
-def _capture_and_register(pool, snap_dir):
-    """Capture the live fleet to disk and register it so it counts as a live snapshot.
+def _capture_and_embed(pool, tmp_path, monkeypatch):
+    """Capture the live fleet and embed it as the ROOT manifest's ``stack_state``.
 
-    Mirrors the production park path (write envelope + add_snapshot) without invoking the
-    boot scan, so the snapshot is live in the registry but not boot-validated.
+    Mirrors the production park path (capture + _write_stack_state) without invoking the
+    boot scan, so the state is live on disk but not boot-validated.
+    Returns ``(env, manifest_path)``.
     """
     env = capture_fleet_snapshot(pool)
-    path = write_snapshot_to_disk(env, snap_dir)
-    reg = snapshot._ensure_registry(pool)
-    reg.add_snapshot(env.stack_id, env.snapshot_id, str(path))
-    return env, path
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
+    seed_root_manifest(sessions_dir, session_id='maine', instance_name=ROOT,
+                       active_log_path=tmp_path / 'maine.jsonl',
+                       stack_state=env.to_dict())
+    return env, sessions_dir / 'maine.session.json'
 
 
-def test_compaction_log_rewrite_retires_snapshots_not_quarantine(pool, tmp_path, monkeypatch, caplog):
-    """BUG_0402: an in-place compaction rewrite makes the captured prefix stale BY DESIGN,
-    so the in-flight snapshot must be RETIRED — envelope unlinked, registry row dropped, one
-    aggregate INFO — NOT quarantined. Nothing lands in ``_corrupt/`` and the boot scan has
-    nothing to false-quarantine.
+def test_compaction_log_rewrite_retires_embedded_state(pool, tmp_path, monkeypatch, caplog):
+    """BUG_0402 (BUG_0478 semantics): an in-place compaction rewrite makes the captured
+    prefix stale BY DESIGN, so retirement must CLEAR the embedded ``stack_state`` —
+    nothing is quarantined (that machinery is gone) and the validator gate stays untouched.
     """
     caplog.set_level(logging.INFO, logger='agent_cascade_logger')
     make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
     _write_all(tmp_path, pool, count=4)
-    snap_dir = tmp_path / 'snapshots'
-    env, path = _capture_and_register(pool, snap_dir)
-    reg = snapshot._ensure_registry(pool)
-    assert path.exists() and env.snapshot_id in reg.list_snapshots(env.stack_id)
+    env, manifest = _capture_and_embed(pool, tmp_path, monkeypatch)
+    assert manifest.exists() and load_session_file(manifest).stack_state
 
     # Compaction's in-place whole-file rewrite shrinks the log → captured pin goes stale.
     log_path = tmp_path / 'worker.jsonl'
     _rewrite_jsonl(log_path, WORKER, 2)
 
-    # Discriminator: the untouched validator NOW refuses the captured reference, i.e. a boot
-    # scan would quarantine this exact snapshot. So retirement — not a lucky pass — removed it.
+    # Discriminator: the untouched validator NOW refuses the captured reference, i.e. the
+    # embedded state IS stale — so the clear below is retirement, not a lucky pass.
     snapshot._hash_cache.clear()
     assert snapshot.validate_log_reference(env.instances[WORKER].log), \
-        'a boot scan would quarantine the stale-pinned snapshot; retirement must remove it first'
+        'the captured pin must be stale after the rewrite, else the test proves nothing'
 
     n = snapshot.retire_snapshots_for_log(pool, log_path)
     assert n == 1
-    assert not path.exists(), 'retired envelope must be unlinked, not moved to _corrupt/'
-    assert env.snapshot_id not in reg.list_snapshots(env.stack_id), 'registry row must be dropped'
-    corrupt = snap_dir / '_corrupt'
-    assert not (corrupt.exists() and list(corrupt.glob('*'))), 'retirement must not quarantine'
-    assert '[STACK_SWAP] retired' in caplog.text, 'retirement must log one aggregate INFO'
-    assert 'quarantined' not in caplog.text.lower()
+    assert load_session_file(manifest).stack_state == {}, 'embedded state must be cleared'
+    assert '[STACK_SWAP] retired' in caplog.text
+    assert 'quarantine' not in caplog.text.lower()
 
 
-def test_multiple_snapshots_for_one_log_all_retired(pool, tmp_path, monkeypatch, caplog):
-    """BUG_0402: one log pinned by MANY snapshots (the 13x symptom) — retire drops ALL of
-    them, not just one. A snapshot that does not reference the rewritten log is left intact.
+def test_retire_clears_matching_stack_and_leaves_others(pool, tmp_path, monkeypatch, caplog):
+    """BUG_0402 discriminator under single-state semantics: a rewrite clears the stack
+    whose embedded state references the log; a DIFFERENT stack's state survives.
+    (The old multi-snapshot-per-log version died with the registry — one stack now
+    carries exactly one embedded state.)
     """
     caplog.set_level(logging.INFO, logger='agent_cascade_logger')
     make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
     _write_all(tmp_path, pool, count=4)
-    snap_dir = tmp_path / 'snapshots'
-    worker_snapshots = [_capture_and_register(pool, snap_dir) for _ in range(3)]
-    stack_id = worker_snapshots[0][0].stack_id
-    reg = snapshot._ensure_registry(pool)
-    assert len(reg.list_snapshots(stack_id)) == 3
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
+    env = capture_fleet_snapshot(pool)
+    seed_root_manifest(sessions_dir, session_id='maine', instance_name=ROOT,
+                       active_log_path=tmp_path / 'maine.jsonl',
+                       stack_state=env.to_dict())
 
-    # A second snapshot that does NOT reference worker.jsonl, in a different stack. Built by
-    # hand (never matched by basename, so its full schema need not be restorable here).
-    other_env_path = snap_dir / 'other-sid.json'
-    other_env_path.write_text(json.dumps({
-        'schema_version': snapshot.CURRENT_SCHEMA_VERSION,
-        'snapshot_id': 'other-sid',
-        'stack_id': 'other',
-        'created_at': 0.0,
-        'trigger': 'user',
-        'instances': {'x': {'log': {'path': str(tmp_path / 'plain.jsonl'),
-                                    'message_count': 0, 'offset': 0, 'prefix_sha256': ''}}},
-        'pool_state': {},
-    }), encoding='utf-8')
-    reg.add_snapshot('other', 'other-sid', str(other_env_path))
+    # A second stack whose embedded state references a DIFFERENT log only.
+    other_state = json.loads(json.dumps(env.to_dict()))
+    other_state['stack_id'] = 'other'
+    other_state['snapshot_id'] = 'other-sid'
+    for inst in other_state['instances'].values():
+        inst['log'] = {'path': str(tmp_path / 'plain.jsonl'),
+                       'message_count': 0, 'offset': 0, 'prefix_sha256': ''}
+    seed_root_manifest(sessions_dir, session_id='other', instance_name='other',
+                       active_log_path=tmp_path / 'other.jsonl',
+                       stack_state=other_state)
 
     n = snapshot.retire_snapshots_for_log(pool, tmp_path / 'worker.jsonl')
-    assert n == 3, f'all three worker-pinned snapshots must retire, got {n}'
-    for _e, p in worker_snapshots:
-        assert not p.exists(), 'every matching envelope must be unlinked'
-    for e, _p in worker_snapshots:
-        assert e.snapshot_id not in reg.list_snapshots(stack_id)
-    assert other_env_path.exists(), 'a snapshot for a different log must survive'
-    assert 'other-sid' in reg.list_snapshots('other')
-    assert not (snap_dir / '_corrupt').exists() or not list((snap_dir / '_corrupt').glob('*'))
-    assert '[STACK_SWAP] retired 3' in caplog.text
-
-
-def test_prune_corrupt_snapshots_keeps_newest_and_sidecars(pool, tmp_path, monkeypatch):
-    """BUG_0402: each _corrupt/ dir keeps only the newest CORRUPT_SNAPSHOT_RETENTION_COUNT
-    envelopes; older envelopes AND their .reason.txt sidecars are deleted (no orphan sidecar).
-    """
-    snap_dir = tmp_path / 'snapshots'
-    monkeypatch.setattr(snapshot, 'get_snapshot_dir', lambda pool: snap_dir)
-    corrupt = snap_dir / '_corrupt'
-    corrupt.mkdir(parents=True)
-
-    keep_n = 3
-    monkeypatch.setattr(settings, 'CORRUPT_SNAPSHOT_RETENTION_COUNT', keep_n)
-    total = keep_n + 3
-    sids = [f'sid-{i:02d}' for i in range(total)]
-    base_time = 1_000_000.0  # ascending mtime == ascending newness
-    for i, sid in enumerate(sids):
-        env = corrupt / f'{sid}.json'
-        sidecar = corrupt / f'{sid}.json.reason.txt'
-        env.write_text('{}', encoding='utf-8')
-        sidecar.write_text('reason', encoding='utf-8')
-        t = base_time + i
-        os.utime(env, (t, t))
-        os.utime(sidecar, (t, t))
-
-    removed = snapshot.prune_corrupt_snapshots(pool)
-    assert removed == total - keep_n
-    kept, dropped = sids[-keep_n:], sids[:-keep_n]  # newest keep_n survive (highest mtime)
-    for sid in kept:
-        assert (corrupt / f'{sid}.json').exists()
-        assert (corrupt / f'{sid}.json.reason.txt').exists(), 'newest pairs must be retained'
-    for sid in dropped:
-        assert not (corrupt / f'{sid}.json').exists()
-        assert not (corrupt / f'{sid}.json.reason.txt').exists(), 'sidecar must never be orphaned'
-    assert len(list(corrupt.glob('*.json'))) == keep_n
-
-
-def test_corrupt_retention_off_when_zero(pool, tmp_path, monkeypatch):
-    """BUG_0402: CORRUPT_SNAPSHOT_RETENTION_COUNT == 0 is the documented OFF state — every
-    quarantined envelope (and sidecar) is retained, nothing is deleted. Isolated via monkeypatch
-    so it cannot leak the off-state into the default-cap test above (secondary-cap-masks-knob).
-    """
-    snap_dir = tmp_path / 'snapshots'
-    monkeypatch.setattr(snapshot, 'get_snapshot_dir', lambda pool: snap_dir)
-    corrupt = snap_dir / '_corrupt'
-    corrupt.mkdir(parents=True)
-    monkeypatch.setattr(settings, 'CORRUPT_SNAPSHOT_RETENTION_COUNT', 0)
-
-    for i in range(5):
-        sid = f'off-{i}'
-        (corrupt / f'{sid}.json').write_text('{}', encoding='utf-8')
-        (corrupt / f'{sid}.json.reason.txt').write_text('r', encoding='utf-8')
-
-    removed = snapshot.prune_corrupt_snapshots(pool)
-    assert removed == 0
-    assert len(list(corrupt.glob('*.json'))) == 5
-    assert len(list(corrupt.glob('*.reason.txt'))) == 5
+    assert n == 1, f'only the matching stack must retire, got {n}'
+    assert load_session_file(sessions_dir / 'maine.session.json').stack_state == {}
+    assert load_session_file(sessions_dir / 'other.session.json').stack_state, \
+        'a stack that does not reference the rewritten log must survive'
+    assert '[STACK_SWAP] retired 1' in caplog.text
 
 
 # ── job-restore state normalization (normalize_states opt-in) ────────────────

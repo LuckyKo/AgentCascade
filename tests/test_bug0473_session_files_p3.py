@@ -14,7 +14,6 @@ basename kept as a fallback:
   ``active_log_path`` unconditionally.
 """
 
-import json
 import os
 
 from agent_cascade import snapshot
@@ -30,7 +29,7 @@ from agent_cascade.snapshot import (
     find_birth_ts_for_log,
     InstanceSnapshot,
 )
-from tests._snapshot_fleet_double import PoolDouble, ROOT
+from tests._snapshot_fleet_double import PoolDouble, ROOT, point_sessions_dir
 
 # The immutable session_id (== original log stem) shared by the fixtures.
 SID = 'coder_Mainee_20260101_143022000000'
@@ -91,15 +90,14 @@ def test_session_id_for_log_path_resolves_through_rotation(tmp_path):
 
 # ── P3.3 — find_birth_ts_for_log (X7) resolves by session_id across a copy ───
 
-def _write_env(snap_dir, log_path, *, session_id=None, ts=TS):
-    """Drop a minimal (find_birth_ts does a bare json.loads, not full schema validation) envelope."""
+def _stack_state(log_path, *, session_id=None, ts=TS):
+    """A minimal embedded stack_state (find_birth_ts does a raw dict scan, no schema
+    validation): one instance whose captured log reference is ``log_path``."""
     log = {'path': str(log_path), 'offset': 0, 'prefix_sha256': '', 'message_count': 0}
     if session_id:
         log['session_id'] = session_id
-    raw = {'schema_version': snapshot.CURRENT_SCHEMA_VERSION,
-           'instances': {ROOT: {'log': log, 'clocks': {'kv_birth_ts': ts}}}}
-    snap_dir.mkdir(parents=True, exist_ok=True)
-    (snap_dir / 'env.json').write_text(json.dumps(raw), encoding='utf-8')
+    return {'schema_version': snapshot.CURRENT_SCHEMA_VERSION, 'created_at': 1.0,
+            'instances': {ROOT: {'log': log, 'clocks': {'kv_birth_ts': ts}}}}
 
 
 def test_find_birth_ts_resolves_by_session_id_across_rename(tmp_path, monkeypatch):
@@ -107,15 +105,15 @@ def test_find_birth_ts_resolves_by_session_id_across_rename(tmp_path, monkeypatc
     rotated (new name, manifest points at it under the same session_id) → birth TS still carried."""
     log_dir = tmp_path / 'logs'
     log_dir.mkdir()
-    snap_dir = tmp_path / 'snaps'
-    monkeypatch.setattr('agent_cascade.snapshot.get_snapshot_dir', lambda p: snap_dir)
+    point_sessions_dir(monkeypatch, session_files_dir_for_log_dir(log_dir))
     old = log_dir / f'{SID}.jsonl'                 # name the envelope was captured with
-    _write_env(snap_dir, old, session_id=SID)
+    old.write_text('{}\n', encoding='utf-8')
     rotated = log_dir / f'{SID}_rotated_999999.jsonl'   # basename != old; manifest points here
     rotated.write_text('{}\n', encoding='utf-8')
     write_session_file(
         SessionFile(session_id=SID, agent_class='coder', instance_name='M',
-                    active_log_path=str(rotated)),
+                    active_log_path=str(rotated),
+                    stack_state=_stack_state(old, session_id=SID)),
         session_files_dir_for_log_dir(log_dir),
     )
     p = PoolDouble(log_dir=log_dir)
@@ -126,18 +124,24 @@ def test_find_birth_ts_resolves_by_session_id_across_rename(tmp_path, monkeypatc
 # ── P3.4 — basename fallback: a legacy basename-only envelope still resolves ──
 
 def test_legacy_basename_only_envelope_still_resolves(tmp_path, monkeypatch):
-    """Backwards-compat: a pre-session-file envelope (no session_id) still resolves by basename.
+    """Backwards-compat: a pre-session-file envelope shape (no session_id on the captured
+    log block) still resolves by basename.
 
-    No manifest exists for this log → session_id is None → the legacy basename
-    join runs unchanged, proving the re-key did not break old envelopes.
+    The stack_state's log block carries no session_id, so the session_id join branch
+    cannot match — only the legacy basename join runs, proving the re-key did not
+    break old (pre-BUG_0473 P3) embedded states.
     """
     log_dir = tmp_path / 'logs'
     log_dir.mkdir()
-    snap_dir = tmp_path / 'snaps'
-    monkeypatch.setattr('agent_cascade.snapshot.get_snapshot_dir', lambda p: snap_dir)
+    point_sessions_dir(monkeypatch, session_files_dir_for_log_dir(log_dir))
     log = log_dir / 'legacy_Main_20260101_000000000000.jsonl'
     log.write_text('{}\n', encoding='utf-8')
-    _write_env(snap_dir, log, session_id=None)     # legacy shape: no session_id
+    write_session_file(
+        SessionFile(session_id='legacy_session', agent_class='coder', instance_name='M',
+                    active_log_path=str(log),
+                    stack_state=_stack_state(log, session_id=None)),
+        session_files_dir_for_log_dir(log_dir),
+    )
     p = PoolDouble(log_dir=log_dir)
     assert find_birth_ts_for_log(p, str(log)) == TS
 

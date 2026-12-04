@@ -30,12 +30,10 @@ from unittest.mock import patch
 
 from agent_cascade import snapshot
 from agent_cascade.snapshot import (
-    _ensure_registry,
     capture_fleet_snapshot,
     load_boot_stack,
     park_active_stack,
     swap_stack,
-    write_snapshot_to_disk,
 )
 from agent_cascade.session_state_store import load_active_stack_id, save_active_stack_id
 from agent_cascade.ws_handlers import WsMessageHandler, MsgType
@@ -46,7 +44,9 @@ from tests._snapshot_fleet_double import (
     LoggerDouble,
     make_fleet,
     make_instance,
+    point_sessions_dir,
     register,
+    seed_root_manifest,
     write_jsonl,
 )
 
@@ -64,16 +64,17 @@ def _enable_swap(monkeypatch):
 
 
 def _build_active(tmp_path, monkeypatch):
-    """Pool + registry pointing at an active source fleet with intact on-disk logs."""
+    """Pool + sessions dir pointing at an active source fleet with intact on-disk logs."""
     p = PoolDouble(log_dir=tmp_path)
     make_fleet(p, tmp_path, monkeypatch, streaming_names=())
     for name, fname in [(ROOT, 'maine.jsonl'), (WORKER, 'worker.jsonl'),
                         (PARKED, 'parked.jsonl'), (PLAIN, 'plain.jsonl')]:
         write_jsonl(tmp_path / fname, name, 4)
-    reg = _ensure_registry(p)
-    reg.register(ROOT)
-    reg.set_active(ROOT)
-    return p, reg
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
+    seed_root_manifest(sessions_dir, session_id='maine', instance_name=ROOT,
+                       active_log_path=tmp_path / 'maine.jsonl')
+    save_active_stack_id(ROOT)
+    return p
 
 
 def _logger_for(path):
@@ -81,7 +82,8 @@ def _logger_for(path):
 
 
 def _make_target(tmp_path, monkeypatch):
-    """Build an independent parked-target snapshot on disk; register it in the source pool."""
+    """Build an independent parked-target stack and embed its captured state as
+    ``stack_state`` in a seeded ROOT manifest (the BUG_0478 persistence surface)."""
     tdir = tmp_path / 'target'
     tdir.mkdir(parents=True, exist_ok=True)
     tp = PoolDouble(log_dir=tdir)
@@ -96,43 +98,35 @@ def _make_target(tmp_path, monkeypatch):
     write_jsonl(tdir / 'a.jsonl', 'target_a', 3)
     write_jsonl(tdir / 'b.jsonl', 'target_b', 2)
     env = capture_fleet_snapshot(tp, stack_id=TARGET)
-    path = write_snapshot_to_disk(env, tmp_path / 'reg')
-    return env.snapshot_id, str(path)
-
-
-def _registered_target(pool, reg, tmp_path):
-    sid, path = _make_target(tmp_path, None)
-    reg.register(TARGET)
-    reg.add_snapshot(TARGET, sid, path)
-    return sid, path
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
+    seed_root_manifest(sessions_dir, session_id='target_root', instance_name=TARGET,
+                       active_log_path=tdir / 'a.jsonl', stack_state=env.to_dict())
+    return env.snapshot_id
 
 
 # ── (ii) New path: persist_active marks the durable resume point ───────────────
 
 def test_pause_persists_active_pointer(tmp_path, monkeypatch):
-    """persist_active=True writes active_stack_id to BOTH registry and disk, and empties pool."""
-    p, reg = _build_active(tmp_path, monkeypatch)
+    """persist_active=True writes active_stack_id to disk and empties pool."""
+    p = _build_active(tmp_path, monkeypatch)
 
     env = park_active_stack(p, trigger='pause', grace_seconds=0.0, persist_active=True)
 
     assert env is not None
-    assert reg.active_stack_id == env.stack_id            # in-memory registry
     assert load_active_stack_id() == env.stack_id         # disk pointer (single source of truth)
     assert set(p.instances) == set()                      # pool intentionally emptied
 
 
-def test_pause_then_registry_reload_resumes(tmp_path, monkeypatch):
-    """A fresh process (fresh pool + registry reload from disk) sees the parked stack as active."""
-    p, _ = _build_active(tmp_path, monkeypatch)
+def test_pause_then_boot_reload_resumes(tmp_path, monkeypatch):
+    """A fresh process (fresh pool over the persisted dirs) sees the parked stack as active."""
+    p = _build_active(tmp_path, monkeypatch)
     env = park_active_stack(p, trigger='pause', grace_seconds=0.0, persist_active=True)
     assert env is not None
 
     # Simulate the next process: new pool over the same log_dir, no live in-memory state.
     fresh = PoolDouble(log_dir=tmp_path)
-    reg2 = snapshot.ensure_registry_loaded(fresh)
 
-    assert reg2.active_stack_id == env.stack_id           # pointer survived a "restart"
-    assert reg2.active_stack_id is not None
+    assert load_active_stack_id() == env.stack_id         # pointer survived a "restart"
     boot_env = load_boot_stack(fresh)                     # this is what boot re-hydrates
     assert boot_env is not None
     assert boot_env.stack_id == env.stack_id
@@ -142,14 +136,13 @@ def test_pause_then_registry_reload_resumes(tmp_path, monkeypatch):
 
 def test_job_swap_park_stays_null(tmp_path, monkeypatch):
     """Default park (job-swap / new_session / import shape) still clears the pointer to None."""
-    p, reg = _build_active(tmp_path, monkeypatch)
+    p = _build_active(tmp_path, monkeypatch)
     save_active_stack_id(ROOT)                            # a pre-existing pointer to prove it is cleared
 
     env = park_active_stack(p, trigger='job', grace_seconds=0.0)   # default persist_active=False
 
     assert env is not None
-    assert reg.active_stack_id is None
-    assert load_active_stack_id() == ''                   # disk pointer cleared too
+    assert load_active_stack_id() == ''                   # disk pointer cleared
 
 
 @pytest.mark.parametrize('trigger', ['new_session', 'import', 'job'])
@@ -161,25 +154,23 @@ def test_direct_park_paths_stay_non_persisted(tmp_path, monkeypatch, trigger):
     ``park_active_stack(pool, trigger=...)`` form; guards against threading persist_active=True
     through the shared kwargs. Behavior-level: the disk pointer must stay clear.
     """
-    p, reg = _build_active(tmp_path, monkeypatch)
+    p = _build_active(tmp_path, monkeypatch)
 
     env = park_active_stack(p, trigger=trigger, grace_seconds=0.0)
 
     assert env is not None
-    assert reg.active_stack_id is None
     assert load_active_stack_id() == ''
 
 
 def test_swap_stack_never_persists_pause(tmp_path, monkeypatch):
     """swap_stack re-points active to the target; it never leaves the source pause-marked."""
-    p, reg = _build_active(tmp_path, monkeypatch)
-    _registered_target(p, reg, tmp_path)
+    p = _build_active(tmp_path, monkeypatch)
+    _make_target(tmp_path, monkeypatch)
 
     swap_stack(p, TARGET, grace_seconds=0.0)
 
     assert set(p.instances) == {'target_a', 'target_b'}
-    assert reg.active_stack_id == TARGET                  # target, not the parked source
-    assert load_active_stack_id() == TARGET
+    assert load_active_stack_id() == TARGET               # target, not the parked source
 
 
 # ── (iii) Capability gate: no pointer written when ENABLE_STACK_SWAP is off ─────
@@ -187,12 +178,12 @@ def test_swap_stack_never_persists_pause(tmp_path, monkeypatch):
 def test_park_no_pointer_when_swap_off(tmp_path, monkeypatch):
     """park_active_stack is a hard no-op when ENABLE_STACK_SWAP is off, even with persist_active."""
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
-    p, reg = _build_active(tmp_path, monkeypatch)
+    p = _build_active(tmp_path, monkeypatch)
 
     env = park_active_stack(p, trigger='pause', grace_seconds=0.0, persist_active=True)
 
     assert env is None                                    # park's own gate (snapshot.py:1905-1907)
-    assert load_active_stack_id() == ''                   # no pointer written
+    assert load_active_stack_id() == ROOT                 # untouched — park's hard no-op wrote/cleared nothing
     assert set(p.instances) == {ROOT, WORKER, PARKED, PLAIN}   # pool untouched
 
 
@@ -201,14 +192,13 @@ def test_park_no_pointer_when_swap_off(tmp_path, monkeypatch):
 def _boot_gate(pool):
     """Faithful mirror of the boot-restore env decision in api_server.py:1380-1390.
 
-    Nested gates: ENABLE_STACK_SWAP outer (registry load), STACK_RESTORE_ON_BOOT inner
+    Nested gates: ENABLE_STACK_SWAP outer, STACK_RESTORE_ON_BOOT inner
     (load_boot_stack). We mirror the *condition*, not re-implement boot: STACK_RESTORE_ON_BOOT
     is a settings-only knob with no separate helper to call. The control arm (restore ON) proves
     load_boot_stack WOULD have returned the envelope, so the OFF case is not a vacuous None.
     """
     boot_stack_env = None
     if pool is not None and __import__('agent_cascade.settings', fromlist=['x']).ENABLE_STACK_SWAP:
-        snapshot.ensure_registry_loaded(pool)
         if __import__('agent_cascade.settings', fromlist=['x']).STACK_RESTORE_ON_BOOT:
             boot_stack_env = load_boot_stack(pool)
     return boot_stack_env
@@ -217,7 +207,7 @@ def _boot_gate(pool):
 def test_boot_restore_off_is_fresh_start(tmp_path, monkeypatch):
     """With STACK_RESTORE_ON_BOOT off, a persisted pointer is ignored → boot_stack_env is None."""
     monkeypatch.setattr('agent_cascade.settings.STACK_RESTORE_ON_BOOT', False)
-    p, _ = _build_active(tmp_path, monkeypatch)
+    p = _build_active(tmp_path, monkeypatch)
     env = park_active_stack(p, trigger='pause', grace_seconds=0.0, persist_active=True)
     assert env is not None and load_active_stack_id() == env.stack_id
 
@@ -227,7 +217,7 @@ def test_boot_restore_off_is_fresh_start(tmp_path, monkeypatch):
 def test_boot_restore_on_returns_envelope(tmp_path, monkeypatch):
     """Control arm: same setup with STACK_RESTORE_ON_BOOT on → boot re-hydrates the parked stack."""
     monkeypatch.setattr('agent_cascade.settings.STACK_RESTORE_ON_BOOT', True)
-    p, _ = _build_active(tmp_path, monkeypatch)
+    p = _build_active(tmp_path, monkeypatch)
     env = park_active_stack(p, trigger='pause', grace_seconds=0.0, persist_active=True)
 
     boot_env = _boot_gate(PoolDouble(log_dir=tmp_path))
@@ -235,17 +225,13 @@ def test_boot_restore_on_returns_envelope(tmp_path, monkeypatch):
     assert boot_env.stack_id == env.stack_id
 
 
-def test_paused_envelope_corrupt_graceful_fallback(tmp_path, monkeypatch):
-    """A pointer naming an unreadable snapshot fail-opens to None (legacy load), no crash."""
+def test_paused_pointer_without_state_fails_open(tmp_path, monkeypatch):
+    """A pointer naming a stack with no persisted state fail-opens to None, no crash."""
     p = PoolDouble(log_dir=tmp_path)
-    reg = _ensure_registry(p)
-    pool = p
-    reg.register('ghost')
-    reg.add_snapshot('ghost', 'ghost-snap', str(tmp_path / 'missing.json'))   # file never written
-    reg.set_active('ghost')
-    pool._swap_registry_loaded = True   # skip the disk re-scan; drive load_boot_stack directly
+    point_sessions_dir(monkeypatch, tmp_path / 'sessions')   # empty sessions dir
+    save_active_stack_id('ghost')         # pointer to a stack whose state never persisted
 
-    assert load_boot_stack(pool) is None   # fail-open; load_snapshot_from_disk raises -> caught
+    assert load_boot_stack(p) is None     # fail-open; no manifest -> caught
 
 
 # ── §4 Routing-identity re-point guard ──────────────────────────────────────────
@@ -322,7 +308,7 @@ def test_dispatch_wires_park_and_resume():
 
 def test_park_handler_success_emits_ok(tmp_path, monkeypatch):
     """handle_park_session with a parkable pool emits an ok park_session_result with stack id."""
-    p, _ = _build_active(tmp_path, monkeypatch)
+    p = _build_active(tmp_path, monkeypatch)
     handler, frames = _make_handler(pool=p)
     handler._broadcast = _noop_async
     handler._broadcast_stacks = _noop_async
@@ -355,7 +341,7 @@ async def _noop_async(*_a, **_k):
 
 def test_park_handler_none_unlatches_fleet(tmp_path, monkeypatch):
     """R1: park returning None must UN-LATCH _pending_swap_event or the live fleet is stranded."""
-    p, _ = _build_active(tmp_path, monkeypatch)
+    p = _build_active(tmp_path, monkeypatch)
     p._pending_swap_event = threading.Event()
     p._pending_swap_event.set()                    # park latched before returning None
     handler, frames = _make_handler(pool=p)
@@ -383,7 +369,7 @@ def test_park_handler_capability_gate_rejects(tmp_path, monkeypatch):
 
 def test_resume_handler_refuses_live_pool(tmp_path, monkeypatch):
     """S1: resume on a LIVE (non-empty) pool is refused BEFORE touching boot machinery."""
-    p, _ = _build_active(tmp_path, monkeypatch)        # pool has instances -> live
+    p = _build_active(tmp_path, monkeypatch)        # pool has instances -> live
     handler, frames = _make_handler(pool=p)
     sentinel = lambda *a, **k: (_ for _ in ()).throw(AssertionError('must not run'))
 
@@ -398,8 +384,7 @@ def test_resume_handler_refuses_live_pool(tmp_path, monkeypatch):
 
 def test_resume_handler_empty_pool_no_bootable(tmp_path, monkeypatch):
     """S1 (empty branch): a parked/empty pool with no bootable snapshot → no-bootable-stack."""
-    p = PoolDouble(log_dir=tmp_path)                   # empty pool, no swap registry -> no instances
-    p._swap_registry_loaded = True
+    p = PoolDouble(log_dir=tmp_path)                   # empty pool -> no instances
     handler, frames = _make_handler(pool=p)
 
     with patch('agent_cascade.snapshot.load_boot_stack', return_value=None):
@@ -420,8 +405,7 @@ def test_resume_handler_repoint_guard_drives_shipped_code(tmp_path, monkeypatch)
     re-pointed to the restored root.
     """
     def _run_resume(session_name):
-        p = PoolDouble(log_dir=tmp_path)
-        p._swap_registry_loaded = True                       # empty at entry -> resume path proceeds
+        p = PoolDouble(log_dir=tmp_path)                       # empty at entry -> resume path proceeds
         handler, _ = _make_handler(pool=p)
         handler.session['session_name'] = session_name
         handler._broadcast = _noop_async

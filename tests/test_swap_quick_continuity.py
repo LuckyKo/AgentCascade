@@ -12,7 +12,9 @@ from agent_cascade.agent_instance import AgentState
 from agent_cascade.engine.turn_setup import TurnSetupMixin
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, SYSTEM, USER, FunctionCall, Message
 from agent_cascade.ws_handlers import MsgType, WsEnvelope, WsMessageHandler
-from tests._snapshot_fleet_double import LoggerDouble, PoolDouble, make_instance, register, write_jsonl
+from tests._snapshot_fleet_double import (LoggerDouble, PoolDouble, make_instance,
+                                          point_sessions_dir, register, seed_root_manifest,
+                                          write_jsonl)
 
 
 @pytest.fixture(autouse=True)
@@ -162,7 +164,7 @@ def test_resume_restored_chain_kicks_only_leaf(monkeypatch, tmp_path):
             f'{name} open call_agent was severed; last={last}'
 
 
-def test_swap_stack_normalizes_running_instances_to_idle(tmp_path):
+def test_swap_stack_normalizes_running_instances_to_idle(tmp_path, monkeypatch):
     """swap_stack restores a mid-turn parked stack as IDLE rather than wedged RUNNING."""
     pool = PoolDouble(log_dir=tmp_path)
     pool.get_instance = lambda n: pool.instances.get(n)
@@ -171,7 +173,10 @@ def test_swap_stack_normalizes_running_instances_to_idle(tmp_path):
     register(pool, a)
     write_jsonl(tmp_path / 'a.jsonl', 'sess_a', 2)
     pool.instance_loggers['sess_a'] = LoggerDouble(str(tmp_path / 'a.jsonl'))
-    snapshot.register_active_stack(pool, 'sess_a')
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
+    seed_root_manifest(sessions_dir, session_id='a', instance_name='sess_a',
+                       active_log_path=str(tmp_path / 'a.jsonl'))
+    snapshot.register_active_stack('sess_a')
 
     # Park sess_a while RUNNING, activate sess_b, then swap back to sess_a.
     env_a = snapshot.park_active_stack(pool, trigger='swap')
@@ -182,7 +187,9 @@ def test_swap_stack_normalizes_running_instances_to_idle(tmp_path):
     register(pool, b)
     write_jsonl(tmp_path / 'b.jsonl', 'sess_b', 2)
     pool.instance_loggers['sess_b'] = LoggerDouble(str(tmp_path / 'b.jsonl'))
-    snapshot.register_active_stack(pool, 'sess_b')
+    seed_root_manifest(sessions_dir, session_id='b', instance_name='sess_b',
+                       active_log_path=str(tmp_path / 'b.jsonl'))
+    snapshot.register_active_stack('sess_b')
 
     snapshot.swap_stack(pool, 'sess_a')
     assert 'sess_a' in pool.instances

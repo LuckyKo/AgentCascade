@@ -321,20 +321,9 @@ def _scan_session_files_sync(sessions_dir: Path, log_dir: Path) -> list[dict]:
     """
     if not sessions_dir.exists():
         return []
-    try:
-        entries = list(os.scandir(sessions_dir))
-    except OSError as e:
-        logger.debug(f"Failed to scan session-files dir {sessions_dir}: {e}")
-        return []
-    from agent_cascade.session_file import load_session_file
+    from agent_cascade.session_file import iter_root_session_files
     sessions = []
-    for entry in entries:
-        if not entry.name.endswith('.session.json'):
-            continue
-        manifest_path = Path(entry.path)
-        sf = load_session_file(manifest_path)
-        if sf is None:
-            continue
+    for manifest_path, sf in iter_root_session_files(sessions_dir):
         try:
             sessions.append(_session_from_manifest(sf, log_dir, manifest_path))
         except Exception as e:
@@ -374,6 +363,8 @@ def _ensure_session_file_for_log(log_path: str, log_dir: Path) -> None:
         metadata = json.loads(line1).get('metadata')
         if not isinstance(metadata, dict):
             return
+        if metadata.get('parent_instance'):
+            return            # subagent log → no manifest (BUG_0478 root-only minting)
         write_session_file(
             SessionFile.from_metadata(session_id=p.stem, metadata=metadata,
                                       active_log_path=str(p)),
@@ -949,8 +940,8 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
         except Exception as e:  # noqa: BLE001 — surface activation errors without leaking a 500 traceback body
             logger.exception('[STACK_SWAP] REST swap to %r failed', target)
             return JSONResponse(status_code=500, content={'message': f'swap failed: {e}'})
-        reg = getattr(agent_pool, '_swap_registry', None)
-        return {'status': 'ok', 'active_stack_id': getattr(reg, 'active_stack_id', None)}
+        from agent_cascade.session_state_store import load_active_stack_id
+        return {'status': 'ok', 'active_stack_id': load_active_stack_id() or None}
 
     @router.post('/api/stacks/{stack_id}/snapshot')
     async def api_snapshot_stack(stack_id: str):
@@ -1480,7 +1471,6 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     boot_stack_env = None
     if agent_pool is not None and settings.ENABLE_STACK_SWAP:
         from agent_cascade import snapshot
-        snapshot.ensure_registry_loaded(agent_pool)
         # A hard crash while a job stack was foregrounded leaves the
         # persisted active pointer naming a now-dead `job-*` instance. Reconcile it BEFORE
         # load_boot_stack so boot resumes the real session (nearest parked main snapshot)
@@ -1525,7 +1515,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             session['session_name'] = loaded_identity
             if settings.ENABLE_STACK_SWAP:
                 from agent_cascade import snapshot
-                snapshot.register_active_stack(agent_pool, loaded_identity)
+                snapshot.register_active_stack(loaded_identity)
         # Validate partial success: instance exists but has no conversation data beyond system message
         if loaded_identity:
             inst = agent_pool.get_instance(loaded_identity)
@@ -1568,7 +1558,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                             session['session_name'] = created.instance_name
                             if settings.ENABLE_STACK_SWAP:
                                 from agent_cascade import snapshot
-                                snapshot.register_active_stack(agent_pool, created.instance_name)
+                                snapshot.register_active_stack(created.instance_name)
                 except Exception as e:
                     logger.error(f"Failed to create fallback main agent instance: {e}")
                     logger.warning('Server starting without main agent instance — first user message may fail')
@@ -2188,13 +2178,6 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         # default OFF (idles), long-interval, runs the scan off-loop via to_thread and
         # only PREPARES human-approve cut artifacts. Never commits/reloads/edits dna.py.
         asyncio.create_task(_dna_cohort_loop())
-
-        if agent_pool is not None and settings.ENABLE_STACK_SWAP:
-            try:
-                from agent_cascade import snapshot
-                snapshot.ensure_registry_loaded(agent_pool)
-            except Exception as e:
-                logger.warning(f"[STACK_SWAP] startup ensure_registry_loaded failed: {e}")
 
         # Start-on-boot: if the Telegram bridge toggle was persisted ON, start the
         # in-process daemon thread now (uvicorn is serving, so the client can reach AC).
@@ -2847,7 +2830,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 from agent_cascade.session_state_store import save_session_name
                 from agent_cascade import snapshot
                 save_session_name(strip_birth_stamp(instance_name))
-                snapshot.register_active_stack(agent_pool, instance_name)
+                snapshot.register_active_stack(instance_name)
         else:
             with session_lock:
                 session['generating'] = False
@@ -2861,8 +2844,8 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     'session_name': strip_birth_stamp(instance_name) if settings.ENABLE_STACK_SWAP else instance_name}
         if settings.ENABLE_STACK_SWAP:
             response['instance_name'] = instance_name
-            reg = getattr(agent_pool, '_swap_registry', None)
-            response['active_stack_id'] = getattr(reg, 'active_stack_id', None)
+            from agent_cascade.session_state_store import load_active_stack_id
+            response['active_stack_id'] = load_active_stack_id() or None
         return response
 
     @app.get('/api/sessions')

@@ -483,7 +483,7 @@ def run_job(
             result['reason'] = 'mint-failed'
         else:
             job_name = created.instance_name
-            snapshot.register_active_stack(pool, job_name)
+            snapshot.register_active_stack(job_name)
             # Parking latched the turn-boundary gate; a fresh instance (not an
             # activate_stack) must clear it or its first turn breaks immediately.
             latch = getattr(pool, '_pending_swap_event', None)
@@ -752,28 +752,31 @@ def trigger_job(
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def _nearest_main_stack_id(reg) -> Optional[str]:
+def _nearest_main_stack_id(pool) -> Optional[str]:
     """Return the id of the most recently parked non-job stack, or None.
 
-    A crash mid-job leaves ``reg.active_stack_id`` pointing at a dead ``job-*``
-    instance. The session we want back is the non-job stack whose newest snapshot
-    was written last — the main stack ``run_job`` parked just before minting the
-    job. Ranking each candidate stack's newest snapshot by mtime is robust across
-    several parked stacks without loading every envelope; the registry only lists
-    snapshots that passed integrity checks, so every resolved path is a readable
-    file. ``job-*`` stacks are job personas, never a restore target, so they are
-    skipped by prefix.
+    A crash mid-job leaves the persisted ``active_stack_id`` pointing at a dead
+    ``job-*`` instance. The session we want back is the non-job stack whose newest
+    embedded state was written last — the main stack ``run_job`` parked just before
+    minting the job. Since BUG_0478 the candidate stacks are the ROOT session files
+    carrying a non-empty ``stack_state``; ranking each candidate by its manifest
+    mtime is robust across several parked stacks without loading every envelope.
+    ``job-*`` stacks are job personas, never a restore target, so they are skipped
+    by prefix.
     """
+    from agent_cascade.snapshot import _iter_root_session_files
+
     best_sid = None
     best_mtime = -1.0
-    for stack_id in reg._snapshots:
-        if _is_job_stack_id(stack_id):     # skip job personas; job-prefixed MAINS are valid targets
+    for path, sf in _iter_root_session_files(pool):
+        raw = sf.stack_state
+        if not isinstance(raw, dict) or not raw:
             continue
-        path_str = reg.resolve_path(stack_id)          # newest snapshot for this stack
-        if not path_str:
+        stack_id = raw.get('stack_id') or sf.instance_name
+        if _is_job_stack_id(stack_id):  # skip job personas; job-prefixed MAINS are valid targets
             continue
         try:
-            mtime = os.path.getmtime(path_str)
+            mtime = path.stat().st_mtime
         except OSError:                                # vanished mid-scan; try the rest
             continue
         if mtime > best_mtime:
@@ -829,18 +832,16 @@ def reconcile_job_boot(pool) -> dict:
     """
     if not settings.ENABLE_STACK_SWAP:
         return {'reconciled': False, 'reason': 'swap-disabled'}
-    reg = snapshot.ensure_registry_loaded(pool)
-    active = reg.active_stack_id
+    from agent_cascade.session_state_store import load_active_stack_id
+    active = load_active_stack_id() or None
     if not _is_job_stack_id(active):
         return {'reconciled': False}   # normal boot — incl. a job-prefixed MAIN: inert, no side effects
 
-    main_sid = _nearest_main_stack_id(reg)
+    main_sid = _nearest_main_stack_id(pool)
     if main_sid is not None:
-        reg.set_active(main_sid)
         save_active_stack_id(main_sid)
         resolved, outcome = main_sid, 'restored-main'
     else:
-        reg.set_active(None)
         save_active_stack_id(None)
         resolved, outcome = None, 'cleared-no-main-snapshot'
 

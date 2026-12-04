@@ -1098,7 +1098,11 @@ class ToolDispatcher:
 
         # Get the logger to include filename in the response
         try:
-            child_logger = self.pool.get_logger(instance_name, agent_class)
+            # BUG_0478: parent_instance stamps this child as a subagent (root-only session
+            # files); supervisor fixes the stale 'System' default this site used to leave.
+            child_logger = self.pool.get_logger(instance_name, agent_class,
+                                                base_metadata={'supervisor': caller_name,
+                                                               'parent_instance': caller_name})
             log_filename = os.path.basename(child_logger.log_path)
             return f"Agent '{instance_name}' ({log_filename}) launched asynchronously. You can continue working or stop, you will be woken up when the result is available."
         except Exception as e:

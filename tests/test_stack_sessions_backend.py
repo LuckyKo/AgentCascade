@@ -1,25 +1,26 @@
 """BUG_0345 S6: sessions-UI backend regression suite (plan §13.1).
 
-Exercises the now-uncommitted S6 backend primitives against the REAL implementations
-(no hand-rolled stand-ins for the things under test):
+Exercises the S6 backend primitives against the REAL implementations (no
+hand-rolled stand-ins for the things under test):
 
-  * snapshot.py registry rebuild + corrupt-snapshot quarantine + append-tolerant
-    integrity gate (prefix sha256) + prefix-materialising restore;
+  * snapshot.py embedded ``stack_state`` (BUG_0478: the ROOT session file IS the
+    durable stack artifact — no snapshots/ dir, no in-memory registry) +
+    append-tolerant integrity gate (prefix sha256) + prefix-materialising restore;
   * pool/session_io._reattach_instance_log prefix-copy restore (origin untouched);
   * pool/config_persist persistence round-trip of ``enable_stack_swap`` /
     ``stack_restore_on_boot`` (env marker wins over the persisted value);
   * session_state_store active-stack pointer;
   * task-end / restart / shutdown autosave hooks (no quiescence gate, never raises,
     idempotent on shutdown);
-  * prune / delete-snapshot / list-stacks-with-caption / session-scan loadable flag;
+  * delete-stack / delete-snapshot (session-file semantics) / list-stacks-with-caption
+    / session-scan loadable flag;
   * WS-handler contracts: swap re-points ``session['session_name']``, named new
     session, create-failure rollback, import add / new_stack modes.
 
 Every test is hermetic: temp dirs only, ``AGENT_CASCADE_TEST_CONFIG_DIR`` /
 ``AGENT_CASCADE_INSTANCE_ID`` isolation (set by tests/conftest.py), real snapshot
 primitives, NO live ``config/``, no network, no full AgentPool. Module-global flag
-mutations are scoped through ``monkeypatch.setattr`` and ``pool._swap_registry_loaded``
-is reset per pool (plan §15 risk table).
+mutations are scoped through ``monkeypatch.setattr``.
 """
 
 import asyncio
@@ -33,19 +34,17 @@ import pytest
 
 from agent_cascade import snapshot, settings
 from agent_cascade.agent_instance import AgentState
+from agent_cascade.session_state_store import load_active_stack_id, save_active_stack_id
 from agent_cascade.snapshot import (
     SnapshotIntegrityError,
     capture_fleet_snapshot,
     delete_snapshot,
     delete_stack,
-    ensure_registry_loaded,
     list_stacks,
     maybe_autosave_on_task_end,
-    prune_snapshots,
     snapshot_stack,
     validate_envelope_integrity,
     validate_log_reference,
-    write_snapshot_to_disk,
 )
 from agent_cascade.pool.config_persist import ConfigPersistMixin
 from agent_cascade.pool.session_io import SessionIOMixin
@@ -55,7 +54,9 @@ from tests._snapshot_fleet_double import (
     PoolDouble,
     ROOT,
     make_instance,
+    point_sessions_dir,
     register,
+    seed_root_manifest,
     write_jsonl,
 )
 
@@ -108,13 +109,10 @@ def _capture_env(tmp_path, *, root=ROOT, log_name=None):
     return env, log_path
 
 
-def _snap_dir(tmp_path, monkeypatch):
-    """Point snapshot.get_snapshot_dir at tmp_path/'snapshots' (keeps the suite off
-    the live workspace that PoolDouble's get_session_log_dir would fall back to)."""
-    snap_dir = tmp_path / 'snapshots'
-    snap_dir.mkdir(exist_ok=True)
-    monkeypatch.setattr(snapshot, 'get_snapshot_dir', lambda pool: snap_dir)
-    return snap_dir
+def _sessions(tmp_path, monkeypatch):
+    """Point the production ``_sessions_dir`` at tmp_path/'sessions' (keeps the suite
+    off the live workspace that PoolDouble's get_session_log_dir would fall back to)."""
+    return point_sessions_dir(monkeypatch, tmp_path / 'sessions')
 
 
 class _ConfigPool(ConfigPersistMixin):
@@ -137,72 +135,12 @@ class _ConfigPool(ConfigPersistMixin):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Registry rebuild + quarantine + active pointer
+# Active-stack pointer
+# (The old registry-rebuild-from-disk and corrupt-snapshot quarantine tests were
+# REMOVED with the BUG_0478 machinery they exercised: there is no registry and no
+# snapshots/ dir to rebuild/quarantine any more — state lives embedded in the ROOT
+# session file's ``stack_state``.)
 # ─────────────────────────────────────────────────────────────────────────────
-
-
-def test_registry_rebuild_from_disk(tmp_path, monkeypatch):
-    """two stacks / three envelopes -> both listed, ascending created_at, loaded flag."""
-    snap_dir = _snap_dir(tmp_path, monkeypatch)
-    env_a1, _ = _capture_env(tmp_path, root='StackA', log_name='a1.jsonl')
-    write_snapshot_to_disk(env_a1, snap_dir)
-    env_a2, _ = _capture_env(tmp_path, root='StackA', log_name='a2.jsonl')
-    write_snapshot_to_disk(env_a2, snap_dir)
-    env_b1, _ = _capture_env(tmp_path, root='StackB', log_name='b1.jsonl')
-    write_snapshot_to_disk(env_b1, snap_dir)
-
-    p = PoolDouble(log_dir=tmp_path)
-    reg = ensure_registry_loaded(p)
-
-    assert set(reg._snapshots) == {'StackA', 'StackB'}
-    assert len(reg.list_snapshots('StackA')) == 2
-    assert len(reg.list_snapshots('StackB')) == 1
-    # loaded flag set (idempotent rebuild thereafter skips the disk walk).
-    assert p._swap_registry_loaded is True
-    # Ascending created_at across a stack: the later capture sorts after the earlier.
-    a_created = [snapshot.load_snapshot_from_disk(
-        Path(reg.resolve_path('StackA', sid))).created_at
-        for sid in reg.list_snapshots('StackA')]
-    assert a_created == sorted(a_created)
-
-
-def test_registry_rebuild_quarantines_corrupt(tmp_path, monkeypatch):
-    """bad JSON + missing log + truncated log -> moved to _corrupt/ w/ .reason.txt,
-    not listed, healthy siblings survive."""
-    snap_dir = _snap_dir(tmp_path, monkeypatch)
-
-    # Healthy envelope (the sibling that must survive).
-    healthy, _ = _capture_env(tmp_path, root='Good', log_name='good.jsonl')
-    write_snapshot_to_disk(healthy, snap_dir)
-
-    # 1) bad JSON.
-    bad = snap_dir / 'bad-json.json'
-    bad.write_text('{ this is not json', encoding='utf-8')
-
-    # 2) missing referenced log: a valid envelope whose root log path points nowhere.
-    missing, _ = _capture_env(tmp_path, root='Missing', log_name='missing.jsonl')
-    d = missing.to_dict()
-    next(iter(d['instances'].values()))['log']['path'] = str(tmp_path / 'does-not-exist.jsonl')
-    (snap_dir / f'{missing.snapshot_id}.json').write_text(json.dumps(d), encoding='utf-8')
-
-    # 3) truncated log: capture valid, then truncate the real log below offset.
-    trunc, trunc_log = _capture_env(tmp_path, root='Truncated', log_name='trunc.jsonl')
-    write_snapshot_to_disk(trunc, snap_dir)
-    trunc_log.write_text('{"role":"user","content":"tiny"}\n', encoding='utf-8')
-
-    p = PoolDouble(log_dir=tmp_path)
-    reg = ensure_registry_loaded(p)
-
-    corrupt_dir = snap_dir / '_corrupt'
-    quarantined = sorted(x.name for x in corrupt_dir.glob('*.json'))
-    assert len(quarantined) == 3
-    assert {x.name for x in corrupt_dir.glob('*.json.reason.txt')} == {
-        f'{name}.reason.txt' for name in quarantined}
-    assert (corrupt_dir / f'{quarantined[0]}.reason.txt').read_text(encoding='utf-8').strip()
-    # Only the healthy sibling remains in the live registry.
-    assert set(reg._snapshots) == {'Good'}
-    # The bad-JSON file no longer sits in the snapshots dir.
-    assert not bad.exists()
 
 
 def test_active_pointer_roundtrip(tmp_path, monkeypatch):
@@ -387,13 +325,18 @@ def _instantiate_root(env):
 
 def test_save_does_not_touch_logs(tmp_path, monkeypatch):
     """byte size + mtime of every captured log unchanged after a save (no rotation)."""
-    _snap_dir(tmp_path, monkeypatch)
+    sessions_dir = _sessions(tmp_path, monkeypatch)
     p, log_path = _single_root_pool(tmp_path)
+    manifest = seed_root_manifest(sessions_dir, session_id='root', instance_name=ROOT,
+                                  active_log_path=log_path)
     before = _snapshot_metrics(log_path)
     result = snapshot_stack(p, trigger='user')
     assert result is not None
     after = _snapshot_metrics(log_path)
     assert before == after
+    # The save landed as the manifest's embedded stack_state (not a snapshots/ file).
+    from agent_cascade.session_file import load_session_file
+    assert load_session_file(manifest).stack_state['snapshot_id'] == result['snapshot_id']
 
 
 def test_snapshot_restores_after_further_turns(tmp_path):
@@ -416,36 +359,32 @@ def test_snapshot_restores_after_further_turns(tmp_path):
     assert restored_count == captured_count + 10
 
 
-def test_restore_materialises_prefix_copy(tmp_path):
-    """restore creates a NEW .jsonl containing exactly offset bytes of origin + provenance
-    event; the origin file is byte-identical."""
+def test_restore_appends_provenance_in_place(tmp_path):
+    """restore reopens the referenced log IN PLACE (BUG_0473 P1: stable identity, no
+    per-restore copies) and appends a provenance event after the captured prefix;
+    the captured prefix bytes stay intact."""
     env, log_path = _capture_env(tmp_path)
     offset = int(env.instances[ROOT].log['offset'])
-    origin_before = log_path.read_bytes()
+    prefix_before = log_path.read_bytes()[:offset]
 
     count, new_path, origin = _reattach_into(tmp_path, env)
-    assert new_path != origin
+    assert new_path == origin           # reopened in place — the origin IS the identity
     assert new_path.exists()
-    # The first `offset` bytes of the new log are byte-identical to the origin prefix.
-    new_prefix = new_path.read_bytes()[:offset]
-    assert new_prefix == origin_before[:offset]
-    # A provenance event was appended after the prefix.
+    assert new_path.read_bytes()[:offset] == prefix_before
     tail = new_path.read_bytes()[offset:]
-    assert b'"restored_from"' in tail
-    # Origin file is byte-identical (untouched).
-    assert log_path.read_bytes() == origin_before
+    assert b'"restored_from"' in tail   # provenance event appended after the prefix
     assert count == env.instances[ROOT].log['message_count']
 
 
 def test_restore_older_snapshot_after_newer_restore(tmp_path):
-    """restore S1 then S2 of the same stack -> two distinct logs, neither desyncs.
+    """restore S1 then S2 of the same stack -> both reopen the SAME in-place log
+    (BUG_0473 P1: no per-restore copies), each appending its own provenance event.
 
     BUG_0403 tail-replay note: both restores read the SAME live origin, whose bytes now
     extend past o1 (the 4 'later' turns). Restoring the OLDER snapshot S1 therefore replays
-    that tail and catches up to the live log's current message count, so c1 == c2. The two
-    logs are still distinct (different provenance snapshot_id) and each carries the intact
-    captured prefix. A deliberate rollback to strictly-older state must restore from an
-    archived origin copy, never the still-growing live log."""
+    that tail and catches up to the live log's current message count, so c1 == c2. A
+    deliberate rollback to strictly-older state must restore from an archived origin copy,
+    never the still-growing live log."""
     p, log_path = _single_root_pool(tmp_path)  # 4-message root log
     env1 = capture_fleet_snapshot(p, trigger='user', stack_id=ROOT)
     o1 = int(env1.instances[ROOT].log['offset'])
@@ -460,9 +399,9 @@ def test_restore_older_snapshot_after_newer_restore(tmp_path):
     origin = Path(env1.instances[ROOT].log['path'])
     c1, new1, _ = _reattach_into(tmp_path, env1)
     c2, new2, _ = _reattach_into(tmp_path, env2)
-    assert new1 != new2
+    assert new1 == new2 == origin          # in-place identity: both restores land on origin
     assert new1.read_bytes()[:o1] == origin.read_bytes()[:o1]
-    assert new2.read_bytes()[:o2] == origin.read_bytes()[:o2]
+    assert new1.read_bytes()[:o2] == origin.read_bytes()[:o2]
     # Both replays read the live origin past o1, so tail-replay extends the older restore
     # to the live log's current EOF — the older count equals the newer one's.
     assert c1 == c2
@@ -579,151 +518,78 @@ def test_shutdown_autosave_idempotent(tmp_path, monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Prune / delete / list / session scan
+# Delete / list / session scan
+# (Pruning is GONE with the multi-snapshot history model: a stack now holds at most
+# ONE embedded state, so there is nothing to prune. ``test_prune_never_touches_kv``
+# and the registry-rebuild delete variants were removed with their subject.)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _write_kv_snapshot(snap_dir: Path, env, *, label: str) -> Path:
-    """Serialize ``env`` with each instance's KV block marked saved, so the
-    "prune/delete never touches KV" assertion exercises a NON-vacuous, KV-bearing
-    snapshot (kv=None snapshots would make a delete_state spy a vacuous pass)."""
-    d = env.to_dict()
-    for inst in d['instances'].values():
-        inst['kv'] = {'saved': True, 'label': label,
-                      'endpoint_cfg': {'api_base': 'http://base', 'model': 'm'}}
-    p = snap_dir / f'{env.snapshot_id}.json'
-    p.write_text(json.dumps(d), encoding='utf-8')
-    return p
-
-
-def test_prune_never_touches_kv(tmp_path, monkeypatch):
-    """active stack > N -> oldest pruned by FILE only; no delete_state call for any stack."""
-    snap_dir = _snap_dir(tmp_path, monkeypatch)
-    monkeypatch.setattr('agent_cascade.settings.SNAPSHOT_RETENTION_COUNT', 2)
+def test_delete_snapshot_clears_embedded_state(tmp_path, monkeypatch):
+    """deleting the stack's only snapshot clears its embedded state; KV is never touched."""
     import agent_cascade.state_ops as state_ops
-    deleted = []
-    monkeypatch.setattr(state_ops, 'delete_state',
-                        lambda api_base, model, label: deleted.append(label),
-                        raising=False)
-
-    p = PoolDouble(log_dir=tmp_path)
-    reg = snapshot._ensure_registry(p)
-    reg.register('Active')
-    reg.set_active('Active')
-    sids = []
-    for i in range(4):  # 4 KV-bearing snapshots, oldest first
-        env, _ = _capture_env(tmp_path, root='Active', log_name=f'act_{i}.jsonl')
-        path = _write_kv_snapshot(snap_dir, env, label=f'actlabel{i}')
-        reg.add_snapshot('Active', env.snapshot_id, str(path))
-        sids.append(env.snapshot_id)
-
-    pruned = prune_snapshots(p, registry=reg)
-    assert pruned == 2
-    assert len(reg.list_snapshots('Active')) == 2
-    # No retirement touches KV, even though every retired snapshot here carries saved KV
-    # (KV is a cache; the JSONL log is the source of truth — this is the point of the test).
-    assert deleted == []
-    # Newest two files kept; oldest two retired (proving they were actually pruned).
-    assert all(Path(reg.resolve_path('Active', sid)).exists() for sid in sids[2:])
-    assert not (snap_dir / f'{sids[0]}.json').exists()
-    assert not (snap_dir / f'{sids[1]}.json').exists()
-
-
-def test_delete_snapshot_removes_row_and_stack(tmp_path, monkeypatch):
-    """last snapshot deletion drops the stack key; file gone; KV is never touched."""
-    import agent_cascade.state_ops as state_ops
-    _snap_dir(tmp_path, monkeypatch)
+    sessions_dir = _sessions(tmp_path, monkeypatch)
     deleted = []
     monkeypatch.setattr(state_ops, 'delete_state',
                         lambda api_base, model, label: deleted.append(label),
                         raising=False)
     p = PoolDouble(log_dir=tmp_path)
-    reg = snapshot._ensure_registry(p)
-    reg.register('Parked')
-    env, _ = _capture_env(tmp_path, root='Parked', log_name='parked.jsonl')
-    path = write_snapshot_to_disk(env, tmp_path / 'snapshots')
-    reg.add_snapshot('Parked', env.snapshot_id, str(path))
+    env, log_path = _capture_env(tmp_path, root='Parked', log_name='parked.jsonl')
+    manifest = seed_root_manifest(sessions_dir, session_id='parked', instance_name='Parked',
+                                  active_log_path=log_path, stack_state=env.to_dict())
 
-    result = delete_snapshot(p, 'Parked', env.snapshot_id, registry=reg)
-    assert result['removed_stack'] is True
-    assert 'Parked' not in reg._snapshots
-    assert not path.exists()
+    result = delete_snapshot(p, 'Parked', env.snapshot_id)
+    assert result == {'stack_id': 'Parked', 'snapshot_id': env.snapshot_id,
+                      'removed_stack': True}
+    # The manifest survives with its embedded state cleared.
+    from agent_cascade.session_file import load_session_file
+    assert manifest.exists()
+    assert load_session_file(manifest).stack_state == {}
     assert deleted == []  # KV is never touched (cache; JSONL is the source of truth)
 
 
 def test_delete_snapshot_refuses_unknown(tmp_path, monkeypatch):
-    """ValueError for unknown stack and unknown snapshot."""
-    _snap_dir(tmp_path, monkeypatch)
+    """ValueError for unknown stack and unknown snapshot id."""
+    sessions_dir = _sessions(tmp_path, monkeypatch)
     p = PoolDouble(log_dir=tmp_path)
-    reg = snapshot._ensure_registry(p)
-    reg.register('Parked')
-    env, _ = _capture_env(tmp_path, root='Parked', log_name='p.jsonl')
-    reg.add_snapshot('Parked', env.snapshot_id, str(write_snapshot_to_disk(env, tmp_path / 'snapshots')))
+    env, log_path = _capture_env(tmp_path, root='Parked', log_name='p.jsonl')
+    seed_root_manifest(sessions_dir, session_id='p', instance_name='Parked',
+                       active_log_path=log_path, stack_state=env.to_dict())
 
     with pytest.raises(ValueError):
-        delete_snapshot(p, 'nope', 'nope-snap', registry=reg)
+        delete_snapshot(p, 'nope', 'nope-snap')
     with pytest.raises(ValueError):
-        delete_snapshot(p, 'Parked', 'no-such-snap', registry=reg)
+        delete_snapshot(p, 'Parked', 'no-such-snap')
 
 
-def test_delete_stack_no_registry_rebuilds_from_disk(tmp_path, monkeypatch):
-    """delete_stack with registry=None rebuilds the registry from disk (fresh-restart path)."""
-    snap_dir = _snap_dir(tmp_path, monkeypatch)
+def test_delete_stack_unlinks_root_manifest(tmp_path, monkeypatch):
+    """delete_stack removes the stack's ROOT session file; logs are left alone."""
+    sessions_dir = _sessions(tmp_path, monkeypatch)
     p = PoolDouble(log_dir=tmp_path)
-    env, _ = _capture_env(tmp_path, root='Parked', log_name='parked.jsonl')
-    path = write_snapshot_to_disk(env, snap_dir)
-    assert path.exists()
+    env, log_path = _capture_env(tmp_path, root='Parked', log_name='parked.jsonl')
+    manifest = seed_root_manifest(sessions_dir, session_id='parked', instance_name='Parked',
+                                  active_log_path=log_path, stack_state=env.to_dict())
+    assert manifest.exists()
 
-    # Simulate a fresh restart: clear in-memory registry state.
-    p._swap_registry = None
-    p._swap_registry_loaded = False
-
-    result = delete_stack(p, 'Parked')  # no registry arg -> ensure_registry_loaded path
-    assert result['removed_snapshots'] == 1
-    assert not path.exists()
+    result = delete_stack(p, 'Parked')
+    assert result == {'stack_id': 'Parked', 'removed_snapshots': 1}
+    assert not manifest.exists()
+    assert log_path.exists()  # the JSONL log is the source of truth — never deleted
 
 
-def test_delete_snapshot_no_registry_rebuilds_from_disk(tmp_path, monkeypatch):
-    """delete_snapshot with registry=None rebuilds the registry from disk (fresh-restart path)."""
-    snap_dir = _snap_dir(tmp_path, monkeypatch)
+def test_delete_stack_refuses_active(tmp_path, monkeypatch):
+    """deleting the active stack is refused (park or swap away first)."""
+    from agent_cascade.snapshot import ActiveStackDeletionError
+    sessions_dir = _sessions(tmp_path, monkeypatch)
     p = PoolDouble(log_dir=tmp_path)
-    env, _ = _capture_env(tmp_path, root='Parked', log_name='parked.jsonl')
-    path = write_snapshot_to_disk(env, snap_dir)
-    assert path.exists()
+    env, log_path = _capture_env(tmp_path, root='Parked', log_name='parked.jsonl')
+    manifest = seed_root_manifest(sessions_dir, session_id='parked', instance_name='Parked',
+                                  active_log_path=log_path, stack_state=env.to_dict())
+    save_active_stack_id('Parked')
 
-    # Simulate a fresh restart: clear in-memory registry state.
-    p._swap_registry = None
-    p._swap_registry_loaded = False
-
-    result = delete_snapshot(p, 'Parked', env.snapshot_id)  # no registry arg
-    assert result['removed_stack'] is True
-    assert not path.exists()
-
-
-def test_delete_stack_stale_registry_fallback_reglobs(tmp_path, monkeypatch):
-    """BUG_0368: delete_stack re-globs disk when the in-memory registry is stale.
-
-    Simulates: registry loaded (flag set) → snapshot exists on disk but is
-    missing from the in-memory view → delete triggers the fallback re-glob.
-    """
-    snap_dir = _snap_dir(tmp_path, monkeypatch)
-    p = PoolDouble(log_dir=tmp_path)
-    # Write a snapshot to disk.
-    env, _ = _capture_env(tmp_path, root='Orphan', log_name='orphan.jsonl')
-    path = write_snapshot_to_disk(env, snap_dir)
-    assert path.exists()
-
-    # Mark the registry as loaded (so ensure_registry_loaded short-circuits)
-    # but with an EMPTY in-memory view — simulating a stale state where the
-    # disk has an entry the in-memory registry doesn't know about.
-    reg = ensure_registry_loaded(p)  # loads from disk, sets _swap_registry_loaded=True
-    reg._snapshots.pop(env.stack_id, None)  # remove the entry to simulate staleness
-    assert env.stack_id not in reg._snapshots
-
-    # Delete with no registry arg → fallback re-glob should find the snapshot.
-    result = delete_stack(p, 'Orphan')
-    assert result['removed_snapshots'] == 1
-    assert not path.exists()
+    with pytest.raises(ActiveStackDeletionError):
+        delete_stack(p, 'Parked')
+    assert manifest.exists()
 
 
 def test_load_session_replace_parks(tmp_path, monkeypatch):
@@ -768,8 +634,8 @@ def test_session_name_property():
 
 
 def test_list_stacks_details_include_caption(tmp_path, monkeypatch):
-    """caption from root log; trigger/time present; filter drops corrupt."""
-    snap_dir = _snap_dir(tmp_path, monkeypatch)
+    """caption from root log; trigger/time present; corrupt embedded state filtered."""
+    sessions_dir = _sessions(tmp_path, monkeypatch)
 
     # Build a root whose log carries a metadata caption, then capture against THAT file
     # so the integrity gate (prefix hash) still passes when list_stacks re-validates.
@@ -783,41 +649,53 @@ def test_list_stacks_details_include_caption(tmp_path, monkeypatch):
         encoding='utf-8')
     p.instance_loggers = {'Cap': LoggerDouble(str(cap_log))}
     good = capture_fleet_snapshot(p, trigger='user', stack_id='Cap')
-    good_path = write_snapshot_to_disk(good, snap_dir)
-    reg = snapshot._ensure_registry(p)
-    reg.register('Cap')
-    reg.add_snapshot('Cap', good.snapshot_id, str(good_path))
+    seed_root_manifest(sessions_dir, session_id='cap', instance_name='Cap',
+                       active_log_path=cap_log, stack_state=good.to_dict())
 
-    # A corrupt row (referenced log missing) must be filtered from the details.
-    bad, _ = _capture_env(tmp_path, root='Cap', log_name='bad.jsonl')
+    # A manifest whose embedded state references a missing log must be filtered out.
+    bad, _ = _capture_env(tmp_path, root='Bad', log_name='bad.jsonl')
     d = bad.to_dict()
     next(iter(d['instances'].values()))['log']['path'] = str(tmp_path / 'gone.jsonl')
-    bad_path = snap_dir / f'{bad.snapshot_id}.json'
-    bad_path.write_text(json.dumps(d), encoding='utf-8')
-    reg.add_snapshot('Cap', bad.snapshot_id, str(bad_path))
+    seed_root_manifest(sessions_dir, session_id='bad', instance_name='Bad',
+                       active_log_path=tmp_path / 'bad.jsonl', stack_state=d)
 
-    out = list_stacks(p, registry=reg)
+    out = list_stacks(p)
     details = out['details']['Cap']
     assert details['display_name'] == 'Cap'
     sids = {s['snapshot_id'] for s in details['snapshots']}
-    assert sids == {good.snapshot_id}  # corrupt row dropped
+    assert sids == {good.snapshot_id}  # corrupt state dropped
     row = details['snapshots'][0]
     assert row['caption'] == 'Fix the build'
     assert 'created_at' in row and row['created_at'] > 0
     assert 'trigger' in row and row['trigger']
+    assert 'Bad' not in out['stacks']  # invalid embedded state never listed
 
 
 def test_session_scan_marks_unloadable(tmp_path, monkeypatch):
-    """0-byte + garbage .jsonl -> loadable False; a good log -> True; legacy keys unchanged."""
+    """Manifest-only scan (BUG_0473/0476): the listing is built from the ROOT session
+    manifests under <log_dir>/sessions/. Manifests pointing at 0-byte + garbage .jsonl
+    -> loadable False; a good log -> True; legacy keys unchanged; a bare .jsonl WITHOUT
+    a manifest is not listed. Orphan legacy logs stay on disk (BUG_0477 load-from-disk)."""
     from agent_cascade.api_server import _scan_sessions_sync
+    sessions_dir = tmp_path / 'sessions'
     (tmp_path / 'empty.jsonl').write_text('', encoding='utf-8')
     (tmp_path / 'garbage.jsonl').write_text('not json at all\n', encoding='utf-8')
     good = tmp_path / 'good.jsonl'
     good.write_text(json.dumps({'metadata': {'instance_name': 'Maine'}}) + '\n' +
                     json.dumps({'role': 'user', 'content': 'hi'}) + '\n', encoding='utf-8')
+    (tmp_path / 'orphan.jsonl').write_text('{"role":"user","content":"no manifest"}\n',
+                                           encoding='utf-8')
+
+    seed_root_manifest(sessions_dir, session_id='empty', instance_name='Empty',
+                       active_log_path=tmp_path / 'empty.jsonl')
+    seed_root_manifest(sessions_dir, session_id='garbage', instance_name='Garbage',
+                       active_log_path=tmp_path / 'garbage.jsonl')
+    seed_root_manifest(sessions_dir, session_id='good', instance_name='Maine',
+                       active_log_path=good)
 
     sessions = _scan_sessions_sync(tmp_path)
     by_name = {Path(s['path']).name: s for s in sessions}
+    assert 'orphan.jsonl' not in by_name   # manifest-less logs are not enumerated
     assert by_name['empty.jsonl']['loadable'] is False
     assert by_name['garbage.jsonl']['loadable'] is False
     assert by_name['good.jsonl']['loadable'] is True
@@ -832,8 +710,9 @@ def test_session_scan_marks_unloadable(tmp_path, monkeypatch):
 
 
 def _target_env_on_disk(tmp_path, monkeypatch):
-    """A valid, registered parked-target stack (two instances) on disk. Returns
-    ``(sid, path_str)``. Mirrors test_stack_swap_primitive._make_target_snapshot."""
+    """Capture a valid two-instance target stack (does NOT seed it). Returns
+    ``(sid, env)``. Mirrors test_stack_swap_primitive._make_target_snapshot; the
+    caller seeds the target's ROOT manifest via ``seed_root_manifest``."""
     tdir = tmp_path / 'target'
     tdir.mkdir(exist_ok=True)
     tp = PoolDouble(log_dir=tdir)
@@ -848,78 +727,69 @@ def _target_env_on_disk(tmp_path, monkeypatch):
     write_jsonl(tdir / 'a.jsonl', 'target_a', 3)
     write_jsonl(tdir / 'b.jsonl', 'target_b', 2)
     env = capture_fleet_snapshot(tp, trigger='user', stack_id='target')
-    reg_dir = tmp_path / 'reg'
-    reg_dir.mkdir(exist_ok=True)
-    path = write_snapshot_to_disk(env, reg_dir)
-    return env.snapshot_id, str(path)
+    return env.snapshot_id, env
 
 
 def test_swap_repoints_session_name(tmp_path, monkeypatch):
     """after swap session['session_name'] is the restored root."""
-    p, _ = _single_root_pool(tmp_path)
-    reg = snapshot._ensure_registry(p)
-    reg.register(ROOT)
-    reg.set_active(ROOT)
-    sid, path = _target_env_on_disk(tmp_path, monkeypatch)
-    reg.register('target')
-    reg.add_snapshot('target', sid, path)
+    sessions_dir = _sessions(tmp_path, monkeypatch)
+    p, root_log = _single_root_pool(tmp_path)
+    seed_root_manifest(sessions_dir, session_id='root', instance_name=ROOT,
+                       active_log_path=root_log)
+    save_active_stack_id(ROOT)
+    sid, target_env = _target_env_on_disk(tmp_path, monkeypatch)
+    seed_root_manifest(sessions_dir, session_id='target', instance_name='target',
+                       active_log_path=tmp_path / 'target' / 'a.jsonl',
+                       stack_state=target_env.to_dict())
 
     h, _b = _make_handler(p, session={'session_name': ROOT})
     asyncio.run(h.handle_stacks_swap({'target_stack_id': 'target'}))
     assert h.session['session_name'] == 'target_a'
 
 
-def _parked_snaps(tmp_path, monkeypatch, stack, n):
-    """Register ``n`` real snapshots for parked ``stack`` on disk + in-memory registry.
+def _parked_stack(tmp_path, monkeypatch, stack):
+    """Seed a parked ``stack``'s ROOT manifest with an embedded stack_state.
 
-    ``get_snapshot_dir`` is repointed at a temp dir and the pool is marked warm, so the
-    handler's ``delete_*`` (registry=None -> ensure_registry_loaded) operates on THIS
-    in-memory view without a disk re-glob. Returns ``[(snapshot_id, path), ...]``.
+    BUG_0478 single-state model: a stack holds at most ONE snapshot, so seeding
+    replaces any previous state. Returns ``(p, snapshot_id, manifest_path)``.
     """
-    snap_dir = _snap_dir(tmp_path, monkeypatch)
+    sessions_dir = _sessions(tmp_path, monkeypatch)
     p = PoolDouble(log_dir=tmp_path)
-    reg = snapshot._ensure_registry(p)
-    reg.set_active(ROOT)                       # active must differ from the parked target
-    out = []
-    for _ in range(n):
-        env, _ = _capture_env(tmp_path, root=stack, log_name=f'{stack}.jsonl')
-        path = write_snapshot_to_disk(env, snap_dir)
-        reg.add_snapshot(stack, env.snapshot_id, str(path))
-        out.append((env.snapshot_id, path))
-    p._swap_registry_loaded = True
-    return p, out
+    save_active_stack_id(ROOT)                 # active must differ from the parked stack
+    env, log_path = _capture_env(tmp_path, root=stack, log_name=f'{stack}.jsonl')
+    manifest = seed_root_manifest(sessions_dir, session_id=stack, instance_name=stack,
+                                  active_log_path=log_path, stack_state=env.to_dict())
+    return p, env.snapshot_id, manifest
 
 
-def test_delete_whole_stack_via_handler_removes_every_snapshot(tmp_path, monkeypatch):
-    """BUG_0452: a stack holding >=2 snapshots, deleted the way the sessions panel now
-    does (handle_stacks_delete with NO snapshot_id), must be gone entirely from
-    list_stacks with every file removed. Under the panel's previous per-snapshot delete
-    only one envelope went and the survivor re-promoted (Delete looked like a no-op)."""
-    p, snaps = _parked_snaps(tmp_path, monkeypatch, 'ParkedA', 2)
+def test_delete_whole_stack_via_handler_removes_stack(tmp_path, monkeypatch):
+    """handle_stacks_delete with NO snapshot_id deletes the whole stack: its ROOT
+    session file (carrying the embedded state) is gone from list_stacks entirely."""
+    p, sid, manifest = _parked_stack(tmp_path, monkeypatch, 'ParkedA')
     h, _b = _make_handler(p)
 
-    asyncio.run(h.handle_stacks_delete({'stack_id': 'ParkedA'}))  # fixed UI: no snapshot_id
+    asyncio.run(h.handle_stacks_delete({'stack_id': 'ParkedA'}))  # panel path: no snapshot_id
 
     stacks = list_stacks(p)
     assert 'ParkedA' not in stacks['stacks']
-    assert all(not path.exists() for _, path in snaps)
+    assert not manifest.exists()
 
 
-def test_delete_single_snapshot_via_handler_leaves_stack(tmp_path, monkeypatch):
-    """Control for BUG_0452: when handle_stacks_delete DOES receive a snapshot_id it
-    removes exactly ONE snapshot and the stack key survives — precisely the symptom that
-    made the panel's Delete appear to do nothing. Guards that the fix (stop sending
-    snapshot_id) is what changed, not a blanket "delete always removes all"."""
-    p, snaps = _parked_snaps(tmp_path, monkeypatch, 'Parked', 2)
+def test_delete_single_snapshot_via_handler_clears_embedded_state(tmp_path, monkeypatch):
+    """Control for the whole-stack path: when handle_stacks_delete DOES receive a
+    snapshot_id, delete_snapshot clears the embedded state — the manifest survives
+    (logs untouched) but nothing is restorable, so the stack drops out of the
+    listing (no embedded state left; it is not the active stack)."""
+    p, sid, manifest = _parked_stack(tmp_path, monkeypatch, 'Parked')
     h, _b = _make_handler(p)
 
-    asyncio.run(h.handle_stacks_delete({'stack_id': 'Parked', 'snapshot_id': snaps[0][0]}))
+    asyncio.run(h.handle_stacks_delete({'stack_id': 'Parked', 'snapshot_id': sid}))
 
+    from agent_cascade.session_file import load_session_file
     stacks = list_stacks(p)
-    assert 'Parked' in stacks['stacks']                    # stack survives (old "no-op")
-    assert stacks['stacks']['Parked'] == [snaps[1][0]]     # only the targeted one removed
-    assert not snaps[0][1].exists()
-    assert snaps[1][1].exists()
+    assert 'Parked' not in stacks['stacks']                 # nothing embedded -> unlisted
+    assert manifest.exists()                                # manifest itself survives
+    assert load_session_file(manifest).stack_state == {}    # embedded state cleared
 
 
 def test_new_session_uses_name_and_numeric_suffix(tmp_path, monkeypatch):

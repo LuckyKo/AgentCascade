@@ -23,7 +23,7 @@ single-session behavior is untouched.
 # Tokens used in docstrings/comments throughout this module, derived from the
 # stack-swap design doc and its review:
 #
-#   S3 / S4 / S5   — Phase numbers: S3 = restore, S4 = park/activate swap, S5 = pruning
+#   S3 / S4 / S5   — Phase numbers: S3 = restore, S4 = park/activate swap, S5 = stack operations
 #   M2             — "all-or-nothing" invariant: validate BEFORE any pool mutation
 #   M3             — Clock projection: wall↔monotonic conversion for captured timestamps
 #   M4             — Async drain: kill_all + executor shutdown per instance
@@ -32,11 +32,9 @@ single-session behavior is untouched.
 #   D-CONTINUE     — Rehydration strategy: re-block parents on children, re-seed call graph
 #   D-GRACE        — Grace window: bounded wait for inflight turns before force-halt
 #   D-KILLED       — Force-halt: discard wedged turns, write standard killed-tool-result
-#   OQ1            — Open question 1: per-stack retention (SNAPSHOT_RETENTION_COUNT)
 #   OQ2            — Open question 2: message ordering only (no sender/timestamp preserved)
 #   R5             — Token-cadence gate: _token_last_warn_past carried RAW (not projected)
 #   m2             — No-thread-handle invariant: restore never reads/writes pool threads
-#   m3             — KV cleanup: delete KV entries when a snapshot is pruned
 #   m4             — 409 rejection: ActiveStackDeletionError for the active stack
 # ============================================================================
 
@@ -51,7 +49,10 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
+
+if TYPE_CHECKING:  # pragma: no cover - annotation-only
+    from agent_cascade.session_file import SessionFile
 
 from agent_cascade import settings
 
@@ -72,10 +73,10 @@ class SnapshotIntegrityError(Exception):
 class ActiveStackDeletionError(Exception):
     """Refusal to delete the currently-active stack.
 
-    Raised by :func:`delete_stack` when ``stack_id`` equals
-    ``StackRegistry.active_stack_id`` — deleting the live stack would pull it out
-    from under the running fleet. The REST layer maps this to HTTP 409 Conflict;
-    the caller must park or swap to another stack first."""
+    Raised by :func:`delete_stack` when ``stack_id`` equals the persisted
+    ``active_stack_id`` (``config/session_state.json``) — deleting the live stack
+    would pull it out from under the running fleet. The REST layer maps this to
+    HTTP 409 Conflict; the caller must park or swap to another stack first."""
 
 
 # ── Clock projection (M3) ────────────────────────────────────────────────────
@@ -1006,66 +1007,6 @@ def _root_instance_name(instances: Dict[str, Any]) -> str:
     return next(iter(instances), '')
 
 
-def get_snapshot_dir(pool) -> Path:
-    """Resolve the instance-scoped snapshot dir (``<log_dir>/snapshots``).
-
-    Sits next to the logs the envelope references, so a stack's logs and envelope
-    stay together and inherit the existing per-instance isolation rules.
-    """
-    from agent_cascade.instance_id import get_session_log_dir
-    log_dir = get_session_log_dir(pool)
-    return log_dir / 'snapshots'
-
-
-def write_snapshot_to_disk(envelope: SnapshotEnvelope, base_dir: Path) -> Path:
-    """Atomically write the envelope as ``<snapshot_id>.json`` under ``base_dir``.
-
-    Writes to a ``.tmp`` sibling then ``os.replace`` so a crash mid-write leaves
-    the previous file (or nothing) intact, never a truncated envelope.
-    """
-    base_dir = Path(base_dir)
-    base_dir.mkdir(parents=True, exist_ok=True)
-    final_path = base_dir / f'{envelope.snapshot_id}.json'
-    tmp_path = final_path.with_suffix('.tmp')
-    payload = envelope.to_dict()
-    with open(tmp_path, 'w', encoding='utf-8') as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, final_path)
-    return final_path
-
-
-def load_snapshot_from_disk(snapshot_path: Path) -> SnapshotEnvelope:
-    """Validate + migrate + reconstruct a snapshot envelope from disk.
-
-    Fail-closed on EVERY bad input. NOT gated behind ENABLE_STACK_SWAP: this is a
-    pure read-only validator with zero side effects, and its only callers live
-    inside gated swap flows — gating a total function would be dead code (the
-    off-path is a no-op by construction at :func:`restore_fleet_snapshot`).
-
-    1. read_text   -> OSError wrapped into ``ValueError('cannot read snapshot ...')``
-    2. json.loads  -> JSONDecodeError wrapped into ``ValueError('corrupt JSON ...')``
-    3. migrate_envelope -> validates the ``[MINIMUM_READABLE_VERSION, CURRENT_SCHEMA_VERSION]``
-       window; the SINGLE source of truth for the version check — do NOT re-implement.
-    4. SnapshotEnvelope.from_dict -> KeyError/TypeError wrapped into ValueError.
-    """
-    path = Path(snapshot_path)
-    try:
-        text = path.read_text(encoding='utf-8')
-    except OSError as exc:
-        raise ValueError(f'cannot read snapshot {path}: {exc}') from exc
-    try:
-        raw = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f'corrupt JSON at {path}: {exc}') from exc
-    raw = migrate_envelope(raw)
-    try:
-        return SnapshotEnvelope.from_dict(raw)
-    except (KeyError, TypeError) as exc:
-        raise ValueError(f'snapshot {path} does not match schema: {exc}') from exc
-
-
 def _session_id_for_log_path(log_path) -> Optional[str]:
     """Return the immutable ``session_id`` for ``log_path`` via its session-file manifest, else ``None``.
 
@@ -1104,78 +1045,65 @@ def _envelope_log_snapshots(raw, target: str, *, session_id: Optional[str] = Non
 
 
 def find_birth_ts_for_log(pool, log_path) -> Optional[str]:
-    """Return the ``kv_birth_ts`` recorded by the MOST RECENT snapshot envelope whose
-    instance log reference matches ``log_path``; ``None`` if no envelope references it
+    """Return the ``kv_birth_ts`` recorded by the MOST RECENT embedded ``stack_state`` whose
+    instance log reference matches ``log_path``; ``None`` if no stack state references it
     (the caller then lets ``AgentInstance.__post_init__`` mint a fresh birth TS).
 
     This is the bare-log-import carrier: the JSONL is NOT a home for ``kv_birth_ts`` —
-    the envelope is (E1b captures it verbatim into ``clocks``). Reading it back here means
-    a ``load_session_from_log`` keeps the prior session's save key instead of re-minting,
-    which would orphan the prior ``<name>_<oldTS>`` KV file and force a cold start.
+    the envelope is (E1b captures it verbatim into ``clocks``), and since BUG_0478 the
+    envelope lives inside each ROOT session file's ``stack_state``. Reading it back here
+    means a ``load_session_from_log`` keeps the prior session's save key instead of
+    re-minting, which would orphan the prior ``<name>_<oldTS>`` KV file and force a cold
+    start.
 
-    Deliberately does NOT use :func:`load_snapshot_from_disk`: that path is fail-closed
-    (integrity validation can refuse an *unrelated* snapshot) and we only need a string,
-    so a raw JSON parse keeps this side-effect-free and robust to one bad envelope.
-    The match key is the log FILENAME basename — the JSONL filename timestamp (the logger's
-    start_time) is immutable and uniquely identifies the session log, so it is a safe join
-    key regardless of relative-vs-absolute path spelling. The JSONL filename TS itself is
-    never read or written here. Read-only: no pool or disk mutation.
+    Raw dict reads only (no integrity validation): we need a string, so a corrupt or
+    unrelated state block is skipped, never fatal. The match key is the log FILENAME
+    basename plus the stable ``session_id`` (when a manifest references the log) — both
+    immutable join keys, robust to relative-vs-absolute path spelling. Read-only.
     """
     if not log_path:
         return None
     target = os.path.normcase(os.path.basename(str(log_path)))
     if not target:
         return None
-    # BUG_0473 P3: also resolve the stable session_id so the join survives a log copy or
-    # rotation (the basename changes). None when no manifest references the log → basename only.
     session_id = _session_id_for_log_path(log_path)
-    try:
-        snap_dir = get_snapshot_dir(pool)
-    except Exception:  # snapshot-dir resolution must never abort a load
-        return None
-    try:
-        candidates = list(Path(snap_dir).glob('*.json')) if snap_dir else []
-    except OSError:
-        return None
     best_ts: Optional[str] = None
-    best_mtime = -1.0
-    for f in candidates:
-        try:
-            raw = json.loads(f.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            continue
-        for snap in _envelope_log_snapshots(raw, target, session_id=session_id):
-            ts = (snap.get('clocks') or {}).get('kv_birth_ts')
-            if not ts:
+    best_created = -1.0
+    try:
+        for _path, sf in _iter_root_session_files(pool):
+            raw = sf.stack_state
+            if not isinstance(raw, dict) or not raw:
                 continue
-            try:
-                m = f.stat().st_mtime
-            except OSError:
-                m = 0.0
-            if m > best_mtime:
-                best_mtime, best_ts = m, ts
+            for snap in _envelope_log_snapshots(raw, target, session_id=session_id):
+                ts = (snap.get('clocks') or {}).get('kv_birth_ts')
+                if not ts:
+                    continue
+                try:
+                    m = float(raw.get('created_at') or 0.0)
+                except (TypeError, ValueError):
+                    m = 0.0
+                if m >= best_created:
+                    best_created, best_ts = m, ts
+    except Exception as exc:  # KV-identity plumbing must never abort a load
+        logger.debug('[KV_LABEL] birth-ts scan failed: %s', exc)
+        return None
     return best_ts
 
 
-def retire_snapshots_for_log(pool, log_path, *, registry: Optional[StackRegistry] = None) -> int:
-    """Drop every live snapshot whose captured log reference matches ``log_path``.
+def retire_snapshots_for_log(pool, log_path) -> int:
+    """Clear the embedded ``stack_state`` of every stack whose captured log matches ``log_path``.
 
     An in-place JSONL rewrite (compaction / L1->L2 consolidation) changes the log's first
     bytes, so every pinned ``prefix_sha256`` for that log goes stale *by design* -- those
-    snapshots are invalidated, not corrupt. Retiring them here (one aggregate INFO line)
-    means the next boot's validation pass finds nothing to quarantine, while the agent
-    still falls open to the full-lineage JSONL loader. KV files are untouched (KV is a
-    cache) and the JSONL log itself is never modified. Best-effort: never raises into the
-    compaction that triggered it.
+    states are invalidated, not corrupt. Clearing them here (one aggregate INFO line)
+    means the next boot scan finds nothing unusable, while the agent still falls open to
+    the full-lineage JSONL loader. KV files are untouched (KV is a cache) and the JSONL
+    log itself is never modified. Best-effort: never raises into the compaction that
+    triggered it.
 
-    The match key is the log FILENAME basename -- the same immutable, uniquely-identifying
-    join key :func:`find_birth_ts_for_log` uses -- so it is independent of relative-vs-
-    absolute path spelling. Envelopes are parsed with a bare ``json.loads`` (NOT
-    :func:`load_snapshot_from_disk`, which is fail-closed and could refuse an unrelated
-    bad envelope here). The removal reuses :func:`delete_snapshot` so retirement never
-    re-implements the unlink / registry-drop. A schema-valid envelope is unlinked directly
-    (never routed through ``quarantine_snapshot``); a schema-invalid one is genuinely
-    malformed and is quarantined by ``delete_snapshot`` as it should be.
+    The match key is the log FILENAME basename plus the stable ``session_id`` -- the same
+    immutable join keys :func:`find_birth_ts_for_log` uses. Embedded states are read as
+    RAW dicts (no fail-closed validation), so one bad state never blocks the rest.
     """
     if not settings.ENABLE_STACK_SWAP:
         return 0
@@ -1184,33 +1112,26 @@ def retire_snapshots_for_log(pool, log_path, *, registry: Optional[StackRegistry
     target = os.path.normcase(os.path.basename(str(log_path)))
     if not target:
         return 0
-    # BUG_0473 P3: resolve the stable session_id so retirement follows the log across a
-    # copy/rotation. None when no manifest references the log → basename-only (legacy).
     session_id = _session_id_for_log_path(log_path)
-    reg = _ensure_registry(pool, registry)
-
-    # Resolve matching (stack_id, snapshot_id) pairs up front: delete_snapshot mutates
-    # reg._snapshots, so we must not mutate the structure we are walking.
-    matches: List[Tuple[str, str]] = []
-    for stack_id, entries in list(reg._snapshots.items()):
-        for sid, path_str in list(entries):
-            try:
-                raw = json.loads(Path(path_str).read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                continue  # unreadable / bad envelope: leave it for the boot scan to handle
-            if any(_envelope_log_snapshots(raw, target, session_id=session_id)):
-                matches.append((stack_id, sid))
-
     retired = 0
-    for stack_id, sid in matches:
+    for path, sf in _iter_root_session_files(pool):
+        raw = sf.stack_state
+        if not isinstance(raw, dict) or not raw:
+            continue
+        if not any(_envelope_log_snapshots(raw, target, session_id=session_id)):
+            continue
         try:
-            delete_snapshot(pool, stack_id, sid, registry=reg)
+            from datetime import datetime
+
+            from agent_cascade.session_file import write_session_file
+            sf.stack_state = {}
+            sf.last_update = datetime.now().isoformat()
+            write_session_file(sf, path.parent)
             retired += 1
         except Exception as exc:  # best-effort: one failure must not abort the rest
-            logger.debug('[STACK_SWAP] could not retire snapshot %s for log %s: %s',
-                         sid, log_path, exc)
+            logger.debug('[STACK_SWAP] could not retire stack_state on %s: %s', path.name, exc)
     if retired:
-        logger.info('[STACK_SWAP] retired %d snapshot(s) invalidated by log rewrite %s',
+        logger.info('[STACK_SWAP] retired %d stack_state(s) invalidated by log rewrite %s',
                     retired, log_path)
     return retired
 
@@ -1553,140 +1474,98 @@ KILLED_TOOL_RESULT_TEXT = 'Tool execution skipped: instance {inst_name} was halt
 TOOL_TERMINATED_TEXT = '[TOOL TERMINATED] execution aborted by user request (instance {inst_name})'
 
 
-class StackRegistry:
-    """Which stacks are known, which is active, and where each snapshot lives.
+def _sessions_dir(pool) -> Path:
+    """The pool's root-session-file dir (``<log_dir>/sessions``)."""
+    from agent_cascade.instance_id import get_session_log_dir
+    from agent_cascade.session_file import session_files_dir_for_log_dir
+    return session_files_dir_for_log_dir(get_session_log_dir(pool))
 
-    A lightweight, pool-adjacent bookkeeping object (NOT the source of truth for
-    live instance state — that stays on the pool). It only records ``stack_id`` →
-    ordered list of ``(snapshot_id, path)`` and the currently-active ``stack_id``,
-    so callers can resolve a parked stack back to a readable envelope file.
 
-    The active-stack pointer is the ONLY field that gates user-facing behaviour
-    (e.g. the REST layer must refuse to DELETE it), so it is kept as a single
-    string updated under the pool's lock-free contract (read-mostly, one writer).
+def _iter_root_session_files(pool) -> Iterator[Tuple[Path, 'SessionFile']]:
+    """Yield ``(path, SessionFile)`` for every ROOT session file in the pool's sessions dir.
+
+    Delegates to the shared root-only scan
+    (:func:`agent_cascade.session_file.iter_root_session_files`) — subagent manifests are
+    skipped, unreadable files fail-soft, sorted filename order.
     """
-
-    def __init__(self) -> None:
-        self.active_stack_id: Optional[str] = None
-        #: stack_id -> list of (snapshot_id, path_str) in write order (oldest first).
-        self._snapshots: Dict[str, List[List[str]]] = {}
-
-    def register(self, stack_id: str) -> None:
-        """Ensure ``stack_id`` has a (possibly empty) snapshot list."""
-        self._snapshots.setdefault(stack_id, [])
-
-    def add_snapshot(self, stack_id: str, snapshot_id: str, path: str) -> None:
-        """Record a freshly written snapshot for ``stack_id``."""
-        self.register(stack_id)
-        self._snapshots[stack_id].append([snapshot_id, str(path)])
-
-    def list_snapshots(self, stack_id: str) -> List[str]:
-        """Snapshot ids for ``stack_id`` in write order."""
-        return [sid for sid, _path in self._snapshots.get(stack_id, [])]
-
-    def resolve_path(self, stack_id: str, snapshot_id: Optional[str] = None) -> Optional[str]:
-        """Path of ``snapshot_id`` (latest when ``snapshot_id`` is None), else None."""
-        entries = self._snapshots.get(stack_id, [])
-        if snapshot_id is None:
-            return entries[-1][1] if entries else None
-        for sid, path in entries:
-            if sid == snapshot_id:
-                return path
-        return None
-
-    def set_active(self, stack_id: Optional[str]) -> None:
-        """Point the pool at ``stack_id`` (None = nothing active, e.g. mid-swap)."""
-        self.active_stack_id = stack_id
+    from agent_cascade.session_file import iter_root_session_files
+    yield from iter_root_session_files(_sessions_dir(pool))
 
 
-def _ensure_registry(pool, registry: Optional[StackRegistry] = None) -> StackRegistry:
-    """Return the pool's stack registry, creating it on first use.
+def _find_root_session_for_stack(pool, stack_id: str) -> Tuple[Optional[Path], Optional['SessionFile']]:
+    """Resolve ``(path, SessionFile)`` for ``stack_id``; ``(None, None)`` when unknown.
 
-    Lazily attached so a pool built before ENABLE_STACK_SWAP ever turned on is
-    untouched; once created it persists on the pool for the swap lifetime.
+    Join order: a manifest whose embedded ``stack_state`` names the stack wins outright;
+    otherwise a manifest whose ``instance_name`` matches (a freshly registered root that
+    has not parked yet). Among ``instance_name`` matches the one already carrying a
+    ``stack_state`` wins, then the newest ``created_at`` (ISO strings compare
+    lexicographically). Read-only.
     """
-    if registry is not None:
-        return registry
-    reg = getattr(pool, '_swap_registry', None)
-    if reg is None:
-        reg = StackRegistry()
-        pool._swap_registry = reg
-    return reg
+    best: Optional[Tuple[bool, str, Path, Any]] = None
+    for path, sf in _iter_root_session_files(pool):
+        if (sf.stack_state or {}).get('stack_id') == stack_id:
+            return path, sf
+        if sf.instance_name == stack_id:
+            cand = (bool(sf.stack_state), sf.created_at or '', path, sf)
+            if best is None or cand[:2] > best[:2]:
+                best = cand
+    if best is None:
+        return None, None
+    return best[2], best[3]
 
 
-_CORRUPT_DIRNAME = '_corrupt'
-_REASON_SIDECAR_SUFFIX = '.reason.txt'
+def _envelope_from_stack_state(raw: Any, *, source: str = 'stack_state') -> SnapshotEnvelope:
+    """Reconstruct an envelope from an embedded ``stack_state`` dict (fail-closed).
 
-
-def snapshot_problem(path: Path) -> Optional[str]:
-    """Return a human reason when a snapshot is NOT safely restorable, else None.
-
-    Checks: readable envelope + schema, then the append-tolerant log gate (§6.3.2).
-    A missing, truncated or rewritten log is corruption; a log that merely grew is a
-    normal live save and stays valid.
+    Same validation chain as the legacy disk loader (``migrate_envelope`` version
+    window, then ``SnapshotEnvelope.from_dict``), with structural failures wrapped
+    as ``ValueError``.
     """
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f'{source} is empty or not a dict')
     try:
-        env = load_snapshot_from_disk(path)
-        validate_envelope_integrity(env)
-    except (ValueError, OSError, SnapshotIntegrityError) as exc:
-        return str(exc)
-    return None
+        raw = migrate_envelope(dict(raw))
+        return SnapshotEnvelope.from_dict(raw)
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f'{source} does not match the snapshot schema: {exc}') from exc
 
 
-def quarantine_snapshot(path: Path, reason: str) -> Optional[Path]:
-    """Move a corrupt snapshot into ``snapshots/_corrupt/`` (never delete) + reason sidecar."""
-    target_dir = path.parent / _CORRUPT_DIRNAME
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / path.name
+def _write_stack_state(pool, envelope: SnapshotEnvelope) -> bool:
+    """Embed ``envelope`` as the root session file's ``stack_state`` (BUG_0478 Phase 2).
+
+    Resolves the stack's root session file through the live pool's logger registry, so a
+    park/snapshot always lands on the manifest of the stack it captured. Best-effort:
+    returns False (with a warning) when no manifest can be resolved — the in-memory
+    envelope the caller holds stays valid for an in-process rollback either way.
+    """
+    from datetime import datetime
+
+    from agent_cascade.session_file import SCHEMA_VERSION, resolve_session_file, write_session_file
+
+    log_path = _resolve_instance_log_path(pool, envelope.stack_id)
+    if not log_path:
+        roots = [n for n, i in getattr(pool, 'instances', {}).items()
+                 if not _safe_get(i, 'parent_instance')]
+        log_path = _resolve_instance_log_path(pool, roots[0]) if roots else None
+    if not log_path:
+        logger.warning('[STACK_SWAP] cannot resolve a session log for stack %r; '
+                       'stack_state not persisted', envelope.stack_id)
+        return False
+    sf = resolve_session_file(log_path)
+    if sf is None:
+        logger.warning('[STACK_SWAP] no session manifest for stack %r (log %s); '
+                       'stack_state not persisted', envelope.stack_id, log_path)
+        return False
     try:
-        os.replace(path, target)
-        (target_dir / f'{path.name}{_REASON_SIDECAR_SUFFIX}').write_text(reason, encoding='utf-8')
-        logger.warning('[STACK_SWAP] quarantined corrupt snapshot %s: %s', path, reason)
-        return target
+        sf.stack_state = envelope.to_dict()
+        sf.schema_version = SCHEMA_VERSION
+        sf.last_update = datetime.now().isoformat()
+        write_session_file(sf, _sessions_dir(pool))
     except OSError as exc:
-        logger.warning('[STACK_SWAP] could not quarantine %s: %s', path, exc)
-        return None
-
-
-def ensure_registry_loaded(pool) -> StackRegistry:
-    """Rebuild the registry from disk once (envelopes = source of truth).
-
-    Registers only snapshots that pass snapshot_problem(); corrupt files are moved to
-    ``_corrupt/`` so they neither surface in the UI nor block the rest. Sorted by
-    ``created_at``; duplicate check keeps live park entries. Never raises.
-    """
-    reg = _ensure_registry(pool)
-    if not settings.ENABLE_STACK_SWAP or getattr(pool, '_swap_registry_loaded', False):
-        return reg
-    snap_dir = get_snapshot_dir(pool)
-    entries = []
-    if snap_dir.exists():
-        for path in sorted(snap_dir.glob('*.json')):
-            reason = snapshot_problem(path)
-            if reason:
-                quarantine_snapshot(path, reason)
-                continue
-            try:
-                env = load_snapshot_from_disk(path)
-            except (ValueError, OSError):
-                continue
-            entries.append((env.created_at, env.stack_id, env.snapshot_id, str(path)))
-    entries.sort(key=lambda e: (e[0], e[2]))
-    for _created, stack_id, snapshot_id, path_str in entries:
-        reg.register(stack_id)
-        if snapshot_id not in reg.list_snapshots(stack_id):
-            reg.add_snapshot(stack_id, snapshot_id, path_str)
-    from agent_cascade.session_state_store import load_active_stack_id
-    persisted = load_active_stack_id()
-    reg.set_active(persisted if persisted in reg._snapshots else None)
-    pool._swap_registry_loaded = True
-    # Bound the quarantine backlog once per boot: this scan is itself the pass that can
-    # produce new _corrupt/ entries, so pruning here needs no separate boot hook.
-    try:
-        prune_corrupt_snapshots(pool)
-    except Exception as exc:  # backlog cleanup must never abort the registry load
-        logger.debug('[SNAPSHOT_PRUNE] corrupt-snapshot prune failed: %s', exc)
-    return reg
+        logger.warning('[STACK_SWAP] failed to persist stack_state for %r: %s',
+                       envelope.stack_id, exc)
+        return False
+    return True
 
 
 def _persist_active_stack(stack_id: Optional[str]) -> None:
@@ -1694,40 +1573,34 @@ def _persist_active_stack(stack_id: Optional[str]) -> None:
     save_active_stack_id(stack_id)
 
 
-def register_active_stack(pool, stack_id: str) -> None:
-    reg = ensure_registry_loaded(pool)
-    reg.register(stack_id)
-    reg.set_active(stack_id)
-    _persist_active_stack(stack_id)
-
-
-def set_active_stack(pool, stack_id: Optional[str]) -> None:
-    reg = ensure_registry_loaded(pool)
-    reg.set_active(stack_id)
+def register_active_stack(stack_id: str) -> None:
+    """Point the persisted active-stack pointer (``config/session_state.json``) at
+    ``stack_id``. Public entry point for the boot / job / new-session / load-session
+    paths.
+    """
     _persist_active_stack(stack_id)
 
 
 def load_boot_stack(pool) -> Optional[SnapshotEnvelope]:
     """Envelope to activate at boot, or None to use the legacy log loader.
 
-    Uses the persisted active stack id and its newest *valid* snapshot. Anything that
-    would make the restore unsafe (unreadable envelope, missing/diverged log) returns
-    None — fail-open to the legacy path and never touch the pool first.
+    Reads the persisted active stack id's embedded ``stack_state`` from its ROOT
+    session file (BUG_0478). Anything that would make the restore unsafe (missing
+    state, unreadable envelope, missing/diverged log) returns None — fail-open to the
+    legacy path and never touch the pool first.
     """
-    reg = ensure_registry_loaded(pool)
-    target = reg.active_stack_id
+    from agent_cascade.session_state_store import load_active_stack_id
+    target = load_active_stack_id()
     if not target:
         return None
-    path_str = reg.resolve_path(target)          # newest
-    if not path_str:
+    _path, sf = _find_root_session_for_stack(pool, target)
+    if sf is None or not sf.stack_state:
         return None
     try:
-        env = load_snapshot_from_disk(Path(path_str))
-        repaired = repair_snapshot(env)          # salvage soft-block corruption (boot-repair)
-        if repaired is None:                     # corrupt identity/log -> non-repairable
+        env = _envelope_from_stack_state(sf.stack_state)
+        if repair_snapshot(env) is None:        # corrupt identity/log -> non-repairable
             logger.warning('[STACK_SWAP] boot snapshot not repairable - legacy load')
             return None
-        env = repaired
         validate_envelope_integrity(env)         # missing/truncated/diverged log -> legacy
     except (ValueError, OSError, SnapshotIntegrityError) as exc:
         logger.warning('[STACK_SWAP] boot snapshot unusable (%s) - legacy load', exc)
@@ -2169,9 +2042,10 @@ def park_active_stack(
          standard killed-tool-result — then CONTINUE (never a ``SnapshotTimeoutError``
          rejection) (D-GRACE / D-KILLED).
       4. Drain all instances' async tasks via the real trackers + executor shutdown.
-      5. Capture the fleet snapshot, write it to disk, register it, release held
-         slots, and clear the pool. The in-memory envelope is returned so ``swap_stack``
-         can roll back to it without a re-read.
+      5. Capture the fleet snapshot, embed it as the stack's root session-file
+         ``stack_state``, release held slots, and clear the pool. The in-memory
+         envelope is returned so ``swap_stack`` can roll back to it without a
+         re-read.
 
     Args:
         pool: The live ``AgentPool``.
@@ -2288,16 +2162,10 @@ def park_active_stack(
                        'for caller to un-latch and abort (pool NOT cleared)')
         return None
 
-    # Persist + register the snapshot so a future swap can resolve it by id.
-    reg = _ensure_registry(pool)
-    reg.register(env.stack_id)
-    path = write_snapshot_to_disk(env, get_snapshot_dir(pool))
-    reg.add_snapshot(env.stack_id, env.snapshot_id, str(path))
-
-    # Enforce per-stack retention (OQ1): retire this stack's oldest snapshots beyond
-    # SNAPSHOT_RETENTION_COUNT and delete any KV they carried (m3). Best-effort and
-    # gated, so it never aborts the park.
-    prune_snapshots(pool, registry=reg)
+    # Persist the envelope as the stack's root session file's ``stack_state`` (BUG_0478):
+    # the session file replaces the old snapshots/ dir + registry as the durable artifact.
+    # Best-effort and gated, so it never aborts the park.
+    _write_stack_state(pool, env)
 
     # Release sticky-slot permits before emptying the fleet, using the instance objects
     # we are about to drop (still in the pool at this point).
@@ -2319,11 +2187,10 @@ def park_active_stack(
     _clear_pool_state(pool)
     if persist_active:
         # BUG_0461: mark the freshly-parked stack as the durable resume point so boot's
-        # load_boot_stack re-hydrates it. In-memory registry + disk pointer stay coherent.
-        reg.set_active(env.stack_id)
+        # load_boot_stack re-hydrates it. The persisted pointer stays coherent with the
+        # stack_state just embedded in its root session file.
         _persist_active_stack(env.stack_id)
     else:
-        reg.set_active(None)
         _persist_active_stack(None)
     logger.info('[STACK_SWAP] parked stack %s (%d instance(s), snapshot %s)',
                 env.stack_id, len(env.instances), env.snapshot_id)
@@ -2349,10 +2216,11 @@ def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = Fal
     """Activate a parked stack by rehydrating ``envelope`` into the (empty) pool.
 
     Thin, gated wrapper around :func:`restore_fleet_snapshot` that also re-points the
-    registry and clears the swap latch so the newly active stack's run loops start
-    running. Assumes the pool is empty (as park leaves it) — the restore's name-
-    collision gate is the backstop if it is not. Raises whatever restore raises
-    (``SnapshotIntegrityError`` / ``ValueError``) for the caller's rollback.
+    persisted active-stack pointer and clears the swap latch so the newly active
+    stack's run loops start running. Assumes the pool is empty (as park leaves it) —
+    the restore's name-collision gate is the backstop if it is not. Raises whatever
+    restore raises (``SnapshotIntegrityError`` / ``ValueError``) for the caller's
+    rollback.
 
     ``gate_checked=True`` (used by :func:`swap_stack`, which has already confirmed the
     feature is enabled at entry) skips the off-state early-return so a runtime flag flip
@@ -2370,8 +2238,6 @@ def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = Fal
 
     restore_fleet_snapshot(pool, envelope, normalize_states=normalize_states)
 
-    reg = _ensure_registry(pool)
-    reg.set_active(envelope.stack_id)
     _persist_active_stack(envelope.stack_id)
     # Re-point telemetry at the now-active stack so its aggregates track whichever
     # stack is live (per-stack continuity). This single hook covers boot-resume and
@@ -2393,30 +2259,34 @@ def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = Fal
                 envelope.stack_id, len(envelope.instances))
 
 
-def _prevalidate_target(pool, reg: StackRegistry, target_stack_id: str,
+def _prevalidate_target(pool, target_stack_id: str,
                         target_snapshot_id: Optional[str]) -> SnapshotEnvelope:
-    """Load + integrity-check the target stack's snapshot WITHOUT touching the pool.
+    """Load + integrity-check the target stack's embedded state WITHOUT touching the pool.
 
-    All-or-nothing gate (M2): resolve the snapshot file, validate schema (via
-    :func:`load_snapshot_from_disk`) and referenced-log integrity (via
-    :func:`validate_envelope_integrity`) BEFORE any parking occurs. Raises
-    ``ValueError`` (missing/malformed snapshot) or ``SnapshotIntegrityError``
+    All-or-nothing gate (M2): resolve the target's ROOT session file, load its embedded
+    ``stack_state`` (schema validation via :func:`_envelope_from_stack_state`) and
+    referenced-log integrity (via :func:`validate_envelope_integrity`) BEFORE any parking
+    occurs. Raises ``ValueError`` (missing/malformed state) or ``SnapshotIntegrityError``
     (missing/truncated log) so an invalid target is rejected with the active stack
     untouched. Returns the reconstructed envelope on success.
     """
-    path = reg.resolve_path(target_stack_id, target_snapshot_id)
-    if path is None:
+    _path, sf = _find_root_session_for_stack(pool, target_stack_id)
+    if sf is None or not sf.stack_state:
         raise ValueError(
-            f'target stack {target_stack_id!r} has no registered snapshot '
+            f'target stack {target_stack_id!r} has no embedded snapshot '
             f'{'with id ' + repr(target_snapshot_id) if target_snapshot_id else ''}'
         )
-    envelope = load_snapshot_from_disk(Path(path))          # schema/version validation
+    envelope = _envelope_from_stack_state(sf.stack_state)   # schema/version validation
     validate_envelope_integrity(envelope)                   # log-integrity gate (refinement 4)
     if envelope.stack_id != target_stack_id:
         raise SnapshotIntegrityError(
             f'target snapshot {envelope.snapshot_id!r} belongs to stack '
             f'{envelope.stack_id!r}, not {target_stack_id!r}'
         )
+    if target_snapshot_id is not None and envelope.snapshot_id != target_snapshot_id:
+        raise ValueError(
+            f'target stack {target_stack_id!r} has no snapshot {target_snapshot_id!r} '
+            f'(only {envelope.snapshot_id!r} is embedded)')
     return envelope
 
 
@@ -2425,7 +2295,6 @@ def swap_stack(
     target_stack_id: str,
     target_snapshot_id: Optional[str] = None,
     *,
-    registry: Optional[StackRegistry] = None,
     trigger: str = 'swap',
     **park_kwargs,
 ) -> None:
@@ -2446,14 +2315,15 @@ def swap_stack(
         logger.debug('[STACK_SWAP] swap requested but ENABLE_STACK_SWAP is off — no-op')
         return
 
-    reg = _ensure_registry(pool, registry)
+    from agent_cascade.session_state_store import load_active_stack_id
+    active_id = load_active_stack_id() or None
 
     # A self-swap would park the LIVE active stack just to "swap" it back onto itself,
     # silently discarding unsnapshotted live turns -- almost always a caller
     # misconfiguration, not intent. Reject it before any parking happens, at WARNING so
     # it is visible rather than swallowed. (Off-path unaffected: this is after the
     # ENABLE_STACK_SWAP gate.)
-    if target_stack_id == reg.active_stack_id:
+    if target_stack_id == active_id:
         logger.warning(
             '[STACK_SWAP] swap(%r) rejected: target is already the active stack — a '
             'self-swap would discard live unsnapshotted turns (no-op)', target_stack_id,
@@ -2462,9 +2332,9 @@ def swap_stack(
 
     # 1. Pre-validate the target BEFORE parking the source (M2 all-or-nothing).
     #    Raises here with the active stack fully intact.
-    target_env = _prevalidate_target(pool, reg, target_stack_id, target_snapshot_id)
+    target_env = _prevalidate_target(pool, target_stack_id, target_snapshot_id)
 
-    source_stack_id = reg.active_stack_id
+    source_stack_id = active_id
 
     # 2. Park the active stack; retain the envelope in memory for rollback.
     source_env = park_active_stack(pool, trigger=trigger, stack_id=source_stack_id, **park_kwargs)
@@ -2472,7 +2342,8 @@ def swap_stack(
         # The source could not be snapshotted (e.g. capture gated off by a runtime flip,
         # or nothing to park). We must NOT activate the target into a half-parked pool,
         # because that path has no rollback envelope. Un-latch the still-present fleet so
-        # it resumes, then abort before touching the registry. Pool is never left empty.
+        # it resumes, then abort before touching the active-stack pointer. Pool is never
+        # left empty.
         latch = getattr(pool, '_pending_swap_event', None)
         if latch is not None:
             latch.clear()
@@ -2482,15 +2353,12 @@ def swap_stack(
         )
     if source_stack_id is None:
         source_stack_id = source_env.stack_id
-    reg.set_active(None)
     _persist_active_stack(None)
 
     # 3. Activate the target; roll back to the source on ANY error. Activations are
     #    gate_checked so a mid-swap flag flip cannot silently no-op and empty the pool.
     try:
         activate_stack(pool, target_env, gate_checked=True, normalize_states=True)
-        reg.set_active(target_stack_id)
-        _persist_active_stack(target_stack_id)
     except Exception:
         logger.exception('[STACK_SWAP] target %s activation failed — rolling back to source %s',
                          target_stack_id, source_stack_id)
@@ -2504,187 +2372,85 @@ def swap_stack(
             logger.critical('[STACK_SWAP] source %s rollback re-activation FAILED — pool may be '
                             'left empty; manual recovery required', source_stack_id, exc_info=True)
             raise
-        reg.set_active(source_stack_id)
         _persist_active_stack(source_stack_id)
         raise
 
 
-# ── Pruning & stack operations (Phase S5) ──────────────────────────────────────
+# ── Stack operations (Phase S5) ──────────────────────────────────────────────
 
-def _retire_snapshot(stack_id: str, snapshot_id: str, path_str: str) -> None:
-    """Remove one retired snapshot's FILE only — KV files are left untouched.
+def list_stacks(pool) -> Dict[str, Any]:
+    """Return the active stack id plus every parked stack's embedded state and details (read-only).
 
-    KV is a cache and the JSONL log is the source of truth; orphaned KV files are
-    acceptable. Retiring (pruning / deleting a stack or a single snapshot) therefore
-    removes ONLY its envelope and never orchestrates KV-file lifecycle (no keep-set, no
-    delete_state).
-
-    A snapshot whose envelope cannot be read (corrupt/absent) is moved to ``_corrupt/``
-    with a reason sidecar so it can be inspected without lingering in the active set.
-    """
-    try:
-        load_snapshot_from_disk(Path(path_str))
-    except (ValueError, OSError) as exc:
-        quarantine_snapshot(Path(path_str), str(exc))
-        return
-    try:
-        Path(path_str).unlink(missing_ok=True)
-    except OSError as exc:
-        logger.debug('[SNAPSHOT_PRUNE] could not remove snapshot file %s: %s', path_str, exc)
-
-
-def prune_snapshots(pool, *, registry: Optional[StackRegistry] = None) -> int:
-    """Enforce per-stack snapshot retention: keep the newest ``SNAPSHOT_RETENTION_COUNT``.
-
-    Walks every known stack and drops the OLDEST snapshots beyond the retention count
-    (write order — oldest first). Only snapshot files are pruned; KV files are left
-    untouched (KV is a cache, the JSONL log is the source of truth).
-    """
-    if not settings.ENABLE_STACK_SWAP:
-        return 0
-    reg = _ensure_registry(pool, registry)
-    retention = max(1, settings.SNAPSHOT_RETENTION_COUNT)
-
-    pruned = 0
-    for stack_id, entries in list(reg._snapshots.items()):
-        if len(entries) <= retention:
-            continue
-        keep = entries[len(entries) - retention:]
-        for sid, path in entries[:len(entries) - retention]:
-            _retire_snapshot(stack_id, sid, path)
-            pruned += 1
-        reg._snapshots[stack_id] = keep
-    if pruned:
-        logger.info('[SNAPSHOT_PRUNE] retired %d snapshot(s) beyond retention %d',
-                    pruned, retention)
-    return pruned
-
-
-def prune_corrupt_snapshots(pool) -> int:
-    """Enforce ``CORRUPT_SNAPSHOT_RETENTION_COUNT`` on the ``snapshots/_corrupt/`` backlog.
-
-    Keeps the newest N quarantined envelopes and deletes older ones together with their
-    ``.reason.txt`` sidecars, so the quarantine backlog stays bounded across boots instead
-    of accumulating forever. Count-based mirror of :func:`prune_snapshots` (sort by mtime,
-    newest first). ``CORRUPT_SNAPSHOT_RETENTION_COUNT == 0`` disables pruning entirely
-    (keep every envelope). Best-effort: never raises into the boot scan. Returns the
-    number of envelopes deleted (and their sidecars).
-    """
-    if not settings.ENABLE_STACK_SWAP:
-        return 0
-    retention = settings.CORRUPT_SNAPSHOT_RETENTION_COUNT
-    if retention <= 0:
-        return 0  # off: retain every quarantined envelope
-    try:
-        corrupt_dir = get_snapshot_dir(pool) / _CORRUPT_DIRNAME
-    except Exception as exc:  # snapshot-dir resolution must never abort the boot scan
-        logger.debug('[SNAPSHOT_PRUNE] corrupt-dir resolution failed: %s', exc)
-        return 0
-    if not corrupt_dir.exists():
-        return 0
-    try:
-        envelopes = list(corrupt_dir.glob('*.json'))
-    except OSError as exc:
-        logger.debug('[SNAPSHOT_PRUNE] could not list %s: %s', corrupt_dir, exc)
-        return 0
-
-    def _mtime(p: Path) -> float:
-        try:
-            return p.stat().st_mtime
-        except OSError:
-            return 0.0
-
-    envelopes.sort(key=_mtime, reverse=True)
-    deleted = 0
-    for path in envelopes[retention:]:
-        sidecar = corrupt_dir / f'{path.name}{_REASON_SIDECAR_SUFFIX}'
-        # Sidecar first: a leaked .json is re-pruned next boot, but a leaked
-        # .reason.txt would never be (prune only globs *.json).
-        try:
-            sidecar.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.debug('[SNAPSHOT_PRUNE] could not remove sidecar %s: %s', sidecar, exc)
-        try:
-            path.unlink(missing_ok=True)
-            deleted += 1
-        except OSError as exc:
-            logger.debug('[SNAPSHOT_PRUNE] could not remove corrupt snapshot %s: %s', path, exc)
-    if deleted:
-        logger.info('[SNAPSHOT_PRUNE] removed %d corrupt snapshot(s) beyond retention %d from %s',
-                    deleted, retention, corrupt_dir)
-    return deleted
-
-
-def list_stacks(pool, *, registry: Optional[StackRegistry] = None) -> Dict[str, Any]:
-    """Return the active stack id plus every known stack's snapshot ids and details (read-only).
-
+    The stack set is the ROOT session files carrying a non-empty ``stack_state`` (BUG_0478).
     The shape mirrors the REST ``GET /api/stacks`` contract and is the single
-    source the REST, WS and Telegram surfaces render from, so they never drift.
+    source the REST, WS and Telegram surfaces render from, so they never drift. Each stack
+    holds at most ONE snapshot now (the newest embedded state) — the plural ``snapshots``
+    wire key is preserved deliberately and carries a single entry.
     """
-    reg = ensure_registry_loaded(pool) if registry is None else registry
-    active_id = reg.active_stack_id
-    stacks_dict: Dict[str, List[str]] = {}
-    details_dict: Dict[str, Dict[str, Any]] = {}
-
+    from agent_cascade.session_state_store import load_active_stack_id
     from agent_cascade.session_caption import read_session_caption
     from agent_cascade.agent_identity import strip_birth_stamp
 
-    for stack_id, entries in list(reg._snapshots.items()):
-        valid_snapshots = []
-        valid_sids = []
+    active_id = load_active_stack_id() or None
+    stacks_dict: Dict[str, List[str]] = {}
+    details_dict: Dict[str, Dict[str, Any]] = {}
+    newest_created: Dict[str, float] = {}
+
+    for _path, sf in _iter_root_session_files(pool):
+        raw = sf.stack_state
+        if not isinstance(raw, dict) or not raw:
+            continue
+        stack_id = raw.get('stack_id') or sf.instance_name
+        try:
+            env = _envelope_from_stack_state(raw)
+            validate_envelope_integrity(env)
+        except Exception:
+            continue
+        if stack_id in newest_created and newest_created[stack_id] > env.created_at:
+            continue  # keep the newest embedded state when two manifests claim a stack
+
         display_name = strip_birth_stamp(stack_id) or stack_id
-        instance_count = 0
-        latest_snapshot_at = 0.0
+        root_snap = None
+        for _name, isnap in env.instances.items():
+            ident = isnap.identity or {}
+            if not ident.get('parent_instance'):
+                root_snap = isnap
+                break
+        if root_snap is None and env.instances:
+            root_snap = next(iter(env.instances.values()))
 
-        for sid, path_str in entries:
-            p = Path(path_str)
-            if not p.exists():
-                continue
-            try:
-                env = load_snapshot_from_disk(p)
-                validate_envelope_integrity(env)
-            except Exception:
-                continue
+        if root_snap is not None:
+            dname = (root_snap.identity or {}).get('display_name')
+            if dname:
+                display_name = dname
 
-            valid_sids.append(sid)
-            root_snap = None
-            for _name, isnap in env.instances.items():
-                ident = isnap.identity or {}
-                if not ident.get('parent_instance'):
-                    root_snap = isnap
-                    break
-            if root_snap is None and env.instances:
-                root_snap = next(iter(env.instances.values()))
+        caption = ''
+        if root_snap is not None and root_snap.log and root_snap.log.get('path'):
+            caption = read_session_caption(Path(root_snap.log['path']))
 
-            if root_snap is not None:
-                dname = (root_snap.identity or {}).get('display_name')
-                if dname:
-                    display_name = dname
-
-            caption = ''
-            if root_snap is not None and root_snap.log and root_snap.log.get('path'):
-                log_path = Path(root_snap.log['path'])
-                caption = read_session_caption(log_path)
-
-            instance_count = len(env.instances)
-            latest_snapshot_at = max(latest_snapshot_at, env.created_at)
-
-            valid_snapshots.append({
-                'snapshot_id': sid,
+        newest_created[stack_id] = env.created_at
+        stacks_dict[stack_id] = [env.snapshot_id]
+        details_dict[stack_id] = {
+            'display_name': display_name,
+            'instance_count': len(env.instances),
+            'latest_snapshot_at': env.created_at,
+            'snapshots': [{
+                'snapshot_id': env.snapshot_id,
                 'created_at': env.created_at,
                 'trigger': env.trigger,
                 'caption': caption,
-            })
+            }],
+        }
 
-        if not valid_sids and stack_id != active_id:
-            continue
-
-        stacks_dict[stack_id] = valid_sids
-        details_dict[stack_id] = {
-            'display_name': display_name,
-            'instance_count': instance_count,
-            'latest_snapshot_at': latest_snapshot_at,
-            'snapshots': valid_snapshots,
+    # The active stack always appears, even before it has parked/embedded anything
+    # (freshly registered root) — preserves the old "active id is always listed" contract.
+    if active_id and active_id not in stacks_dict:
+        stacks_dict[active_id] = []
+        details_dict[active_id] = {
+            'display_name': strip_birth_stamp(active_id) or active_id,
+            'instance_count': 0,
+            'latest_snapshot_at': 0.0,
+            'snapshots': [],
         }
 
     return {
@@ -2696,88 +2462,79 @@ def list_stacks(pool, *, registry: Optional[StackRegistry] = None) -> Dict[str, 
 
 
 def snapshot_stack(pool, stack_id: Optional[str] = None, *,
-                   registry: Optional[StackRegistry] = None,
                    trigger: str = 'user', kv_saver=None,
                    retain_cell: Optional[Iterable[str]] = None,
                    only_streaming: bool = False) -> Optional[Dict[str, Any]]:
-    """Capture a non-destructive fleet snapshot and register it under ``stack_id``.
+    """Capture a non-destructive fleet snapshot and embed it as the stack's ``stack_state``.
 
     Unlike :func:`park_active_stack`, this does NOT drain or clear the pool — it
     is a read-only copy-out the user can take while the fleet keeps running. The
     live fleet (the active stack) is captured; ``stack_id`` defaults to the root
-    instance the capture derives. Writes the envelope to disk, registers it, then
-    applies retention (pruning). Returns ``{'stack_id', 'snapshot_id'}``, or
-    ``None`` when the capture yielded nothing (empty/gated pool)."""
+    instance the capture derives. The envelope REPLACES any previously embedded
+    state on the stack's ROOT session file (single-state model, BUG_0478 —
+    multi-version history was dropped by product decision). Returns
+    ``{'stack_id', 'snapshot_id'}``, or ``None`` when the capture yielded
+    nothing (empty/gated pool)."""
     env = capture_fleet_snapshot(pool, trigger=trigger, stack_id=stack_id,
                                  kv_saver=kv_saver, retain_cell=retain_cell,
                                  only_streaming=only_streaming)
     if env is None:
         logger.debug('[STACK_OPS] snapshot requested but capture returned None (empty/gated pool)')
         return None
-    reg = _ensure_registry(pool, registry)
-    reg.register(env.stack_id)
-    path = write_snapshot_to_disk(env, get_snapshot_dir(pool))
-    reg.add_snapshot(env.stack_id, env.snapshot_id, str(path))
-    prune_snapshots(pool, registry=reg)
+    # Embed the envelope as the stack's ROOT session file's ``stack_state`` (BUG_0478
+    # single-state model): replaces any previous embedded state. Best-effort.
+    _write_stack_state(pool, env)
     logger.info('[STACK_OPS] snapshotted stack %s (snapshot %s)', env.stack_id, env.snapshot_id)
     return {'stack_id': env.stack_id, 'snapshot_id': env.snapshot_id}
 
 
-def delete_stack(pool, stack_id: str, *, registry: Optional[StackRegistry] = None) -> Dict[str, Any]:
-    """Delete a parked stack: its snapshot files and its registry entry.
+def delete_stack(pool, stack_id: str) -> Dict[str, Any]:
+    """Delete a parked stack: its ROOT session file (carrying the embedded ``stack_state``).
 
     Rejects the active stack with :class:`ActiveStackDeletionError` (m4/409) — the
-    caller must park or swap to another stack first. Only the envelope files are
-    removed; KV files are left untouched (KV is a cache, the JSONL log is the source
-    of truth). Returns ``{'stack_id', 'removed_snapshots'}``."""
-    reg = ensure_registry_loaded(pool) if registry is None else registry
-    if stack_id == reg.active_stack_id:
+    caller must park or swap to another stack first. Only the session-file manifest is
+    removed; the JSONL logs and KV files are left untouched (the JSONL is the source of
+    truth, KV is a cache). Returns ``{'stack_id', 'removed_snapshots'}``.
+    """
+    from agent_cascade.session_state_store import load_active_stack_id
+    if stack_id == (load_active_stack_id() or None):
         raise ActiveStackDeletionError(
             f"cannot delete active stack {stack_id!r}; park or swap to another stack first")
-    entries = reg._snapshots.get(stack_id, [])
-    # Stale-registry fallback: if the target stack is missing from the
-    # in-memory registry but the registry was previously loaded, the in-memory
-    # view may be stale (e.g. a snapshot was written after the last disk glob).
-    # Clear the loaded flag and re-glob so the delete can find the entry.
-    if not entries and registry is None and getattr(pool, '_swap_registry_loaded', False):
-        pool._swap_registry_loaded = False
-        reg = ensure_registry_loaded(pool)
-        entries = reg._snapshots.get(stack_id, [])
-    for sid, path in entries:
-        _retire_snapshot(stack_id, sid, path)
-    reg._snapshots.pop(stack_id, None)
-    logger.info('[STACK_OPS] deleted stack %s (%d snapshot(s))', stack_id, len(entries))
-    return {'stack_id': stack_id, 'removed_snapshots': len(entries)}
-
-
-def delete_snapshot(pool, stack_id: str, snapshot_id: str, *, registry=None) -> Dict[str, Any]:
-    """Delete one saved session (snapshot file + registry entry). KV files are left untouched.
-
-    Mirrors :func:`delete_stack` for a single entry: only the envelope is removed and the
-    registry row updated; KV is never touched (KV is a cache, the JSONL log is the source
-    of truth). The stack key is dropped when its last snapshot goes. Returns
-    ``{'stack_id', 'snapshot_id', 'removed_stack': bool}``.
-    """
-    reg = ensure_registry_loaded(pool) if registry is None else registry
-    entries = reg._snapshots.get(stack_id)
-    # Stale-registry fallback: same as delete_stack — if the target
-    # stack is missing from the in-memory registry but was previously loaded,
-    # force a fresh disk re-glob before raising.
-    if not entries and registry is None and getattr(pool, '_swap_registry_loaded', False):
-        pool._swap_registry_loaded = False
-        reg = ensure_registry_loaded(pool)
-        entries = reg._snapshots.get(stack_id)
-    if not entries:
+    path, sf = _find_root_session_for_stack(pool, stack_id)
+    if sf is None:
         raise ValueError(f'unknown stack {stack_id!r}')
-    path_str = reg.resolve_path(stack_id, snapshot_id)
-    if path_str is None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug('[STACK_OPS] could not remove session file %s: %s', path, exc)
+        raise
+    logger.info('[STACK_OPS] deleted stack %s (session file %s)', stack_id, path.name)
+    return {'stack_id': stack_id, 'removed_snapshots': 1}
+
+
+def delete_snapshot(pool, stack_id: str, snapshot_id: str) -> Dict[str, Any]:
+    """Clear a stack's embedded snapshot (single-state model, BUG_0478).
+
+    There is at most ONE snapshot per stack now — the embedded ``stack_state``. Clearing
+    it detaches the stack's restorable state; KV files and JSONL logs are left untouched
+    (KV is a cache, the JSONL log is the source of truth). Returns
+    ``{'stack_id', 'snapshot_id', 'removed_stack': True}``.
+    """
+    from datetime import datetime
+
+    from agent_cascade.session_file import write_session_file
+    _path, sf = _find_root_session_for_stack(pool, stack_id)
+    if sf is None:
+        raise ValueError(f'unknown stack {stack_id!r}')
+    raw = sf.stack_state
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f'unknown stack {stack_id!r}')
+    if raw.get('snapshot_id') != snapshot_id:
         raise ValueError(f'unknown snapshot {snapshot_id!r} in stack {stack_id!r}')
-    _retire_snapshot(stack_id, snapshot_id, path_str)
-    reg._snapshots[stack_id] = [[sid, p] for sid, p in entries if sid != snapshot_id]
-    removed_stack = not reg._snapshots[stack_id]
-    if removed_stack:
-        reg._snapshots.pop(stack_id, None)
-    return {'stack_id': stack_id, 'snapshot_id': snapshot_id, 'removed_stack': removed_stack}
+    sf.stack_state = {}
+    sf.last_update = datetime.now().isoformat()
+    write_session_file(sf, _path.parent)
+    return {'stack_id': stack_id, 'snapshot_id': snapshot_id, 'removed_stack': True}
 
 
 def maybe_autosave_on_task_end(pool, instance_name: str) -> None:
@@ -2947,19 +2704,20 @@ def repair_snapshot(envelope: 'SnapshotEnvelope') -> Optional['SnapshotEnvelope'
 
 # ── Rollback (Feature 3) ─────────────────────────────────────────────────────
 
-def rollback_to_snapshot(pool, stack_id: str, *, index: int = -1,
-                         registry: Optional['StackRegistry'] = None) -> Dict[str, Any]:
-    """Roll the fleet back to a previous snapshot — control-plane only, NEVER restores KV.
+def rollback_to_snapshot(pool, stack_id: str, *, index: int = -1) -> Dict[str, Any]:
+    """Roll the fleet back to the stack's embedded snapshot — control-plane only, NEVER restores KV.
 
-    Indexes the stack's write-ordered snapshot ring buffer (newest last), bounded to the
-    ``SNAPSHOT_HISTORY_SIZE`` most-recent entries: ``index=-1`` is the newest, ``index=0``
-    the oldest reachable. Loads, repairs and re-validates the target, blanks every KV
-    block (rollback never touches KV), then rehydrates via :func:`restore_fleet_snapshot`
-    — which is all-or-nothing (it validates name collisions/log state BEFORE mutating),
-    so a failed rollback leaves the pool untouched. Raises ``ValueError`` for an unknown
-    stack or out-of-range index, and :class:`SnapshotIntegrityError` when the target is
-    not safely restorable (e.g. it collides with live instances of the active stack — park
-    or swap away first). Returns ``{'stack_id', 'snapshot_id', 'index'}``.
+    Single-state model (BUG_0478): each stack holds only its NEWEST frozen state in its
+    root session file's ``stack_state``, so a rollback is a plain re-activate of that one
+    state (the ``index`` history parameter is retained for signature compatibility and
+    only ``index in (-1, 0)`` is accepted — they select the same single snapshot). Loads,
+    repairs and re-validates the target, blanks every KV block (rollback never touches
+    KV), then rehydrates via :func:`restore_fleet_snapshot` — which is all-or-nothing
+    (it validates name collisions/log state BEFORE mutating), so a failed rollback leaves
+    the pool untouched. Raises ``ValueError`` for an unknown stack or a bad index, and
+    :class:`SnapshotIntegrityError` when the target is not safely restorable (e.g. it
+    collides with live instances of the active stack — park or swap away first).
+    Returns ``{'stack_id', 'snapshot_id', 'index'}``.
 
     Note: this is a *control-plane reset + forward catch-up*, not a point-in-time content
     rollback — the tail-replay reads the log's current EOF, so restoring an older snapshot
@@ -2968,29 +2726,22 @@ def rollback_to_snapshot(pool, stack_id: str, *, index: int = -1,
     """
     if not settings.ENABLE_STACK_SWAP:
         raise ValueError('snapshot rollback requires ENABLE_STACK_SWAP')
-    reg = ensure_registry_loaded(pool) if registry is None else registry
-    entries = reg._snapshots.get(stack_id)
-    if not entries:
-        raise ValueError(f'unknown stack {stack_id!r}')
-    history = max(1, settings.SNAPSHOT_HISTORY_SIZE)
-    window = entries[-history:]
-    try:
-        snapshot_id, path_str = window[index]
-    except IndexError:
+    if index not in (-1, 0):
         raise ValueError(
-            f'rollback index {index} out of range (reachable window holds '
-            f'{len(window)} snapshot(s))') from None
+            f'rollback index {index} out of range (the single-state model holds only the '
+            f'newest snapshot; use index -1 or 0)') from None
+    _path, sf = _find_root_session_for_stack(pool, stack_id)
+    if sf is None or not sf.stack_state:
+        raise ValueError(f'unknown stack {stack_id!r}')
 
-    env = load_snapshot_from_disk(Path(path_str))
+    env = _envelope_from_stack_state(sf.stack_state)
     repaired = repair_snapshot(env)
     if repaired is None:
-        raise SnapshotIntegrityError(f'snapshot {snapshot_id} is not repairable')
+        raise SnapshotIntegrityError(f'snapshot {env.snapshot_id} is not repairable')
     validate_envelope_integrity(env)
     for snap in env.instances.values():
         snap.kv = None           # rollback is control-plane only — never restore KV
     restore_fleet_snapshot(pool, env)
-    reg.set_active(stack_id)
     _persist_active_stack(stack_id)
-    logger.info('[STACK_OPS] rolled back stack %s to snapshot %s (index %d)',
-                stack_id, snapshot_id, index)
-    return {'stack_id': stack_id, 'snapshot_id': snapshot_id, 'index': index}
+    logger.info('[STACK_OPS] rolled back stack %s to snapshot %s', stack_id, env.snapshot_id)
+    return {'stack_id': stack_id, 'snapshot_id': env.snapshot_id, 'index': index}

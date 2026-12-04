@@ -4,9 +4,9 @@ Single home for the pool/instance doubles so the rehydration suites do not fork
 ``_PoolDouble``. ``PoolDouble`` deliberately inherits ``SessionIOMixin`` so the
 restore path exercises the REAL ``_reattach_instance_log`` / ``_parse_json_input``
 / ``_build_working_set`` rather than a hand-rolled stub. It also exposes both
-accessors the fleet machinery uses: ``active_stack`` (the property capture reads,
-line snapshot.py:648) backed by the canonical ``_execution.active_stack`` list
-that ``restore_fleet_snapshot`` re-seeds.
+accessors the fleet machinery uses: ``active_stack`` (the property
+``capture_fleet_snapshot`` reads) backed by the canonical ``_execution.active_stack``
+list that ``restore_fleet_snapshot`` re-seeds.
 """
 
 import json
@@ -203,3 +203,39 @@ def make_fleet(pool, tmp_path, monkeypatch, *, streaming_names=()):
 def log_paths(pool):
     """Map instance_name -> log path string for a pool built by make_fleet."""
     return {name: lg.log_path for name, lg in pool.instance_loggers.items()}
+
+
+def point_sessions_dir(monkeypatch, sessions_dir):
+    """Aim the production ``_sessions_dir(pool)`` at ``sessions_dir``.
+
+    ``_write_stack_state`` / ``_iter_root_session_files`` consult ``_sessions_dir(pool)``,
+    while ``resolve_session_file(log_path)`` derives the sessions dir from the log path's
+    own parent — so for pool doubles the two only agree when pointed here. Pairs with
+    logger paths at ``<tmp>/x.jsonl`` and sessions dir at ``<tmp>/sessions``.
+    Returns ``sessions_dir`` as a Path.
+    """
+    sessions_dir = Path(sessions_dir)
+    monkeypatch.setattr('agent_cascade.snapshot._sessions_dir', lambda pool: sessions_dir)
+    return sessions_dir
+
+
+def seed_root_manifest(sessions_dir, *, session_id, instance_name, active_log_path,
+                       stack_state=None, created_at=None):
+    """Write a ROOT SessionFile manifest into ``sessions_dir`` via the production writer.
+
+    ``parent_instance`` stays at its ``''`` default (root-only mint). ``stack_state``
+    embeds the envelope dict (``env.to_dict()``) for TARGET stacks. Returns the written path.
+    """
+    from datetime import datetime
+
+    from agent_cascade.session_file import SessionFile, write_session_file
+
+    sf = SessionFile(
+        session_id=session_id,
+        agent_class='orchestrator',
+        instance_name=instance_name,
+        active_log_path=str(active_log_path),
+        created_at=created_at if created_at is not None else datetime.now().isoformat(),
+        stack_state=dict(stack_state) if stack_state else {},
+    )
+    return write_session_file(sf, sessions_dir)

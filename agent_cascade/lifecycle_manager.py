@@ -672,7 +672,8 @@ class AgentLifecycleManager:
             expected_supervisor = instance.parent_instance or 'User'
             log_inst = self.pool.get_logger(instance_name,
                                             agent_class,
-                                            base_metadata={'supervisor': expected_supervisor})
+                                            base_metadata={'supervisor': expected_supervisor,
+                                                           'parent_instance': instance.parent_instance or ''})
             if log_inst.data['metadata'].get('supervisor') != expected_supervisor:
                 log_inst.update_supervisor(expected_supervisor)
         except (AttributeError, KeyError, OSError) as e:

@@ -44,11 +44,16 @@ from agent_cascade.agent_pool import AgentPool
 from agent_cascade.engine.core import ExecutionEngine
 from agent_cascade.llm.schema import SYSTEM, FUNCTION, Message
 from agent_cascade.pool.session_io import _build_working_set
+from agent_cascade import snapshot
+from agent_cascade.session_file import (
+    SessionFile,
+    session_files_dir_for_log_dir,
+    write_session_file,
+)
+from agent_cascade.session_state_store import load_active_stack_id, save_active_stack_id
 from agent_cascade.snapshot import (
     activate_stack,
-    load_snapshot_from_disk,
     park_active_stack,
-    _ensure_registry,
     KILLED_TOOL_RESULT_TEXT,
 )
 
@@ -206,10 +211,15 @@ class TestSwapFunctionalE2E:
             f'{loaded.conversation[0].content[:80]!r}')
         len_before = len(loaded.conversation)
 
-        # 2. Mark this stack active so the park primitive has a real active stack.
-        reg = _ensure_registry(pool)
-        reg.register(STACK)
-        reg.set_active(STACK)
+        # 2. Mark this stack active so the park primitive has a real active stack
+        #    (BUG_0478: the active pointer lives in config/session_state.json) and seed
+        #    its ROOT session manifest so park can embed the stack_state into it.
+        save_active_stack_id(STACK)
+        write_session_file(
+            SessionFile(session_id='e2e_main', agent_class='orchestrator',
+                        instance_name=INSTANCE, active_log_path=str(log_file)),
+            session_files_dir_for_log_dir(tmp_path),
+        )
 
         # 3. Park the active stack into an on-disk snapshot and empty the pool.
         #    grace_seconds=0.0 + no-op sleeper/clock -> fully deterministic (the
@@ -220,11 +230,12 @@ class TestSwapFunctionalE2E:
         assert env is not None and env.stack_id == STACK, 'park must return the source envelope'
         assert pool.instances.get(INSTANCE) is None, 'park must empty the pool'
 
-        # 3b. (d-partial) The parked stack is persisted and re-activatable from disk.
-        snap_path = reg.resolve_path(STACK, env.snapshot_id)
-        assert snap_path is not None
-        disk_env = load_snapshot_from_disk(snap_path)
-        assert disk_env.stack_id == STACK, 'parked snapshot must reload with the same stack id'
+        # 3b. (d-partial) The parked stack is persisted and re-activatable from disk
+        #     (BUG_0478: embedded stack_state on the ROOT session manifest).
+        _path, sf = snapshot._find_root_session_for_stack(pool, STACK)
+        assert sf is not None
+        disk_env = snapshot._envelope_from_stack_state(sf.stack_state)
+        assert disk_env.stack_id == STACK, 'parked state must reload with the same stack id'
 
         # 4. Re-activate (restore) the parked stack. restore_fleet_snapshot's
         #    _instantiate_instance leaves conversation empty and phase 5a's
@@ -265,7 +276,7 @@ class TestSwapFunctionalE2E:
         assert len(live.conversation) >= len_before, (
             f'conversation length shrunk through swap: {len_before} -> {len(live.conversation)}')
         # (d) the source stack is back as the active stack (re-activated).
-        assert reg.active_stack_id == STACK, 'active stack must point back at the swapped-in stack'
+        assert load_active_stack_id() == STACK, 'active stack must point back at the swapped-in stack'
         # (e) the KV-preservation invariant still holds post-swap (the prompt is
         #     re-frozen at the end of _setup_turn by _sync_turn_cache).
         assert live._system_prompt_frozen is True, (
@@ -318,9 +329,7 @@ class TestSwapFunctionalE2E:
         # 2. Real park -> activate swap (mirrors the sibling identity test). The
         #    restore rebuilds m0 from the on-disk SOUL log (still no block) and
         #    re-applies _system_prompt_frozen=True.
-        reg = _ensure_registry(pool)
-        reg.register(STACK)
-        reg.set_active(STACK)
+        save_active_stack_id(STACK)
         env = park_active_stack(
             pool, stack_id=STACK, grace_seconds=0.0,
             sleeper=lambda *_a, **_k: None, clock=lambda: 0.0)
@@ -458,9 +467,7 @@ class TestSwapFunctionalE2E:
         pre_ws = _build_working_set(_cleaned_dicts(inst.conversation))[0]
 
         # 5. Real park -> activate swap (mirrors the sibling test above).
-        reg = _ensure_registry(pool)
-        reg.register(STACK)
-        reg.set_active(STACK)
+        save_active_stack_id(STACK)
         env = park_active_stack(
             pool, stack_id=STACK, grace_seconds=0.0,
             sleeper=lambda *_a, **_k: None, clock=lambda: 0.0)

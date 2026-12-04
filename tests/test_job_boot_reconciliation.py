@@ -2,11 +2,12 @@
 
 ``reconcile_job_boot`` recovers the active-stack pointer when the previous process died
 while a throwaway ``job-*`` instance was foregrounded. These tests drive it with a
-lightweight fake pool — a real :class:`StackRegistry` is pre-attached and marked loaded
-(``_swap_registry_loaded``) so ``ensure_registry_loaded`` hands it straight back with no
-disk scan and no persisted-pointer override. Snapshot files are real on ``tmp_path`` so
-the nearest-main ranking (which reads mtimes) is exercised. ``save_active_stack_id`` is
-patched (no real config write); ``ENABLE_STACK_SWAP`` is toggled via the module attr.
+lightweight fake pool — since BUG_0478 the candidate stacks are the ROOT session files
+carrying a non-empty embedded ``stack_state`` (the StackRegistry is gone), seeded into a
+temp sessions dir and backdated by mtime so the nearest-main ranking (which reads mtimes)
+is exercised. The active pointer lives in ``config/session_state.json`` (isolated per
+test by conftest); ``job_driver.save_active_stack_id`` is wrapped (records + forwards) so
+the durable write is asserted. ``ENABLE_STACK_SWAP`` is toggled via the module attr.
 
 Inertness is asserted hard: a normal boot must not clear the swap latch, stop a worker,
 persist the pointer, or log — so any regression that widens the trigger fails here.
@@ -35,7 +36,14 @@ from agent_cascade.job_driver import (  # noqa: E402
     _is_job_stack_id,
     reconcile_job_boot,
 )
-from agent_cascade.snapshot import StackRegistry  # noqa: E402
+from agent_cascade.session_state_store import (  # noqa: E402
+    load_active_stack_id,
+    save_active_stack_id as _real_save_active_stack_id,
+)
+from tests._snapshot_fleet_double import (  # noqa: E402
+    point_sessions_dir,
+    seed_root_manifest,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -54,51 +62,63 @@ class _RecordingWorker:
         self.stopped = True
 
 
-def _make_pool(reg):
-    """A pool carrying ``reg`` as an already-loaded swap registry + a fresh swap latch."""
+def _make_pool():
+    """A pool carrying just a fresh swap latch (BUG_0478: no registry is attached)."""
     pool = SimpleNamespace()
-    pool._swap_registry = reg
-    pool._swap_registry_loaded = True   # ensure_registry_loaded returns reg verbatim
     pool._pending_swap_event = threading.Event()
     return pool
 
 
-def _snapshot_file(tmp_path, name, age_s=0.0):
-    """Create a (content-fake) snapshot file and backdate it by ``age_s`` seconds."""
-    snap_dir = tmp_path / 'snapshots'
-    snap_dir.mkdir(exist_ok=True)
-    path = snap_dir / name
-    path.write_text('{"placeholder": true}')
+def _backdate(path, age_s):
+    """Backdate a manifest file by ``age_s`` seconds so mtime ranking is deterministic."""
     now = time.time()
     os.utime(path, (now - age_s, now - age_s))
     return str(path)
 
 
-def _seed_registry(main_sids, job_sid='job-quick_1700000000000', main_age_s=10.0):
-    """A StackRegistry with the given main stacks + one newer job stack, job set active.
+_MISSING = object()
 
-    The job snapshot is newer than the main snapshots (parked last, just before the
-    crash). Returns (registry, job_sid).
+
+def _seed_stacks(monkeypatch, tmp_path, main_sids, job_sid='job-quick_1700000000000',
+                 main_age_s=10.0, active=_MISSING):
+    """Seed ROOT session manifests for the given main stacks + set the active pointer.
+
+    Each main manifest carries a minimal embedded ``stack_state`` (only ``stack_id`` is
+    needed — reconciliation ranks by mtime and never loads the envelope). The job stack
+    needs no manifest: ``_nearest_main_stack_id`` skips ``job-*`` by prefix. Returns the
+    job stack id.
     """
-    tmp_root = Path(os.environ.get('PYTEST_TMPDIR') or '.')
-    reg = StackRegistry()
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
     for sid, age in main_sids:
-        reg.add_snapshot(sid, f'snap-{sid}', _snapshot_file(tmp_root, f'{sid}.json', age))
-    reg.add_snapshot(job_sid, f'snap-{job_sid}', _snapshot_file(tmp_root, f'{job_sid}.json', 0.0))
-    reg.set_active(job_sid)
-    return reg, job_sid
+        path = seed_root_manifest(
+            sessions_dir, session_id=f'sess_{sid}', instance_name=sid,
+            active_log_path=str(tmp_path / f'{sid}.jsonl'),
+            stack_state={'stack_id': sid})
+        _backdate(path, age)
+    if active is not _MISSING:
+        _real_save_active_stack_id(active)
+    elif job_sid is not None:
+        _real_save_active_stack_id(job_sid)
+    return job_sid
+
+
+def _recording_save(monkeypatch, saved):
+    """Wrap job_driver.save_active_stack_id: record every durable write AND forward it,
+    so load_active_stack_id() reflects the reconciled pointer like production does."""
+    def _save(sid):
+        saved.append(sid)
+        return _real_save_active_stack_id(sid)
+    monkeypatch.setattr(job_driver, 'save_active_stack_id', _save)
 
 
 # ── Crash-mid-job: nearest main snapshot wins ──────────────────────────────────
 
 def test_reconcile_resolves_to_nearest_main(monkeypatch, tmp_path, caplog):
     """active=job-* with a parked main -> repoint active to main and log a WARNING."""
-    monkeypatch.setenv('PYTEST_TMPDIR', str(tmp_path))
-    reg, job_sid = _seed_registry([('Maine', 10.0)])
-    pool = _make_pool(reg)
+    job_sid = _seed_stacks(monkeypatch, tmp_path, [('Maine', 10.0)])
+    pool = _make_pool()
     saved = []
-    monkeypatch.setattr(job_driver, 'save_active_stack_id',
-                        lambda sid: saved.append(sid) or True)
+    _recording_save(monkeypatch, saved)
     pool._pending_swap_event.set()          # simulate a latch left set by the crash
 
     with caplog.at_level(logging.WARNING):
@@ -108,7 +128,7 @@ def test_reconcile_resolves_to_nearest_main(monkeypatch, tmp_path, caplog):
     assert result['from'] == job_sid
     assert result['to'] == 'Maine'
     assert result['outcome'] == 'restored-main'
-    assert reg.active_stack_id == 'Maine'          # pointer corrected for load_boot_stack
+    assert load_active_stack_id() == 'Maine'        # pointer corrected for load_boot_stack
     assert saved == ['Maine']                       # durable
     assert not pool._pending_swap_event.is_set()    # latch cleared
     assert 'boot reconciliation' in caplog.text      # operator-visible WARNING
@@ -116,26 +136,22 @@ def test_reconcile_resolves_to_nearest_main(monkeypatch, tmp_path, caplog):
 
 def test_reconcile_picks_newest_main_when_several(monkeypatch, tmp_path):
     """Ranking must pick the most recently parked main, not the first registered one."""
-    monkeypatch.setenv('PYTEST_TMPDIR', str(tmp_path))
-    # main_old parked earlier than main_new; nearest = main_new.
-    reg, _ = _seed_registry([('main_old', 20.0), ('main_new', 5.0)])
-    pool = _make_pool(reg)
-    monkeypatch.setattr(job_driver, 'save_active_stack_id', lambda sid: True)
+    _seed_stacks(monkeypatch, tmp_path, [('main_old', 20.0), ('main_new', 5.0)])
+    pool = _make_pool()
+    _recording_save(monkeypatch, [])
 
     result = reconcile_job_boot(pool)
     assert result['reconciled'] is True
     assert result['to'] == 'main_new'
-    assert reg.active_stack_id == 'main_new'
+    assert load_active_stack_id() == 'main_new'
 
 
 def test_reconcile_no_main_snapshot_clears_to_fresh(monkeypatch, tmp_path, caplog):
-    """active=job-* but only job stacks registered -> clear the pointer to start fresh."""
-    monkeypatch.setenv('PYTEST_TMPDIR', str(tmp_path))
-    reg, job_sid = _seed_registry([])   # only the job stack exists
-    pool = _make_pool(reg)
+    """active=job-* but no main stack manifests -> clear the pointer to start fresh."""
+    _seed_stacks(monkeypatch, tmp_path, [])   # only the (unmanifested) job stack is active
+    pool = _make_pool()
     saved = []
-    monkeypatch.setattr(job_driver, 'save_active_stack_id',
-                        lambda sid: saved.append(sid) or True)
+    _recording_save(monkeypatch, saved)
 
     with caplog.at_level(logging.WARNING):
         result = reconcile_job_boot(pool)
@@ -143,17 +159,16 @@ def test_reconcile_no_main_snapshot_clears_to_fresh(monkeypatch, tmp_path, caplo
     assert result['reconciled'] is True
     assert result['to'] is None
     assert result['outcome'] == 'cleared-no-main-snapshot'
-    assert reg.active_stack_id is None
+    assert load_active_stack_id() == ''  # store normalizes a cleared pointer to ''
     assert saved == [None]
     assert 'boot reconciliation' in caplog.text
 
 
 def test_reconcile_resets_attached_job_worker(monkeypatch, tmp_path):
     """The crash path explicitly stops + detaches any attached worker (boot hygiene)."""
-    monkeypatch.setenv('PYTEST_TMPDIR', str(tmp_path))
-    reg, _ = _seed_registry([('Maine', 10.0)])
-    pool = _make_pool(reg)
-    monkeypatch.setattr(job_driver, 'save_active_stack_id', lambda sid: True)
+    _seed_stacks(monkeypatch, tmp_path, [('Maine', 10.0)])
+    pool = _make_pool()
+    _recording_save(monkeypatch, [])
     worker = _RecordingWorker()
     pool._job_worker = worker
 
@@ -200,22 +215,19 @@ def test_reset_job_worker_survives_unregister_failure(monkeypatch):
 
 def test_reconcile_inert_on_normal_active(monkeypatch, tmp_path, caplog):
     """A non-job active stack reconciles nothing: no log, no save, latch and worker untouched."""
-    monkeypatch.setenv('PYTEST_TMPDIR', str(tmp_path))
-    reg, _ = _seed_registry([('Maine', 10.0)])
-    reg.set_active('Maine')                  # normal foregrounded main
-    pool = _make_pool(reg)
+    _seed_stacks(monkeypatch, tmp_path, [('Maine', 10.0)], active='Maine')
+    pool = _make_pool()
     pool._pending_swap_event.set()           # must STAY set (not a crash)
     worker = _RecordingWorker()
     pool._job_worker = worker                # must NOT be stopped
     saved = []
-    monkeypatch.setattr(job_driver, 'save_active_stack_id',
-                        lambda sid: saved.append(sid) or True)
+    _recording_save(monkeypatch, saved)
 
     with caplog.at_level(logging.WARNING):
         result = reconcile_job_boot(pool)
 
     assert result == {'reconciled': False}
-    assert reg.active_stack_id == 'Maine'            # unchanged
+    assert load_active_stack_id() == 'Maine'         # unchanged
     assert saved == []                               # no persistence
     assert pool._pending_swap_event.is_set()         # latch untouched
     assert worker.stopped is False                   # worker untouched
@@ -224,13 +236,10 @@ def test_reconcile_inert_on_normal_active(monkeypatch, tmp_path, caplog):
 
 def test_reconcile_inert_when_no_active(monkeypatch, tmp_path):
     """No active stack (None) is not a job crash; reconcile nothing."""
-    monkeypatch.setenv('PYTEST_TMPDIR', str(tmp_path))
-    reg, _ = _seed_registry([('Maine', 10.0)])
-    reg.set_active(None)
-    pool = _make_pool(reg)
+    _seed_stacks(monkeypatch, tmp_path, [('Maine', 10.0)], active=None)
+    pool = _make_pool()
     saved = []
-    monkeypatch.setattr(job_driver, 'save_active_stack_id',
-                        lambda sid: saved.append(sid) or True)
+    _recording_save(monkeypatch, saved)
 
     assert reconcile_job_boot(pool) == {'reconciled': False}
     assert saved == []
@@ -239,16 +248,14 @@ def test_reconcile_inert_when_no_active(monkeypatch, tmp_path):
 def test_reconcile_inert_when_swap_disabled(monkeypatch, tmp_path):
     """With swap off there is no swap state to reconcile; return early, touch nothing."""
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
-    monkeypatch.setenv('PYTEST_TMPDIR', str(tmp_path))
-    reg, _ = _seed_registry([('Maine', 10.0)])
-    pool = _make_pool(reg)
+    job_sid = _seed_stacks(monkeypatch, tmp_path, [('Maine', 10.0)])
+    pool = _make_pool()
     saved = []
-    monkeypatch.setattr(job_driver, 'save_active_stack_id',
-                        lambda sid: saved.append(sid) or True)
+    _recording_save(monkeypatch, saved)
 
     result = reconcile_job_boot(pool)
     assert result['reconciled'] is False
-    assert reg.active_stack_id.startswith(JOB_INSTANCE_PREFIX)  # left exactly as found
+    assert load_active_stack_id().startswith(JOB_INSTANCE_PREFIX)  # left exactly as found
     assert saved == []
 
 
@@ -275,22 +282,20 @@ def test_instance_name_matches_reconcile_discriminator():
 
 def test_reconcile_inert_when_main_name_starts_with_job_prefix(monkeypatch, tmp_path, caplog):
     """A legit main stack id 'job-v1-build-3' active at boot is NOT a crashed job persona."""
-    monkeypatch.setenv('PYTEST_TMPDIR', str(tmp_path))
-    reg, _ = _seed_registry([('job-v1-build-3', 10.0)])
-    reg.set_active('job-v1-build-3')          # a real main stack whose name starts with job-
-    pool = _make_pool(reg)
+    _seed_stacks(monkeypatch, tmp_path, [('job-v1-build-3', 10.0)],
+                 active='job-v1-build-3')
+    pool = _make_pool()
     pool._pending_swap_event.set()           # must STAY set
     worker = _RecordingWorker()
     pool._job_worker = worker                # must NOT be stopped
     saved = []
-    monkeypatch.setattr(job_driver, 'save_active_stack_id',
-                        lambda sid: saved.append(sid) or True)
+    _recording_save(monkeypatch, saved)
 
     with caplog.at_level(logging.WARNING):
         result = reconcile_job_boot(pool)
 
     assert result == {'reconciled': False}   # inert — not treated as a job crash
-    assert reg.active_stack_id == 'job-v1-build-3'   # pointer left alone (NOT cleared)
+    assert load_active_stack_id() == 'job-v1-build-3'   # pointer left alone (NOT cleared)
     assert saved == []
     assert pool._pending_swap_event.is_set()
     assert worker.stopped is False
@@ -299,15 +304,15 @@ def test_reconcile_inert_when_main_name_starts_with_job_prefix(monkeypatch, tmp_
 
 def test_reconcile_restores_to_job_prefixed_main_not_clear(monkeypatch, tmp_path):
     """With a job persona active and a job-prefixed main parked, restore to that main (don't clear)."""
-    monkeypatch.setenv('PYTEST_TMPDIR', str(tmp_path))
-    reg, job_sid = _seed_registry([('job-v1-build-3', 10.0)])   # main is job-prefixed; job is active
-    pool = _make_pool(reg)
-    monkeypatch.setattr(job_driver, 'save_active_stack_id', lambda sid: True)
+    job_sid = _seed_stacks(monkeypatch, tmp_path, [('job-v1-build-3', 10.0)])  # main is job-prefixed
+    pool = _make_pool()
+    _recording_save(monkeypatch, [])
 
     result = reconcile_job_boot(pool)
     assert result['reconciled'] is True
     assert result['to'] == 'job-v1-build-3'            # restored to the job-prefixed MAIN
-    assert reg.active_stack_id == 'job-v1-build-3'
+    assert load_active_stack_id() == 'job-v1-build-3'
+    assert job_sid == 'job-quick_1700000000000'
 
 
 if __name__ == '__main__':

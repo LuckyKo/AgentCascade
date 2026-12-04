@@ -46,7 +46,7 @@ def test_mints_manifest_field_for_field(tmp_path):
     assert manifest_path.exists(), f'expected manifest at {manifest_path}'
     sf = SessionFile.from_dict(json.loads(manifest_path.read_text(encoding='utf-8')))
 
-    assert sf.schema_version == SCHEMA_VERSION == 1
+    assert sf.schema_version == SCHEMA_VERSION == 2
     assert sf.session_id == Path(log.log_path).stem            # immutable key = log filename stem
     assert sf.agent_class == meta['agent_class']
     assert sf.instance_name == meta['instance_name']
@@ -62,7 +62,7 @@ def test_mints_manifest_field_for_field(tmp_path):
     assert sf.agent_priorities_snapshot == meta['agent_priorities_snapshot']
     assert sf.l2_spine == []          # empty today (0472 fills chapters via chapter_log_paths)
     assert sf.chapter_log_paths == []  # empty today
-    assert sf.checkpoint == {}         # pointer only; P0 has no snapshot yet
+    assert sf.stack_state == {}         # embedded envelope; P0 has no snapshot yet
 
 
 def test_reused_log_path_does_not_mint(tmp_path):

@@ -25,11 +25,10 @@ from agent_cascade.agent_instance import AgentState
 from agent_cascade.snapshot import (
     CURRENT_SCHEMA_VERSION,
     capture_fleet_snapshot,
-    load_snapshot_from_disk,
     migrate_envelope,
     monotonic_to_wall,
-    write_snapshot_to_disk,
 )
+from agent_cascade.session_file import SessionFile, load_session_file, write_session_file
 
 # A save-capable endpoint config (state_save_enabled + api_base + model).
 CAPABLE_CFG = {'api_base': 'http://127.0.0.1:1234/v1', 'model': 'm-a', 'state_save_enabled': True}
@@ -574,28 +573,57 @@ class TestClockProjection:
         assert monotonic_to_wall(0.0, now_wall=1000.0, now_mono=500.0) == 0.0
 
 
-# ── Disk write ───────────────────────────────────────────────────────────────
+# ── Stack-state embedding (BUG_0478: envelopes live in the root session file) ──
 
-class TestWriteToDisk:
-    def test_get_snapshot_dir_is_snapshots_subdir(self, pool, monkeypatch):
-        # The envelope lands under <instance log dir>/snapshots, so it inherits the
-        # existing per-instance isolation (pytest doubles use a test_<pid> instance id).
-        snap_dir = snapshot.get_snapshot_dir(pool)
-        assert snap_dir.name == 'snapshots'
-        assert snap_dir.suffix == ''  # a directory, not a file
+class TestStackStateEmbed:
+    """The envelope persists as the ROOT session file's ``stack_state`` — no more
+    ``<log_dir>/snapshots/*.json`` files (BUG_0478 dropped that machinery)."""
 
-    def test_write_snapshot_atomic_and_readable(self, pool, tmp_path, monkeypatch):
+    @staticmethod
+    def _sessions_dir(tmp_path, monkeypatch):
+        """Point snapshot._sessions_dir (and thus the write target) at tmp_path."""
+        sessions_dir = tmp_path / 'sessions'
+        monkeypatch.setattr(snapshot, '_sessions_dir', lambda p: sessions_dir)
+        return sessions_dir
+
+    @staticmethod
+    def _seed_manifest(tmp_path):
+        """A root manifest whose active_log_path points at the fleet root's log."""
+        sf = SessionFile(session_id='maine', agent_class='orchestrator',
+                         instance_name='Maine_20261115_143022',
+                         active_log_path=str(tmp_path / 'maine.jsonl'))
+        return sf
+
+    def test_write_stack_state_embeds_envelope(self, pool, tmp_path, monkeypatch):
+        _make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
+        _write_jsonl(tmp_path / 'maine.jsonl', 'Maine_20261115_143022', 2)
+        env = capture_fleet_snapshot(pool)
+        sessions_dir = self._sessions_dir(tmp_path, monkeypatch)
+        write_session_file(self._seed_manifest(tmp_path), sessions_dir)
+
+        assert snapshot._write_stack_state(pool, env) is True
+        on_disk = json.loads((sessions_dir / 'maine.session.json').read_text(encoding='utf-8'))
+        assert on_disk['schema_version'] == 2                      # SessionFile.SCHEMA_VERSION
+        assert on_disk['stack_state']['stack_id'] == env.stack_id
+        assert set(on_disk['stack_state']['instances']) == set(pool.instances)
+        # Atomic: no leftover .tmp sibling.
+        assert list(sessions_dir.glob('*.tmp')) == []
+
+    def test_write_stack_state_unresolvable_manifest_returns_false(self, pool, tmp_path, monkeypatch):
         _make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
         env = capture_fleet_snapshot(pool)
-        snap_dir = tmp_path / 'snapshots'
-        out = write_snapshot_to_disk(env, snap_dir)
-        assert out.exists()
-        assert out.suffix == '.json'
-        # Atomic: no leftover .tmp sibling.
-        assert list(snap_dir.glob('*.tmp')) == []
-        on_disk = json.loads(out.read_text(encoding='utf-8'))
-        assert on_disk['schema_version'] == CURRENT_SCHEMA_VERSION
-        assert set(on_disk['instances']) == set(pool.instances)
+        self._sessions_dir(tmp_path, monkeypatch)
+        # No manifest on disk -> best-effort False, envelope itself stays valid in memory.
+        assert snapshot._write_stack_state(pool, env) is False
+
+    def test_envelope_roundtrips_through_stack_state(self, pool, tmp_path, monkeypatch):
+        _make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
+        _write_jsonl(tmp_path / 'maine.jsonl', 'Maine_20261115_143022', 2)
+        env = capture_fleet_snapshot(pool)
+        reloaded = snapshot._envelope_from_stack_state(env.to_dict())
+        assert reloaded.snapshot_id == env.snapshot_id
+        assert reloaded.stack_id == env.stack_id
+        assert set(reloaded.instances) == set(env.instances)
 
 # ── prefix_sha256 (BUG_0345 S6) ───────────────────────────────────────────────
 
@@ -630,15 +658,13 @@ class TestPrefixSha256:
         for fname, name, cnt in self._FLEET_LOGS:
             _write_jsonl(tmp_path / f'{fname}.jsonl', name, cnt)
         env = capture_fleet_snapshot(pool)
-        out = write_snapshot_to_disk(env, tmp_path / 'snapshots')
-
-        # The on-disk JSON carries the prefix hash for every non-empty log reference.
-        on_disk = json.loads(out.read_text(encoding='utf-8'))
+        # The embedded stack_state dict carries the prefix hash for every non-empty log ref.
+        on_disk = env.to_dict()
         for inst in on_disk['instances'].values():
             if inst['log']['offset']:
                 assert inst['log']['prefix_sha256'], 'round-trip dropped prefix_sha256'
 
-        reloaded = load_snapshot_from_disk(out)
+        reloaded = snapshot._envelope_from_stack_state(on_disk)
         m = reloaded.instances['Maine_20261115_143022'].log
         assert m['prefix_sha256'] == \
             env.to_dict()['instances']['Maine_20261115_143022']['log']['prefix_sha256']
@@ -657,7 +683,8 @@ class TestPrefixSha256:
 
         path = tmp_path / 'legacy.json'
         path.write_text(json.dumps(raw), encoding='utf-8')
-        loaded = load_snapshot_from_disk(path)   # legacy envelope must still load
+        loaded = snapshot._envelope_from_stack_state(
+            json.loads(path.read_text(encoding='utf-8')))  # legacy envelope must still load
         assert all('prefix_sha256' not in s.log for s in loaded.instances.values())
 
         # Unchanged on-disk logs validate under the legacy STRICT rule (size == offset).
@@ -744,8 +771,7 @@ class TestLoadedKvSet:
         """
         _make_linear_fleet(pool, tmp_path, monkeypatch, all_resolve=True)
         env = capture_fleet_snapshot(pool, trigger='user', kv_saver=_recording_saver([]))
-        out = write_snapshot_to_disk(env, tmp_path / 'snapshots')
-        reloaded = load_snapshot_from_disk(out)
+        reloaded = snapshot._envelope_from_stack_state(env.to_dict())
 
         assert reloaded.instances['coder_A'].kv is None      # cold start at restore
         assert reloaded.instances['coder_B'].kv is None

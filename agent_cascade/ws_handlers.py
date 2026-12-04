@@ -1461,9 +1461,9 @@ class WsMessageHandler:
             try:
                 await asyncio.to_thread(swap_stack, self.agent_pool, target,
                                         target_snapshot_id=target_snapshot_id)
-                reg = getattr(self.agent_pool, '_swap_registry', None)
+                from agent_cascade.session_state_store import load_active_stack_id
                 payload = {'status': 'ok',
-                           'active_stack_id': getattr(reg, 'active_stack_id', None)}
+                           'active_stack_id': load_active_stack_id() or None}
                 # Re-point session['session_name'] to the restored root
                 roots = [n for n, i in self.agent_pool.instances.items() if getattr(i, 'parent_instance', None) is None]
                 if roots:
@@ -1589,7 +1589,7 @@ class WsMessageHandler:
 
         self.session['session_name'] = created.instance_name
         save_session_name(strip_birth_stamp(created.instance_name))
-        snapshot.register_active_stack(self.agent_pool, created.instance_name)
+        snapshot.register_active_stack(created.instance_name)
         # New-session mints a FRESH instance (not activate_stack), so it must clear the
         # swap latch itself: park_active_stack above set it, and the run-loop
         # turn-boundary gate (run_loop.py:137-143) would otherwise break on the new
@@ -2814,7 +2814,7 @@ class WsMessageHandler:
                 from agent_cascade.session_state_store import save_session_name
                 from agent_cascade import snapshot
                 save_session_name(strip_birth_stamp(loaded_root))
-                snapshot.register_active_stack(self.agent_pool, loaded_root)
+                snapshot.register_active_stack(loaded_root)
 
         inst = self.agent_pool.get_instance(loaded_root)
         if inst is None and mode != 'add':

@@ -1093,56 +1093,6 @@ SUSPEND_NESTED_CHAIN_ON_PARK: bool = os.getenv(
     'AGENT_CASCADE_SUSPEND_NESTED_CHAIN_ON_PARK', '1').strip() in ('1', 'true', 'yes', 'on')
 
 
-def _parse_snapshot_retention() -> int:
-    """Defensively parse AGENT_CASCADE_SNAPSHOT_RETENTION_COUNT; fall back to 3.
-
-    A non-positive value would mean "prune everything", which is never intended, so
-    any parsed value below 1 clamps to 1 (always keep the newest snapshot).
-
-    Default 3 mirrors ``SNAPSHOT_HISTORY_SIZE`` (the rollback window): fleet-snapshot
-    restore is a *recovery* tool (load the newest; keep the other two as backup), not a
-    deep point-in-time rollback, so retaining far more files than the window can reach is
-    dead weight (product decision 2026-12-02).
-    """
-    raw = os.getenv('AGENT_CASCADE_SNAPSHOT_RETENTION_COUNT', '3').strip()
-    try:
-        value = int(raw)
-    except ValueError:
-        return 3
-    return value if value >= 1 else 1
-
-
-# Number of most-recent snapshots retained per stack before pruning deletes the
-# oldest ones (OQ1). Default 3 = the rollback window (SNAPSHOT_HISTORY_SIZE).
-# Only read when ENABLE_STACK_SWAP is on.
-SNAPSHOT_RETENTION_COUNT: int = _parse_snapshot_retention()
-
-
-def _parse_corrupt_snapshot_retention() -> int:
-    """Defensively parse AGENT_CASCADE_CORRUPT_SNAPSHOT_RETENTION_COUNT; fall back to 20.
-
-    Bounds how many of the most-recent quarantined ("corrupt") snapshot envelopes are
-    kept per ``snapshots/_corrupt/`` directory; older envelopes (and their ``.reason.txt``
-    sidecars) are pruned beyond this. Unlike live-snapshot retention, a value of 0 means
-    OFF (keep every quarantined envelope, i.e. unbounded) — never clamped up to 1 — so a
-    deliberate "retain all forensic evidence" setting is honored. Negative values are
-    treated as 0 (off).
-    """
-    raw = os.getenv('AGENT_CASCADE_CORRUPT_SNAPSHOT_RETENTION_COUNT', '20').strip()
-    try:
-        value = int(raw)
-    except ValueError:
-        return 20
-    return value if value >= 0 else 0
-
-
-# Maximum number of most-recent quarantined snapshot envelopes retained per
-# ``snapshots/_corrupt/`` directory before older ones (and their ``.reason.txt``
-# sidecars) are deleted. Units: files. Default 20. ``0`` = off (keep all). Only read
-# when ENABLE_STACK_SWAP is on.
-CORRUPT_SNAPSHOT_RETENTION_COUNT: int = _parse_corrupt_snapshot_retention()
-
-
 def _parse_snapshot_cadence_turns() -> int:
     """Defensively parse AGENT_CASCADE_SNAPSHOT_CADENCE_TURNS; fall back to 10.
 
@@ -1167,9 +1117,9 @@ SNAPSHOT_CADENCE_TURNS: int = _parse_snapshot_cadence_turns()
 def _parse_snapshot_history_size() -> int:
     """Defensively parse AGENT_CASCADE_SNAPSHOT_HISTORY_SIZE; fall back to 3.
 
-    Bounds how far back ``rollback_to_snapshot`` can reach. Values below 1 clamp to
-    1 (always allow rolling back to the newest snapshot). The rollback window is the
-    newest of these of the per-stack list that ``SNAPSHOT_RETENTION_COUNT`` retains.
+    Unused under the single-state model (BUG_0478): rollback only reaches the one
+    embedded ``stack_state``, so nothing bounds a ring-buffer window anymore. Values
+    below 1 clamp to 1. Kept so the env var remains accepted for compatibility.
     """
     raw = os.getenv('AGENT_CASCADE_SNAPSHOT_HISTORY_SIZE', '3').strip()
     try:
@@ -1179,10 +1129,8 @@ def _parse_snapshot_history_size() -> int:
     return value if value >= 1 else 1
 
 
-# Number of most-recent per-stack snapshots reachable by rollback (the rollback
-# ring-buffer window over the registry's write-ordered list). The on-disk rotation
-# is the existing ``prune_snapshots`` retention; this only bounds the rollback index
-# window. Units: snapshots. Default 3. Only read when ENABLE_STACK_SWAP is on.
+# Unused under the single-state model; env var accepted for compatibility only.
+# Units: snapshots. Default 3.
 SNAPSHOT_HISTORY_SIZE: int = _parse_snapshot_history_size()
 
 

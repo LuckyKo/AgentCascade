@@ -8,11 +8,11 @@ Guard the locked plan reports/kv-save-label-plan-v2.md end to end:
   * E5 arm-guard accepts the stamped label and rejects the bare name;
   * D-CONTINUE rehydration carries kv_birth_ts VERBATIM (E1b) — the re-mint bug
     that would otherwise make the arm-guard silently refuse on every rehydrate;
-  * LOAD-BEARING (E1b/E1c): the snapshot envelope is the single home. A D-CONTINUE
-    rehydrate, an in-memory lifecycle_manager restart, AND a bare load_session_from_log
-    import all CARRY kv_birth_ts (from the envelope) so the save key is unchanged; only
-    a genuinely brand-new session (no prior envelope / force_fresh) MINTS a new one.
-    The JSONL (and its filename timestamp) is NOT a home for kv_birth_ts.
+  * LOAD-BEARING (E1b/E1c): the embedded ``stack_state`` envelope is the single home.
+    A D-CONTINUE rehydrate, an in-memory lifecycle_manager restart, AND a bare
+    load_session_from_log import all CARRY kv_birth_ts (from the envelope) so the save key
+    is unchanged; only a genuinely brand-new session (no prior state / force_fresh) MINTS
+    a new one. The JSONL (and its filename timestamp) is NOT a home for kv_birth_ts.
 
 A birth TS has second resolution, so "fresh vs carried" is asserted against an
 obviously-old sentinel rather than between two same-second mints.
@@ -221,18 +221,21 @@ def test_dcontinue_rehydrate_carries_kv_birth_ts(pool, tmp_path, monkeypatch):
 def test_find_birth_ts_for_log_reads_real_envelope(pool, tmp_path, monkeypatch):
     """The bare-log-import carrier must read the EXACT envelope schema a real capture writes
     (instances[*].log.path -> identity join, instances[*].clocks.kv_birth_ts -> value).
-    Drives capture_fleet_snapshot + write_snapshot_to_disk, then the helper — not a hand-built dict.
+    Drives capture_fleet_snapshot + the production session-file embed, then the helper —
+    not a hand-built dict. (BUG_0478: the envelope lives in the root manifest's
+    ``stack_state``, not a separate snapshots/*.json file.)
     """
-    from agent_cascade.snapshot import (capture_fleet_snapshot, write_snapshot_to_disk,
-                                        find_birth_ts_for_log)
+    from agent_cascade.snapshot import capture_fleet_snapshot, find_birth_ts_for_log
+    from tests._snapshot_fleet_double import point_sessions_dir, seed_root_manifest
     make_fleet(pool, tmp_path, monkeypatch)
     pool.instances[ROOT].kv_birth_ts = _SENTINEL_TS   # the prior session's stable birth TS
     env = capture_fleet_snapshot(pool)               # ROOT.clocks.kv_birth_ts captured verbatim
 
-    snap_dir = tmp_path / 'snaps'
-    snap_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr('agent_cascade.snapshot.get_snapshot_dir', lambda p: snap_dir)
-    write_snapshot_to_disk(env, snap_dir)            # REAL serialized envelope on disk
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
+    seed_root_manifest(                              # REAL serialized envelope, embedded
+        sessions_dir, session_id='sess_main', instance_name=ROOT,
+        active_log_path=str(tmp_path / 'maine.jsonl'),
+        stack_state=env.to_dict())
 
     root_log = str(tmp_path / 'maine.jsonl')          # the ROOT log path the envelope references
     assert find_birth_ts_for_log(pool, root_log) == _SENTINEL_TS   # real-schema round-trip
@@ -290,23 +293,17 @@ def _stamped_log(instance_name, current_log_path):
     return '\n'.join(lines)
 
 
-def _point_snapshot_dir(monkeypatch, tmp_path):
-    """Point snapshot.get_snapshot_dir at an isolated tmp dir so the carrier reads planted
-    envelopes (and never scans the real workspace logs). _SessionPool has no operation_manager,
-    so without this the helper would resolve to DEFAULT_WORKSPACE/logs."""
-    snap_dir = tmp_path / 'snapshots'
-    snap_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr('agent_cascade.snapshot.get_snapshot_dir', lambda pool: snap_dir)
-    return snap_dir
-
-
-def _write_prior_envelope(snap_dir, log_path, kv_birth_ts):
-    """Minimal raw envelope JSON referencing ``log_path`` with clocks.kv_birth_ts.
-    find_birth_ts_for_log only needs instances[*].log.path and clocks.kv_birth_ts."""
-    (snap_dir / 'prior.json').write_text(json.dumps({
-        'instances': {'Main': {'log': {'path': log_path},
-                               'clocks': {'kv_birth_ts': kv_birth_ts}}},
-    }), encoding='utf-8')
+def _write_prior_stack_state(monkeypatch, tmp_path, log_path, kv_birth_ts):
+    """Embed a minimal raw stack_state in a ROOT session manifest referencing ``log_path``.
+    find_birth_ts_for_log only needs instances[*].log.path and clocks.kv_birth_ts
+    (BUG_0478: the envelope lives in the session file, not a snapshots/*.json file)."""
+    from tests._snapshot_fleet_double import point_sessions_dir, seed_root_manifest
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
+    seed_root_manifest(
+        sessions_dir, session_id='sess_prior', instance_name='Main',
+        active_log_path=log_path,
+        stack_state={'instances': {'Main': {'log': {'path': log_path},
+                                            'clocks': {'kv_birth_ts': kv_birth_ts}}}})
 
 
 def test_load_session_from_log_carries_prior_snapshot_birth_ts(
@@ -316,8 +313,7 @@ def test_load_session_from_log_carries_prior_snapshot_birth_ts(
     metadata current_log_path basename matches it, so the carried birth TS must survive (key
     unchanged) — otherwise the prior <name>_<oldTS> KV is orphaned and the session cold-starts."""
     log_path = 'logs/coder_Main_20150304_050607.jsonl'
-    snap_dir = _point_snapshot_dir(monkeypatch, tmp_path)
-    _write_prior_envelope(snap_dir, log_path, _SENTINEL_TS)
+    _write_prior_stack_state(monkeypatch, tmp_path, log_path, _SENTINEL_TS)
     pool = _SessionPool()
     pool.load_session_from_log(
         _stamped_log('Main', log_path),
@@ -325,11 +321,12 @@ def test_load_session_from_log_carries_prior_snapshot_birth_ts(
     assert pool.instances['Main'].kv_birth_ts == _SENTINEL_TS   # carried from the envelope
 
 
-def test_load_session_from_log_mints_when_no_prior_snapshot(
+def test_load_session_from_log_mints_when_no_prior_stack_state(
         _no_real_instance_logger, monkeypatch, tmp_path):
-    """Brand-new: no prior snapshot envelope references the log -> __post_init__ mints a fresh
+    """Brand-new: no embedded stack_state references the log -> __post_init__ mints a fresh
     kv_birth_ts (the documented fallback)."""
-    _point_snapshot_dir(monkeypatch, tmp_path)   # empty snapshot dir -> carrier finds nothing
+    from tests._snapshot_fleet_double import point_sessions_dir
+    point_sessions_dir(monkeypatch, tmp_path / 'sessions')   # empty sessions dir -> carrier finds nothing
     pool = _SessionPool()
     pool.load_session_from_log(
         _stamped_log('Main', 'logs/coder_Main.jsonl'),

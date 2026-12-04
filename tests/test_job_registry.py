@@ -168,10 +168,8 @@ def test_concurrent_upserts_no_lost_write(tmp_path):
 
 def test_ensure_job_registry_lazy_and_attaches(monkeypatch, tmp_path):
     """First attach creates + seeds the registry on the pool; second call reuses it."""
-    import agent_cascade.snapshot as snapshot
-
-    # Point the snapshot dir (and thus jobs.json) at a temp tree.
-    monkeypatch.setattr(snapshot, 'get_snapshot_dir', lambda pool: tmp_path / 'snapshots')
+    # BUG_0478: jobs.json lives in the per-instance session log dir; point that at a temp tree.
+    monkeypatch.setattr('agent_cascade.instance_id.get_session_log_dir', lambda pool: tmp_path)
 
     class _Pool:
         pass

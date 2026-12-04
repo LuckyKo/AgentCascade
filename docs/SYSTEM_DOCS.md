@@ -529,18 +529,20 @@ instance's conversation log, clocks and (optionally) backend KV cache — can be
 **fleet snapshot** and later swapped back in, letting an operator park the whole live fleet (stack) and
 atomically activate a different parked one. The **Sessions panel** (§4.4.2) is the user-facing view of
 these saves; the toggles that control them are persisted `enable_stack_swap` / `stack_restore_on_boot`
-(boot restore **ON** by default, independent of the autosave knob) and retention
-`SNAPSHOT_RETENTION_COUNT` (default **50**) and corrupt-backlog retention `CORRUPT_SNAPSHOT_RETENTION_COUNT`
-(default **20**, `0` = off). **KV is a best-effort cache**: a snapshot may carry a KV
+(boot restore **ON** by default, independent of the autosave knob). Since BUG_0478 each stack keeps a
+**single** frozen state embedded in its root session file's `stack_state` — the separate `snapshots/*.json`
+envelope files, the in-memory registry, and the prune/quarantine rotation are gone.
+**KV is a best-effort cache**: a snapshot may carry a KV
 config block to *verify/arm* on restore, but the stack code only ever *fires save/load — it never
 deletes KV files* (the JSONL log is the source of truth; orphaned KV files are acceptable).
 
 ```
 Stack Swap (atomic park + activate):
   ┌─────────────────────────── active stack (ROOT) ──────────────────────────┐
-  │ live instances ── park_active_stack ──► fleet snapshot.json (disk)        │
-  │        (a save is a manifest: it never rotates/rewrites a log)            │
-  │                                            │ registry records it           │
+  │ live instances ── park_active_stack ──► stack_state embedded in the      │
+  │        (a save is a manifest: it never rotates/rewrites a log)           │
+  │                                            root session file             │
+  │                                            │ pointer persisted           │
   │                                            ▼                               │
   └─ pool cleared ─── activate_stack(target_env) ───► target stack rehydrated ─┘
        (M2 rollback: if target activation fails, re-activate the source from
@@ -549,13 +551,11 @@ Stack Swap (atomic park + activate):
 ```
 
 **Core (single source of truth — `agent_cascade/snapshot.py`):**
-`StackRegistry` (tracks `active_stack_id` + a write-ordered list of snapshots per stack),
-`park_active_stack` (capture → write → register → **prune**), `activate_stack` (rehydrate),
-`swap_stack` (park source then activate target, with rollback), `snapshot_stack` (non-destructive
-capture), `prune_snapshots` (retention), `delete_stack` / `delete_snapshot` (refuse the active stack /
-a single save), `ensure_registry_loaded` (rebuild from disk), `quarantine_snapshot` (corrupt handling),
-`retire_snapshots_for_log` (compaction-aware invalidation of a log's in-flight snapshots), and
-`prune_corrupt_snapshots` (bounds the `_corrupt/` backlog), with `list_stacks` the single read model REST / WS / Telegram all render from so they can't drift.
+`park_active_stack` (capture → embed into the root session file's `stack_state`), `activate_stack`
+(rehydrate), `swap_stack` (park source then activate target, with rollback), `snapshot_stack`
+(non-destructive capture), `delete_stack` / `delete_snapshot` (refuse the active stack / clear the
+embedded state), `retire_snapshots_for_log` (compaction-aware invalidation of a log's embedded state),
+and `list_stacks` the single read model REST / WS / Telegram all render from so they can't drift.
 
 **KV coverage (which instances get a KV block):** explicit captures (park / Save now / shutdown /
 restart) stay best-effort over every instance whose endpoint is `state_save_enabled` and resolves.
@@ -570,9 +570,10 @@ snapshot runs, but its retained session is the freshest and is exactly what a la
 Instances without a KV block still get their conversation log (always captured) and restore with
 `kv: null`, i.e. cold-start for the LLM but complete conversation state.
 
-**Snapshot pruning (`SNAPSHOT_RETENTION_COUNT`, default 50):** each stack keeps only the newest N
-snapshots and retires the oldest (write order, oldest first) — for ALL stacks, including the active one.
-Only snapshot *files* are pruned; KV is left untouched (cache, not source of truth).
+**Single-state model (BUG_0478):** each stack keeps only its newest frozen state — a save **overwrites**
+the root session file's `stack_state`; there is no retention rotation and no per-stack history
+(`rollback_to_snapshot` accepts only the embedded state). `SNAPSHOT_HISTORY_SIZE` survives solely as an
+accepted-but-unused env var (compatibility only).
 
 
 **Surfaces (all gated on `ENABLE_STACK_SWAP`; return 501/warning when off):**
@@ -586,8 +587,8 @@ Only snapshot *files* are pruned; KV is left untouched (cache, not source of tru
 ### 4.4.2 Sessions UI & Autosave
 
 The **Sessions panel** (`web_ui`: `#sessionsList` list + `#activeSessionCard` active card, rendered from
-the `GET /api/stacks` `details`) shows a flat newest-first list of saves — one row per snapshot — with
-the **root agent's caption** (read by the single-source `session_caption.py`, shared by the REST and
+the `GET /api/stacks` `details`) shows a flat newest-first list of saves — one row per stack's embedded
+save — with the **root agent's caption** (read by the single-source `session_caption.py`, shared by the REST and
 snapshot paths so they can't drift), the save **trigger** and **time**, and the clean identity in
 the meta line. Per-row **Open** (swap to that stack; parks the live one first) and **Delete**; **Save
 now** on the active card (refused while generating).
@@ -605,8 +606,8 @@ now** on the active card (refused while generating).
 
 `stack_restore_on_boot` (ON by default, independent of the autosave knob) restores the persisted active
 stack at boot (`load_boot_stack` → `activate_stack`), re-pointing `session_name` to the restored root.
-Only `active_stack_id` is persisted (`session_state.json`); the registry itself is **rebuilt from the
-envelope files** at startup.
+Only `active_stack_id` is persisted (`session_state.json`); the frozen state itself is read from the
+stack's root session file (`stack_state`) — no registry rebuild, no envelope-file scan.
 
 **Append-tolerant integrity** (`prefix_sha256` over `bytes[:offset]`): a captured log reference stores
 the byte `offset` and the sha256 of exactly `bytes[:offset]`. At restore, a log that has only **grown**
@@ -627,30 +628,22 @@ drops it on every request (BUG_0475). The mirrored close must never carry a per-
 `metadata` key — that is the JSONL header-line shape, so readers would skip it as metadata and
 the call would look unanswered again on the next reload.
 
-**Corruption filtering + registry rebuild:** `ensure_registry_loaded` walks `snapshots/*.json`, and
-`snapshot_problem` flags anything unsafe to restore (unreadable envelope/schema, or the log gate failing).
-Corrupt files are **quarantined** to `snapshots/_corrupt/` with a `.reason.txt` sidecar (never deleted) and
-are neither listed nor offered for restore; healthy siblings survive. `list_stacks` re-validates each entry
-and drops the corrupt ones from the UI.
+**Corruption filtering:** `list_stacks` re-validates each embedded `stack_state` (schema + the
+referenced-log integrity gate) and silently drops invalid entries from the UI; `load_boot_stack`
+**fails open** (the pool is left untouched) when the persisted state is missing or its log gate fails.
 
 **Compaction retires, not quarantines:** a context compaction (`_sync_logger_after_compression`) or an
 L1→L2 consolidation rewrites the log's **first bytes in place**, so every pinned `prefix_sha256` for that
-log goes stale *by design* — those snapshots are invalidated, not corrupt. Both pool-aware rewrite sites
-call `snapshot.retire_snapshots_for_log(pool, log_inst.log_path)` right after the rewrite, which drops every
-in-flight snapshot referencing that log (reusing `delete_snapshot`; one aggregate INFO, **no** `_corrupt/`
-dump and **no** boot-scan WARNING). The validator/quarantine path is left unchanged, so genuine tamper /
-truncation / a missed secondary rewrite is still refused and quarantined exactly as before. A retired agent
-still recovers its full conversation on next boot: the envelope + registry row go, but the JSONL is the
+log goes stale *by design* — those saves are invalidated, not corrupt. Both pool-aware rewrite sites
+call `snapshot.retire_snapshots_for_log(pool, log_inst.log_path)` right after the rewrite, which clears
+the `stack_state` of every root session file whose embedded state references that log (one aggregate INFO).
+The validator path is unchanged, so genuine tamper / truncation is still refused at restore. A retired agent
+still recovers its full conversation on next boot: the embedded state goes, but the JSONL is the
 source of truth, so restore falls open to `load_session_from_log` (only the stale KV checkpoint is lost).
 
-**Corrupt-backlog retention (`CORRUPT_SNAPSHOT_RETENTION_COUNT`, default 20):** each `snapshots/_corrupt/`
-directory keeps only the newest N quarantined envelopes (and their `.reason.txt` sidecars); older pairs are
-deleted by `prune_corrupt_snapshots`, which runs once per boot at the end of `ensure_registry_loaded` (the
-same scan that can produce new entries). `0` disables pruning (retain all forensic evidence, unbounded).
-
-**Delete-snapshot:** `delete_snapshot` removes one saved session's envelope file + registry row and drops
-the stack key when its last snapshot goes (KV untouched); `delete_stack` removes a whole parked stack and
-**refuses the active stack** (`ActiveStackDeletionError`, surfaced as HTTP 409).
+**Delete-snapshot:** `delete_snapshot` clears the stack's embedded `stack_state` (root session file kept;
+KV untouched); `delete_stack` removes a whole parked stack — its root session file — and
+**refuses the active stack** (`ActiveStackDeletionError`, surfaced as HTTP 409); JSONL logs and KV are never touched.
 
 ---
 

@@ -6,9 +6,9 @@ identity (``session_id`` + ``agent_class`` / ``instance_name`` / ``display_name`
 its log pointers (``active_log_path`` + ``chapter_log_paths`` + ``l2_spine``) and the runtime
 metadata that used to live only in the JSONL's line-1 ``metadata`` block. With this file present
 it is authoritative; the line-1 metadata becomes a legacy mirror read only when no session file
-exists. It deliberately does NOT carry integrity/cryptographic data — the checkpoint is a
-*pointer* only (``snapshot_id`` / ``envelope_path``); the envelope stays the integrity source of
-truth in :mod:`agent_cascade.snapshot`.
+exists. It deliberately does NOT carry integrity/cryptographic data — ``stack_state`` is an
+embedded copy of the newest :class:`agent_cascade.snapshot.SnapshotEnvelope` (its ``log``
+references stay the integrity source of truth in :mod:`agent_cascade.snapshot`).
 
 This module is schema-versioned and additive. It lives next to the instance logs (a ``sessions/``
 subdir) so the non-recursive top-level ``*.jsonl`` scans — boot-scan, FTS index, retention — never
@@ -23,7 +23,7 @@ import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 # The per-instance log dir already carries the instance suffix (it is the output of
 # ``make_instance_dir``), so hanging the manifest dir off it inherits isolation for free.
@@ -33,7 +33,7 @@ SESSION_FILES_SUBDIR = 'sessions'
 
 # On-disk schema version. Bump only on a breaking field change; readers must stay tolerant of
 # older versions (``from_dict`` ignores unknown keys and defaults missing ones).
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def session_files_dir_for_log_dir(log_dir) -> Path:
@@ -50,8 +50,9 @@ def session_files_dir_for_log_dir(log_dir) -> Path:
 class SessionFile:
     """A versioned session manifest: identity + pointers + runtime metadata.
 
-    ``checkpoint`` is a POINTER to the newest valid envelope (``{'snapshot_id', 'envelope_path'}``)
-    — never a copy of the envelope's log-offset/hash integrity data, which stays in snapshot.py.
+    ``stack_state`` is the embedded newest :class:`agent_cascade.snapshot.SnapshotEnvelope`
+    dict (BUG_0478) — its ``log`` references (path + message_count + offset + prefix_sha256)
+    carry the integrity data; this module never self-validates or self-hashes them.
     """
 
     session_id: str
@@ -64,7 +65,13 @@ class SessionFile:
     last_update: str = ''
     active_log_path: str = ''
     chapter_log_paths: List[str] = field(default_factory=list)
-    checkpoint: Dict[str, Any] = field(default_factory=dict)
+    # ROOT-ONLY marker (BUG_0478 Phase 1): '' means this manifest belongs to the root
+    # instance; a non-empty value names the parent and marks the manifest a subagent's.
+    parent_instance: str = ''
+    # Embedded stack snapshot (BUG_0478): the newest frozen fleet envelope for this stack,
+    # populated by the stack-swap write path (park/activate/snapshot) — never from line-1
+    # metadata; a freshly minted manifest leaves it at the default {}.
+    stack_state: Dict[str, Any] = field(default_factory=dict)
     working_dir: str = ''
     supervisor: str = 'System'
     extra_work_folders_ro: List[str] = field(default_factory=list)
@@ -92,6 +99,7 @@ class SessionFile:
             created_at=meta.get('start_timestamp', ''),
             last_update=meta.get('last_update', ''),
             active_log_path=active_log_path or meta.get('current_log_path', ''),
+            parent_instance=meta.get('parent_instance', '') or '',
             working_dir=meta.get('working_dir', ''),
             supervisor=meta.get('supervisor', 'System'),
             extra_work_folders_ro=list(meta.get('extra_work_folders_ro', [])),
@@ -135,7 +143,8 @@ class SessionFile:
             last_update=_str('last_update'),
             active_log_path=_str('active_log_path'),
             chapter_log_paths=_list('chapter_log_paths'),
-            checkpoint=_dict('checkpoint'),
+            parent_instance=_str('parent_instance'),
+            stack_state=_dict('stack_state'),
             working_dir=_str('working_dir'),
             supervisor=_str('supervisor', 'System'),
             extra_work_folders_ro=_list('extra_work_folders_ro'),
@@ -153,9 +162,9 @@ def session_file_path(sessions_dir, session_id: str) -> Path:
 def write_session_file(session_file: SessionFile, sessions_dir) -> Path:
     """Atomically write ``session_file`` as ``<sessions_dir>/<session_id>.session.json``.
 
-    Mirrors ``snapshot.write_snapshot_to_disk``: write to a ``.tmp`` sibling, fsync, then
-    ``os.replace`` so a crash mid-write leaves the previous file (or nothing) intact, never a
-    truncated manifest. Returns the final path.
+    Atomic write contract: write to a ``.tmp`` sibling, fsync, then ``os.replace`` so a
+    crash mid-write leaves the previous file (or nothing) intact, never a truncated
+    manifest. Returns the final path.
     """
     sessions_dir = Path(sessions_dir)
     sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -184,6 +193,25 @@ def load_session_file(path) -> Optional[SessionFile]:
     if not isinstance(raw, dict):
         return None
     return SessionFile.from_dict(raw)
+
+
+def iter_root_session_files(sessions_dir) -> Iterator[Tuple[Path, SessionFile]]:
+    """Yield ``(path, SessionFile)`` for every ROOT manifest under ``sessions_dir``.
+
+    Single definition of the root-only scan (BUG_0478 Phase 1): subagent manifests
+    (non-empty ``parent_instance``) are skipped, unreadable/corrupt files are skipped
+    fail-soft (same contract as :func:`load_session_file`), and entries come back in
+    sorted filename order. A missing/unreadable directory yields nothing.
+    """
+    try:
+        entries = sorted(Path(sessions_dir).glob('*.session.json'))
+    except OSError:
+        return
+    for path in entries:
+        sf = load_session_file(path)
+        if sf is None or sf.parent_instance:
+            continue
+        yield path, sf
 
 
 def resolve_log_pointer(pointer, log_dir) -> str:

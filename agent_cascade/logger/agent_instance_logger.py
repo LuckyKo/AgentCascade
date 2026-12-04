@@ -428,6 +428,11 @@ class AgentInstanceLogger:
                 session_files_dir_for_log_dir,
                 write_session_file,
             )
+            # Invariant: creation-time base_metadata MUST carry parent_instance for any
+            # subagent (root == absent/empty); a future subagent-creating get_logger site
+            # that omits it would silently mint a subagent manifest here.
+            if self.data['metadata'].get('parent_instance'):
+                return            # subagent → do not mint a session file (BUG_0478 root-only)
             log_path = Path(self.log_path)
             manifest = SessionFile.from_metadata(
                 session_id=log_path.stem,

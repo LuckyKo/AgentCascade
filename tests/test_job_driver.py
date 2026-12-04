@@ -76,7 +76,7 @@ def calls(monkeypatch):
     monkeypatch.setattr(job_driver.snapshot, 'park_active_stack', park)
     monkeypatch.setattr(job_driver.snapshot, 'activate_stack', activate)
     monkeypatch.setattr(job_driver.snapshot, 'register_active_stack',
-                        lambda pool, sid: rec['register'].append(sid))
+                        lambda sid: rec['register'].append(sid))
     import agent_cascade.api_integration as ai
     import agent_cascade.api_integration_pkg.runner as runner_mod
     monkeypatch.setattr(ai, 'create_main_agent_instance', create)

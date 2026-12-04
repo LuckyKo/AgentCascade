@@ -84,7 +84,7 @@ class LoggerManager:
                 agent_class=agent_class,
                 instance_name=instance_name,
                 log_dir=str(self.log_dir),
-                base_metadata={'supervisor': 'User'},
+                base_metadata={'supervisor': 'User', 'parent_instance': None},
                 operation_manager=getattr(self.pool, 'operation_manager', None),
                 api_router=getattr(self.pool, 'api_router', None),
             )

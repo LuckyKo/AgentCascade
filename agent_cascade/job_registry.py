@@ -202,20 +202,21 @@ def _normalize_job_def(job_def: dict) -> Optional[dict]:
 def jobs_json_path(pool) -> Path:
     """Resolve the instance-scoped jobs file (``<log_dir>/jobs.json``).
 
-    Sits beside ``get_snapshot_dir(pool)`` (the ``snapshots`` dir) so job
-    definitions and the envelopes they park/restore stay co-located and share the
-    existing per-instance isolation.
+    Sits in the per-instance session log dir (``get_session_log_dir``) — since BUG_0478
+    the stack envelopes live inside the root session files in that same log dir, so job
+    definitions and the states they park/restore stay co-located and share the existing
+    per-instance isolation.
     """
-    from agent_cascade.snapshot import get_snapshot_dir
-    return get_snapshot_dir(pool).parent / 'jobs.json'
+    from agent_cascade.instance_id import get_session_log_dir
+    return get_session_log_dir(pool) / 'jobs.json'
 
 
 def _ensure_job_registry(pool) -> JobRegistry:
     """Return the pool's job registry, attaching it on first use.
 
-    Mirrors :func:`agent_cascade.snapshot._ensure_registry`: lazily attached so a
-    pool built before the feature is untouched; once created it persists on the
-    pool. On first attach the built-in jobs are seeded so ``quick`` exists.
+    Lazily attached so a pool built before the feature is untouched; once created it
+    persists on the pool. On first attach the built-in jobs are seeded so ``quick``
+    exists.
     """
     reg = getattr(pool, '_job_registry', None)
     if reg is None:

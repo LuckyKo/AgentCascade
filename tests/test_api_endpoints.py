@@ -2633,7 +2633,8 @@ class _AfkLoopOm:
         self.afk_message = ''
         self.afk_mode = afk_mode
         # A real Path (not a str): get_session_log_dir() does `base_dir / 'logs'` when
-        # ENABLE_STACK_SWAP is on (create_app → snapshot.ensure_registry_loaded).
+        # the stack/session machinery resolves the pool's log dir (BUG_0478: the session
+        # files live in the same dir).
         self.base_dir = Path(tempfile.gettempdir())
 
 
