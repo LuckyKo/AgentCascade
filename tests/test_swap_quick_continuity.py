@@ -98,14 +98,16 @@ def test_park_and_restore_preserves_call_agent_on_root_and_branches(tmp_path):
     assert not any(getattr(m, 'role', None) == FUNCTION for m in pool.instances['branch'].conversation)
 
 
-def test_resume_restored_chain_kicks_only_leaf(monkeypatch, tmp_path):
-    """resume_restored_chain kicks ONLY the leaf; branch/root ancestors stay intact.
+def test_resume_restored_chain_kicks_leaf_and_delivers_bottom_up(monkeypatch, tmp_path):
+    """resume_restored_chain kicks the leaf, then delivers its real answer BOTTOM-UP.
 
-    The new contract: on restore we do NOT unwind the chain. We resume the leaf's own
-    interrupted turn (no synthetic prompt) and leave every waiting ancestor EXACTLY as
-    restored — still holding its open, unanswered ``call_agent``, with nothing injected
-    into its conversation. The chain resolves naturally once the leaf's answer flows up;
-    force-driving/closing the ancestors here is what used to trash them.
+    The BUG_0471 F2 contract: the leaf kick bypasses run_child_core, so after the leaf's
+    continuation lands, its REAL answer is delivered into branch's open call_agent and
+    branch is driven; branch's continuation answer is then delivered into root's open
+    call_agent and root is driven. Exactly one delivered FUNCTION result per ancestor,
+    carrying the real answer under the open call's function_id — no synthetic/killed
+    placeholders, no duplicates. (The OLD contract left ancestors intact but stranded on
+    dangling open calls; the assertions below fail on it.)
     """
     pool = PoolDouble(log_dir=tmp_path)
     pool.get_instance = lambda n: pool.instances.get(n)
@@ -141,27 +143,26 @@ def test_resume_restored_chain_kicks_only_leaf(monkeypatch, tmp_path):
     ]
     job_driver.resume_restored_chain(pool, 'leaf', blocking)
 
-    # Only the leaf was kicked (no synthetic prompt — prompt is None). No ancestor driven.
-    assert calls == [('leaf', None)], f'expected exactly the leaf to be kicked; got {calls}'
+    # Bottom-up kick order: leaf first, then its parent, then the root. No synthetic prompt.
+    assert calls == [('leaf', None), ('branch', None), ('root', None)], \
+        f'expected bottom-up kick leaf->branch->root; got {calls}'
 
     # The leaf's continuation landed (its own turn completed).
     leaf_fn_assistant = [m for m in leaf.conversation
                          if getattr(m, 'role', None) == ASSISTANT]
     assert any(getattr(m, 'content', '') == 'answer from leaf' for m in leaf_fn_assistant)
 
-    # Non-vacuity for the old "trash" bug: NO FUNCTION (call_agent result) was injected
-    # into branch or root, and their open call_agent is still the trailing assistant call.
-    for name in ('branch', 'root'):
+    # Exactly one REAL delivered result per ancestor, under its open call's function_id.
+    for name, fid, answer in (('branch', 'cid_branch', 'answer from leaf'),
+                              ('root', 'cid_root', 'answer from branch')):
         conv = pool.instances[name].conversation
-        assert not any(getattr(m, 'role', None) == FUNCTION for m in conv), (
-            f'{name} got a spurious call_agent result injected on restore; conv={conv}'
-        )
-        last = conv[-1]
-        assert getattr(last, 'role', None) == ASSISTANT, \
-            f'{name} trailing message changed; conv={conv}'
-        fc = getattr(last, 'function_call', None)
-        assert fc is not None and getattr(fc, 'name', None) == 'call_agent', \
-            f'{name} open call_agent was severed; last={last}'
+        hits = [m for m in conv if getattr(m, 'role', None) == FUNCTION]
+        assert len(hits) == 1, f'{name} expected exactly one delivered result; conv={conv}'
+        assert getattr(hits[0], 'name', None) == 'call_agent', f'{name} wrong result name'
+        extra = getattr(hits[0], 'extra', None) or {}
+        assert extra.get('function_id') == fid, f'{name} wrong function_id; extra={extra}'
+        assert getattr(hits[0], 'content', None) == answer, \
+            f'{name} delivered {getattr(hits[0], 'content', None)!r}, expected {answer!r}'
 
 
 def test_swap_stack_normalizes_running_instances_to_idle(tmp_path, monkeypatch):

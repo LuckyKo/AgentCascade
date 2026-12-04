@@ -34,9 +34,9 @@ import threading
 from typing import Optional
 
 from agent_cascade import settings, snapshot
-from agent_cascade.agent_instance import ACTIVE_STATES
+from agent_cascade.agent_instance import ACTIVE_STATES, AgentState
 from agent_cascade.job_registry import _ensure_job_registry
-from agent_cascade.llm.schema import ASSISTANT
+from agent_cascade.llm.schema import ASSISTANT, FUNCTION, Message
 from agent_cascade.log import _AppLoggerProxy
 from agent_cascade.session_state_store import save_active_stack_id
 
@@ -250,16 +250,207 @@ def _redispatch_pending_tool(pool, inst, pending) -> bool:
         if loggers is not None and hasattr(loggers, 'get'):
             logger_obj = loggers.get(inst.instance_name)
             if logger_obj is not None and hasattr(logger_obj, 'log_message'):
-                # No per-message ``metadata`` key: that is the JSONL header-line shape, so
-                # readers treat the record as metadata and drop the real result on the next
-                # restore/rewrite (BUG_0475). Keep it a plain FUNCTION message.
+                # Plain FUNCTION record: the canonical per-message key set that
+                # ``_format_message`` projects (role/content/name/function_call/extra/...);
+                # a per-message ``metadata`` key is the JSONL header-line shape and would be
+                # dropped on the next restore/rewrite.
                 logger_obj.log_message({
                     'role': FUNCTION, 'name': name, 'content': result,
                     'extra': fn_msg.extra,
                 })
     except Exception:  # noqa: BLE001 — logging the recovered result is non-critical
-        logger.debug('[JOB] failed to log re-dispatched tool result for %s', inst.instance_name, exc_info=True)
+        logger.warning('[JOB] failed to log re-dispatched tool result for %s', inst.instance_name, exc_info=True)
     return True
+
+
+def _append_open_call_agent_result(parent_inst, answer: str) -> Optional[Message]:
+    """Delivery step 3-4: append the leaf's REAL answer as the parent's open ``call_agent`` result.
+
+    Finds the parent's still-open trailing ``call_agent`` and appends
+    ``Message(role=FUNCTION, name='call_agent', content=answer, extra={'function_id': fid,
+    'tool_success': True})`` under the parent's ``_compression_lock``, deduped against a
+    single ``answered`` set built under the same lock (one check — no re-scan). Returns
+    the appended Message (the JSONL mirror logs the exact delivered record) or ``None``
+    when there is nothing to answer: the trailing call is not an open ``call_agent``, its
+    id is already answered, or the conversation is not an appendable list. Appending
+    anyway would be a dangling or duplicate FUNCTION result — an invalid shape on the
+    next replay — so the caller must leave the parent open.
+
+    Scan delta vs ``snapshot._find_pending_tool_call``: this scan SKIPS a plain-text
+    trailing assistant to find an EARLIER unanswered ``call_agent``; that helper reads
+    only the trailing-most assistant and returns ``None`` when it carries no call. The
+    difference is load-bearing (a parent may have already continued with prose since its
+    call), so the scan is expressed here via ``snapshot._msg_get`` rather than reusing
+    that helper.
+    """
+    from contextlib import nullcontext
+
+    lock = getattr(parent_inst, '_compression_lock', None)
+    with (lock if lock is not None else nullcontext()):
+        conv = list(getattr(parent_inst, 'conversation', []) or [])
+        answered = {
+            (snapshot._msg_get(m, 'extra') or {}).get('function_id')
+            for m in conv if snapshot._msg_get(m, 'role') == FUNCTION
+        }
+        answered.discard(None)
+        trailing = next(
+            (m for m in reversed(conv)
+             if snapshot._msg_get(m, 'role') == ASSISTANT and snapshot._msg_get(m, 'function_call')),
+            None,
+        )
+        fc = snapshot._msg_get(trailing, 'function_call') if trailing is not None else None
+        fc_name = snapshot._msg_get(fc, 'name') if fc else None
+        fid = ((snapshot._msg_get(trailing, 'extra') or {}).get('function_id')
+               if trailing is not None else None)
+        if fc_name != 'call_agent' or not fid or fid in answered:
+            # Not an open call_agent tail — never append a dangling/duplicate FUNCTION.
+            logger.debug('[JOB] parent %s has no open trailing call_agent; no delivery',
+                         getattr(parent_inst, 'instance_name', '?'))
+            return None
+        conv_obj = getattr(parent_inst, 'conversation', None)
+        if conv_obj is None or not hasattr(conv_obj, 'append'):
+            return None
+        fn_msg = Message(
+            role=FUNCTION, name='call_agent', content=answer,
+            extra={'function_id': fid, 'tool_success': True},
+        )
+        conv_obj.append(fn_msg)
+    return fn_msg
+
+
+def _mirror_function_record(pool, parent_name: str, fn_msg: Message) -> None:
+    """Best-effort JSONL mirror of the delivered FUNCTION record (coherence contract).
+
+    The record carries exactly the canonical per-message key set ``_format_message``
+    projects (role/content/name/function_call/extra/timestamp/reasoning_blocks —
+    logger/agent_instance_logger.py). No extra keys (e.g. ``metadata``): those belong
+    to other line shapes and are not part of the message rows a restore reader replays.
+    """
+    loggers = getattr(pool, 'instance_loggers', None)
+    try:
+        if loggers is not None and hasattr(loggers, 'get'):
+            logger_obj = loggers.get(parent_name)
+            if logger_obj is not None and hasattr(logger_obj, 'log_message'):
+                logger_obj.log_message({
+                    'role': FUNCTION, 'name': 'call_agent',
+                    'content': snapshot._msg_get(fn_msg, 'content'),
+                    'extra': snapshot._msg_get(fn_msg, 'extra'),
+                })
+    except Exception:  # noqa: BLE001 — the mirror must never abort the delivery path
+        logger.warning('[JOB] failed to mirror delivered answer for %s', parent_name, exc_info=True)
+
+
+def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[dict], ui_cfg,
+                                   *, send_queue=None, loop=None) -> None:
+    """BUG_0471 F2: deliver the finished leaf's REAL answer into its parent's still-open
+    ``call_agent``, then drive the parent so the chain unwinds bottom-up.
+
+    ``resume_restored_chain`` kicks only the leaf via ``run_agent_thread_unified`` /
+    ``execute_agent_turn``, which bypass ``run_child_core`` — the sole path that ever
+    wrote a child's result into the parent's ``call_agent`` FUNCTION slot. Without this
+    step the parent's open ``call_agent`` dangles forever: the leaf's finished answer
+    has no delivery target (the BUG_0471 stranding).
+
+    Contract (plan change C):
+      1. resolve ``leaf_name``'s parent edge from the persisted ``blocking_calls``;
+      2. harvest the leaf's finished answer (``extract_instance_output``);
+      3. find the parent's still-open trailing ``call_agent`` call and its
+         ``function_id``; if the trailing call is NOT an open ``call_agent`` (already
+         answered, a different tool, or absent) do NOTHING — never append a dangling
+         or duplicate FUNCTION result;
+      4. append the REAL answer as that call's ``FUNCTION`` result (mirrors
+         ``_inject_killed_tool_result``'s pairing shape, under the parent's
+         ``_compression_lock`` with answered-id dedup);
+      5. drive the parent so it continues past the call; if the parent itself sits on a
+         parked parent edge, recurse — the whole chain resolves bottom-up.
+
+    Gated on ``ENABLE_STACK_SWAP``: with the flag off nothing parks/restores and the
+    swap-interrupted chain shapes never arise, so this is a no-op (byte-identity).
+    """
+    if not settings.ENABLE_STACK_SWAP:
+        return
+
+    from agent_cascade.api_integration_pkg.runner import execute_agent_turn
+    from agent_cascade.compression.helpers import extract_instance_output
+    from agent_cascade.run_agent_unified import run_agent_thread_unified
+    from contextlib import nullcontext
+
+    parent_name = next(
+        (e.get('parent') for e in (blocking_calls or [])
+         if isinstance(e, dict) and e.get('child') == leaf_name and e.get('parent')),
+        None,
+    )
+    if parent_name is None:
+        return
+    parent_inst = pool.get_instance(parent_name)
+    leaf_inst = pool.get_instance(leaf_name)
+    if parent_inst is None or leaf_inst is None or getattr(parent_inst, 'is_terminated', False):
+        return
+
+    # 2. Harvest the leaf's finished answer (conversation read under its compression
+    # lock). A placeholder harvest — empty, the swap-suppressed empty string, or a
+    # "WARNING: ... no text output" fallback — is not an answer; never deliver one.
+    leaf_lock = getattr(leaf_inst, '_compression_lock', None)
+    with (leaf_lock if leaf_lock is not None else nullcontext()):
+        leaf_conv = list(getattr(leaf_inst, 'conversation', []) or [])
+    answer = extract_instance_output(leaf_conv, leaf_name, pool=pool, instance=leaf_inst)
+    if not answer or not answer.strip() or answer.startswith('WARNING:'):
+        # Accepted limitation (BUILD Minor #2): a REAL leaf answer that legitimately
+        # begins with "WARNING:" is indistinguishable from the terminated-turn
+        # fallback, so it is rejected here too — the parent is left open rather
+        # than delivered a wrong/garbled answer.
+        logger.debug('[JOB] leaf %s produced no deliverable answer; parent %s left open',
+                     leaf_name, parent_name)
+        return
+
+    # 3-4. Append the answer under the parent's still-open trailing call_agent (the
+    # scan + pairing live in the helper — see its docstring for the delta vs
+    # snapshot._find_pending_tool_call), then mirror the delivered record to the
+    # parent's JSONL log (best-effort; WARNING on failure — the mirror is
+    # coherence-load-bearing, a silent miss re-strands the chain).
+    fn_msg = _append_open_call_agent_result(parent_inst, answer)
+    if fn_msg is None:
+        return
+    _mirror_function_record(pool, parent_name, fn_msg)
+
+    # 5. Drive the parent so it continues past the (now answered) call.
+    parent_has_parent = any(
+        isinstance(e, dict) and e.get('child') == parent_name
+        for e in (blocking_calls or [])
+    )
+    # The restore path leaves the parent in a stale live state with NO live thread
+    # (Phase 5d re-blocks parents RUNNING; a swap-preserved ancestor restores SLEEPING).
+    # Clear it to IDLE so the engine's IDLE->RUNNING entry guard (run_loop._run_preflight)
+    # accepts the continuation kick — the same stale-state semantics as
+    # snapshot._normalize_restored_run_states.
+    state_lock = getattr(parent_inst, '_state_lock', None)
+    with (state_lock if state_lock is not None else nullcontext()):
+        if parent_inst.state in ACTIVE_STATES:
+            parent_inst.state = AgentState.IDLE
+    try:
+        if send_queue is not None and loop is not None:
+            run_agent_thread_unified(
+                pool=pool,
+                instance_name=parent_name,
+                system_message_content=None,
+                ui_cfg=ui_cfg or {},
+                send_queue=send_queue,
+                loop=loop,
+                preserve_active_stack=True,
+                emit_done=not parent_has_parent,
+            )
+        else:
+            list(execute_agent_turn(pool, parent_name, None, ui_cfg))
+    except Exception:  # noqa: BLE001 — a failed kick must not undo the delivered answer
+        logger.exception('[JOB] parent continuation kick failed for %s (answer already delivered)',
+                         parent_name)
+        # Intentional bare return: skip the bottom-up cascade — never cascade off a half-kick.
+        return
+    # 5b. Bottom-up cascade: if the parent itself was parked on a parent edge, deliver
+    # ITS finished answer upward once its continuation completes.
+    if parent_has_parent:
+        _deliver_leaf_answer_to_parent(pool, parent_name, blocking_calls, ui_cfg,
+                                       send_queue=send_queue, loop=loop)
 
 
 def resume_restored_chain(
@@ -271,22 +462,24 @@ def resume_restored_chain(
     send_queue=None,
     loop=None,
 ) -> None:
-    """Kick ONLY the in-flight LEAF of a restored ``call_agent`` chain.
+    """Resume a restored ``call_agent`` chain bottom-up: kick the LEAF, then deliver.
 
-    The parked ancestors (every parent that was sitting blocked on its ``call_agent``
-    result) are restored EXACTLY as captured: still RUNNING, with their open
-    ``call_agent`` preserved and NOTHING injected into their conversations. This function
-    deliberately does NOT walk the chain, drive an ancestor, close a parent's
-    ``call_agent``, harvest a child's answer, or touch any parent in any way. The chain
-    resolves NATURALLY once the leaf's continuation lands — the leaf's answer flows up to
-    its parent's open ``call_agent`` on its own. The single action here is to resume the
-    leaf's own interrupted turn: re-dispatch its park-suspended pending tool call ONCE (so
-    the turn completes against its real result), then continue the leaf — streaming via
-    ``run_agent_thread_unified`` when ``send_queue`` and ``loop`` are wired, else headless
-    ``execute_agent_turn``.
+    The leaf's own interrupted turn is resumed first: re-dispatch its park-suspended
+    pending tool call ONCE (so the turn completes against its real result), then
+    continue the leaf — streaming via ``run_agent_thread_unified`` when ``send_queue``
+    and ``loop`` are wired, else headless ``execute_agent_turn``.
 
-    ``blocking_calls`` is retained only to decide ``emit_done``: the leaf closes the
-    user-facing turn (emit_done=True) only when no parent is still waiting on it.
+    BUG_0471 F2 (delivery delta): the leaf kick bypass ``run_child_core`` — the only
+    path that ever wrote a child's result into the parent's ``call_agent`` FUNCTION
+    slot — so the parent's open call would otherwise dangle forever. Once the leaf's
+    continuation completes, :func:`_deliver_leaf_answer_to_parent` delivers the leaf's
+    REAL answer into its parent's still-open ``call_agent`` and drives the parent; if
+    the parent itself sits on a parked parent edge, it recurses so the whole chain
+    unwinds bottom-up. Gated on ``ENABLE_STACK_SWAP`` (byte-identical when off).
+
+    ``blocking_calls`` carries the chain edges: ``has_parent`` decides the leaf's
+    ``emit_done`` (the leaf closes the user-facing turn only when no parent awaits it)
+    and gates the bottom-up delivery.
     """
     from agent_cascade.api_integration_pkg.runner import execute_agent_turn
     from agent_cascade.run_agent_unified import run_agent_thread_unified
@@ -331,6 +524,14 @@ def resume_restored_chain(
         )
     else:
         list(execute_agent_turn(pool, leaf_name, None, ui_cfg))
+
+    # BUG_0471 F2: the leaf kick bypasses run_child_core, so the parent's open
+    # call_agent has no delivery path of its own — deliver the leaf's finished answer
+    # into it and drive the parent (bottom-up cascade). No-op when the flag is off or
+    # the parent's tail is not an open call_agent.
+    if has_parent:
+        _deliver_leaf_answer_to_parent(pool, leaf_name, blocking_calls, ui_cfg,
+                                       send_queue=send_queue, loop=loop)
 
 
 def run_job(

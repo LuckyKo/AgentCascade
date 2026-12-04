@@ -42,6 +42,7 @@ from unittest.mock import MagicMock
 from agent_cascade import job_driver
 from agent_cascade.agent_instance import AgentState
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, FunctionCall, Message
+from agent_cascade.snapshot import KILLED_TOOL_RESULT_TEXT
 from agent_cascade.ws_handlers import MsgType, WsEnvelope, WsMessageHandler
 from tests._snapshot_fleet_double import (
     ROOT,
@@ -55,6 +56,11 @@ from tests._snapshot_fleet_double import (
 MAIN = ROOT  # the double's canonical depth-0 root name
 CHILD = 'coder_child'
 GRANDCHILD = 'coder_grandchild'
+
+# Killed-tool-result placeholder marker, DERIVED from the source-of-truth constant
+# (snapshot.KILLED_TOOL_RESULT_TEXT) so a rewording of the constant cannot silently
+# vacuate the negative assertions that match on it.
+KILLED_RESULT_MARK = KILLED_TOOL_RESULT_TEXT.split('{inst_name}')[0]
 
 # The builtin quick job as it ships after the default-orchestrator change: an EMPTY
 # system prompt so the engine builds the default orchestrator prompt.
@@ -556,6 +562,9 @@ def _stub_midtool_seams(monkeypatch, pool, tmp_path, recorded):
     def execute(pool, name, prompt, ui_cfg):
         recorded.setdefault('kicked', []).append(name)
         inst = pool.instances[name]
+        # Engine L1 entry transition (IDLE->RUNNING), stubbed: the real
+        # execute_agent_turn runs the engine which moves the instance to RUNNING.
+        inst.state = AgentState.RUNNING
         answer = REAL_LEAF_ANSWER if name == LEAF else 'job answer'
         conv = getattr(inst, 'conversation', None)
         if conv is None:
@@ -619,7 +628,7 @@ def test_run_job_completes_midturn_leaf_tool_and_returns_real_parent_answer(monk
     leaf_conv = pool.instances[LEAF].conversation
     leaf_texts = [m.get('content') if isinstance(m, dict) else m.content for m in leaf_conv]
     # (b) The leaf was suspended, not killed: no killed-tool-result close in its conversation.
-    assert not any('Tool execution skipped' in (t or '') for t in leaf_texts), \
+    assert not any(KILLED_RESULT_MARK in (t or '') for t in leaf_texts), \
         f'leaf got a killed-tool-result close (old contract); texts={leaf_texts}'
     # The re-dispatched result IS present as a FUNCTION result (the turn completed against it).
     func_msgs = [m for m in leaf_conv
@@ -634,17 +643,29 @@ def test_run_job_completes_midturn_leaf_tool_and_returns_real_parent_answer(monk
     assert (last_assistant.get('content') if isinstance(last_assistant, dict)
             else last_assistant.content) == REAL_LEAF_ANSWER
 
-    # (d) NEW CONTRACT: MAIN's call_agent stays OPEN — no FUNCTION result injected and MAIN
-    # stays RUNNING. The leaf's answer flows up naturally when its turn completes; the
-    # restore must NOT force-close a waiting ancestor. (The OLD contract closed it here.)
+    # (d) NEW CONTRACT (BUG_0471 F2): the leaf's REAL answer IS delivered into MAIN's
+    # open call_agent — exactly one FUNCTION result carrying REAL_LEAF_ANSWER under the
+    # open call's function_id — and MAIN is then driven past the call (kicked after the
+    # leaf), ending RUNNING. The restore must NOT leave the parent stranded on a dangling
+    # open call (the OLD contract asserted absence here; that is the stranding this fix
+    # removes).
     main_conv = pool.instances[MAIN].conversation
-    parent_close = [m for m in main_conv
-                    if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
-                    and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
-    assert not parent_close, \
-        f'MAIN call_agent was force-closed on restore (trashed ancestor); main_conv={main_conv}'
+    delivered = [m for m in main_conv
+                 if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                 and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+    assert len(delivered) == 1, \
+        f'MAIN expected exactly ONE delivered call_agent result; got {len(delivered)}; conv={main_conv}'
+    d_extra = delivered[0].get('extra') if isinstance(delivered[0], dict) else delivered[0].extra
+    d_content = delivered[0].get('content') if isinstance(delivered[0], dict) else delivered[0].content
+    assert d_extra.get('function_id') == OPEN_PARENT_FID, \
+        f'delivered result carries the wrong function_id; extra={d_extra}'
+    assert d_content == REAL_LEAF_ANSWER, \
+        f'delivered result is not the leaf REAL answer; content={d_content!r}'
+    kicked = recorded.get('kicked', [])
+    assert LEAF in kicked and MAIN in kicked and kicked.index(LEAF) < kicked.index(MAIN), \
+        f'expected leaf kicked first, then the delivered parent; kicked={kicked}'
     assert pool.instances[MAIN].state == AgentState.RUNNING, \
-        f'MAIN (blocked ancestor) restored as {pool.instances[MAIN].state}, expected RUNNING'
+        f'MAIN restored as {pool.instances[MAIN].state}, expected RUNNING (continued past its call)'
 
 
 def test_run_job_kills_midturn_leaf_tool_when_suspend_disabled(monkeypatch, tmp_path):
@@ -890,6 +911,9 @@ def _stub_midtool_seams_3level(monkeypatch, pool, tmp_path, recorded):
     def execute(pool, name, prompt, ui_cfg):
         recorded.setdefault('kicked', []).append(name)
         inst = pool.instances[name]
+        # Engine L1 entry transition (IDLE->RUNNING), stubbed: the real
+        # execute_agent_turn runs the engine which moves the instance to RUNNING.
+        inst.state = AgentState.RUNNING
         if name == LEAF3:
             answer = REAL_LEAF_ANSWER
         elif name == PARENT3:
@@ -907,21 +931,20 @@ def _stub_midtool_seams_3level(monkeypatch, pool, tmp_path, recorded):
     monkeypatch.setattr(runner_mod, 'execute_agent_turn', execute)
 
 
-def test_run_job_kicks_only_3level_leaf_ancestors_intact(monkeypatch, tmp_path):
-    """NEW CONTRACT (3-level ROOT3 -> PARENT3 -> LEAF3): on swap-back ONLY the leaf is
-    kicked; the two waiting ancestors are restored INTACT.
+def test_run_job_3level_leaf_answer_delivered_bottom_up(monkeypatch, tmp_path):
+    """NEW CONTRACT (BUG_0471 F2, 3-level ROOT3 -> PARENT3 -> LEAF3): the leaf's real
+    answer is delivered BOTTOM-UP on restore. LEAF3's answer lands in PARENT3's open
+    call_agent and PARENT3 is driven; PARENT3's continuation answer then lands in ROOT3's
+    open call_agent and ROOT3 is driven.
 
     The leaf's park-suspended tool call is re-dispatched (its turn resumes against the
-    real result). PARENT3 and ROOT3 — blocked on their open ``call_agent`` — must NOT be
-    driven, their ``call_agent`` must NOT be force-closed, nothing must be injected into
-    their conversations, and they must NOT be collapsed to IDLE: they stay RUNNING exactly
-    as captured, sitting patiently while the leaf finishes. The chain resolves naturally
-    once the leaf's answer lands; we never force it. This is the spec's "save them as they
-    were, load them as they were, kick only the leaf."
+    real result). Every ancestor receives EXACTLY ONE call_agent FUNCTION result carrying
+    the real answer from below (no synthetic killed/orphan placeholder, no duplicate), is
+    driven past the call, and ends RUNNING — never IDLE-collapsed, never left stranded on
+    a dangling open call.
 
-    Non-vacuity: the OLD force-complete path drove PARENT3, closed PARENT3's and ROOT3's
-    ``call_agent`` with answers, and IDLE-collapsed them. Assertions (b)-(d) below fail on
-    that path.
+    Non-vacuity: the OLD leaf-only-kick contract left both ancestors with NO FUNCTION
+    result and their open call_agent dangling forever; assertions (b)-(d) fail on it.
     """
     monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', True)
     pool = _midtool_fleet_3level(tmp_path)
@@ -961,42 +984,42 @@ def test_run_job_kicks_only_3level_leaf_ancestors_intact(monkeypatch, tmp_path):
          'arguments': PENDING_ARGS, 'function_id': PENDING_FID},
     ], f're-dispatch seam not invoked with the leaf pending tool; calls={calls}'
 
-    # (b)-(d) NEW CONTRACT: only the leaf is kicked. PARENT3 and ROOT3 are restored INTACT
-    # — RUNNING, their open call_agent preserved, NOTHING injected, none of them driven.
-    # The chain resolves naturally once the leaf's answer lands; force-unwinding the
-    # ancestors (the OLD behavior) is exactly the trashing this fix removes.
-    for anc, anc_conv in ((PARENT3, pool.instances[PARENT3].conversation),
-                          (ROOT3, pool.instances[ROOT3].conversation)):
-        anc_close = [m for m in anc_conv
-                     if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
-                     and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
-        assert not anc_close, \
-            f'{anc} call_agent force-closed on restore (trashed ancestor); conv={anc_conv}'
-        assert anc not in recorded.get('kicked', []), \
-            f'{anc} spuriously driven; kicked={recorded.get('kicked')}'
-        assert pool.instances[anc].state == AgentState.RUNNING, \
-            f'{anc} (blocked ancestor) restored as {pool.instances[anc].state}, expected RUNNING'
+    # (b) Bottom-up delivery: PARENT3 got LEAF3's real answer under its open call id;
+    #     ROOT3 got PARENT3's continuation answer under its open call id. Exactly one
+    #     delivered result each — no duplicates, no placeholders.
+    def _delivered(name, fid, answer):
+        conv = pool.instances[name].conversation
+        hits = [m for m in conv
+                if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+        assert len(hits) == 1, \
+            f'{name} expected exactly one delivered call_agent result; got {len(hits)}; conv={conv}'
+        extra = hits[0].get('extra') if isinstance(hits[0], dict) else hits[0].extra
+        content = hits[0].get('content') if isinstance(hits[0], dict) else hits[0].content
+        assert extra.get('function_id') == fid, f'{name} delivered wrong function_id; extra={extra}'
+        assert content == answer, f'{name} delivered {content!r}, expected {answer!r}'
 
-    # Only the leaf was kicked — no ancestor was.
+    _delivered(PARENT3, PARENT_FID3, REAL_LEAF_ANSWER)
+    _delivered(ROOT3, ROOT_FID3, PARENT_ANSWER3)
+
+    # (c) No synthetic killed/orphan placeholder text anywhere in the chain.
+    for name in (ROOT3, PARENT3, LEAF3):
+        texts = [m.get('content') if isinstance(m, dict) else m.content
+                 for m in pool.instances[name].conversation]
+        assert not any(KILLED_RESULT_MARK in (t or '') for t in texts), \
+            f'{name} got a killed-tool-result placeholder; texts={texts}'
+
+    # (d) Bottom-up kick order (leaf, then its parent, then the root — the job persona
+    #     runs first); every chain instance ends RUNNING (driven past its delivered
+    #     call), never IDLE-collapsed.
     kicked = recorded.get('kicked', [])
-    assert LEAF3 in kicked and PARENT3 not in kicked and ROOT3 not in kicked, \
-        f'expected only the leaf kicked; kicked={kicked}'
-
-    # (e) STRICT byte-identity (the load-bearing upgrade): each ancestor's FULL state must be
-    #     EXACTLY as it was before the swap — same agent state (RUNNING), same conversation
-    #     (verbatim, open call_agent intact, nothing added/removed/modified), same persisted
-    #     KV — byte-for-byte equal to the pre-park capture. The leaf is the only exception
-    #     (it took the continue kick). Any difference here is a restore-path leak, not a test
-    #     to weaken.
-    for anc in (PARENT3, ROOT3):
-        post = _ancestor_snapshot(
-            pool.instances[anc],
-            getattr(pool.instances[anc], 'conversation', None),
-        )
-        if post != pre[anc]:
-            diff = {k: (pre[anc][k], post[k]) for k in pre[anc] if pre[anc][k] != post[k]}
-            raise AssertionError(
-                f'{anc} NOT byte-identical after swap-back (restore leaked); diffs={diff}')
+    assert LEAF3 in kicked and PARENT3 in kicked and ROOT3 in kicked, \
+        f'expected leaf + both ancestors driven; kicked={kicked}'
+    assert kicked.index(LEAF3) < kicked.index(PARENT3) < kicked.index(ROOT3), \
+        f'expected bottom-up kick order leaf->parent->root; kicked={kicked}'
+    for name in (ROOT3, PARENT3, LEAF3):
+        assert pool.instances[name].state == AgentState.RUNNING, \
+            f'{name} ended {pool.instances[name].state}, expected RUNNING'
 
 
 def test_run_job_suspends_leaf_with_sleeping_intermediate_parent(monkeypatch, tmp_path):
@@ -1034,18 +1057,26 @@ def test_run_job_suspends_leaf_with_sleeping_intermediate_parent(monkeypatch, tm
     # (b) The leaf was suspended, not killed: no killed-tool-result close in its conversation.
     leaf_conv = pool.instances[LEAF3].conversation
     leaf_texts = [m.get('content') if isinstance(m, dict) else m.content for m in leaf_conv]
-    assert not any('Tool execution skipped' in (t or '') for t in leaf_texts), \
+    assert not any(KILLED_RESULT_MARK in (t or '') for t in leaf_texts), \
         f'leaf got a killed-tool-result close (SLEEPING ancestors broke the suspend gate); texts={leaf_texts}'
 
-    # (c) NEW CONTRACT: PARENT3 (a SLEEPING blocked ancestor) is restored INTACT — its
-    # open call_agent still present, nothing injected, and NOT collapsed to IDLE. It
-    # stays blocked on the leaf; the chain resolves naturally once the leaf's answer lands.
+    # (c) NEW CONTRACT (BUG_0471 F2): PARENT3 (a SLEEPING blocked ancestor) is delivered
+    # the leaf's real answer under its open call id, then driven past the call — NOT
+    # collapsed to IDLE and NOT left stranded on a dangling open call.
     parent_conv = pool.instances[PARENT3].conversation
-    parent_close = [m for m in parent_conv
-                    if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
-                    and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
-    assert not parent_close, \
-        f'PARENT3 call_agent force-closed (trashed ancestor); conv={parent_conv}'
+    parent_delivered = [m for m in parent_conv
+                        if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                        and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+    assert len(parent_delivered) == 1, \
+        f'PARENT3 expected exactly one delivered call_agent result; conv={parent_conv}'
+    p_extra = (parent_delivered[0].get('extra') if isinstance(parent_delivered[0], dict)
+               else parent_delivered[0].extra)
+    p_content = (parent_delivered[0].get('content') if isinstance(parent_delivered[0], dict)
+                 else parent_delivered[0].content)
+    assert p_extra.get('function_id') == PARENT_FID3 and p_content == REAL_LEAF_ANSWER, \
+        f'PARENT3 delivery mismatch; extra={p_extra}, content={p_content!r}'
+    assert PARENT3 in recorded.get('kicked', []), \
+        f'PARENT3 not driven past its delivered call; kicked={recorded.get('kicked')}'
     assert pool.instances[PARENT3].state != AgentState.IDLE, \
         f'PARENT3 (blocked ancestor) collapsed to IDLE; state={pool.instances[PARENT3].state}'
 
@@ -1103,14 +1134,15 @@ def _swap_interrupt_fleet(tmp_path, *, parent_state=AgentState.RUNNING):
     return p
 
 
-def test_run_job_preserves_swap_interrupted_ancestor_running_byte_identical(monkeypatch, tmp_path):
-    """BUG_0471 e2e: a 2-level chain whose LEAF is swap-broken (flagged, off-stack, tail =
-    answered tool + no prose). The RUNNING ancestor must stay WAITING (non-IDLE), its
-    call_agent OPEN, and its persisted state byte-identical — no "terminated with a tool
-    result" harvest, nothing injected, leaf-only kick.
+def test_run_job_swap_interrupted_ancestor_running_continues_with_answer(monkeypatch, tmp_path):
+    """BUG_0471 e2e (THE live repro shape): a 2-level chain whose LEAF is swap-broken
+    (flagged, off active_stack, tail = answered tool result + no final prose). Fix B keeps
+    the parent edge alive at park, so MAIN is preserved (never force-halted / collapsed)
+    with its open call_agent; on restore the leaf is continued and its REAL answer is
+    delivered into MAIN's open call_agent, and MAIN is driven past the call.
 
     Non-vacuity: without Fix B the off-stack child emits no edge → MAIN (RUNNING) is
-    force-halted to IDLE and its open call_agent killed-closed → the state and byte-identity
+    force-halted to IDLE and its open call_agent killed-closed → the state and delivery
     assertions below fail.
     """
     monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', True)
@@ -1118,8 +1150,8 @@ def test_run_job_preserves_swap_interrupted_ancestor_running_byte_identical(monk
     recorded = {}
     _stub_midtool_seams(monkeypatch, pool, tmp_path, recorded)
 
-    # Pre-park baseline: MAIN's EXACT persisted state (log-verbatim conv + state + KV).
-    pre = _ancestor_snapshot(pool.instances[MAIN], _load_log_msgs(tmp_path / 'main.jsonl'))
+    # Pre-park baseline: MAIN's log-verbatim conversation (what restore must preserve).
+    pre_conv = _canon_conv(_load_log_msgs(tmp_path / 'main.jsonl'))
 
     result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
     assert result['status'] == 'ok', result
@@ -1129,42 +1161,54 @@ def test_run_job_preserves_swap_interrupted_ancestor_running_byte_identical(monk
     assert main_inst.state != AgentState.IDLE, \
         f'MAIN (swap-broken ancestor) collapsed to IDLE; state={main_inst.state}'
 
-    # (2) MAIN's call_agent stays OPEN: no call_agent FUNCTION result was force-injected.
+    # (2) NEW CONTRACT: the leaf's real answer IS delivered into MAIN's open call_agent —
+    # exactly one call_agent FUNCTION under the open call's function_id, carrying the
+    # leaf's answer. No synthetic killed/orphan close anywhere in the chain.
     main_conv = main_inst.conversation
-    parent_close = [m for m in main_conv
-                    if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
-                    and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
-    assert not parent_close, \
-        f'MAIN call_agent force-closed (trashed ancestor); main_conv={main_conv}'
+    delivered = [m for m in main_conv
+                 if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                 and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+    assert len(delivered) == 1, \
+        f'MAIN expected exactly one delivered call_agent result; got {len(delivered)}; conv={main_conv}'
+    d_extra = delivered[0].get('extra') if isinstance(delivered[0], dict) else delivered[0].extra
+    d_content = delivered[0].get('content') if isinstance(delivered[0], dict) else delivered[0].content
+    assert d_extra.get('function_id') == OPEN_PARENT_FID, f'wrong function_id; extra={d_extra}'
+    assert d_content == REAL_LEAF_ANSWER, f'delivered {d_content!r}, expected REAL_LEAF_ANSWER'
+    for name in (MAIN, LEAF):
+        texts = [m.get('content') if isinstance(m, dict) else m.content
+                 for m in pool.instances[name].conversation]
+        assert not any(KILLED_RESULT_MARK in (t or '') for t in texts), \
+            f'{name} got a killed-tool-result placeholder; texts={texts}'
 
-    # (3) The swap-truncated leaf was NOT harvested with the "terminated with a tool result"
-    # WARNING (Change 2/2d): the string appears nowhere in the leaf's rebuilt conversation.
+    # (3) No other restore leak: MAIN's conversation is its pre-park baseline PLUS exactly
+    # the one delivered result (canonicalized prefix compare).
+    post_conv = _canon_conv(main_conv)
+    assert post_conv[:len(pre_conv)] == pre_conv, \
+        f'MAIN pre-park messages mutated; pre={pre_conv}, post={post_conv}'
+
+    # (4) The swap-truncated leaf was NOT harvested with the "terminated with a tool
+    # result" WARNING (Change 2/2d): the string appears nowhere in the leaf's conversation.
     leaf_texts = [m.get('content') if isinstance(m, dict) else m.content
                   for m in pool.instances[LEAF].conversation]
     assert not any('terminated with a tool result' in (t or '') for t in leaf_texts), \
         f'"terminated with a tool result" leaked into leaf conv; texts={leaf_texts}'
 
-    # (4) Byte-identity: MAIN restored EXACTLY as before the swap (state + conv + KV).
-    post = _ancestor_snapshot(main_inst, getattr(main_inst, 'conversation', None))
-    if post != pre:
-        diff = {k: (pre[k], post[k]) for k in pre if pre[k] != post[k]}
-        raise AssertionError(f'MAIN NOT byte-identical after swap-back (restore leaked); diffs={diff}')
-
-    # (5) Leaf-only kick: the ancestor was never driven.
+    # (5) MAIN continues: kicked after the leaf, ends RUNNING (never IDLE-stranded).
     kicked = recorded.get('kicked', [])
-    assert LEAF in kicked and MAIN not in kicked, \
-        f'expected only the leaf kicked; kicked={kicked}'
+    assert LEAF in kicked and MAIN in kicked and kicked.index(LEAF) < kicked.index(MAIN), \
+        f'expected leaf kicked first, then the delivered parent; kicked={kicked}'
+    assert main_inst.state == AgentState.RUNNING, \
+        f'MAIN ended {main_inst.state}, expected RUNNING (continued past its call)'
 
 
-def test_run_job_preserves_swap_interrupted_ancestor_as_waiting_sleeping(monkeypatch, tmp_path):
-    """BUG_0471 e2e (contract-correct restore outcome): the swap-interrupted ancestor is
-    restored WAITING — SLEEPING (non-IDLE) with its open call_agent — and byte-identical;
-    only the leaf is kicked. Models the post-Fix-A SLEEPING state; Fix B keeps it out of the
-    Phase 5e IDLE-collapse. This deliberately does NOT assert any FUNCTION injected into the
-    ancestor (the forbidden 3b) and does NOT assert leaf->parent delivery.
+def test_run_job_swap_interrupted_ancestor_as_waiting_sleeping_continues(monkeypatch, tmp_path):
+    """BUG_0471 e2e: the same swap-broken chain with the ancestor captured SLEEPING (the
+    post-Fix-A waiting state). Fix B keeps it out of the Phase-5e IDLE-collapse at park;
+    on restore the leaf's real answer is delivered into its open call_agent and it is
+    driven past the call — SLEEPING ancestors are not left stranded either.
 
-    Non-vacuity: without Fix B the edge is absent → Phase 5e collapses the SLEEPING ancestor
-    to IDLE → the state assertion fails.
+    Non-vacuity: without Fix B the edge is absent → Phase 5e collapses the SLEEPING
+    ancestor to IDLE and the delivery assertions fail.
     """
     monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', True)
     pool = _swap_interrupt_fleet(tmp_path, parent_state=AgentState.SLEEPING)
@@ -1173,33 +1217,43 @@ def test_run_job_preserves_swap_interrupted_ancestor_as_waiting_sleeping(monkeyp
 
     pre = _ancestor_snapshot(pool.instances[MAIN], _load_log_msgs(tmp_path / 'main.jsonl'))
     assert pre['state'] == AgentState.SLEEPING, f'baseline not SLEEPING; got {pre['state']}'
+    # Pre-park baseline conversation, captured BEFORE run_job (the run appends the
+    # delivered result + mirror lines to main.jsonl, so a post-run read is not a baseline).
+    pre_conv = _canon_conv(_load_log_msgs(tmp_path / 'main.jsonl'))
 
     result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
     assert result['status'] == 'ok', result
 
     main_inst = pool.instances[MAIN]
-    # (1) Restored WAITING: still SLEEPING (non-IDLE), its call_agent open.
-    assert main_inst.state == AgentState.SLEEPING, \
-        f'MAIN (swap-broken ancestor) not preserved as waiting SLEEPING; state={main_inst.state}'
-
-    # (2) Nothing injected into the ancestor — call_agent stays OPEN (no forbidden 3b append).
+    # (1) Delivered + driven: the leaf's real answer lands under MAIN's open call id and
+    # MAIN ends RUNNING (the SLEEPING ancestor was not left stranded on a dangling call).
     main_conv = main_inst.conversation
-    parent_close = [m for m in main_conv
-                    if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
-                    and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
-    assert not parent_close, \
-        f'MAIN call_agent force-closed (trashed ancestor); main_conv={main_conv}'
+    delivered = [m for m in main_conv
+                 if (m.get('role') if isinstance(m, dict) else m.role) == FUNCTION
+                 and (m.get('name') if isinstance(m, dict) else m.name) == 'call_agent']
+    assert len(delivered) == 1, \
+        f'MAIN expected exactly one delivered call_agent result; got {len(delivered)}; conv={main_conv}'
+    d_extra = delivered[0].get('extra') if isinstance(delivered[0], dict) else delivered[0].extra
+    d_content = delivered[0].get('content') if isinstance(delivered[0], dict) else delivered[0].content
+    assert d_extra.get('function_id') == OPEN_PARENT_FID and d_content == REAL_LEAF_ANSWER, \
+        f'MAIN delivery mismatch; extra={d_extra}, content={d_content!r}'
+    assert main_inst.state == AgentState.RUNNING, \
+        f'MAIN ended {main_inst.state}, expected RUNNING (continued past its call)'
 
-    # (3) Byte-identity: MAIN restored EXACTLY as before the swap.
-    post = _ancestor_snapshot(main_inst, getattr(main_inst, 'conversation', None))
-    if post != pre:
-        diff = {k: (pre[k], post[k]) for k in pre if pre[k] != post[k]}
-        raise AssertionError(f'MAIN NOT byte-identical after swap-back; diffs={diff}')
+    # (2) No synthetic killed/orphan close; pre-park messages preserved verbatim.
+    for name in (MAIN, LEAF):
+        texts = [m.get('content') if isinstance(m, dict) else m.content
+                 for m in pool.instances[name].conversation]
+        assert not any(KILLED_RESULT_MARK in (t or '') for t in texts), \
+            f'{name} got a killed-tool-result placeholder; texts={texts}'
+    post_conv = _canon_conv(main_conv)
+    assert post_conv[:len(pre_conv)] == pre_conv, \
+        f'MAIN pre-park messages mutated; pre={pre_conv}, post={post_conv}'
 
-    # (4) Leaf-only kick — the SLEEPING ancestor is never driven / relaunched.
+    # (3) Leaf kicked first, then the delivered parent.
     kicked = recorded.get('kicked', [])
-    assert LEAF in kicked and MAIN not in kicked, \
-        f'expected only the leaf kicked; kicked={kicked}'
+    assert LEAF in kicked and MAIN in kicked and kicked.index(LEAF) < kicked.index(MAIN), \
+        f'expected leaf kicked first, then the delivered parent; kicked={kicked}'
 
 
 def test_run_job_swap_interrupt_flag_off_is_inert(monkeypatch, tmp_path):
