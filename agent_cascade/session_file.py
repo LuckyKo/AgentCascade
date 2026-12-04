@@ -186,29 +186,48 @@ def load_session_file(path) -> Optional[SessionFile]:
     return SessionFile.from_dict(raw)
 
 
-def resolve_active_log_path(sf: SessionFile, log_dir) -> str:
-    """Resolve a manifest's ``active_log_path`` to a concrete ``*.jsonl`` path (BUG_0473 P3).
+def resolve_log_pointer(pointer, log_dir) -> str:
+    """Resolve one log pointer (absolute or relative to ``log_dir``) to a path string.
 
-    The single source of truth for "where is the session's active log", so the P0 mint, the P2
-    listing (``api_server``) and the loader (``session_io``) can never drift on base semantics:
+    The base-resolution primitive shared by :func:`resolve_active_log_path` (BUG_0473 P3) and
+    the FTS chapter-pointer enumeration (BUG_0473 P4), so an ``active_log_path`` and a
+    ``chapter_log_paths`` entry can never disagree on spelling:
 
     - absolute pointer  -> used as-is;
     - relative pointer  -> resolved against ``log_dir`` (the instance log dir the manifest's
       ``sessions/`` subdir hangs off);
-    - empty pointer     -> the P0 co-location fallback ``log_dir/<session_id>.jsonl``.
+    - empty pointer     -> ``''``.
+
+    Returns a path string; existence is the caller's decision.
+    """
+    raw = pointer or ''
+    if not raw:
+        return ''
+    path = Path(raw)
+    if path.is_absolute():
+        return str(path)
+    if log_dir is not None:
+        return str(Path(log_dir) / raw)
+    return str(path)
+
+
+def resolve_active_log_path(sf: SessionFile, log_dir) -> str:
+    """Resolve a manifest's ``active_log_path`` to a concrete ``*.jsonl`` path (BUG_0473 P3).
+
+    The single source of truth for "where is the session's active log", so the P0 mint, the P2
+    listing (``api_server``) and the loader (``session_io``) can never drift on base semantics.
+    The absolute/relative resolution is shared with the FTS chapter pointers via
+    :func:`resolve_log_pointer`; this adds the one active-log-specific rule — an empty pointer
+    falls back to the P0 co-location ``log_dir/<session_id>.jsonl``.
 
     Returns a path string; existence is the caller's decision (the listing needs it, the loader
     does not). Returns ``''`` only when there is no pointer and no resolvable base.
     """
-    base = Path(log_dir) if log_dir is not None else None
-    active = (sf.active_log_path or '')
-    if active:
-        p = Path(active)
-        if p.is_absolute():
-            return str(p)
-        return str(base / p) if base is not None else str(p)
-    if base is not None and sf.session_id:
-        return str(base / f'{sf.session_id}.jsonl')   # P0 co-located the log beside its manifest
+    resolved = resolve_log_pointer(sf.active_log_path, log_dir)
+    if resolved:
+        return resolved
+    if log_dir is not None and sf.session_id:
+        return str(Path(log_dir) / f'{sf.session_id}.jsonl')   # P0 co-located the log beside its manifest
     return ''
 
 
