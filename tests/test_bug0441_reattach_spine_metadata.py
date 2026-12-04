@@ -42,8 +42,9 @@ def _write_log(path, meta, n_msgs):
 
 def test_reattach_preserves_l2_spine_manifest(tmp_path):
     """The l2_spine manifest (plus caption) from the origin log's line-1 metadata
-    must be carried into the reopened logger, and current_log_path must point to
-    the NEW materialised copy (not the origin)."""
+    must be carried into the reopened logger. Reattach is IN-PLACE (BUG_0473 P1 /
+    BUG_0476 removed copy-on-reattach): the logger reopens the origin file and appends
+    a restored_from marker, so current_log_path == the origin path."""
     p = PoolDouble(log_dir=tmp_path)
     inst = make_instance(ROOT, agent_class='orchestrator', cfg=None)
 
@@ -56,9 +57,9 @@ def test_reattach_preserves_l2_spine_manifest(tmp_path):
     # The manifest (2 entries) survives the restart.
     assert meta['l2_spine'] == _SPINE
     assert meta['caption'] == 'session caption'
-    # Path bookkeeping: current_log_path points to the new copy, not the origin.
+    # In-place reattach: current_log_path points back to the origin file (no copy).
     assert meta['current_log_path'] == new_logger.log_path
-    assert Path(new_logger.log_path).name != origin.name
+    assert Path(new_logger.log_path).name == origin.name
 
 
 def test_reattach_without_spine_key_is_clean(tmp_path):
