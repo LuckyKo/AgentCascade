@@ -806,12 +806,15 @@ def _blocking_edges(instances: Dict[str, Any], active_stack: List[tuple]) -> Lis
     # active_stack before capture, so the on_stack pass above emits NO parent->child edge and
     # the swap-interrupted ancestor collapses to IDLE across park/restore (the lower-branch-
     # node strand). Emit the edge from the child's parent_instance regardless of stack
-    # membership, but ONLY for a child flagged _run_interrupted_by_swap (set only under
-    # ENABLE_STACK_SWAP). One edge feeds all three consumers: park blocked_parents, persisted
+    # membership, but ONLY for a child a park primitive truncated: the run-loop swap gate
+    # (_run_interrupted_by_swap, the clean-wind-down sub-case) or a park force-halt/suspend
+    # (_park_truncated — the grace-expiry sub-case, which _force_halt_turn ALSO adds to
+    # _halted_instances, so it needs its own leg here). Both markers are written only under
+    # ENABLE_STACK_SWAP. One edge feeds all three consumers: park blocked_parents, persisted
     # ps.blocking_calls, and restore Phase 5e skip_names (which keys on blocking_calls ALONE,
-    # not the restored stack) → the captured-SLEEPING ancestor survives non-IDLE.
+    # not the restored stack) → the captured ancestor survives non-IDLE.
     # Gate = ENABLE_STACK_SWAP (BUG_0471 POLISH #5): aligned with Fix A and the marker-set
-    # site, NOT SUSPEND_NESTED_CHAIN_ON_PARK. The two MUST share a gate or the documented-legal
+    # sites, NOT SUSPEND_NESTED_CHAIN_ON_PARK. The two MUST share a gate or the documented-legal
     # combo (swap ON, suspend OFF) preserves the ancestor SLEEPING run-side then drops the edge
     # park-side → re-strand. The per-child marker check inside keeps this inert off-swap.
     # Byte-identity: inert for the synthetic tests — they never set the marker, and their
@@ -821,7 +824,11 @@ def _blocking_edges(instances: Dict[str, Any], active_stack: List[tuple]) -> Lis
         for name, child in instances.items():
             if name in on_stack:
                 continue
-            if not _safe_get(child, '_run_interrupted_by_swap', False):
+            # Strict `is True`: the markers are literal True/False in production, so a
+            # MagicMock double (truthy auto-attribute) does not mint a spurious edge.
+            truncated = (_safe_get(child, '_run_interrupted_by_swap', False) is True
+                         or _safe_get(child, '_park_truncated', False) is True)
+            if not truncated:
                 continue
             parent = _safe_get(child, 'parent_instance')
             if parent and parent in instances and not _safe_get(instances[parent], 'is_terminated', False):

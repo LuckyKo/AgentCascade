@@ -8,7 +8,7 @@ and api_integration.py (root agent recovery).
 import re
 import time
 
-from agent_cascade.compression.helpers import _has_prose_text, extract_instance_output
+from agent_cascade.compression.helpers import extract_instance_output
 from agent_cascade.utils.utils import extract_text_from_message
 from agent_cascade.log import logger
 from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
@@ -24,13 +24,15 @@ class ChildAgentFailedError(Exception):
 
 class ChildAgentInterruptedBySwap(Exception):
     """BUG_0471: raised by run_child_core when a child's run was TRUNCATED — not
-    completed — and has no real final answer to deliver:
+    completed — and has no real final answer to deliver. The refusal keys on the
+    truncation MARKER alone (never on the shape of the child's output):
 
     * park-truncated (REOPEN): the park primitives (snapshot._force_halt_turn /
-      _suspend_turn) stamped ``instance._park_truncated`` — fires even when the child
-      emitted progress prose before the park cut it; or
-    * swap-gate-truncated: ``instance._run_interrupted_by_swap`` is set AND the child
-      ends on an already-answered tool result with no prose anywhere.
+      _suspend_turn) stamped ``instance._park_truncated`` — this fires even when the
+      child emitted progress prose before the park cut it, and even for a park-forced
+      halt that lands in ``_halted_instances``; or
+    * swap-gate-truncated: ``instance._run_interrupted_by_swap`` is set (the run-loop
+      swap gate's clean-wind-down marker).
 
     Harvesting such a truncated run would close the parent's still-open ``call_agent``
     with a fake completion ("terminated with a tool result" WARNING / "[Agent 'X'
@@ -453,17 +455,21 @@ def run_child_core(
     #       wind-down sets the swap flag (NOT _park_truncated), and a progress-prose child
     #       defeats any no-prose predicate — so keying on the marker alone is what closes it.
     # Guard (BUG_0471 POLISH #1): a USER-stopped or TERMINATED child is dead — restore will
-    # never continue it — so it must NOT raise here (that would strand the parent on an open
-    # call_agent against a dead child). Fall through to the was_terminated/was_stopped
-    # ChildAgentFailedError dismiss path below, exactly as before this fix.
+    # never continue it — so the SWAP leg must NOT raise for it (that would strand the parent
+    # on an open call_agent against a dead child). Fall through to the
+    # was_terminated/was_stopped ChildAgentFailedError dismiss path below.
+    # A PARK-forced halt is exempt from that exclusion: it stamps _park_truncated, and that
+    # marker is written ONLY by the park primitives (snapshot._mark_park_truncated via
+    # _force_halt_turn/_suspend_turn, itself ENABLE_STACK_SWAP-gated) — a user /stop never
+    # reaches it, so `_park_truncated is True` unambiguously means "the park truncated this
+    # child", which outranks the halted-set membership the force-halt itself added.
     # Strict `is True`: the markers are only ever set to the literal True/False in
     # production, so a MagicMock test double (whose getattr returns a truthy mock, not
     # False) does NOT fire a leg — a bare truthiness check would raise here for any
     # mock-backed instance and break the AFK/system-error harvest paths.
     _park_truncated = getattr(inst, '_park_truncated', False) is True
     _swap_truncated = getattr(inst, '_run_interrupted_by_swap', False) is True
-    if (not (was_stopped or was_terminated)
-            and (_park_truncated or _swap_truncated)):
+    if _park_truncated or (not (was_stopped or was_terminated) and _swap_truncated):
         logger.info(
             f"{prefix} child '{instance_name}' was truncated "
             f"(park={_park_truncated} swap={_swap_truncated}) — not harvesting; "

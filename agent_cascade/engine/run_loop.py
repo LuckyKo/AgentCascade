@@ -767,8 +767,8 @@ class RunLoopMixin:
             instance._run_interrupted_by_swap = False
         # BUG_0471 REOPEN: run_child_core READS _park_truncated unconditionally (the guard leg), so
         # the run-start reset must ALSO be unconditional — a live ENABLE_STACK_SWAP ON->OFF toggle on
-        # a persisted instance would otherwise leave a stale True, and the new guard leg (unlike the
-        # swap-gate leg, which needs the extra no-prose term) would then refuse a NORMAL completion
+        # a persisted instance would otherwise leave a stale True, and the guard leg (which keys on the
+        # marker alone) would then refuse a NORMAL completion
         # and strand the parent on an open call_agent. Mirrors the _preserve_waiting_ancestor reset below.
         instance._park_truncated = False
         # BUG_0471 POLISH: _run_finalize READS _preserve_waiting_ancestor unconditionally, so the

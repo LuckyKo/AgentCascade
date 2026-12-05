@@ -340,6 +340,30 @@ def _mirror_function_record(pool, parent_name: str, fn_msg: Message) -> None:
         logger.warning('[JOB] failed to mirror delivered answer for %s', parent_name, exc_info=True)
 
 
+def _warn_park_truncated_strand(pool, leaf_name: str, parent_name: Optional[str], reason: str) -> None:
+    """BUG_0471 F3b: make a park-truncated leaf's undelivered answer LOUD, never silent.
+
+    When the delivery path cannot hand the leaf's answer to its parent (no parent edge,
+    no deliverable answer, or no open ``call_agent`` to answer), the parent would otherwise
+    keep its stale state and its dangling ``call_agent`` with nothing in the log to show
+    for it. Only a PARK-TRUNCATED leaf is reported: for every other shape (a clean chain
+    whose leaf simply has no answer, a terminated parent, a flag-off pool) the bail-out is
+    by design and stays silent.
+
+    The re-drive of a truncated leaf's interrupted turn belongs to the seamless
+    park/restore plan (it needs the leaf's execution frame re-created), so this reports and
+    leaves the parent as-is rather than forcing a half-resume.
+    """
+    leaf_inst = pool.get_instance(leaf_name)
+    if getattr(leaf_inst, '_park_truncated', False) is not True:
+        return
+    logger.warning(
+        '[JOB] leaf %s was park-truncated and its answer could not be delivered to %s '
+        '(%s); parent left with its open call_agent for the seamless park/restore re-drive.',
+        leaf_name, parent_name or '<no parent edge>', reason,
+    )
+
+
 def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[dict], ui_cfg,
                                    *, send_queue=None, loop=None) -> None:
     """BUG_0471 F2: deliver the finished leaf's REAL answer into its parent's still-open
@@ -381,10 +405,14 @@ def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[di
         None,
     )
     if parent_name is None:
+        _warn_park_truncated_strand(pool, leaf_name, None, 'no parent edge in blocking_calls')
         return
     parent_inst = pool.get_instance(parent_name)
     leaf_inst = pool.get_instance(leaf_name)
     if parent_inst is None or leaf_inst is None or getattr(parent_inst, 'is_terminated', False):
+        _warn_park_truncated_strand(
+            pool, leaf_name, parent_name,
+            'parent or leaf missing/terminated at delivery time')
         return
 
     # 2. Harvest the leaf's finished answer (conversation read under its compression
@@ -401,6 +429,7 @@ def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[di
         # than delivered a wrong/garbled answer.
         logger.debug('[JOB] leaf %s produced no deliverable answer; parent %s left open',
                      leaf_name, parent_name)
+        _warn_park_truncated_strand(pool, leaf_name, parent_name, 'no deliverable answer')
         return
 
     # 3-4. Append the answer under the parent's still-open trailing call_agent (the
@@ -410,6 +439,8 @@ def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[di
     # coherence-load-bearing, a silent miss re-strands the chain).
     fn_msg = _append_open_call_agent_result(parent_inst, answer)
     if fn_msg is None:
+        _warn_park_truncated_strand(pool, leaf_name, parent_name,
+                                    'parent has no open trailing call_agent')
         return
     _mirror_function_record(pool, parent_name, fn_msg)
 
@@ -532,6 +563,12 @@ def resume_restored_chain(
     if has_parent:
         _deliver_leaf_answer_to_parent(pool, leaf_name, blocking_calls, ui_cfg,
                                        send_queue=send_queue, loop=loop)
+    else:
+        # BUG_0471 F3b: no edge means the delivery is never even attempted, so this is the
+        # one place a park-truncated leaf's strand can go completely unreported — the leaf
+        # is kicked, the parent keeps its dangling call_agent, and nothing is logged.
+        _warn_park_truncated_strand(pool, leaf_name, None,
+                                    'no parent edge: delivery not attempted')
 
 
 def run_job(
