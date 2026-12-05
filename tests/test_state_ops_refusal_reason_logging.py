@@ -364,6 +364,14 @@ class TestKvSaveCircuitBreaker:
         state_ops.save_state(BASE, MODEL, 'Maine', session_digest=DIGEST)
         assert len(urls) == 3, f'saves resume immediately after a success: {urls}'
 
+        # Pin the close path directly: a 200 while the window is open is unreachable via
+        # save_state (the gate suppresses it), so assert _kv_save_breaker_close pops.
+        key = ('http://127.0.0.1:1234', MODEL)
+        state_ops._kv_save_breaker_trip(key)
+        assert key in breaker_reset, 'trip must open the window'
+        state_ops._kv_save_breaker_close(key)
+        assert key not in breaker_reset, 'close must pop the entry'
+
     def test_reset_helper_clears_entries(self, monkeypatch, breaker_reset):
         urls = _save_posts(monkeypatch, _FakeResponse(409, DIGEST_REFUSAL))
 
