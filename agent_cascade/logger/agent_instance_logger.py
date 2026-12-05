@@ -34,6 +34,26 @@ _timestamp_lock = threading.Lock()
 _SHRINK_GUARD_RATIO = 0.5
 
 
+def is_sealed_chapter(path: str) -> bool:
+    """Return True iff ``path`` is a sealed chapter log (BUG_0472 P0).
+
+    A sealed chapter is an ordinary top-level log file in the logs dir,
+    distinguished from a live session log SOLELY by its line-1 metadata
+    carrying ``sealed: true`` (plus ``chapter_of``). Any I/O or parse error
+    means "not a sealed chapter" — callers must never mistake an unreadable
+    or missing file for history.
+    """
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            first_line = f.readline().strip()
+        if not first_line:
+            return False
+        line1 = json.loads(first_line)
+        return bool(line1.get('metadata', {}).get('sealed'))
+    except Exception:
+        return False
+
+
 def _next_unique_timestamp() -> str:
     """Generate a strictly increasing timestamp string (microsecond resolution + monotonic counter).
 
@@ -198,6 +218,129 @@ class AgentInstanceLogger:
             return
         if caption:
             self.data['metadata']['caption'] = caption
+
+    # ── Chapter rotation (BUG_0472 P0; called only behind settings.LOG_CHAPTERS_ENABLED) ──
+
+    def seal_current_as_chapter(self, chapter_of: Optional[str] = None) -> str:
+        """Seal the current log as an immutable chapter (BUG_0472 P0).
+
+        Sets ``sealed: true`` (and ``chapter_of`` when given) in the in-memory
+        metadata AND persists the flag to line-1 on disk via a full-file atomic
+        rewrite, then flushes and closes the cached handle. NO file move — the
+        chapter stays top-level in the logs dir and is distinguished from a
+        live session log only by its line-1 ``sealed`` flag (see
+        ``is_sealed_chapter``).
+
+        A ``<name>.jsonl.lock`` sibling is held for the duration of the rewrite
+        (BUG_0472 plan §P0): log_retention skips locked files, so a sweep can
+        never age-pack a log mid-seal.
+
+        SNAPSHOT-CAVEAT (must be resolved at P2 wiring): the rewrite changes
+        bytes INSIDE line-1, which sits inside any snapshot's pinned prefix
+        (``snapshot.validate_log_reference`` hashes ``bytes[:offset]`` incl.
+        line-1). A snapshot captured BEFORE the seal therefore fails validation
+        AFTER it. P2 must either exclude sealed chapters from snapshotting,
+        re-capture the reference at the seal boundary, or rely on the BUG_0473
+        session-file pointers moving the pin off log line-1.
+
+        Raises:
+            RuntimeError: if the on-disk seal cannot be persisted — the
+                in-memory flags are rolled back so the logger never sits in a
+                half-sealed state (memory says sealed, disk says live).
+
+        Returns:
+            The (unchanged) log path of the sealed chapter.
+        """
+        with self._write_lock:
+            had_sealed = 'sealed' in self.data['metadata']
+            had_chapter_of = 'chapter_of' in self.data['metadata']
+            self.data['metadata']['sealed'] = True
+            if chapter_of is not None:
+                self.data['metadata']['chapter_of'] = chapter_of
+            # Close the handle first so the os.replace inside the atomic write
+            # cannot hit an open handle on the target (Windows sharing violation).
+            self.close()
+            lock_path = str(self.log_path) + '.lock'
+            try:
+                open(lock_path, 'a').close()          # retention skip-marker; removed in finally
+                with open(self.log_path, 'r', encoding='utf-8') as f:
+                    existing_lines = f.readlines()
+                meta_line = json.dumps({'metadata': self.data['metadata']}, ensure_ascii=False) + '\n'
+                if not self._atomic_write_lines([meta_line] + existing_lines[1:]):
+                    raise OSError('atomic write of the sealed line-1 failed')
+            except Exception as e:
+                # Roll back the in-memory flags: a failed on-disk seal must not
+                # leave is_sealed_chapter() disagreeing with tracked metadata.
+                if not had_sealed:
+                    self.data['metadata'].pop('sealed', None)
+                if not had_chapter_of:
+                    self.data['metadata'].pop('chapter_of', None)
+                logger.error(f"Failed to seal chapter {self.log_path}: {e}")
+                raise RuntimeError(f"Failed to persist sealed flag for {self.log_path}: {e}") from e
+            finally:
+                try:
+                    os.remove(lock_path)
+                except OSError:
+                    pass
+            return self.log_path
+
+    def rotate_to_new_log(self, new_log_path: str, new_metadata: Dict, working_set: List) -> bool:
+        """Rotate to a fresh working-set log (BUG_0472 P0).
+
+        Single atomic re-point: closes the old handle, swaps ``log_path`` to the
+        new head, installs ``new_metadata`` (deep-copied by the CALLER — it
+        carries ``original_log_path``, ``l2_spine``, ``caption``, the folder
+        snapshots, etc.) with ``current_log_path`` re-asserted, and writes the
+        new line-1 metadata followed by the formatted working-set lines via
+        ``_atomic_write_lines`` — the same line shape a normal log contains.
+
+        In-memory state is reconciled (``data['history']`` = the formatted
+        working set, ``_file_history_synced = True``) so the next
+        ``update_history``/FINAL_SYNC sees ``len(history) == len(conversation)``
+        and does not re-log the conversation. If the write fails, every
+        mutation (path/metadata/_initialized) is rolled back — the logger stays
+        on the old log.
+
+        Note: deliberately does NOT go through ``rewrite_log_with_history`` —
+        the post-rotation working set is legitimately SMALLER than the tracked
+        history, so the shrink guard would refuse it. Do not reuse this method
+        as a truncation tool. No ``.jsonl.lock`` sibling is held here: the new
+        head is freshly written (retention's freshness guard skips it) and the
+        prior log was just sealed under its own lock.
+
+        Returns:
+            True on success, False if the atomic write failed.
+        """
+        with self._write_lock:
+            self.close()
+            prev_log_path = self.log_path
+            prev_metadata = self.data['metadata']
+            prev_initialized = self._initialized
+            self.log_path = new_log_path
+            self.data['metadata'] = new_metadata
+            # Re-assert after the caller-supplied merge, mirroring the __init__
+            # base_metadata path (Bug 3): the dict may carry the OLD path.
+            self.data['metadata']['current_log_path'] = new_log_path
+            self._initialized = True
+            try:
+                formatted_msgs = [self._format_message(m) for m in working_set]
+                lines = [json.dumps({'metadata': self.data['metadata']}, ensure_ascii=False) + '\n']
+                for msg in formatted_msgs:
+                    lines.append(json.dumps(msg, ensure_ascii=False) + '\n')
+                if not self._atomic_write_lines(lines):
+                    raise OSError('atomic write of the rotated log failed')
+            except Exception as e:
+                # Roll back to the pre-rotation state so a failed write leaves
+                # the logger on its old log rather than a half re-point.
+                self.log_path = prev_log_path
+                self.data['metadata'] = prev_metadata
+                self._initialized = prev_initialized
+                logger.error(f"Failed to rotate agent log to {new_log_path}: {e}")
+                return False
+            # Mirror what was written to disk (same shape rewrite_log_with_history uses).
+            self.data['history'] = formatted_msgs
+            self._file_history_synced = True
+            return True
 
     @classmethod
     def copy_session_file(cls, source_path: str, log_dir: str, agent_class: str, instance_name: str) -> str:
