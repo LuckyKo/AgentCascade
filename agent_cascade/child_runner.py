@@ -41,21 +41,6 @@ class ChildAgentInterruptedBySwap(Exception):
     pass
 
 
-def _conv_ends_on_answered_tool_no_prose(messages) -> bool:
-    """True iff the conversation tail is an already-answered FUNCTION (tool) result with
-    NO final assistant prose anywhere — the exact BUG_0471 boundary extract_instance_output
-    would emit its WARNING for. Used to decide whether a swap-interrupted child is a
-    truncated mid-tool run (raise, keep parent's call open) vs. one that already produced
-    its final answer (harvest normally)."""
-    if not messages:
-        return False
-    last = messages[-1]
-    last_role = last.get('role', '') if isinstance(last, dict) else getattr(last, 'role', '')
-    if last_role != FUNCTION:
-        return False
-    return not any(_has_prose_text(m) for m in messages)
-
-
 # AFK Admin [TASK]…[END] block parser. The AFK Admin prompt requires the final message to
 # end with a [TASK]…[END] block; the dispatch extracts only that block and posts it to the
 # root as a normal call_agent task. When no block is present, the whole final message is
@@ -457,12 +442,16 @@ def run_child_core(
     # leaves the parent's still-open call_agent intact for restore continuation instead of
     # closing it with extract_instance_output's fallback body (the fake "[Agent 'X' Completed
     # …]" wrapper / "terminated with a tool result" WARNING) and losing the real answer.
-    # Two independent legs (either fires the refusal):
+    # A child is truncated (NOT completed) when EITHER marker is set, REGARDLESS of progress
+    # prose — the refusal must key on the marker ALONE, not on the absence of prose:
     #   (a) park-truncated: the park primitives (snapshot._force_halt_turn / _suspend_turn)
-    #       stamped _park_truncated — fires REGARDLESS of progress prose (the REOPEN case:
-    #       the swap-gate flag is never set on a park halt and prose defeats the no-prose leg);
-    #   (b) swap-gate-truncated: _run_interrupted_by_swap AND the conversation tail is an
-    #       already-answered tool result with NO prose anywhere (the original Change 2 shape).
+    #       stamped _park_truncated (the force-halt sub-case of a park);
+    #   (b) swap-gate-truncated: the clean-wind-down sub-case — park_active_stack latches the
+    #       turn-boundary swap event, and the run-loop gate (run_loop.py, gated on
+    #       _pending_swap_event) sets _run_interrupted_by_swap when the in-thread child's
+    #       loop breaks at its next boundary. This is the REOPEN case: a park's clean
+    #       wind-down sets the swap flag (NOT _park_truncated), and a progress-prose child
+    #       defeats any no-prose predicate — so keying on the marker alone is what closes it.
     # Guard (BUG_0471 POLISH #1): a USER-stopped or TERMINATED child is dead — restore will
     # never continue it — so it must NOT raise here (that would strand the parent on an open
     # call_agent against a dead child). Fall through to the was_terminated/was_stopped
@@ -472,8 +461,7 @@ def run_child_core(
     # False) does NOT fire a leg — a bare truthiness check would raise here for any
     # mock-backed instance and break the AFK/system-error harvest paths.
     _park_truncated = getattr(inst, '_park_truncated', False) is True
-    _swap_truncated = (getattr(inst, '_run_interrupted_by_swap', False) is True
-                      and _conv_ends_on_answered_tool_no_prose(conv))
+    _swap_truncated = getattr(inst, '_run_interrupted_by_swap', False) is True
     if (not (was_stopped or was_terminated)
             and (_park_truncated or _swap_truncated)):
         logger.info(

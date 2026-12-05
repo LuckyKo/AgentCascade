@@ -457,24 +457,26 @@ def test_extract_instance_output_suppresses_warning_under_swap_marker():
 # run-side decision code (run_child_core's raise condition and run()'s clean-exit →
 # _run_finalize) so each fix is genuinely covered.
 
-def test_run_child_core_raises_only_on_swap_marker_plus_answered_tool_no_prose(monkeypatch):
-    """Change 2 red→green: run_child_core raises ChildAgentInterruptedBySwap when
-    (a) the child carries the swap marker AND (b) the conversation tail is an already-
-    answered tool result with NO final assistant prose (_conv_ends_on_answered_tool_no_prose),
-    OR (BUG_0471 REOPEN) the child carries the dedicated _park_truncated park marker (any
-    prose). This pins run_child_core's RAISE CONDITION only — it synthesizes the markers on
-    a hand-built namespace, so it does NOT exercise where the marker is SET.
+def test_run_child_core_raises_on_truncation_marker_regardless_of_prose(monkeypatch):
+    """Change 2 + REOPEN red→green: run_child_core raises ChildAgentInterruptedBySwap when
+    the child carries a truncation marker — the swap-gate marker (_run_interrupted_by_swap,
+    set by the clean-wind-down park/swap) OR the dedicated _park_truncated marker (set by
+    the force-halt park primitives) — REGARDLESS of progress prose. This pins
+    run_child_core's RAISE CONDITION only — it synthesizes the markers on a hand-built
+    namespace, so it does NOT exercise where the marker is SET.
+
+    The REOPEN fix dropped the original no-prose detector: a child truncated by the gate is
+    NOT completed, so it must never be harvested as "Completed" with or without progress
+    prose (the clean-wind-down park sets _run_interrupted_by_swap, not _park_truncated, and
+    a progress-prose child defeats any no-prose predicate).
 
     Non-vacuity:
-      - Remove the detector term (always harvest) → the answered-tool-no-prose case would
-        NOT raise → the pytest.raises below fails.
+      - Remove the marker term (always harvest) → the marker cases below would NOT raise →
+        the pytest.raises assertions fail.
       - Marker FALSE (arm (d), by hand) → the same tail harvests instead of raising → the
-        control assertion below fails. For the SWAP leg this pins that the raise needs BOTH the
-        swap marker AND the detector (the REOPEN park leg needs only its marker, any prose); it
-        is NOT coverage of the run-loop setter (that is the separate
-        test_run_loop_swap_gate_sets_run_interrupted_by_swap_marker, which drives the real
-        run() gate and asserts the marker lands on the instance).
-      - Final assistant prose present (harvest case) must NOT raise in either state.
+        control assertion below fails. It is NOT coverage of the run-loop setter (that is the
+        separate test_run_loop_swap_gate_sets_run_interrupted_by_swap_marker, which drives
+        the real run() gate and asserts the marker lands on the instance).
     """
     from agent_cascade import child_runner as cr
     from agent_cascade.child_runner import ChildAgentInterruptedBySwap
@@ -504,20 +506,17 @@ def test_run_child_core_raises_only_on_swap_marker_plus_answered_tool_no_prose(m
     _run = lambda inst, conv: cr.run_child_core(
         _Engine(inst, conv), pool, 'coder', 'swap_child', {}, 'parent', 1, force_fresh=True)
 
-    # (a) Detector alone: answered-tool-no-prose == True; final prose == False.
-    assert cr._conv_ends_on_answered_tool_no_prose(_tail_with_prose(False)) is True
-    assert cr._conv_ends_on_answered_tool_no_prose(_tail_with_prose(True)) is False
-
-    # (b) Marker + answered-tool-no-prose tail -> RAISES (not harvested).
+    # (b) Swap marker + no-prose tail -> RAISES (not harvested).
     with pytest.raises(ChildAgentInterruptedBySwap):
         _run(SimpleNamespace(_run_interrupted_by_swap=True), _tail_with_prose(False))
 
-    # (c) Marker set but FINAL ASSISTANT PROSE present -> does NOT raise; harvests normally.
-    res_prose = _run(SimpleNamespace(_run_interrupted_by_swap=True), _tail_with_prose(True))
-    assert isinstance(res_prose, str), f'expected a harvested string; got {res_prose!r}'
+    # (c) REOPEN: swap marker + FINAL ASSISTANT PROSE present -> STILL RAISES. A gate-truncated
+    #     child is never "completed", so progress prose must not defeat the refusal.
+    with pytest.raises(ChildAgentInterruptedBySwap):
+        _run(SimpleNamespace(_run_interrupted_by_swap=True), _tail_with_prose(True))
 
-    # (d) Non-vacuity for Change 1: same answered-tool-no-prose tail but WITHOUT the swap
-    # marker harvests (no raise) — proving the raise is the marker AND the detector together.
+    # (d) Non-vacuity: same tail WITHOUT the swap marker harvests (no raise) — proving the
+    #     raise keys on the marker ALONE, not the tail shape.
     res_no_marker = _run(SimpleNamespace(_run_interrupted_by_swap=False), _tail_with_prose(False))
     assert isinstance(res_no_marker, str), \
         f'without the swap marker run_child_core must harvest, not raise; got {res_no_marker!r}'
