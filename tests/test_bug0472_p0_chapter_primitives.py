@@ -202,12 +202,18 @@ def test_flag_defaults_off():
     assert settings.LOG_CHAPTERS_ENABLED is False
 
 
-def test_primitives_have_no_production_callers():
-    """The 3 primitives appear ONLY at their definitions + this test file — proving no
-    behavior change when the flag is off (nothing in existing code paths calls them)."""
+def test_primitives_have_only_the_gated_production_caller():
+    """The 3 primitives appear ONLY at their definitions, the gated P2 wiring, and tests.
+
+    BUG_0472 P0 shipped the primitives unwired; P2 wires them into ``compression/core.py``
+    behind ``settings.LOG_CHAPTERS_ENABLED``. This guard keeps the call surface pinned to
+    that one gated site so a stray ungated caller cannot silently alter flag-OFF behavior.
+    """
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     symbols = ('seal_current_as_chapter', 'rotate_to_new_log', 'is_sealed_chapter')
     definition_home = os.path.normpath('agent_cascade/logger/agent_instance_logger.py')
+    wiring_home = os.path.normpath('agent_cascade/compression/core.py')
+    allowed = {definition_home, wiring_home}
     offenders = []
     for dirpath, dirnames, filenames in os.walk(repo_root):
         dirnames[:] = [d for d in dirnames if d not in ('.git', 'node_modules', '__pycache__', '.venv')]
@@ -217,9 +223,9 @@ def test_primitives_have_no_production_callers():
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, repo_root)
             if rel.replace('\\', '/').startswith('tests/'):
-                continue                                    # the new test file is an expected caller
-            if os.path.normpath(rel) == definition_home:
-                continue                                    # the definitions themselves
+                continue                                    # tests are expected callers
+            if os.path.normpath(rel) in allowed:
+                continue                                    # definitions + the one gated wiring site
             try:
                 with open(full, 'r', encoding='utf-8', errors='ignore') as f:
                     text = f.read()
@@ -229,3 +235,9 @@ def test_primitives_have_no_production_callers():
                 if sym in text:
                     offenders.append(f'{rel}: {sym}')
     assert not offenders, f'unexpected production callers found: {offenders}'
+
+    # The wiring site must actually branch on the default-OFF flag.
+    with open(os.path.join(repo_root, wiring_home), 'r', encoding='utf-8') as f:
+        wiring = f.read()
+    assert 'settings.LOG_CHAPTERS_ENABLED' in wiring
+    assert '_rotate_chaptered_log(' in wiring

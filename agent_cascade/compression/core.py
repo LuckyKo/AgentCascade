@@ -1,5 +1,7 @@
 """Unified compress_context() function — the single entry point for all compression."""
+import copy
 import json
+from agent_cascade import settings
 from agent_cascade.log import _AppLoggerProxy
 import os
 import threading
@@ -479,6 +481,218 @@ def _archive_subsumed_l2s(agent_pool, target_agent_name, target_inst,
                          'time_range': [start_ts, end_ts], 'file': spine_file})
 
 
+def _refresh_rotated_sys_log_path(agent_pool, target_inst, log_inst, working_set) -> bool:
+    """Rewrite the SYS ``- Your log Path:`` bullet to the freshly rotated head (BUG_0472 P4).
+
+    Only non-stable classes carry the per-run log-path line (stable classes never run L2
+    consolidation). The metadata block is rebuilt from the live pool — by the time this runs
+    ``log_inst.log_path`` already points at the new head — then spliced into the working-set
+    SYSTEM message and persisted with one rewrite of the (small) fresh log. Returns True when
+    the head's SYS line changed. Best-effort: the caller wraps this; a failure leaves the old
+    path in SYS (cosmetic) and never aborts the rotation.
+    """
+    from agent_cascade.engine.helpers import _build_session_metadata, _replace_section
+    from agent_cascade.llm.schema import SYSTEM
+    from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
+
+    if (getattr(target_inst, 'agent_class', '') or '').lower() in STABLE_SYSTEM_PROMPT_CLASSES:
+        return False
+
+    sys_msg = next(
+        (m for m in working_set
+         if (m.get('role') if isinstance(m, dict) else getattr(m, 'role', None)) == SYSTEM),
+        None)
+    if sys_msg is None:
+        return False
+    content = sys_msg.get('content') if isinstance(sys_msg, dict) else getattr(sys_msg, 'content', None)
+    if not isinstance(content, str) or '## Session Metadata' not in content:
+        return False
+
+    block = _build_session_metadata(agent_pool, target_inst)
+    if not block:
+        return False
+    new_content = _replace_section(content, '## Session Metadata', block)
+    if new_content == content:
+        return False
+
+    if isinstance(sys_msg, dict):
+        sys_msg['content'] = new_content
+    else:
+        sys_msg.content = new_content
+    # The fresh head holds only the working set, so this rewrite is small. It keeps the
+    # on-disk SYS line byte-identical to the live prompt the next turn will send.
+    log_inst.rewrite_log_with_history(working_set, allow_shrink=True,
+                                      caller='chapter_rotate_sys_refresh')
+    # The transient spine ToC may be cached on the logger; force a re-slice next turn.
+    target_inst._last_config_version = -1
+    return True
+
+
+def _update_session_manifest_after_rotation(
+        old_log_path, new_log_path, sealed_path, session_id, new_metadata) -> None:
+    """Repoint the session-file manifest to the rotated head and record the sealed chapter.
+
+    BUG_0472 P5 + BUG_0473: the manifest is the single source of truth for a session's log
+    pointers, so ``active_log_path`` moves to the new head and ``chapter_log_paths`` gains
+    the sealed prior log (the lineage the FTS indexer enumerates). Mints a manifest when the
+    log had none (a logger constructed with an explicit path, or a legacy log); subagent
+    sessions (``parent_instance`` set) stay manifest-free (BUG_0478 root-only). Best-effort:
+    a manifest write failure is logged and never aborts the rotation (line-1 still carries
+    the spine pointers).
+    """
+    from pathlib import Path
+
+    from agent_cascade.session_file import (SessionFile, resolve_session_file,
+                                           session_files_dir_for_log_dir, write_session_file)
+
+    try:
+        sf = resolve_session_file(old_log_path)
+        if sf is None:
+            if new_metadata.get('parent_instance'):
+                return            # subagent log → no manifest (BUG_0478 root-only)
+            sf = SessionFile.from_metadata(
+                session_id=session_id, metadata=new_metadata, active_log_path=old_log_path)
+        sf.active_log_path = new_log_path
+        if sealed_path not in sf.chapter_log_paths:
+            sf.chapter_log_paths.append(sealed_path)
+        if new_metadata.get('l2_spine'):
+            sf.l2_spine = list(new_metadata['l2_spine'])
+        if new_metadata.get('caption'):
+            sf.caption = new_metadata['caption']
+        if new_metadata.get('display_name'):
+            sf.display_name = new_metadata['display_name']
+        write_session_file(sf, session_files_dir_for_log_dir(Path(new_log_path).parent))
+    except Exception as e:
+        logger.warning(f"Session-manifest update after chapter rotation failed for "
+                       f"'{session_id}' (non-fatal): {e}")
+
+
+def _unseal_after_failed_rotation(log_inst) -> None:
+    """Undo the in-memory + on-disk seal when ``rotate_to_new_log`` fails (BUG_0472).
+
+    ``seal_current_as_chapter`` persisted ``sealed: true`` to line-1 before the rotation was
+    attempted; if the re-point then fails, the logger stays on that file. Leaving it flagged as
+    a sealed chapter would make the fallback in-place sync write a "live" log that any lineage
+    scan mistakes for an immutable chapter. This rewrites line-1 without the seal markers,
+    preserving the full append-only body. Best-effort: the caller never lets recovery abort the
+    consolidation (which has already committed to the pool).
+    """
+    md = log_inst.data.get('metadata', {})
+    if 'sealed' not in md and 'chapter_of' not in md:
+        return
+    md.pop('sealed', None)
+    md.pop('chapter_of', None)
+    try:
+        log_inst.rewrite_log_with_history(log_inst.get_full_history(),
+                                          allow_shrink=True,
+                                          caller='chapter_rotate_unseal_recovery')
+    except Exception as e:
+        logger.warning(f"Failed to unseal log after a failed chapter rotation "
+                       f"({log_inst.log_path}); the in-place sync will still reconcile it: {e}")
+
+
+def _rotate_chaptered_log(agent_pool, target_agent_name, target_inst, log_inst,
+                          old_log_path, working_set, new_marker,
+                          consolidated_summary, consolidated_caption,
+                          l2_first_ts, l2_last_ts) -> bool:
+    """Seal the current log as an immutable chapter and rotate to a fresh working-set head.
+
+    BUG_0472 P2–P6, called only when ``settings.LOG_CHAPTERS_ENABLED`` is ON. The chapter
+    path replaces the legacy in-place ``_consolidate_markers_in_jsonl`` rewrite:
+
+    1. append the new L2 roll-up marker to the current log (append-only — the raw tail is
+       never rewritten), then seal it in place (line-1 ``sealed: true`` + ``chapter_of``);
+    2. build the fresh head's metadata from the sealed logger's, adding one ``l2_spine``
+       entry whose ``file`` IS the sealed chapter (no ``spine/*.jsonl`` artifact);
+    3. atomically re-point the logger to a new top-level ``<class>_<instance>_<stamp>.jsonl``
+       containing exactly ``working_set`` (bookkeeping reset by
+       :meth:`AgentInstanceLogger.rotate_to_new_log`);
+    4. refresh the SYS ``- Your log Path:`` bullet to the new head;
+    5. repoint the session-file manifest (``active_log_path`` + ``chapter_log_paths``).
+
+    Snapshot note: sealing rewrites line-1, which sits inside any pinned prefix, so states
+    captured against the old log are retired (they would fail validation; the agent falls
+    open to the JSONL loader). The next capture pins the new head automatically.
+
+    Returns True on a successful rotation; False when the seal/re-point failed (the caller
+    then leaves the log to the handler's post-compression sync, so state is never lost).
+    """
+    from pathlib import Path
+
+    from agent_cascade.logger.agent_instance_logger import _next_unique_filename_stamp
+    from agent_cascade.session_file import resolve_session_file
+
+    # Resolve the immutable session identity BEFORE rotating (the manifest still points here).
+    sf = resolve_session_file(old_log_path)
+    session_id = sf.session_id if sf is not None else Path(old_log_path).stem
+
+    # P2: append the chapter-end L2 roll-up, then seal the chapter in place. Append-only
+    # keeps every raw message on disk (the chapter is the recoverable full history).
+    try:
+        log_inst.log_message(new_marker)
+    except Exception as e:
+        logger.warning(f"Chapter-end L2 append failed for '{target_agent_name}' "
+                       f"(non-fatal; the head still carries the roll-up): {e}")
+    try:
+        log_inst.seal_current_as_chapter(chapter_of=session_id)
+    except Exception as e:
+        logger.error(f"Chapter seal failed for '{target_agent_name}' "
+                     f"(falling back to the in-place log sync): {e}")
+        return False
+
+    # P5: build the fresh head's metadata. Carry everything (caption, folders, priorities)
+    # but drop the seal markers (a live head is never sealed) and append the chapter pointer.
+    new_metadata = copy.deepcopy(log_inst.data['metadata'])
+    new_metadata.pop('sealed', None)
+    new_metadata.pop('chapter_of', None)
+    if not new_metadata.get('original_log_path'):
+        new_metadata['original_log_path'] = old_log_path
+    spine = list(new_metadata.get('l2_spine') or [])
+    seq = max((int(e.get('seq', 0)) for e in spine), default=0) + 1
+    caption = consolidated_caption or (
+        consolidated_summary.splitlines()[0][:60].strip()
+        if consolidated_summary else f'L2 segment {seq}')
+    spine.append({'seq': seq, 'caption': caption,
+                  'time_range': [l2_first_ts, l2_last_ts],
+                  'file': old_log_path})
+    new_metadata['l2_spine'] = spine
+
+    # P3: fresh top-level head in the same instance-scoped log dir.
+    new_log_path = os.path.join(
+        os.path.dirname(os.path.abspath(old_log_path)),
+        f'{log_inst.agent_class}_{log_inst.instance_name}_{_next_unique_filename_stamp()}.jsonl')
+    if not log_inst.rotate_to_new_log(new_log_path, new_metadata, working_set):
+        logger.error(f"Chapter rotation re-point failed for '{target_agent_name}' "
+                     f"(logger stays on the sealed log; the in-place sync will reconcile it)")
+        _unseal_after_failed_rotation(log_inst)
+        return False
+
+    # P4: refresh the SYS log-path bullet (non-stable classes only), persisting the new head.
+    try:
+        _refresh_rotated_sys_log_path(agent_pool, target_inst, log_inst, working_set)
+    except Exception as e:
+        logger.debug(f"SYS log-path refresh after chapter rotation failed for "
+                     f"'{target_agent_name}' (non-fatal): {e}")
+
+    # P5: move the session checkpoint/pointers to the new head + record the sealed chapter.
+    _update_session_manifest_after_rotation(
+        old_log_path, new_log_path, old_log_path, session_id, new_metadata)
+
+    # In-place object identity is preserved across rotation; drop the memoized ToC so the
+    # grown manifest renders next turn.
+    log_inst.__dict__.pop('_spine_toc_cache', None)
+
+    # The sealed chapter's line-1 changed, so its pinned snapshot prefixes are stale. Retire
+    # them now (the next capture pins the new head); never let the boot scan false-quarantine.
+    try:
+        from agent_cascade.snapshot import retire_snapshots_for_log
+        retire_snapshots_for_log(agent_pool, old_log_path)
+    except Exception as e:
+        logger.debug(f"Snapshot retire after chapter seal failed for "
+                     f"'{target_agent_name}': {e}")
+    return True
+
+
 def _consolidate_markers(
     agent_pool,
     target_agent_name: str,
@@ -644,6 +858,7 @@ def _consolidate_markers(
                 warm_session.release()
 
         # ── Phase 3: Re-read + rebuild under lock (defensive against concurrent changes) ──
+        chapter_rotated = False
         with target_inst._compression_lock:
             current_history = list(target_inst.conversation)
             current_markers = AgentPool.find_all_marker_indices(current_history)
@@ -738,20 +953,45 @@ def _consolidate_markers(
             # AgentInstance._reset_memory_hint_state).
             target_inst._skill_hint_counts = {}
 
-            # BUG_0439: archive any L2 roll-ups subsumed by this consolidation to the disposable
-            # session spine. Runs AFTER rebuild_conversation succeeded (above) and under the same
-            # _compression_lock, so the metadata['l2_spine'] manifest is ordered with the pool
-            # mutation that subsumes the markers it points at; Phase 4 then flushes that manifest
-            # to the JSONL line-1. Best-effort: the consolidation has already committed, so a
-            # spine failure is logged and swallowed rather than rolled back.
-            try:
-                _archive_subsumed_l2s(agent_pool, target_agent_name, target_inst,
-                                      current_history, current_consolidate_indices)
-            except Exception as e:
-                logger.warning(f"Session-spine archive failed for '{target_agent_name}' "
-                               f"(non-fatal; consolidation already committed): {e}")
+            if settings.LOG_CHAPTERS_ENABLED:
+                # BUG_0472 P2–P6: turn this consolidation into a chapter boundary — seal the
+                # current log (append-only raw history + chapter-end L2 roll-up), rotate to a
+                # fresh working-set head, refresh SYS, repoint the spine/session manifest.
+                # Runs AFTER rebuild_conversation and under the same _compression_lock so the
+                # seal/rotate is ordered with the pool mutation it mirrors. Best-effort: the
+                # consolidation has already committed; on failure the handler's post-
+                # compression in-place sync reconciles the log (no state loss).
+                try:
+                    log_inst = agent_pool.get_logger(target_agent_name, target_inst.agent_class)
+                    chapter_rotated = _rotate_chaptered_log(
+                        agent_pool, target_agent_name, target_inst, log_inst,
+                        log_inst.log_path, new_history, new_marker,
+                        consolidated_summary, consolidated_caption,
+                        l2_first_ts, l2_last_ts)
+                except Exception as e:
+                    logger.warning(f"Chapter rotation failed for '{target_agent_name}' "
+                                   f"(non-fatal; falling back to the in-place log sync): {e}")
+            else:
+                # BUG_0439: archive any L2 roll-ups subsumed by this consolidation to the
+                # disposable session spine. Runs AFTER rebuild_conversation succeeded (above)
+                # and under the same _compression_lock, so the metadata['l2_spine'] manifest is
+                # ordered with the pool mutation that subsumes the markers it points at; Phase 4
+                # then flushes that manifest to the JSONL line-1. Best-effort: the consolidation
+                # has already committed, so a spine failure is logged and swallowed rather than
+                # rolled back.
+                try:
+                    _archive_subsumed_l2s(agent_pool, target_agent_name, target_inst,
+                                          current_history, current_consolidate_indices)
+                except Exception as e:
+                    logger.warning(f"Session-spine archive failed for '{target_agent_name}' "
+                                   f"(non-fatal; consolidation already committed): {e}")
 
         # ── Phase 4: Sync logger (outside lock, non-fatal) ──
+        # The chaptered path already persisted the fresh head in Phase 3 (append+seal+rotate);
+        # re-running the in-place consolidation rewrite would defeat the rotation, so skip it
+        # (the handler's post-compression sync still reconciles the new head harmlessly).
+        if chapter_rotated:
+            return
         try:
             log_inst = agent_pool.get_logger(target_agent_name, target_inst.agent_class)
             success = log_inst._consolidate_markers_in_jsonl(new_pool_state=new_history,)

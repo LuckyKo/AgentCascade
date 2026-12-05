@@ -810,15 +810,46 @@ After pool mutation succeeds, `_consolidate_markers_in_jsonl()` is called (outsi
 
 If JSONL sync fails, a warning is logged: "pool is authoritative; JSONL will be corrected on next compression." The pool remains correct regardless.
 
+**Chaptered logs (`LOG_CHAPTERS_ENABLED`, default OFF):** When enabled, consolidation becomes a
+**chapter boundary** instead of an in-place JSONL rewrite. The legacy
+`_consolidate_markers_in_jsonl()` + session-spine archive steps are skipped entirely and
+`_rotate_chaptered_log()` runs under the same `_compression_lock` right after the pool mutation:
+
+1. **Append + seal.** The new L2 roll-up marker is appended to the current log (append-only — no
+   raw line is ever removed), then the file is sealed in place: line-1 metadata gains
+   `sealed: true` + `chapter_of: <session_id>`. `is_sealed_chapter()` identifies a chapter by
+   that line-1 flag; chapters stay **top-level** in the instance log dir (never in a subdir),
+   distinguished from a live head only by the flag.
+2. **Fresh head.** A new top-level `<class>_<instance>_<stamp>.jsonl` is written atomically with
+   exactly the post-consolidation working set (SYS + L2 + kept newest marker + raw tail). Its
+   metadata carries `original_log_path`, the folder/priority snapshots, and one `l2_spine`
+   entry whose `file` **is the sealed chapter** (no `spine/*.jsonl` artifact in this mode).
+3. **SYS refresh.** Non-stable classes get the `- Your log Path:` bullet rebuilt to the new head
+   (stable classes never carry it and never consolidate).
+4. **Session-file repoint.** The manifest's `active_log_path` moves to the new head,
+   `chapter_log_paths` gains the sealed chapter, and `l2_spine`/`caption`/`display_name` are
+   refreshed. Because session listing is manifest-only, chapters are never listed as sessions;
+   the FTS indexer enumerates `active_log_path` + `chapter_log_paths`, so sealed chapters are
+   still searchable. `resolve_session_file()` is rotation-aware (the head's stem differs from
+   the immutable `session_id`, so it resolves via `active_log_path`).
+5. **Snapshot retirement.** Sealing rewrites line-1, which sits inside any pinned prefix, so
+   states captured against the sealed log are retired (they would fail validation; the agent
+   falls open to the full-lineage JSONL loader). The next capture pins the new head.
+
+On re-point failure the in-memory/on-disk seal is rolled back (`_unseal_after_failed_rotation`) so
+a crash can never leave a sealed-but-live log; the handler's post-compression in-place sync then
+reconciles the original file. With the flag OFF the path is byte-for-byte the legacy in-place
+rewrite described above.
+
 **Recursion guard:** A module-level `_consolidating_agents` set (protected by `_consolidation_lock`) prevents re-entry. If `compress_context()` is called for an agent already undergoing consolidation, the consolidation step is skipped. The guard is cleared in a `finally` block.
 
 **L2 markers are still markers:** The L2 marker starts with `COMPRESSION_MARKER` and contains `<context_summary>` tags, so it counts toward the threshold on future consolidations. This means repeated long sessions can produce L2→L3-style consolidation (the header remains "L2" cosmetically; there is no depth tracking yet).
 
 **Invariants:**
 - A marker leaves the LLM working set **only** when its covered window is represented elsewhere — either subsumed by a covering L2 roll-up or archived to the session spine (`slice_history_for_llm` preserves all un-subsumed, un-archived markers).
-- Raw messages are **never deleted** from JSONL by consolidation — only redundant marker lines are removed.
+- Raw messages are **never deleted** from JSONL by consolidation — only redundant marker lines are removed (legacy mode) or left untouched in an append-only sealed chapter (chaptered mode).
 - The tail past the last (newest) marker is **never touched**.
-- Pool and JSONL may diverge in message count (pool has fewer due to discarded raw segments from L1; JSONL retains full history), but the tail-past-last-marker invariant holds in both.
+- Pool and JSONL may diverge in message count (pool has fewer due to discarded raw segments from L1; JSONL retains full history), but the tail-past-last-marker invariant holds in both. In chaptered mode the live head starts as exactly the working set; the sealed chapter retains the full prior lineage.
 - Consolidation reduces marker count from N to 2 (one L2 + one kept newest), far below threshold — no re-trigger until 6 more L1 compressions occur.
 
 ### 5.3 Loop Detection & Recovery
