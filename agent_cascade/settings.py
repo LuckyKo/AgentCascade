@@ -1112,6 +1112,17 @@ SNAPSHOT_GRACE_SECONDS: int = _parse_snapshot_grace()
 SUSPEND_NESTED_CHAIN_ON_PARK: bool = os.getenv(
     'AGENT_CASCADE_SUSPEND_NESTED_CHAIN_ON_PARK', '1').strip() in ('1', 'true', 'yes', 'on')
 
+# When ON, a park that interrupts a mid-turn instance records a DURABLE resume point on
+# the snapshot (resume_needed + mid_turn_boundary + the pre-park state) and the restore
+# path re-drives the interrupted chain from the open-call graph instead of collapsing the
+# instance and stranding its parent's open call_agent. Covers BOTH freeze sub-shapes:
+# an answered tool tail (nothing re-dispatchable, the turn just needs to continue) and a
+# tool call awaiting a security verdict. 0 = OFF: the snapshot keeps the legacy shape
+# (byte-identical payloads) and no re-drive happens. Only read when ENABLE_STACK_SWAP
+# is on (every branch is dual-gated on both).
+PARK_EXACT_PRESERVATION: bool = os.getenv(
+    'AGENT_CASCADE_PARK_EXACT_PRESERVATION', '1').strip() in ('1', 'true', 'yes', 'on')
+
 
 def _parse_snapshot_cadence_turns() -> int:
     """Defensively parse AGENT_CASCADE_SNAPSHOT_CADENCE_TURNS; fall back to 10.

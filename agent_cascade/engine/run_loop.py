@@ -776,6 +776,12 @@ class RunLoopMixin:
         # persisted instance would otherwise leave a stale True and mis-finalize a later run to
         # SLEEPING. Setting it False is inert when swap is off (nothing ever sets it True then).
         instance._preserve_waiting_ancestor = False
+        # The park primitives STAMP _park_state_before (the pre-park state the capture records
+        # as the envelope state) under the freeze flag, but the capture-side READ is not gated
+        # by it — so a live freeze ON->OFF toggle would let a stale stamp from an earlier park
+        # feed a later capture. Reset unconditionally, like the two markers above; inert when
+        # the flag is off (nothing ever stamps it then, and the field already defaults to None).
+        instance._park_state_before = None
 
     def _run_acquire_initial_slot(self, instance: AgentInstance) -> bool:
         """Check for a terminal stop and acquire the initial concurrency slot.

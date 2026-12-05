@@ -830,7 +830,9 @@ def test_new_session_uses_name_and_numeric_suffix(tmp_path, monkeypatch):
 
 
 def test_new_session_rolls_back_on_create_failure(tmp_path, monkeypatch):
-    """create returns None -> parked envelope re-activated, pool not empty."""
+    """create returns None -> parked envelope re-activated WITH resume_on_activate=True,
+    pool not empty. The re-activation is a FORWARD activation (the user's parked session
+    comes back), not a swap rollback, so frozen mid-turn members must be re-driven."""
     import agent_cascade.api_integration as api_int
     monkeypatch.setattr(api_int, 'create_main_agent_instance',
                         lambda *a, **kw: None)
@@ -840,12 +842,12 @@ def test_new_session_rolls_back_on_create_failure(tmp_path, monkeypatch):
     activations = []
     monkeypatch.setattr(snapshot, 'park_active_stack', lambda *a, **kw: parked)
     monkeypatch.setattr(snapshot, 'activate_stack',
-                        lambda pool, env, *a, **kw: activations.append(env))
+                        lambda pool, env, *a, **kw: activations.append((env, kw)))
 
     p, _ = _single_root_pool(tmp_path)  # instances non-empty -> park runs
     h, _b = _make_handler(p)
     asyncio.run(h.handle_stacks_new({'name': 'Beta'}))
-    assert activations == [parked]
+    assert activations == [(parked, {'resume_on_activate': True})]
     assert p.instances  # pool not left empty
 
 

@@ -1340,7 +1340,10 @@ class WsMessageHandler:
                     'no-bootable-stack', 'no parked stack to resume')
             else:
                 try:
-                    await asyncio.to_thread(snapshot.activate_stack, pool, env)
+                    # UI stack-resume of a frozen stack: the re-drive driver is the
+                    # sole wake source for resume_needed members.
+                    await asyncio.to_thread(snapshot.activate_stack, pool, env,
+                                            resume_on_activate=True)
                     snapshot.normalize_boot_restore_states(pool)   # match boot (api_server.py)
                     # §4 routing-identity guard: preserve a still-valid session pointer,
                     # re-point to the restored root only when the current value is stale.
@@ -1580,7 +1583,11 @@ class WsMessageHandler:
         if created is None:
             if parked is not None:
                 try:
-                    snapshot.activate_stack(self.agent_pool, parked)
+                    # FORWARD activation (the user's parked session comes back because
+                    # the fresh-root mint failed), NOT a swap rollback — frozen
+                    # mid-turn members must be re-driven, so the resume hook is ON.
+                    snapshot.activate_stack(self.agent_pool, parked,
+                                            resume_on_activate=True)
                 except Exception:
                     from agent_cascade.log import logger
                     logger.critical('[STACK_SWAP] new-session rollback failed', exc_info=True)

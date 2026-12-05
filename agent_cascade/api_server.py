@@ -1482,7 +1482,10 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
     if agent_pool and boot_stack_env is not None:
         try:
-            snapshot.activate_stack(agent_pool, boot_stack_env)
+            # Boot restore of a frozen stack: the re-drive driver is the sole wake
+            # source for resume_needed members (they land SLEEPING, skipped by the
+            # normalization pass below).
+            snapshot.activate_stack(agent_pool, boot_stack_env, resume_on_activate=True)
             # A boot-restore has no live run threads, so normalize any
             # restored instance left in a live-run state (RUNNING/SLEEPING/COMPLETING)
             # to IDLE — otherwise the engine's IDLE->RUNNING entry guard rejects the

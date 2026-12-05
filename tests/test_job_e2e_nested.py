@@ -51,6 +51,7 @@ from tests._snapshot_fleet_double import (
     make_instance,
     register,
     write_jsonl,
+    _settle_resume_drivers,
 )
 
 MAIN = ROOT  # the double's canonical depth-0 root name
@@ -618,6 +619,7 @@ def test_run_job_completes_midturn_leaf_tool_and_returns_real_parent_answer(monk
 
     result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
     assert result['status'] == 'ok', result
+    _settle_resume_drivers()
 
     # (a) The leaf's open tool call was re-dispatched once, with its EXACT recorded args.
     assert calls == [
@@ -976,6 +978,7 @@ def test_run_job_3level_leaf_answer_delivered_bottom_up(monkeypatch, tmp_path):
 
     result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
     assert result['status'] == 'ok', result
+    _settle_resume_drivers()
 
     # (a) The leaf's open tool call was re-dispatched once, with its EXACT recorded args.
     assert calls == [
@@ -1045,6 +1048,7 @@ def test_run_job_suspends_leaf_with_sleeping_intermediate_parent(monkeypatch, tm
 
     result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
     assert result['status'] == 'ok', result
+    _settle_resume_drivers()
 
     # (a) The leaf's open tool call was re-dispatched once, with its EXACT recorded args —
     #     even though BOTH ancestors are SLEEPING, not RUNNING.
@@ -1154,6 +1158,7 @@ def test_run_job_swap_interrupted_ancestor_running_continues_with_answer(monkeyp
 
     result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
     assert result['status'] == 'ok', result
+    _settle_resume_drivers()
 
     main_inst = pool.instances[MAIN]
     # (1) Fix B: the ancestor is NOT collapsed to IDLE despite the swap-broken (off-stack) leaf.
@@ -1222,6 +1227,7 @@ def test_run_job_swap_interrupted_ancestor_as_waiting_sleeping_continues(monkeyp
 
     result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
     assert result['status'] == 'ok', result
+    _settle_resume_drivers()
 
     main_inst = pool.instances[MAIN]
     # (1) Delivered + driven: the leaf's real answer lands under MAIN's open call id and

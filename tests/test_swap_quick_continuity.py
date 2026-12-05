@@ -194,6 +194,11 @@ def test_swap_stack_normalizes_running_instances_to_idle(tmp_path, monkeypatch):
 
     snapshot.swap_stack(pool, 'sess_a')
     assert 'sess_a' in pool.instances
+    # Freeze-the-stack: the force-halted mid-turn member lands SLEEPING (skipped by
+    # normalization) and the swap-back driver re-drives it — it transitions to IDLE
+    # before its kick, so once the driver settles it is IDLE, never wedged RUNNING.
+    from agent_cascade import park_resume
+    assert park_resume.wait_for_drivers(timeout=10.0)
     assert pool.instances['sess_a'].state == AgentState.IDLE
 
 

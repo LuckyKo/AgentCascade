@@ -412,7 +412,7 @@ def test_resume_handler_repoint_guard_drives_shipped_code(tmp_path, monkeypatch)
         handler._broadcast_stacks = _noop_async
         env = SimpleNamespace(stack_id='R')
 
-        def fake_activate(pool, _e):                         # simulate real re-hydration
+        def fake_activate(pool, _e, **kwargs):                 # simulate real re-hydration
             pool.instances['R'] = _inst('R')
             pool.instances['C'] = _inst('C', parent='R')
 

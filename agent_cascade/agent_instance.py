@@ -308,6 +308,17 @@ class AgentInstance:
     # this run, so run_child_core refuses to harvest it as "Completed" (see that helper's docstring
     # for the DEDICATED-marker / byte-identity rationale).
     _park_truncated: bool = False
+    # Freeze-the-stack resume carriers: mirror the DURABLE captured resume point onto the
+    # live instance (written by snapshot._instantiate_instance at restore, read by the
+    # normalization passes and the park_resume re-drive driver). Declared here because
+    # AgentInstance is a slotted dataclass — undeclared attributes raise AttributeError on
+    # assignment. Defaults keep flag-off / no-park paths byte-identical.
+    _park_resume_needed: bool = False  # this member was frozen mid-turn and must be re-driven
+    _park_resume_boundary: Optional[str] = None  # awaiting_llm | open_tool_call | security_await
+    _park_open_tool_calls: Optional[List[dict]] = None  # captured {name, function_id, arguments}
+    _park_pending_security_rid: Optional[str] = None  # captured approval request id (observability)
+    _park_resume_driven: bool = False  # consume-once mark: the driver has re-driven this member
+    _park_state_before: Optional[AgentState] = None  # pre-park state stamped before any IDLE transition
     _current_turn: int = field(default=0)  # Current turn number during execution (for system_info display)
     _turn_consumed: bool = field(
         default=False

@@ -136,6 +136,28 @@ class InstanceSnapshot:
     #: Marks a park-suspended leaf so restore skips the killed-tool-result close and the
     #: job-resume path re-dispatches ``pending_tool_call``. ``False`` for non-suspended.
     suspended: bool = False
+    #: Freeze-the-stack capture (``settings.PARK_EXACT_PRESERVATION``): True when the
+    #: park interrupted this instance mid-turn and the restore path must re-drive it —
+    #: a park-suspended leaf, a force-halted leaf, or any instance still holding an
+    #: open tool call / pending security approval. False for every normal instance and
+    #: every flag-off/older envelope.
+    resume_needed: bool = False
+    #: Why re-drive is needed, evaluated at capture time (after the park primitives'
+    #: killed-close injection): ``'security_await'`` (a tool call waits on a security
+    #: verdict), ``'open_tool_call'`` (an unanswered re-dispatchable tool call is in
+    #: the captured tail), or ``'awaiting_llm'`` (the turn simply continues at its next
+    #: model step — e.g. an answered tool tail). None when ``resume_needed`` is False.
+    mid_turn_boundary: Optional[str] = None
+    #: Every unanswered tool call in the captured conversation (``call_agent`` EXCLUDED —
+    #: that edge belongs to the delivery graph and is closed by the answer-delivery path,
+    #: not re-dispatched), each ``{name, function_id, arguments}``. Empty when none.
+    open_tool_calls: List[Dict[str, Any]] = field(default_factory=list)
+    #: Security request id this instance's open tool call waits on, captured from the
+    #: pool's pending approvals at park time. OBSERVABILITY ONLY — the re-drive path
+    #: dedups verdicts by the conversation function_id scan in
+    #: ``job_driver._redispatch_pending_tool``; this id is not a dedup key.
+    #: None when no approval was pending for this instance.
+    pending_security_request_id: Optional[str] = None
 
     #: Ordered ``json_key == attribute name`` pairs — SINGLE SOURCE OF TRUTH shared
     #: by ``to_dict`` (emits in this order) and ``from_dict`` (reads in this order).
@@ -148,10 +170,23 @@ class InstanceSnapshot:
         'token_counters', 'budget', 'loop_detection', 'mcp', 'memory_hints',
         'llm_override',
     )
-    _FIELDS = _REQUIRED_FIELDS + ('kv', 'pending_tool_call', 'suspended')
+    _FIELDS = _REQUIRED_FIELDS + (
+        'kv', 'pending_tool_call', 'suspended',
+        'resume_needed', 'mid_turn_boundary', 'open_tool_calls', 'pending_security_request_id',
+    )
+    #: The freeze-the-stack fields. ``to_dict`` OMITS them while the dual gate is off
+    #: so flag-off envelopes stay byte-identical to the pre-freeze payload; ``from_dict``
+    #: always reads them (with defaults) so older/flag-off envelopes load unchanged.
+    _FREEZE_FIELDS = (
+        'resume_needed', 'mid_turn_boundary', 'open_tool_calls', 'pending_security_request_id',
+    )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {name: getattr(self, name) for name in self._FIELDS}
+        gate_on = bool(settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION)
+        return {
+            name: getattr(self, name) for name in self._FIELDS
+            if gate_on or name not in self._FREEZE_FIELDS
+        }
 
     @classmethod
     def from_dict(cls, raw: dict) -> 'InstanceSnapshot':
@@ -165,6 +200,12 @@ class InstanceSnapshot:
         # so a pre-suspend snapshot loads unchanged (treated as non-suspended).
         data['pending_tool_call'] = raw.get('pending_tool_call')
         data['suspended'] = bool(raw.get('suspended', False))
+        # Freeze-the-stack fields: absent on older/flag-off envelopes -> defaults (no
+        # resume). Strict `is True` so a truthy-but-not-True value never fires a leg.
+        data['resume_needed'] = raw.get('resume_needed', False) is True
+        data['mid_turn_boundary'] = raw.get('mid_turn_boundary')
+        data['open_tool_calls'] = raw.get('open_tool_calls') or []
+        data['pending_security_request_id'] = raw.get('pending_security_request_id')
         return cls(**data)
 
 
@@ -479,18 +520,12 @@ def _resolve_instance_log_path(pool, instance_name: str) -> Optional[str]:
     return None
 
 
-def _find_pending_tool_call(instance) -> Optional[Dict[str, Any]]:
-    """Return ``{name, function_id, arguments}`` for ``instance``'s trailing unanswered
-    assistant tool call, or ``None`` if the conversation is not mid-tool-call.
+def _conversation_snapshot(instance) -> Optional[list]:
+    """Torn-read-safe copy of ``instance.conversation`` under its compression lock.
 
-    Used only for a park-suspended leaf: the resume path re-dispatches exactly this call
-    so the interrupted turn completes against its real result. Reads the trailing-most
-    assistant message: if it carries no ``function_call`` the turn already finished, and
-    if its ``function_id`` is already answered there is nothing pending. The call id must
-    be present to be re-dispatchable (the engine always stamps it on a tool result), so an
-    id-less orphan is treated as no pending call and left to the normal re-drive.
+    Returns ``None`` when the conversation is absent/unreadable or the read is torn —
+    capture must never abort on a bad read.
     """
-    from agent_cascade.llm.schema import FUNCTION
     from contextlib import nullcontext
 
     conversation = getattr(instance, 'conversation', None)
@@ -499,16 +534,105 @@ def _find_pending_tool_call(instance) -> Optional[Dict[str, Any]]:
     lock = getattr(instance, '_compression_lock', None)
     try:
         with (lock if lock is not None else nullcontext()):
-            msgs = list(conversation)
+            return list(conversation)
     except Exception:  # noqa: BLE001 — a torn read must not abort capture
         return None
 
-    answered_ids = set()
+
+def _answered_function_ids(msgs: list) -> set:
+    """Set of ``function_id`` values already answered by a FUNCTION result in ``msgs``."""
+    from agent_cascade.llm.schema import FUNCTION
+
+    answered = set()
     for m in msgs:
         if _msg_get(m, 'role') == FUNCTION:
             fid = (_msg_get(m, 'extra') or {}).get('function_id')
             if fid:
-                answered_ids.add(fid)
+                answered.add(fid)
+    return answered
+
+
+def _find_open_tool_calls(instance, *, include_call_agent: bool = False) -> List[Dict[str, Any]]:
+    """Every unanswered assistant tool call in ``instance``'s conversation, in order.
+
+    Each entry is ``{name, function_id, arguments}``. Generalizes
+    :func:`_find_pending_tool_call` from the single trailing call to a whole-conversation
+    scan (a tool batch can leave several calls unanswered). ``call_agent`` is EXCLUDED by
+    default: an open ``call_agent`` is the delivery graph's edge — closed by
+    :func:`agent_cascade.job_driver._append_open_call_agent_result` when the child's real
+    answer arrives — not a re-dispatchable tool call; the freeze re-drive discovers those
+    edges with ``include_call_agent=True``. Id-less calls are skipped (not re-dispatchable)
+    and already-answered calls are skipped.
+    """
+    msgs = _conversation_snapshot(instance)
+    if msgs is None:
+        return []
+    answered_ids = _answered_function_ids(msgs)
+    open_calls: List[Dict[str, Any]] = []
+    for m in msgs:
+        if _msg_get(m, 'role') != 'assistant':
+            continue
+        fc = _msg_get(m, 'function_call')
+        if fc is None:
+            continue
+        name = _msg_get(fc, 'name') or _msg_get(m, 'name')
+        if name == 'call_agent' and not include_call_agent:
+            continue
+        fid = (_msg_get(m, 'extra') or {}).get('function_id')
+        if fid is None or fid in answered_ids:
+            continue
+        open_calls.append({
+            'name': name,
+            'function_id': fid,
+            'arguments': _msg_get(fc, 'arguments'),
+        })
+    return open_calls
+
+
+def _find_pending_security_rid(instance) -> Optional[str]:
+    """The security request id this instance's open tool call waits on, or ``None``.
+
+    Captured from the pool's pending approvals (``operation_manager.list_pending_approvals``
+    returns dicts with ``request_id`` + ``agent_name``). OBSERVABILITY ONLY: the
+    re-drive path dedups verdicts by the conversation function_id scan in
+    ``job_driver._redispatch_pending_tool`` — the in-memory ``attempted`` set is
+    caller-owned and process-lifetime (it does NOT survive a park), and this id is
+    not a dedup key. ``None`` when the pool exposes no operation_manager or no
+    approval is pending for this instance (the common case).
+    """
+    pool = getattr(instance, '_pool_ref', None)
+    op_manager = getattr(pool, 'operation_manager', None)
+    if op_manager is None or not hasattr(op_manager, 'list_pending_approvals'):
+        return None
+    try:
+        pending = op_manager.list_pending_approvals() or []
+    except Exception:  # noqa: BLE001 — capture must never abort on approval-store errors
+        return None
+    name = getattr(instance, 'instance_name', None)
+    for entry in pending:
+        if isinstance(entry, dict) and entry.get('agent_name') == name:
+            rid = entry.get('request_id')
+            if rid:
+                return str(rid)
+    return None
+
+
+def _find_pending_tool_call(instance) -> Optional[Dict[str, Any]]:
+    """Return ``{name, function_id, arguments}`` for ``instance``'s trailing unanswered
+    assistant tool call, or ``None`` if the conversation is not mid-tool-call.
+
+    Legacy park-suspend capture point (feeds ``pending_tool_call``): reads only the
+    TRAILING-most assistant message — if it carries no ``function_call`` the turn already
+    finished, and if its ``function_id`` is already answered there is nothing pending. The
+    call id must be present to be re-dispatchable (the engine always stamps it on a tool
+    result), so an id-less orphan is treated as no pending call. Unlike
+    :func:`_find_open_tool_calls` this keeps ``call_agent`` (the legacy scan never filtered
+    it) and returns a single dict, so existing callers and tests are unchanged.
+    """
+    msgs = _conversation_snapshot(instance)
+    if msgs is None:
+        return None
+    answered_ids = _answered_function_ids(msgs)
     for m in reversed(msgs):
         if _msg_get(m, 'role') != 'assistant':
             continue
@@ -566,8 +690,14 @@ def _capture_instance(
         # rehydrated instance keeps the SAME KV save key and the arm guard arms, not refuses.
         'kv_birth_ts': _safe_get(instance, 'kv_birth_ts'),
     }
+    # Freeze-the-stack: prefer the pre-park state stamped by the park primitives
+    # (_force_halt_turn/_suspend_turn record _park_state_before BEFORE the IDLE
+    # transition) so the envelope records SLEEPING/RUNNING, not the IDLE landing.
+    # Absent (flag off / untouched instance) -> live state, i.e. the legacy value.
+    _pre_park_state = _safe_get(instance, '_park_state_before', None)
+    _state_obj = _pre_park_state if _pre_park_state is not None else _safe_get(instance, 'state')
     state = {
-        'state': _safe_get(instance, 'state').name if _safe_get(instance, 'state') is not None else 'IDLE',
+        'state': getattr(_state_obj, 'name', _state_obj) if _state_obj is not None else 'IDLE',
         'is_terminated': bool(_safe_get(instance, 'is_terminated', False)),
         'terminated_reason': _safe_get(instance, '_terminated_reason'),
         'restricted_shell': bool(_safe_get(instance, 'restricted_shell', False)),
@@ -631,6 +761,40 @@ def _capture_instance(
     suspended = bool(getattr(instance, '_suspended_park', False))
     pending_tool_call = _find_pending_tool_call(instance) if suspended else None
 
+    # Freeze-the-stack capture: record WHY this instance must be re-driven and at which
+    # boundary, so restore can re-enter the turn exactly instead of collapsing the
+    # instance and stranding the parent's open call_agent. One predicate, evaluated once
+    # per instance, consumed by the envelope fields, the restore landing/skip, and the
+    # re-drive driver. Boundary is computed here (after the park primitives' killed-close
+    # injection already ran) so a force-halted mid-tool instance with suspend OFF reads
+    # its answered-tail shape -> awaiting_llm (kick-only).
+    resume_needed = False
+    mid_turn_boundary = None
+    open_tool_calls: List[Dict[str, Any]] = []
+    pending_security_rid = None
+    if settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION:
+        open_tool_calls = _find_open_tool_calls(instance)
+        pending_security_rid = _find_pending_security_rid(instance)
+        # The clean-wind-down swap break (engine run loop's swap gate) stamps
+        # _run_interrupted_by_swap and exits WITHOUT the park primitives — so it is
+        # the only marker for a child that answered its tail and wound down cleanly.
+        # _blocking_edges reads the same marker to preserve the ancestor edge; the
+        # freeze predicate must not miss the sub-case.
+        resume_needed = (
+            getattr(instance, '_suspended_park', None) is True
+            or getattr(instance, '_park_truncated', None) is True
+            or getattr(instance, '_run_interrupted_by_swap', None) is True
+            or bool(open_tool_calls)
+            or pending_security_rid is not None
+        )
+        if resume_needed:
+            if pending_security_rid is not None:
+                mid_turn_boundary = 'security_await'
+            elif open_tool_calls:
+                mid_turn_boundary = 'open_tool_call'
+            else:
+                mid_turn_boundary = 'awaiting_llm'
+
     return InstanceSnapshot(
         identity=identity,
         clocks=clocks,
@@ -647,6 +811,10 @@ def _capture_instance(
         kv=kv_block,
         pending_tool_call=pending_tool_call,
         suspended=suspended,
+        resume_needed=resume_needed,
+        mid_turn_boundary=mid_turn_boundary,
+        open_tool_calls=open_tool_calls,
+        pending_security_request_id=pending_security_rid,
     )
 
 
@@ -1188,6 +1356,17 @@ def _instantiate_instance(
     if _carried_birth:
         inst.kv_birth_ts = _carried_birth
     inst.state = AgentState[snap.state['state']]            # provisional; refined in 5b
+    # Freeze-the-stack carriers: mirror the DURABLE captured resume point onto the live
+    # instance so the normalization passes (which run AFTER the envelope is gone, e.g.
+    # boot-restore) and the re-drive driver can key on it without re-reading the snapshot.
+    # Gated: with the freeze gate off the attributes keep their declared defaults
+    # (False/None — they are AgentInstance dataclass fields, never "absent") and every
+    # consumer's getattr-guard reads the default -> legacy behavior.
+    if settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION:
+        inst._park_resume_needed = snap.resume_needed is True
+        inst._park_resume_boundary = snap.mid_turn_boundary
+        inst._park_open_tool_calls = list(snap.open_tool_calls or [])
+        inst._park_pending_security_rid = snap.pending_security_request_id
     inst.is_terminated = bool(snap.state['is_terminated'])
     inst._terminated_reason = snap.state['terminated_reason']
     inst.restricted_shell = bool(snap.state['restricted_shell'])
@@ -1370,6 +1549,19 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
                 except Exception:  # noqa: BLE001 — best-effort attach, never block restore
                     logger.debug('[FLEET_RESTORE] could not attach pending tool call to %s', name, exc_info=True)
             continue
+        # Freeze-the-stack poison skip: a member captured mid-turn with an OPEN
+        # re-dispatchable tool call (or awaiting a security verdict) must NOT be
+        # closed with the killed-result here — the re-drive driver re-dispatches
+        # the open call against its REAL result, and a killed close on the same
+        # function_id would poison it (the conversation dedup scan in
+        # _redispatch_pending_tool would then read the fake close as the answer).
+        # Keyed on the DURABLE captured fields: the legacy ``suspended`` marker
+        # above cannot be set on a production AgentInstance (undeclared slot — the
+        # _suspend_turn write raises and is swallowed), so it never fires there.
+        if (settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION
+                and (snap.mid_turn_boundary in ('open_tool_call', 'security_await')
+                     or bool(snap.open_tool_calls))):
+            continue
         _inject_killed_tool_result(pool, inst, name, skip_call_agent=(name in blocked_parents))
 
     # Phase 5b — resume classification (data-level; state writes under each instance lock).
@@ -1385,6 +1577,21 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
                 logger.info('[FLEET_RESTORE] %s COMPLETING -> RUNNING (no cleanup thread)', name)
             # else: captured IDLE stays IDLE; captured RUNNING/SLEEPING kept verbatim
             # (never blanket to IDLE/RUNNING — plan §6 "Never blanket").
+
+    # Phase 5b2 — freeze-the-stack landing: a resume member lands SLEEPING (the frozen,
+    # non-in-flight state) rather than its captured RUNNING/SLEEPING, so the re-drive
+    # driver owns the single wake transition and a later park never grace-waits on it as
+    # an "in-flight" turn. Keyed on the DURABLE captured field via the instance carrier,
+    # never on live state. Terminated members are left untouched.
+    if settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION:
+        for name, snap in envelope.instances.items():
+            inst = pool.instances[name]
+            if getattr(inst, '_park_resume_needed', None) is not True or inst.is_terminated:
+                continue
+            with inst._state_lock:
+                inst.state = AgentState.SLEEPING
+            logger.info('[FLEET_RESTORE] %s resume member -> SLEEPING (boundary=%s, driver-owned)',
+                        name, getattr(inst, '_park_resume_boundary', None))
 
     # Phase 5c — re-seed the call graph from captured ORDERING only (m2). active_stack is
     # a concrete List[tuple] guarded by _execution._state_lock (parallel_manager.py:24-27),
@@ -1422,9 +1629,15 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
     # computed earlier in Phase 5f, ~L1376) are EXCLUDED: they sit patiently on their
     # still-open call_agent and are restored RUNNING intact; the chain resolves naturally
     # once the leaf is re-kicked, so the ancestors must NOT be collapsed to IDLE here
-    # (that would trash a waiting session).
+    # (that would trash a waiting session). Freeze-the-stack resume members join the skip
+    # set: their SLEEPING landing (5b2) is the frozen state the re-drive driver owns, so
+    # collapsing them to IDLE here would erase the wake point before the driver runs.
     if normalize_states:
-        _normalize_restored_run_states(pool, reason='job-restore', skip_names=blocked_parents)
+        skip_names = set(blocked_parents)
+        freeze_names = _freeze_resume_names(pool)
+        if freeze_names:
+            skip_names |= freeze_names
+        _normalize_restored_run_states(pool, reason='job-restore', skip_names=skip_names or None)
 
     # Phase 6 — KV verify/arm per streaming instance (verify+arm only; plan §5).
     from agent_cascade import state_ops
@@ -1879,6 +2092,30 @@ def _mark_park_truncated(inst) -> None:
     inst._park_truncated = True
 
 
+def _stamp_pre_park_state(inst, name: str) -> None:
+    """Freeze-the-stack: record the pre-park state BEFORE any IDLE transition so the
+    capture records SLEEPING/RUNNING (the truth) instead of the IDLE landing.
+    Dual-gated; the stamp must never abort the park."""
+    if settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION:
+        try:
+            inst._park_state_before = inst.state
+        except Exception:  # noqa: BLE001 — the stamp must never abort the park
+            logger.debug('[STACK_SWAP] could not stamp pre-park state for %s', name, exc_info=True)
+
+
+def _freeze_resume_names(pool) -> Optional[set]:
+    """Pool instance names carrying the freeze resume marker (``_park_resume_needed``).
+
+    Keys on the DURABLE carrier mirrored onto the instance at restore (never live
+    state), so it works for normalization passes that run AFTER the envelope is
+    gone (boot-restore). Dual-gated: ``None`` when the freeze gate is off or no
+    member carries the marker — callers treat ``None`` as "nothing to skip"."""
+    if not (settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION):
+        return None
+    return {n for n, i in pool.instances.items()
+            if getattr(i, '_park_resume_needed', None) is True} or None
+
+
 def _force_halt_turn(pool, inst, name: str, *, skip_call_agent: bool = False) -> Optional[str]:
     """Force-halt + discard one wedged in-flight turn at its last coherent point.
 
@@ -1896,6 +2133,7 @@ def _force_halt_turn(pool, inst, name: str, *, skip_call_agent: bool = False) ->
     pre-existing (manual/compression) halt the snapshot must preserve.
     """
     _mark_park_truncated(inst)
+    _stamp_pre_park_state(inst, name)
     _kill_instance_tools(pool, name)
     halted = getattr(pool, '_halted_instances', None)
     was_already_halted = halted is not None and name in halted  # check BEFORE the add
@@ -1940,6 +2178,7 @@ def _suspend_turn(pool, inst, name: str) -> None:
     from the captured halted-set.
     """
     _mark_park_truncated(inst)
+    _stamp_pre_park_state(inst, name)
     _kill_instance_tools(pool, name)
     halted = getattr(pool, '_halted_instances', None)
     # Do NOT add: a suspend is transient. If it was already halted, that genuine durable
@@ -2225,12 +2464,19 @@ def normalize_boot_restore_states(pool) -> None:
     boot-restore exception to phase 5b's "never blanket" rule, which is correct for
     runtime swaps (where the live run threads continue) but not for a fresh boot
     (where they do not).
+
+    Freeze-the-stack resume members are EXCLUDED (skipped): their SLEEPING landing is
+    the frozen state the re-drive driver owns, and this pass runs AFTER activate_stack
+    (the envelope is gone), so the skip keys on the DURABLE captured field mirrored
+    onto the instance at restore — never on live state.
     """
-    _normalize_restored_run_states(pool, reason='boot-restore')
+    skip_names = _freeze_resume_names(pool)
+    _normalize_restored_run_states(pool, reason='boot-restore', skip_names=skip_names)
 
 
 def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = False,
-                   normalize_states: bool = False) -> None:
+                   normalize_states: bool = False,
+                   resume_on_activate: bool = False) -> None:
     """Activate a parked stack by rehydrating ``envelope`` into the (empty) pool.
 
     Thin, gated wrapper around :func:`restore_fleet_snapshot` that also re-points the
@@ -2249,6 +2495,12 @@ def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = Fal
     restored live-run states to IDLE (Phase 5e). Used by the job-interruption restore
     (:func:`agent_cascade.job_driver.run_job`), whose park force-halted every run thread;
     true stack swaps keep it ``False``.
+
+    ``resume_on_activate=True`` hands freeze-the-stack re-driving to a background driver
+    (the headless kick is a blocking full turn, so it must never run inline on the caller's
+    thread) for envelope members captured mid-turn (``resume_needed``). Call sites that own
+    the resumed stack's continuation pass it explicitly (boot, swap target, UI stack-resume,
+    headless job restore); the swap ROLLBACK activation must NOT pass it.
     """
     if not gate_checked and not settings.ENABLE_STACK_SWAP:
         logger.debug('[STACK_SWAP] activate requested but ENABLE_STACK_SWAP is off — no-op')
@@ -2275,6 +2527,14 @@ def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = Fal
         latch.clear()
     logger.info('[STACK_SWAP] activated stack %s (%d instance(s))',
                 envelope.stack_id, len(envelope.instances))
+    # Freeze-the-stack re-drive hand-off: the driver is the SOLE wake source for members
+    # captured mid-turn; it runs on its own thread (the headless kick is a blocking full
+    # turn). Lazy import breaks the snapshot <-> park_resume <-> job_driver cycle.
+    if resume_on_activate and settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION:
+        if any(getattr(snap, 'resume_needed', False) is True
+               for snap in envelope.instances.values()):
+            from agent_cascade import park_resume
+            park_resume.spawn_resume_driver(pool, envelope)
 
 
 def _prevalidate_target(pool, target_stack_id: str,
@@ -2375,8 +2635,12 @@ def swap_stack(
 
     # 3. Activate the target; roll back to the source on ANY error. Activations are
     #    gate_checked so a mid-swap flag flip cannot silently no-op and empty the pool.
+    #    The TARGET activation owns the resumed stack's continuation (freeze-the-stack
+    #    re-drive); the ROLLBACK below deliberately does NOT — it re-parks the source
+    #    intact, it does not re-drive it.
     try:
-        activate_stack(pool, target_env, gate_checked=True, normalize_states=True)
+        activate_stack(pool, target_env, gate_checked=True, normalize_states=True,
+                       resume_on_activate=True)
     except Exception:
         logger.exception('[STACK_SWAP] target %s activation failed — rolling back to source %s',
                          target_stack_id, source_stack_id)

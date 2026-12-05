@@ -512,6 +512,8 @@ def resume_restored_chain(
     ``emit_done`` (the leaf closes the user-facing turn only when no parent awaits it)
     and gates the bottom-up delivery.
     """
+    from contextlib import nullcontext
+
     from agent_cascade.api_integration_pkg.runner import execute_agent_turn
     from agent_cascade.run_agent_unified import run_agent_thread_unified
 
@@ -535,6 +537,30 @@ def resume_restored_chain(
                 leaf_inst._pending_tool_call = None  # consume: do not re-dispatch on a later pass
             except Exception:
                 pass
+
+    # Freeze-the-stack wake: restore lands resume_needed members SLEEPING and the
+    # re-drive driver is normally the sole wake source — but on the WS-wired path the
+    # driver is suppressed (run_job computes resume_on_activate=False) and THIS
+    # function is the wake source. The engine's IDLE entry guard (_run_preflight)
+    # rejects a non-IDLE entry, so perform the same single wake transition the driver
+    # owns: SLEEPING -> IDLE under the instance state lock, paired with the
+    # consume-once driven mark so a later driver pass never double-fires the kick.
+    # MIRRORS park_resume._drive_member's wake (the headless path's wake) — keep the
+    # two in sync; see the cross-reference comment there.
+    # Dual-gated: with the freeze flag off members never land SLEEPING here, so the
+    # wake is inert and the path stays byte-identical.
+    # ACCEPTED LIMITATION (BUILD #5): the WS-wired path re-drives only the SINGLE
+    # legacy leaf resolved above (from the main-chain gate), NOT every frozen member
+    # of the envelope — the full multi-member bottom-up re-drive is the headless
+    # driver's job. A WS-wired park that froze more than the one leaf can leave the
+    # extra members for a later headless activation; the single-leaf topology (the
+    # common case) is fully covered here.
+    if settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION and leaf_inst is not None:
+        state_lock = getattr(leaf_inst, '_state_lock', None)
+        with (state_lock if state_lock is not None else nullcontext()):
+            if leaf_inst.state is AgentState.SLEEPING:
+                leaf_inst.state = AgentState.IDLE
+            leaf_inst._park_resume_driven = True
 
     # emit_done only when the leaf tops its own turn (no parent awaiting its result); a
     # nested leaf feeds its parent's still-open call_agent rather than closing the UI turn.
@@ -774,7 +800,12 @@ def run_job(
         except Exception:
             logger.exception('[JOB] job-stack park during swap-back failed for %r', job_id)
         try:
-            snapshot.activate_stack(pool, main_env, gate_checked=True, normalize_states=True)
+            # Headless swap-back: hand the frozen chain to the re-drive driver at
+            # activation (it is the sole wake source for resume_needed members). On
+            # the WS-wired path on_complete launches the streaming resume thread
+            # instead, so the driver must NOT fire there — that would double-drive.
+            snapshot.activate_stack(pool, main_env, gate_checked=True, normalize_states=True,
+                                    resume_on_activate=(send_queue is None or loop is None))
             # Surface the restored main stack's root id so an on_complete consumer
             # (the WebUI /quick path) can re-sync its routing identity to the resumed
             # session. ``main_env.stack_id`` is exactly the id activate_stack re-pointed
@@ -811,7 +842,10 @@ def run_job(
             result['will_resume'] = True
             result['resume_leaf'] = _resume_leaf
             result['blocking_calls'] = blocking_calls
-        elif will_resume:
+        elif will_resume and not (settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION):
+            # Freeze-the-stack ON: activate_stack above already spawned the re-drive
+            # driver, which is the sole kick source for resume_needed members — the
+            # legacy leaf kick here would double-drive. OFF: keep the legacy path.
             try:
                 resume_restored_chain(pool, _resume_leaf, blocking_calls, ui_cfg)
             except Exception:

@@ -237,3 +237,14 @@ def seed_root_manifest(sessions_dir, *, session_id, instance_name, active_log_pa
         stack_state=dict(stack_state) if stack_state else {},
     )
     return write_session_file(sf, sessions_dir)
+
+
+def _settle_resume_drivers():
+    """Join the freeze driver's background thread so synchronous assertions observe
+    the completed re-drive + delivery (no-op when the driver module is absent)."""
+    try:
+        from agent_cascade import park_resume
+        assert park_resume.wait_for_drivers(timeout=15.0), \
+            'resume driver did not settle within 15s'
+    except ImportError:
+        pass

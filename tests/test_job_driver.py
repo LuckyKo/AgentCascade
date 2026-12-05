@@ -59,8 +59,10 @@ def calls(monkeypatch):
         rec['park'].append(trigger)
         return MAIN_ENV if len(rec['park']) == 1 else None  # first parks main, second parks job
 
-    def activate(pool, envelope, *, gate_checked=False, normalize_states=False):
-        rec['activate'].append((envelope, gate_checked, normalize_states))
+    def activate(pool, envelope, *, gate_checked=False, normalize_states=False,
+                 resume_on_activate=False):
+        rec['activate'].append((envelope, gate_checked, normalize_states,
+                                resume_on_activate))
 
     def create(pool, instance_name, system_message_content, max_turns=None, agent_class=None):
         rec['create'].append((instance_name, system_message_content, max_turns, agent_class))
@@ -112,11 +114,39 @@ def test_run_job_happy_path_parks_runs_and_restores_main(monkeypatch, calls):
     # run received the rendered prompt + ui_cfg
     assert calls['run'] and calls['run'][0][1] == 'hello' and calls['run'][0][2] == {'temperature': 0.7}
     # main restored, gate_checked=True, with the exact main envelope
-    assert calls['activate'] == [(MAIN_ENV, True, True)]
+    assert calls['activate'] == [(MAIN_ENV, True, True, True)]
     # latch cleared; pool un-stopped for the run window and restored to its prior state
     assert not pool._pending_swap_event.is_set()
     assert stopped_during == [False]   # driver cleared it so the headless turn could run
     assert pool.stopped is True        # M3: restored to the prior (stopped) state
+
+
+def test_run_job_ws_wired_suppresses_resume_driver(calls, monkeypatch):
+    """Scoping decision pin: with WS streaming wired (send_queue + loop), the swap-back
+    activation must compute ``resume_on_activate=False`` — on_complete launches the
+    streaming resume thread there, and the freeze re-drive driver firing at activation
+    would double-drive the resumed chain. Headless jobs (the tests above) compute True."""
+    pool = FakePool()
+    pool.enqueue_message = lambda *a, **k: None  # inert WS-queue stand-in
+    wired = SimpleNamespace()                    # inert send_queue/loop stand-ins
+
+    unified_calls = []
+
+    def unified(**kwargs):
+        unified_calls.append(kwargs.get('instance_name'))
+        return iter([])
+
+    monkeypatch.setattr('agent_cascade.run_agent_unified.run_agent_thread_unified', unified)
+
+    result = job_driver.run_job(pool, dict(JOB), 'hi', send_queue=wired, loop=wired)
+
+    assert result['status'] == 'ok'
+    # The job's turn went through the WS streaming seam, not the headless runner.
+    assert calls['run'] == []
+    assert unified_calls == [calls['create'][0][0]]
+    # The swap-back activation suppressed the re-drive driver.
+    assert len(calls['activate']) == 1
+    assert calls['activate'][0] == (MAIN_ENV, True, True, False)
 
 
 def test_run_job_restores_stopped_flag_after_job(calls):
@@ -164,7 +194,7 @@ def test_run_job_restores_main_when_run_raises(monkeypatch, calls):
 
     assert result['status'] == 'error' and result['job_id'] == 'quick'
     # main still restored with gate_checked=True despite the exception
-    assert calls['activate'] == [(MAIN_ENV, True, True)]
+    assert calls['activate'] == [(MAIN_ENV, True, True, True)]
     assert calls['park'] == ['job', 'job']
 
 
@@ -179,7 +209,7 @@ def test_run_job_mint_failure_skips_run_but_restores_main(monkeypatch, calls):
     assert result['status'] == 'error'
     assert result.get('reason') == 'mint-failed'
     assert calls['run'] == []          # never ran
-    assert calls['activate'] == [(MAIN_ENV, True, True)]  # still restored
+    assert calls['activate'] == [(MAIN_ENV, True, True, True)]  # still restored
 
 
 def test_run_job_skips_when_no_parkable_stack(calls, monkeypatch):
@@ -406,7 +436,8 @@ def _stub_job_seams(monkeypatch, *, run_impl=None, main_sid='MainMain'):
         parked.append(trigger)
         return env if len(parked) == 1 else None  # first parks main, second parks the job
 
-    def activate(pool, envelope, *, gate_checked=False, normalize_states=False):
+    def activate(pool, envelope, *, gate_checked=False, normalize_states=False,
+                 resume_on_activate=False):
         order.append(('activate', envelope, gate_checked, normalize_states))
 
     def create(pool, instance_name, system_message_content, max_turns=None, agent_class=None):
@@ -479,3 +510,31 @@ def test_run_job_survives_raising_on_complete(monkeypatch):
     result = job_driver.run_job(pool, dict(JOB), 'hi', on_complete=bad_callback)
     assert result['status'] == 'ok'
     assert result['main_stack_root'] == 'MainMain'
+
+
+def test_run_job_derives_ws_wiring_from_on_complete_callback(calls, monkeypatch):
+    """The WebUI /quick shape: ws_handlers hands run_job an on_complete callback
+    CARRYING _send_queue/_loop as attributes, and run_job derives the WS wiring
+    from them (top of run_job). The derivation must land the same computed
+    ``resume_on_activate=False`` as the direct-kwarg shape — otherwise the freeze
+    driver fires at activation and double-drives the streaming resume thread."""
+    pool = FakePool()
+    pool.enqueue_message = lambda *a, **k: None
+
+    def unified(**kwargs):
+        return iter([])
+
+    monkeypatch.setattr('agent_cascade.run_agent_unified.run_agent_thread_unified', unified)
+
+    def on_complete(result):
+        pass
+
+    on_complete._send_queue = SimpleNamespace()  # attribute carrier, as in ws_handlers
+    on_complete._loop = SimpleNamespace()
+
+    result = job_driver.run_job(pool, dict(JOB), 'hi', on_complete=on_complete)
+
+    assert result['status'] == 'ok'
+    # Derived WS wiring: the job's turn went through the streaming seam.
+    assert calls['run'] == []
+    assert calls['activate'] == [(MAIN_ENV, True, True, False)]

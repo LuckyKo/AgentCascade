@@ -41,6 +41,7 @@ from tests.test_job_e2e_nested import (
     _stub_midtool_seams,
     _swap_interrupt_fleet,
 )
+from tests._snapshot_fleet_double import _settle_resume_drivers
 
 
 @pytest.fixture(autouse=True)
@@ -76,6 +77,7 @@ def test_swap_park_restore_delivers_leaf_answer_to_parent(tmp_path, monkeypatch)
 
     result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
     assert result['status'] == 'ok', result
+    _settle_resume_drivers()
 
     main_inst = pool.instances[MAIN]
     # (a) parent preserved across restore and continued to RUNNING — never IDLE-stranded.
@@ -136,6 +138,7 @@ def test_open_shell_cmd_leaf_delivered_on_restore(tmp_path, monkeypatch):
 
     result = job_driver.run_job(pool, dict(QUICK_JOB), 'hello')
     assert result['status'] == 'ok', result
+    _settle_resume_drivers()
 
     # The pending shell_cmd was re-dispatched once, with its exact recorded args —
     # suspended, NOT killed-closed at park.
