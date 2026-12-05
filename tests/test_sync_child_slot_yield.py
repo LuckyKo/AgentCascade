@@ -233,16 +233,22 @@ class TestAdvisorAcquireBound:
 
 
 class TestNoDoubleKvSave:
-    """Fix (b) invariant: the sync-child yield passes ``save_fn=None`` so the parent KV
-    is saved exactly once (by ``_save_parent_state_before_delegation`` earlier in dispatch)."""
+    """Fix (b) invariant: the sync-child yield saves the parent KV exactly once. The initial
+    save happens in ``_save_parent_state_before_delegation`` (is_first_ca only); the yield
+    passes that result to the swap gate plus a bounded retry closure that fires ONLY on a
+    transient failure — never as an initial save (a None save_result => save_fn=None)."""
 
-    def test_run_child_sync_passes_save_fn_none(self):
+    def test_run_child_sync_passes_guarded_save_fn(self):
         from agent_cascade.tool_dispatcher import ToolDispatcher
         src = inspect.getsource(ToolDispatcher._run_child_sync)
         assert 'yield_caller_slot(' in src, 'sync child must route through the shared helper'
-        assert 'save_fn=None' in src, (
-            'sync-child yield must pass save_fn=None — the parent KV is already saved by '
-            '_save_parent_state_before_delegation, a save_fn here would double-save')
+        assert 'save_fn=_retry_parent_save if parent_save_result is not None else None' in src, (
+            'sync-child yield must hand the gate a bounded retry closure ONLY when a save '
+            'happened (is_first_ca) — a None save_result must not trigger an initial save, '
+            'which would double-save the parent KV already saved by '
+            '_save_parent_state_before_delegation')
+        assert 'save_result=parent_save_result' in src, (
+            'the pre-computed save result must be passed to the swap gate')
         assert 'save_before_slot_yield' not in src
 
     def test_parent_save_helper_is_the_single_save(self):

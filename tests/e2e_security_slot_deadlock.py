@@ -602,6 +602,12 @@ def _bind_real_restore_chain(engine_instance, pool, *, toggle=True):
     engine_instance.save_before_slot_yield = (
         lambda instance, inst_name, reason='': ExecutionEngine.save_before_slot_yield(
             engine_instance, instance, inst_name, reason))
+    # BUG_0481: save_before_slot_yield is now a thin wrapper over save_before_slot_yield_result;
+    # bind the result-form too, else the wrapper's self.save_before_slot_yield_result(...) call
+    # hits an unbound MagicMock and the /state/save POST is silently skipped.
+    engine_instance.save_before_slot_yield_result = (
+        lambda instance, inst_name, reason='': ExecutionEngine.save_before_slot_yield_result(
+            engine_instance, instance, inst_name, reason))
     # Real reacquire/restore (issues /state/load from the pending label onto the held endpoint).
     engine_instance.reacquire_after_slot_yield = (
         lambda instance, inst_name, context='', *, tolerate_failure=False, respect_toggle=True,
@@ -684,14 +690,16 @@ def test_restore_is_issued_before_the_verdict_is_delivered(slot_harness):
     — so events.index('load') > events.index('approve') and this FAILS. After the fix the
     early call issues the load before the verdict is delivered, so it PASSES.
     """
+    from agent_cascade.state_ops import kv_save_label
     h = slot_harness
     events = _drive_real_restore(h, _make_ap('rid_order'), 'rid_order')
+    expected = kv_save_label(h['caller'])
 
     saves = [lbl for tag, lbl in events if tag == 'save']
     loads = [lbl for tag, lbl in events if tag == 'load']
-    assert len(saves) == 1 and saves[0] == 'caller', (
+    assert len(saves) == 1 and saves[0] == expected, (
         f"exactly one /state/save with the caller label expected: {events}")
-    assert len(loads) == 1 and loads[0] == 'caller', (
+    assert len(loads) == 1 and loads[0] == expected, (
         f"exactly one /state/load with the save's label expected: {events}")
     assert loads[0] == saves[0], f'the load label must equal the save label: {events}'
 
