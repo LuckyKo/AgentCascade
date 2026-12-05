@@ -1888,6 +1888,11 @@ class TestAuthenticatedCommandEndpoints:
         logs_dir.mkdir(parents=True, exist_ok=True)
         (logs_dir / 'orchestrator_restored_20260101_000000.jsonl').write_text(
             json.dumps({'metadata': {'instance_name': 'restored'}}) + '\n', encoding='utf-8')
+        # BUG_0473/0476: the restore endpoint scans session-file manifests only; mint the
+        # manifest so the session is discoverable (test intent: name->log resolution + load).
+        from agent_cascade.api_server import _ensure_session_file_for_log
+        _ensure_session_file_for_log(
+            str(logs_dir / 'orchestrator_restored_20260101_000000.jsonl'), logs_dir)
 
         fake = _FakePool()
 

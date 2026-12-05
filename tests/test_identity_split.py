@@ -92,6 +92,9 @@ class TestFlagOff:
         log = tmp_path / 'orchestrator_Maine_20261115_143022_20261115_150512.jsonl'
         log.write_text(json.dumps({'metadata': {'instance_name': 'Maine_20261115_143022'}}) + '\n',
                        encoding='utf-8')
+        # BUG_0473/0476: _scan_sessions_sync is manifest-only; mint the session-file
+        # manifest so the legacy raw log is discoverable (test intent: scan-result shape).
+        api_server._ensure_session_file_for_log(str(log), tmp_path)
 
         [session] = api_server._scan_sessions_sync(tmp_path)
         assert session['name'] == 'Maine_20261115_143022'
@@ -240,6 +243,10 @@ class TestFlagOn:
         legacy_log = tmp_path / f'orchestrator_{legacy_identity}_20261115_150512.jsonl'
         legacy_log.write_text(json.dumps({'metadata': {'instance_name': legacy_identity}}) + '\n',
                               encoding='utf-8')
+        # BUG_0473/0476: _scan_sessions_sync is manifest-only; mint both manifests so the
+        # legacy raw logs are discoverable (test intent: display-name rendering).
+        api_server._ensure_session_file_for_log(str(clean_log), tmp_path)
+        api_server._ensure_session_file_for_log(str(legacy_log), tmp_path)
 
         sessions = {s['instance_name']: s for s in api_server._scan_sessions_sync(tmp_path)}
         assert sessions['Maine']['name'] == 'Maine'
