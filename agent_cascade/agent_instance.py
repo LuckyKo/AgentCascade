@@ -459,6 +459,11 @@ class AgentInstance:
     # recorded alongside so a digest from a previous endpoint is never sent to another.
     _session_digest: Optional[str] = None
     _session_digest_endpoint: Optional[tuple] = None
+    # Wall-clock time the digest above was captured (BUG_0481). A model reload wipes
+    # the engine's session catalog, so a digest captured before the current model load
+    # can only 409; the save path compares this to the autoloader's reported load time
+    # and skips the doomed save. None = unknown (legacy / not captured yet).
+    _session_digest_captured_at: Optional[float] = None
     # True while this instance is running a shell_cmd `safe`-mode command — forces KV
     # save/restore ON for the window regardless of the checkpoint toggle (see
     # state_ops.kv_save_effectively_enabled). Set/cleared by shell_cmd._execute_safe;

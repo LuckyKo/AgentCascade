@@ -134,6 +134,38 @@ class SlotLifecycleMixin:
         from agent_cascade.state_ops import clear_orphaned_state_label
         return clear_orphaned_state_label(instance, inst_name)
 
+    def save_before_slot_yield_result(self, instance: AgentInstance, inst_name: str,
+                                      reason: str = '') -> 'KvSaveResult':
+        """Persist KV state before a slot yield and classify the outcome (BUG_0481).
+
+        Same side effects as :meth:`save_before_slot_yield`, but returns a
+        :class:`state_ops.KvSaveResult` so a swap-gating caller can tell ``skipped``
+        (toggle off / not applicable — never blocks) from ``failed`` (attempted and
+        refused), and from ``failed`` + ``permanent`` (a digest-guard 409: the session
+        is already gone, so retrying cannot land).
+
+        Delegates to ``state_ops.save_instance_state_result`` under the instance's
+        ``_state_lock``, matching the lock discipline of the compression-halt save
+        above. Never raises — a missed save degrades to today's behavior, never worse.
+        """
+        from agent_cascade.state_ops import (KvSaveResult, kv_save_effectively_enabled,
+                                             save_instance_state_result)
+        # KV gate: global checkpoint toggle ORed with the safe-mode override (see state_ops.kv_save_effectively_enabled).
+        # Default-off: the engine's pressure planner handles state retention (demote-to-host). Users may still
+        # opt in explicitly via the pool's state_kv_save_enabled setting; safe-mode forces it on for its window.
+        if not kv_save_effectively_enabled(instance, self._get_pool_setting('state_kv_save_enabled', False)):
+            _log_state_skip_once('save',
+                                 '[STATE_SAVE_SKIP] %s (%s) — KV save before slot yield disabled by toggle',
+                                 inst_name, reason or 'slot-yield')
+            return KvSaveResult(False, 'skipped', 'disabled by toggle')
+        try:
+            with instance._state_lock:
+                return save_instance_state_result(instance)
+        except Exception as e:
+            logger.debug('[STATE_SAVE_SKIP] %s (%s) — save before slot yield failed: %s',
+                         inst_name, reason or 'slot-yield', e)
+            return KvSaveResult(False, 'failed', str(e), 'transient')
+
     def save_before_slot_yield(self, instance: AgentInstance, inst_name: str, reason: str = '') -> bool:
         """Persist KV state just before the caller yields its slot to a system agent.
 
@@ -145,31 +177,14 @@ class SlotLifecycleMixin:
         model swap evicts the resident cache while the caller is slotless, the persisted
         label survives and can be restored on re-acquisition.
 
-        Delegates to ``state_ops.save_instance_state`` (which self-gates: no-op for
-        non-autoloader / state-save-disabled / missing-endpoint instances) under the
-        instance's ``_state_lock``, matching the lock discipline of the compression-halt
-        save above. Never raises — a missed save degrades to today's behavior, never worse.
-
         Returns:
             True if a label was saved (a restore is pending), False otherwise.
+
+        This is the legacy bool wrapper over :meth:`save_before_slot_yield_result`;
+        callers that need to distinguish ``skipped`` from ``failed`` (the BUG_0481 swap
+        gate) use the result form directly.
         """
-        from agent_cascade.state_ops import kv_save_effectively_enabled
-        # KV gate: global checkpoint toggle ORed with the safe-mode override (see state_ops.kv_save_effectively_enabled).
-        # Default-off: the engine's pressure planner handles state retention (demote-to-host). Users may still
-        # opt in explicitly via the pool's state_kv_save_enabled setting; safe-mode forces it on for its window.
-        if not kv_save_effectively_enabled(instance, self._get_pool_setting('state_kv_save_enabled', False)):
-            _log_state_skip_once('save',
-                                 '[STATE_SAVE_SKIP] %s (%s) — KV save before slot yield disabled by toggle',
-                                 inst_name, reason or 'slot-yield')
-            return False
-        try:
-            from agent_cascade.state_ops import save_instance_state
-            with instance._state_lock:
-                return bool(save_instance_state(instance))
-        except Exception as e:
-            logger.debug('[STATE_SAVE_SKIP] %s (%s) — save before slot yield failed: %s',
-                         inst_name, reason or 'slot-yield', e)
-            return False
+        return self.save_before_slot_yield_result(instance, inst_name, reason).saved
 
     def reacquire_after_slot_yield(self, instance: AgentInstance, inst_name: str, context: str = '',
                                    *, tolerate_failure: bool = False, respect_toggle: bool = True,

@@ -11,6 +11,7 @@ import datetime
 import json
 import os
 import re
+import time
 from enum import Enum, auto
 from typing import Any, List, Optional
 
@@ -365,6 +366,9 @@ def _make_session_digest_callback(instance):
                 cfg.get('api_base', '') or '',
                 cfg.get('model', '') or '',
             )
+            # BUG_0481: the capture time lets the save path detect a digest that
+            # predates the current model load (a reload wipes the catalog).
+            instance._session_digest_captured_at = time.time()
 
     return _on_session_digest
 

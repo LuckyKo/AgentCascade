@@ -7,6 +7,7 @@ Per-instance state limits are obsolete: we use stable labels (instance_name) and
 autoloader's per-model max-5 LRU eviction to manage disk usage.
 """
 
+from dataclasses import dataclass
 from typing import Optional
 
 import concurrent.futures
@@ -20,7 +21,9 @@ import weakref
 import httpx
 
 from agent_cascade.log import _AppLoggerProxy
-from agent_cascade.settings import STATE_HTTP_TIMEOUT
+from agent_cascade.settings import (KV_DIGEST_FRESHNESS_GUARD,
+                                    KV_DIGEST_RELOAD_SKEW_S,
+                                    STATE_HTTP_TIMEOUT)
 from agent_cascade import crash_forensics
 
 # Late-bound delegate to the live app logger (see agent_cascade.log._AppLoggerProxy):
@@ -252,44 +255,104 @@ def kv_save_label(instance: 'AgentInstance') -> str:
     return f"{instance.instance_name}_{instance.kv_birth_ts}"
 
 
-def save_instance_state(instance: 'AgentInstance', set_label: bool = True) -> bool:
-    """Save KV cache state for an instance.
+@dataclass(frozen=True)
+class KvSaveResult:
+    """Outcome of one KV state save attempt (BUG_0481).
 
-    Uses cached endpoint config from the instance (set during endpoint allocation),
-    saves state via autoloader, and stores the label on the instance under lock.
+    ``status`` is the gate-facing classification:
+      - ``saved``   — the endpoint took the save (a restore is armed when set_label).
+      - ``skipped`` — not applicable (no capable endpoint, toggle off, no digest, or a
+                      digest that provably predates the current model load). Never a
+                      reason to block a swap.
+      - ``failed``  — attempted and refused/transport-failed. ``failure_kind`` says
+                      whether a retry could help (``transient``) or not (``permanent``).
 
-    Args:
-        instance: AgentInstance to save state for.
-        set_label: When True (default — every existing caller), store the label on
-            the instance, arming the automatic next-turn restore. When False (the
-            manual user-initiated path), perform the save but do NOT touch
-            _state_label: the KV stays warm and no automatic restore is scheduled.
-            The saved FILE still exists under the stable per-session label and can be loaded
-            explicitly via restore_held_slot_state(..., label=kv_save_label(instance)).
+    ``bool(result)`` is ``result.saved`` so callers that only need the legacy bool can
+    keep using it.
+    """
+    saved: bool
+    status: str
+    reason: str = ''
+    failure_kind: Optional[str] = None
 
-    Returns:
-        True if state was saved (and label stored when set_label is True), False otherwise.
+    def __bool__(self) -> bool:
+        return self.saved
+
+
+def _save_skipped(reason: str) -> KvSaveResult:
+    return KvSaveResult(False, 'skipped', reason)
+
+
+def _save_failed(reason: str, failure_kind: str) -> KvSaveResult:
+    return KvSaveResult(False, 'failed', reason, failure_kind)
+
+
+def _digest_predates_model_load(api_base: str, model: str,
+                                captured_at: Optional[float]) -> Optional[bool]:
+    """True when the cached digest was captured before the current model load.
+
+    A reload wipes the engine's in-memory session catalog, so a digest captured
+    under the previous process can never match a retained cell (BUG_0481). The
+    autoloader's ``/v1/status`` reports each resident model's process uptime; the
+    load instant is ``now - uptime_s``. Compare that to the digest capture time.
+
+    Returns ``None`` when the answer cannot be trusted (non-numeric timestamp, probe
+    failure, model not listed) so the caller degrades to the legacy send. A status
+    hiccup must never block a save.
+    """
+    if not isinstance(captured_at, (int, float)):
+        return None
+    residents = probe_resident_models(api_base)
+    if not residents:
+        return None
+    model_ci = (model or '').strip().lower()
+    for entry in residents:
+        if not isinstance(entry, dict):
+            continue
+        if (entry.get('id') or '').strip().lower() != model_ci:
+            continue
+        uptime = entry.get('uptime_s')
+        if not isinstance(uptime, (int, float)):
+            return None
+        loaded_at = time.time() - uptime
+        return loaded_at > (captured_at + KV_DIGEST_RELOAD_SKEW_S)
+    return None
+
+
+def save_instance_state_result(instance: 'AgentInstance', set_label: bool = True) -> KvSaveResult:
+    """Save KV cache state for an instance and classify the outcome (BUG_0481).
+
+    Same side effects as :func:`save_instance_state`, but returns a
+    :class:`KvSaveResult` so a swap-gating caller can tell ``skipped`` (not applicable)
+    from ``failed`` (attempted and refused) and from ``failed``+``permanent`` (a
+    digest-guard 409: the session is gone, so a retry cannot land).
+
+    The freshness guard (BUG_0481) drops a digest that provably predates the current
+    model load *before* the HTTP request. It never falls back to a digest-less save:
+    that would target slot 0, which under concurrent fleet traffic holds a sibling's
+    session — the exact cross-session contamination BUG_0187 prevents.
     """
     try:
         with instance._state_lock:
             endpoint_cfg = instance._last_endpoint_config
             session_digest = getattr(instance, '_session_digest', None)
             digest_endpoint = getattr(instance, '_session_digest_endpoint', None)
+            digest_captured_at = getattr(instance, '_session_digest_captured_at', None)
 
         if not endpoint_cfg or not isinstance(endpoint_cfg, dict):
             logger.debug('No cached endpoint config for %s', instance.instance_name)
-            return False
+            return _save_skipped('no endpoint config')
 
         if not endpoint_cfg.get('state_save_enabled'):
             logger.debug('State save not enabled for %s (%s)', instance.instance_name, instance.agent_class)
-            return False
+            return _save_skipped('state save not enabled')
 
         api_base = endpoint_cfg.get('api_base', '')
         model = endpoint_cfg.get('model', '')
 
         if not api_base or not model:
             logger.debug('Missing api_base/model for state save on %s', instance.instance_name)
-            return False
+            return _save_skipped('missing api_base/model')
 
         # BUG_0187: the digest is the NInfer catalog cell the last turn was retained
         # under. Only forward it when it was produced by THIS endpoint — a digest from
@@ -298,6 +361,16 @@ def save_instance_state(instance: 'AgentInstance', set_label: bool = True) -> bo
                 and isinstance(digest_endpoint, tuple) and len(digest_endpoint) == 2
                 and digest_endpoint == (api_base, model)):
             session_digest = None
+
+        # BUG_0481: a reload wipes the engine catalog, so a digest captured before the
+        # current load can only 409. Skip the doomed save instead of spending a
+        # multi-GB round-trip on it. Probe failure degrades open (send as before).
+        if session_digest and KV_DIGEST_FRESHNESS_GUARD:
+            stale = _digest_predates_model_load(api_base, model, digest_captured_at)
+            if stale is True:
+                logger.info('[KV_SAVE_SKIP] %s — cached session digest predates the current '
+                            'model load; not sending a doomed save', instance.instance_name)
+                return _save_skipped('stale digest (model reloaded after capture)')
 
         # Single source of the per-session key: <name>_<birthTS>. Passed to save_state as
         # `label` (flows to the POST body + the returned _state_label); the BARE instance_name
@@ -315,14 +388,43 @@ def save_instance_state(instance: 'AgentInstance', set_label: bool = True) -> bo
             logger.debug('Saved state %s for instance %s (label %s)',
                          label, instance.instance_name,
                          'stored' if set_label else 'not stored')
-            return True
+            return KvSaveResult(True, 'saved')
 
-        logger.debug('State save returned no label for %s', instance.instance_name)
-        return False
+        # The breaker is tripped only by a digest-bearing 409 (the session is no longer
+        # retained). Everything else (503/500/transport) is transient and retryable.
+        failure_kind = 'permanent' if _kv_save_breaker_open(
+            (_normalize_api_base(api_base), model)) else 'transient'
+        logger.debug('State save returned no label for %s (%s)', instance.instance_name, failure_kind)
+        return _save_failed('save returned no label', failure_kind)
 
     except Exception as e:
         logger.warning('Unexpected error during state save for %s: %s', instance.instance_name, e)
-        return False
+        return _save_failed(str(e), 'transient')
+
+
+def save_instance_state(instance: 'AgentInstance', set_label: bool = True) -> bool:
+    """Save KV cache state for an instance.
+
+    Uses cached endpoint config from the instance (set during endpoint allocation),
+    saves state via autoloader, and stores the label on the instance under lock.
+
+    Args:
+        instance: AgentInstance to save state for.
+        set_label: When True (default — every existing caller), store the label on
+            the instance, arming the automatic next-turn restore. When False (the
+            manual user-initiated path), perform the save but do NOT touch
+            _state_label: the KV stays warm and no automatic restore is scheduled.
+            The saved FILE still exists under the stable per-session label and can be loaded
+            explicitly via restore_held_slot_state(..., label=kv_save_label(instance)).
+
+    Returns:
+        True if state was saved (and label stored when set_label is True), False otherwise.
+
+    This is the bool wrapper over :func:`save_instance_state_result`; callers that need
+    to distinguish ``skipped`` from ``failed`` (the BUG_0481 swap gate) use the result
+    form directly.
+    """
+    return save_instance_state_result(instance, set_label=set_label).saved
 
 
 def restore_instance_state(instance: 'AgentInstance', held_endpoint_cfg: Optional[dict] = None,

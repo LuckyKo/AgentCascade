@@ -71,15 +71,21 @@ class ToolDispatcher:
 
     # ── State Save/Restore Helpers ────────────────────────────────────────────
 
-    def _save_parent_state_before_delegation(self, instance: 'AgentInstance') -> bool:
-        """Save parent's state before delegating via call_agent. Returns True if saved."""
-        from agent_cascade.state_ops import save_instance_state
+    def _save_parent_state_before_delegation(self, instance: 'AgentInstance') -> 'KvSaveResult':
+        """Save the parent's state before delegating via call_agent.
+
+        Returns a classified :class:`state_ops.KvSaveResult` (BUG_0481) so the sync-child
+        slot yield can gate the swap on the outcome: a transient save failure must not
+        silently evict the parent's model. ``skipped`` (not applicable) never blocks.
+        Never raises.
+        """
+        from agent_cascade.state_ops import KvSaveResult, save_instance_state_result
 
         try:
-            return save_instance_state(instance)
+            return save_instance_state_result(instance)
         except Exception as e:
             logger.warning('[STATE_SAVE] Exception saving state for %s: %s', instance.instance_name, e)
-            return False
+            return KvSaveResult(False, 'failed', str(e), 'transient')
 
     # ── Session Name Resolution ───────────────────────────────────────────────
 
@@ -737,9 +743,10 @@ class ToolDispatcher:
         # from the first save is still pending and still correct, and re-saving a model the previous
         # child evicted would be a wasted multi-GB POST. is_first_ca/is_last_ca are computed ONCE by the
         # dispatch loop (single source of truth) and threaded per-call, never recomputed here.
+        parent_save_result = None
         if is_first_ca:
             try:
-                self._save_parent_state_before_delegation(instance)
+                parent_save_result = self._save_parent_state_before_delegation(instance)
             except Exception:
                 pass
 
@@ -812,7 +819,7 @@ class ToolDispatcher:
 
         if caller_holds_slot:
             return self._run_child_sync(agent_class, instance_name, args, caller_slot_holder, caller_name, child_depth,
-                                        is_last_ca=is_last_ca)
+                                        is_last_ca=is_last_ca, parent_save_result=parent_save_result)
         else:
             return self._run_child_async(caller_name, function_id, agent_class, instance_name, args, child_depth)
 
@@ -932,7 +939,8 @@ class ToolDispatcher:
     # ── call_agent Sub-Methods (extracted from ExecutionEngine._handle_call_agent) ───────────
 
     def _run_child_sync(self, agent_class: str, instance_name: str, args: Any, caller_slot_holder: 'AgentInstance',
-                        caller_name: str, child_depth: int, is_last_ca: bool = True) -> str:
+                        caller_name: str, child_depth: int, is_last_ca: bool = True,
+                        parent_save_result: Any = None) -> str:
         """Run child agent synchronously (caller holds slot).
 
         Thin wrapper around child_runner.run_child_core() that handles
@@ -963,13 +971,30 @@ class ToolDispatcher:
         # and a skip when there is nothing to yield. save_fn is None deliberately:
         # _save_parent_state_before_delegation already persisted the parent KV earlier in
         # dispatch, so passing a save callback here would double-save.
+        #
+        # BUG_0481: the earlier save's classified result is threaded in as save_result so
+        # the swap gate can refuse a release after a transient save failure. Blocking here
+        # means the parent keeps its warm KV and the child is NOT started — returning an
+        # error is the "abort/defer the swap" contract (never a silent eviction).
+        from agent_cascade.settings import KV_SWAP_SAVE_GATE
+        _gate_outcome: dict = {}
         _yielded = yield_caller_slot(
             self.pool, self.engine, caller_slot_holder, caller_name,
             log_prefix='SLOT_SYNC_YIELD',
             release_reason='sync child',
             before_action=f"sync child '{instance_name}'",
             save_fn=None,
+            save_gate=KV_SWAP_SAVE_GATE,
+            save_result=parent_save_result,
+            gate_outcome=_gate_outcome,
         )
+        if _gate_outcome.get('blocked'):
+            logger.warning("[SLOT_SYNC_BLOCKED] Parent KV save failed (%s); child '%s' not "
+                           "started so the parent's model is not evicted",
+                           _gate_outcome.get('reason', 'unknown'), instance_name)
+            return (f"Error: could not start agent '{instance_name}' — the parent's KV state "
+                    f"could not be saved before the slot swap ({_gate_outcome.get('reason', 'unknown')}). "
+                    f"The parent's warm context is preserved; retry the call_agent.")
 
         try:
             # Unified core execution — handles loop detection, status checks, formatting

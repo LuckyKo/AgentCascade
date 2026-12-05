@@ -575,6 +575,16 @@ until the window lapses, a save succeeds, or `reset_kv_save_breaker()` clears it
 Instances without a KV block still get their conversation log (always captured) and restore with
 `kv: null`, i.e. cold-start for the LLM but complete conversation state.
 
+**Digest freshness + swap gate (BUG_0481):** a model reload wipes the engine's session catalog, so a
+cached `session_digest` captured under the previous process can only 409. Every save now records the
+digest's capture time (`_session_digest_captured_at`) and, before spending a doomed multi-GB POST,
+compares it to the autoloader's reported model load time (`/v1/status` `uptime_s`, gated by
+`KV_DIGEST_FRESHNESS_GUARD`) — a digest that predates the current load is *skipped* (probe hiccup
+degrades open). The save returns a classified `KvSaveResult` (`saved`/`skipped`/`failed`+kind), and
+AC-initiated slot swaps gate the release on it via `KV_SWAP_SAVE_GATE` (default `transient`: retry a
+transient failure once, refuse the swap if it persists; a permanent 409 proceeds cold so a lost
+session can't deadlock the caller; `strict` blocks on any failed save; `off` is legacy).
+
 **Single-state model (BUG_0478):** each stack keeps only its newest frozen state — a save **overwrites**
 the root session file's `stack_state`; there is no retention rotation and no per-stack history
 (`rollback_to_snapshot` accepts only the embedded state). `SNAPSHOT_HISTORY_SIZE` survives solely as an
