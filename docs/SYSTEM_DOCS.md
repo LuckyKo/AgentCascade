@@ -567,6 +567,11 @@ every instance keeps a cached/effective endpoint, so idle siblings and callers b
 saving them is refused (400/409) after a multi-GB attempt, and can race the live stream on a shared
 concurrency-1 slot. The finishing root's stream has ended and its slot is released by the time the
 snapshot runs, but its retained session is the freshest and is exactly what a later resume wants.
+A save refused with **409 on a request that carried a `session_digest`** (the engine's session-digest
+guard: the slot turned over, so this session's cell is no longer retained) opens a short per-endpoint
+window in `state_ops.save_state` — further saves for that `(endpoint, model)` return without a request
+until the window lapses, a save succeeds, or `reset_kv_save_breaker()` clears it. Retryable refusals
+(503/500/transport) and digest-less 409s never open it.
 Instances without a KV block still get their conversation log (always captured) and restore with
 `kv: null`, i.e. cold-start for the LLM but complete conversation state.
 
