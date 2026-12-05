@@ -294,3 +294,68 @@ def test_failed_rotation_unseals_the_log(monkeypatch, tmp_path):
     contents = [m['content'] for m in _read_msgs(old_path)]
     assert sys_msg.content in contents, 'rollback must preserve the append-only chapter body'
     assert any('summary' in c for c in contents), 'the appended L2 roll-up must survive the rollback'
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 5. Subagent rotation stays manifest-free (BUG_0478 root-only)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_subagent_rotation_stays_manifest_free(tmp_path):
+    """A subagent's log (``parent_instance`` set) rotates but never mints a session manifest.
+
+    The rotation itself (seal + re-point + SYS refresh) still runs; only the manifest
+    repoint is skipped. An explicit ``log_path`` means no manifest was minted at creation,
+    so ``resolve_session_file`` returns None and the ``is_subagent`` guard must keep it that way.
+    """
+    log_dir = tmp_path / 'logs'
+    log_dir.mkdir()
+    explicit = log_dir / 'coder_Sub_0001.jsonl'
+    logger_inst = AgentInstanceLogger(
+        agent_class=AGENT_CLASS, instance_name='Sub', log_dir=str(log_dir),
+        log_path=str(explicit))
+    sys_msg = Message(role=SYSTEM, content='You are Sub.')
+    logger_inst.log_message(sys_msg)
+    l2 = build_consolidation_marker_message('summary', first_ts=1.0, last_ts=2.0, caption='S')
+
+    inst = _Inst([sys_msg])
+    inst.parent_instance = 'Parent'      # subagent marker
+    pool = _Pool(inst, logger_inst)
+
+    assert _rotate_chaptered_log(
+        pool, AGENT_NAME, inst, logger_inst, str(explicit), [sys_msg, l2], l2,
+        'summary', 'S', 1.0, 2.0) is True
+
+    assert logger_inst.log_path != str(explicit), 'the subagent log must still rotate'
+    sessions_dir = session_files_dir_for_log_dir(log_dir)
+    assert list(sessions_dir.glob('*.session.json')) == [], \
+        'a subagent log must stay manifest-free (BUG_0478 root-only)'
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 6. Rotation retires the sealed chapter's snapshot pins
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_rotation_retires_snapshot_pins(monkeypatch, tmp_path):
+    """Rotation retires the sealed chapter's snapshot pins, called with the OLD log path."""
+    import agent_cascade.snapshot as _snap
+
+    old_path, logger_inst = _make_logger(tmp_path)
+    sys_msg = Message(role=SYSTEM, content='You are Target.')
+    logger_inst.log_message(sys_msg)
+    l2 = build_consolidation_marker_message('summary', first_ts=1.0, last_ts=2.0, caption='R')
+
+    inst = _Inst([sys_msg])
+    pool = _Pool(inst, logger_inst)
+
+    calls = []
+    monkeypatch.setattr(_snap, 'retire_snapshots_for_log',
+                        lambda pool, path: (calls.append(path), 0)[1])
+
+    assert _rotate_chaptered_log(
+        pool, AGENT_NAME, inst, logger_inst, old_path, [sys_msg, l2], l2,
+        'summary', 'R', 1.0, 2.0) is True
+
+    assert calls == [old_path], \
+        'the sealed chapter\'s stale pins must be retired against the old (pre-rotation) path'

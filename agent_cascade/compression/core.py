@@ -430,6 +430,22 @@ def _validate_and_reconsolidate(
         return initial_summary, initial_caption
 
 
+# Max chars of an L2 summary's first line used as a fallback spine caption (single source of
+# truth for both spine writers — the legacy ``_archive_subsumed_l2s`` and the chaptered
+# ``_rotate_chaptered_log`` path).
+_L2_CAPTION_FALLBACK_CHARS = 60
+
+
+def _l2_caption_fallback(summary: str, seq: int) -> str:
+    """Derive a short L2 spine caption from a summary's first line, else a positional label.
+
+    Shared by the two spine writers so the truncation length and the label format stay in
+    one place. ``summary`` may be empty (a marker with no extractable summary).
+    """
+    return (summary.splitlines()[0][:_L2_CAPTION_FALLBACK_CHARS].strip()
+            if summary else f'L2 segment {seq}')
+
+
 def _archive_subsumed_l2s(agent_pool, target_agent_name, target_inst,
                           current_history, current_consolidate_indices):
     """BUG_0439: archive L2 roll-up markers subsumed by a consolidation to a disposable spine.
@@ -466,8 +482,7 @@ def _archive_subsumed_l2s(agent_pool, target_agent_name, target_inst,
         summary = extract_summary_from_marker(msg) or ''
         caption = extract_l2_caption_from_marker(msg)
         if not caption:
-            caption = (summary.splitlines()[0][:60].strip() if summary
-                       else f'L2 segment {seq}')
+            caption = _l2_caption_fallback(summary, seq)
         start_ts, end_ts = get_marker_time_range(msg)
         spine_file = os.path.abspath(os.path.join(
             spine_dir,
@@ -529,14 +544,14 @@ def _refresh_rotated_sys_log_path(agent_pool, target_inst, log_inst, working_set
 
 
 def _update_session_manifest_after_rotation(
-        old_log_path, new_log_path, sealed_path, session_id, new_metadata) -> None:
+        old_log_path, new_log_path, session_id, new_metadata, is_subagent=False) -> None:
     """Repoint the session-file manifest to the rotated head and record the sealed chapter.
 
     BUG_0472 P5 + BUG_0473: the manifest is the single source of truth for a session's log
     pointers, so ``active_log_path`` moves to the new head and ``chapter_log_paths`` gains
     the sealed prior log (the lineage the FTS indexer enumerates). Mints a manifest when the
     log had none (a logger constructed with an explicit path, or a legacy log); subagent
-    sessions (``parent_instance`` set) stay manifest-free (BUG_0478 root-only). Best-effort:
+    sessions (``is_subagent``) stay manifest-free (BUG_0478 root-only). Best-effort:
     a manifest write failure is logged and never aborts the rotation (line-1 still carries
     the spine pointers).
     """
@@ -548,13 +563,13 @@ def _update_session_manifest_after_rotation(
     try:
         sf = resolve_session_file(old_log_path)
         if sf is None:
-            if new_metadata.get('parent_instance'):
+            if is_subagent:
                 return            # subagent log → no manifest (BUG_0478 root-only)
             sf = SessionFile.from_metadata(
                 session_id=session_id, metadata=new_metadata, active_log_path=old_log_path)
         sf.active_log_path = new_log_path
-        if sealed_path not in sf.chapter_log_paths:
-            sf.chapter_log_paths.append(sealed_path)
+        if old_log_path not in sf.chapter_log_paths:
+            sf.chapter_log_paths.append(old_log_path)
         if new_metadata.get('l2_spine'):
             sf.l2_spine = list(new_metadata['l2_spine'])
         if new_metadata.get('caption'):
@@ -649,9 +664,7 @@ def _rotate_chaptered_log(agent_pool, target_agent_name, target_inst, log_inst,
         new_metadata['original_log_path'] = old_log_path
     spine = list(new_metadata.get('l2_spine') or [])
     seq = max((int(e.get('seq', 0)) for e in spine), default=0) + 1
-    caption = consolidated_caption or (
-        consolidated_summary.splitlines()[0][:60].strip()
-        if consolidated_summary else f'L2 segment {seq}')
+    caption = consolidated_caption or _l2_caption_fallback(consolidated_summary, seq)
     spine.append({'seq': seq, 'caption': caption,
                   'time_range': [l2_first_ts, l2_last_ts],
                   'file': old_log_path})
@@ -671,25 +684,29 @@ def _rotate_chaptered_log(agent_pool, target_agent_name, target_inst, log_inst,
     try:
         _refresh_rotated_sys_log_path(agent_pool, target_inst, log_inst, working_set)
     except Exception as e:
-        logger.debug(f"SYS log-path refresh after chapter rotation failed for "
-                     f"'{target_agent_name}' (non-fatal): {e}")
+        logger.warning(f"SYS log-path refresh after chapter rotation failed for "
+                       f"'{target_agent_name}' (non-fatal): {e}")
 
-    # P5: move the session checkpoint/pointers to the new head + record the sealed chapter.
-    _update_session_manifest_after_rotation(
-        old_log_path, new_log_path, old_log_path, session_id, new_metadata)
-
-    # In-place object identity is preserved across rotation; drop the memoized ToC so the
-    # grown manifest renders next turn.
-    log_inst.__dict__.pop('_spine_toc_cache', None)
-
-    # The sealed chapter's line-1 changed, so its pinned snapshot prefixes are stale. Retire
-    # them now (the next capture pins the new head); never let the boot scan false-quarantine.
+    # Retire the sealed chapter's stale snapshot pins BEFORE repointing the manifest: the
+    # retire resolves the session_id via the manifest's active_log_path (snapshot.
+    # retire_snapshots_for_log → _session_id_for_log_path), so it must run while that pointer
+    # still names the sealed log — after the repoint it degrades to a weaker basename join.
+    # The next capture pins the new head; never let the boot scan false-quarantine.
     try:
         from agent_cascade.snapshot import retire_snapshots_for_log
         retire_snapshots_for_log(agent_pool, old_log_path)
     except Exception as e:
-        logger.debug(f"Snapshot retire after chapter seal failed for "
-                     f"'{target_agent_name}': {e}")
+        logger.warning(f"Snapshot retire after chapter seal failed for "
+                       f"'{target_agent_name}' (stale pins may linger until next capture): {e}")
+
+    # P5: move the session checkpoint/pointers to the new head + record the sealed chapter.
+    _update_session_manifest_after_rotation(
+        old_log_path, new_log_path, session_id, new_metadata,
+        is_subagent=bool(getattr(target_inst, 'parent_instance', None)))
+
+    # In-place object identity is preserved across rotation; drop the memoized ToC so the
+    # grown manifest renders next turn.
+    log_inst.__dict__.pop('_spine_toc_cache', None)
     return True
 
 

@@ -235,13 +235,12 @@ class AgentInstanceLogger:
         (BUG_0472 plan §P0): log_retention skips locked files, so a sweep can
         never age-pack a log mid-seal.
 
-        SNAPSHOT-CAVEAT (must be resolved at P2 wiring): the rewrite changes
-        bytes INSIDE line-1, which sits inside any snapshot's pinned prefix
-        (``snapshot.validate_log_reference`` hashes ``bytes[:offset]`` incl.
-        line-1). A snapshot captured BEFORE the seal therefore fails validation
-        AFTER it. P2 must either exclude sealed chapters from snapshotting,
-        re-capture the reference at the seal boundary, or rely on the BUG_0473
-        session-file pointers moving the pin off log line-1.
+        Snapshot note: the line-1 rewrite changes bytes INSIDE any pinned snapshot prefix
+        (``snapshot.validate_log_reference`` hashes ``bytes[:offset]`` incl. line-1), so a
+        state captured against this log before the seal fails validation afterwards. The
+        caller retires those pins after rotation (``snapshot.retire_snapshots_for_log``,
+        called by ``compression.core._rotate_chaptered_log`` before it repoints the manifest);
+        the next capture pins the fresh head, so no stale pin survives a boot scan.
 
         Raises:
             RuntimeError: if the on-disk seal cannot be persisted — the
