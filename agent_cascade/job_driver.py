@@ -555,7 +555,7 @@ def resume_restored_chain(
     # driver's job. A WS-wired park that froze more than the one leaf can leave the
     # extra members for a later headless activation; the single-leaf topology (the
     # common case) is fully covered here.
-    if settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION and leaf_inst is not None:
+    if settings.park_exact_preservation_active() and leaf_inst is not None:
         state_lock = getattr(leaf_inst, '_state_lock', None)
         with (state_lock if state_lock is not None else nullcontext()):
             if leaf_inst.state is AgentState.SLEEPING:
@@ -842,7 +842,7 @@ def run_job(
             result['will_resume'] = True
             result['resume_leaf'] = _resume_leaf
             result['blocking_calls'] = blocking_calls
-        elif will_resume and not (settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION):
+        elif will_resume and not settings.park_exact_preservation_active():
             # Freeze-the-stack ON: activate_stack above already spawned the re-drive
             # driver, which is the sole kick source for resume_needed members — the
             # legacy leaf kick here would double-drive. OFF: keep the legacy path.

@@ -1124,6 +1124,16 @@ PARK_EXACT_PRESERVATION: bool = os.getenv(
     'AGENT_CASCADE_PARK_EXACT_PRESERVATION', '1').strip() in ('1', 'true', 'yes', 'on')
 
 
+def park_exact_preservation_active() -> bool:
+    """Whether freeze-the-stack capture/re-drive is in effect.
+
+    Dual-gated: requires both ENABLE_STACK_SWAP and PARK_EXACT_PRESERVATION.
+    This is the single source of truth for the gate — call sites must use
+    this helper, not the raw conjunction.
+    """
+    return bool(ENABLE_STACK_SWAP and PARK_EXACT_PRESERVATION)
+
+
 def _parse_snapshot_cadence_turns() -> int:
     """Defensively parse AGENT_CASCADE_SNAPSHOT_CADENCE_TURNS; fall back to 10.
 

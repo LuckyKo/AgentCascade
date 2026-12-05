@@ -182,7 +182,7 @@ class InstanceSnapshot:
     )
 
     def to_dict(self) -> Dict[str, Any]:
-        gate_on = bool(settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION)
+        gate_on = settings.park_exact_preservation_active()
         return {
             name: getattr(self, name) for name in self._FIELDS
             if gate_on or name not in self._FREEZE_FIELDS
@@ -772,7 +772,7 @@ def _capture_instance(
     mid_turn_boundary = None
     open_tool_calls: List[Dict[str, Any]] = []
     pending_security_rid = None
-    if settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION:
+    if settings.park_exact_preservation_active():
         open_tool_calls = _find_open_tool_calls(instance)
         pending_security_rid = _find_pending_security_rid(instance)
         # The clean-wind-down swap break (engine run loop's swap gate) stamps
@@ -1362,7 +1362,7 @@ def _instantiate_instance(
     # Gated: with the freeze gate off the attributes keep their declared defaults
     # (False/None — they are AgentInstance dataclass fields, never "absent") and every
     # consumer's getattr-guard reads the default -> legacy behavior.
-    if settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION:
+    if settings.park_exact_preservation_active():
         inst._park_resume_needed = snap.resume_needed is True
         inst._park_resume_boundary = snap.mid_turn_boundary
         inst._park_open_tool_calls = list(snap.open_tool_calls or [])
@@ -1558,7 +1558,7 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
         # Keyed on the DURABLE captured fields: the legacy ``suspended`` marker
         # above cannot be set on a production AgentInstance (undeclared slot — the
         # _suspend_turn write raises and is swallowed), so it never fires there.
-        if (settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION
+        if (settings.park_exact_preservation_active()
                 and (snap.mid_turn_boundary in ('open_tool_call', 'security_await')
                      or bool(snap.open_tool_calls))):
             continue
@@ -1583,7 +1583,7 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
     # driver owns the single wake transition and a later park never grace-waits on it as
     # an "in-flight" turn. Keyed on the DURABLE captured field via the instance carrier,
     # never on live state. Terminated members are left untouched.
-    if settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION:
+    if settings.park_exact_preservation_active():
         for name, snap in envelope.instances.items():
             inst = pool.instances[name]
             if getattr(inst, '_park_resume_needed', None) is not True or inst.is_terminated:
@@ -2096,7 +2096,7 @@ def _stamp_pre_park_state(inst, name: str) -> None:
     """Freeze-the-stack: record the pre-park state BEFORE any IDLE transition so the
     capture records SLEEPING/RUNNING (the truth) instead of the IDLE landing.
     Dual-gated; the stamp must never abort the park."""
-    if settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION:
+    if settings.park_exact_preservation_active():
         try:
             inst._park_state_before = inst.state
         except Exception:  # noqa: BLE001 — the stamp must never abort the park
@@ -2110,7 +2110,7 @@ def _freeze_resume_names(pool) -> Optional[set]:
     state), so it works for normalization passes that run AFTER the envelope is
     gone (boot-restore). Dual-gated: ``None`` when the freeze gate is off or no
     member carries the marker — callers treat ``None`` as "nothing to skip"."""
-    if not (settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION):
+    if not settings.park_exact_preservation_active():
         return None
     return {n for n, i in pool.instances.items()
             if getattr(i, '_park_resume_needed', None) is True} or None
@@ -2530,7 +2530,7 @@ def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = Fal
     # Freeze-the-stack re-drive hand-off: the driver is the SOLE wake source for members
     # captured mid-turn; it runs on its own thread (the headless kick is a blocking full
     # turn). Lazy import breaks the snapshot <-> park_resume <-> job_driver cycle.
-    if resume_on_activate and settings.ENABLE_STACK_SWAP and settings.PARK_EXACT_PRESERVATION:
+    if resume_on_activate and settings.park_exact_preservation_active():
         if any(getattr(snap, 'resume_needed', False) is True
                for snap in envelope.instances.values()):
             from agent_cascade import park_resume
