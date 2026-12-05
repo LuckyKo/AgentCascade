@@ -1771,8 +1771,13 @@ class TestConsolidationJsonlSyncRegression:
         with _consolidation_lock:
             _consolidating_agents.clear()
 
-    def test_consolidation_updates_real_jsonl_file(self, tmp_path):
-        """Consolidation must update the pool AND the real JSONL file for the agent."""
+    def test_consolidation_updates_real_jsonl_file(self, tmp_path, monkeypatch):
+        """Consolidation must update the pool AND the real JSONL file for the agent.
+
+        Legacy-path test: the in-place JSONL sync only runs on the flag-OFF path;
+        the ON path rotates to a sealed chapter instead (BUG_0472 P2–P6).
+        """
+        monkeypatch.setattr('agent_cascade.settings.LOG_CHAPTERS_ENABLED', False)
         from agent_cascade.compression.core import _consolidate_markers
         from agent_cascade.logger.agent_instance_logger import AgentInstanceLogger
 
@@ -1931,7 +1936,7 @@ class TestConsolidationJsonlSyncRegression:
         # The file is NOT a fresh empty file — it still holds the full retained history.
         assert len(post_msgs) > 0, 'The JSONL file was emptied (wrong logger targeted)'
 
-    def test_consolidation_when_newest_marker_not_in_jsonl(self, tmp_path):
+    def test_consolidation_when_newest_marker_not_in_jsonl(self, tmp_path, monkeypatch):
         """Regression: newest L1 marker not yet in JSONL at consolidation time.
 
         In production, consolidation runs BEFORE reset_history writes the newest
@@ -1942,7 +1947,11 @@ class TestConsolidationJsonlSyncRegression:
 
         If this test fails (2 markers in JSONL after consolidation — L2 + a kept M6),
         the bug is: last_marker_idx was determined from the file instead of pool state.
+
+        Legacy-path test: the in-place JSONL sync only runs on the flag-OFF path;
+        the ON path rotates to a sealed chapter instead (BUG_0472 P2–P6).
         """
+        monkeypatch.setattr('agent_cascade.settings.LOG_CHAPTERS_ENABLED', False)
         from agent_cascade.compression.core import _consolidate_markers
         from agent_cascade.logger.agent_instance_logger import AgentInstanceLogger
 

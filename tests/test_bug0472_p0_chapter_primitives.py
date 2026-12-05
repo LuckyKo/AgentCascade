@@ -195,11 +195,11 @@ def test_is_sealed_chapter_discriminates(tmp_path):
     assert is_sealed_chapter(str(empty)) is False
 
 
-# ── Flag-off no-op proof ────────────────────────────────────────────────────
+# ── Flag default (BUG_0472 P0: chapter rotation ON by default) ──────────────
 
-def test_flag_defaults_off():
-    """LOG_CHAPTERS_ENABLED is False by default (env unset in the test process)."""
-    assert settings.LOG_CHAPTERS_ENABLED is False
+def test_flag_defaults_on():
+    """LOG_CHAPTERS_ENABLED is True by default (BUG_0472 P0 flipped the default ON)."""
+    assert settings.LOG_CHAPTERS_ENABLED is True
 
 
 def test_primitives_have_only_the_gated_production_caller():

@@ -52,6 +52,18 @@ class _FakeLogger:
     def __init__(self, log_path: str, metadata=None):
         self.log_path = log_path
         self.data = {'metadata': metadata if metadata is not None else {}}
+        self.consolidate_calls = 0
+
+    def _consolidate_markers_in_jsonl(self, new_pool_state) -> bool:
+        """Legacy in-place consolidation sync — mirrors AgentInstanceLogger's contract.
+
+        The real method surgically rewrites the JSONL on disk and returns True on
+        success; here the rewrite side effect is not under test (the spine-write
+        invariant is), but the call is recorded and success is reported so Phase 4's
+        branch stays faithful to the real logger.
+        """
+        self.consolidate_calls += 1
+        return True
 
 
 class _FakePool(ConversationMixin):
@@ -542,7 +554,11 @@ def _run_consolidation_with_review_rounds(tmp_path, retries):
 
 class TestSpineWriteOncePerConsolidation:
 
-    def test_spine_written_once_regardless_of_review_rounds(self, tmp_path):
+    def test_spine_written_once_regardless_of_review_rounds(self, tmp_path, monkeypatch):
+        # Legacy-path test: the spine/*.jsonl artifact is only written on the
+        # flag-OFF (_archive_subsumed_l2s) path; the ON path seals the chapter
+        # instead (BUG_0472 P2–P6). Explicitly opt into the legacy path.
+        monkeypatch.setattr('agent_cascade.settings.LOG_CHAPTERS_ENABLED', False)
         retries = 3  # N>1: the gate runs one initial review + `retries` re-consolidations
         spine_files, reviewer_calls = _run_consolidation_with_review_rounds(tmp_path, retries)
 

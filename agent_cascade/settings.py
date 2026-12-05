@@ -766,8 +766,8 @@ LOG_RETENTION_INTERVAL_HOURS: int = int(os.getenv('AGENT_CASCADE_LOG_RETENTION_I
 LOG_RETENTION_ARCHIVE: bool = os.getenv('AGENT_CASCADE_LOG_RETENTION_ARCHIVE', '1').strip().lower() not in ('0', 'false', 'off', 'no')
 # BUG_0472 P0: chapter-rotation foundation. When ON, L2 consolidation seals the
 # current log as an immutable chapter (top-level, `sealed: true` line-1 flag) and
-# rotates to a fresh working-set log. Default OFF = no behavior change.
-LOG_CHAPTERS_ENABLED: bool = os.getenv('AGENT_CASCADE_LOG_CHAPTERS', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+# rotates to a fresh working-set log.
+LOG_CHAPTERS_ENABLED: bool = os.getenv('AGENT_CASCADE_LOG_CHAPTERS', '1').strip().lower() in ('1', 'true', 'yes', 'on')
 # ── 7z log + L2-spine archive (housekeeping; runs alongside the gzip path above, not instead of it) ──
 # Additively packs <workspace>/logs/*.jsonl, <workspace>/logs/**/spine/*.jsonl (L2 spines) and
 # <workspace>/telemetry/*.jsonl older than the cutoff into one 7z, then removes the sources.
