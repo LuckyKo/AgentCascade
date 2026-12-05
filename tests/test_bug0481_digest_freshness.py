@@ -156,3 +156,52 @@ def test_capture_time_unknown_degrades_open():
     inst = _make_instance(captured_at=None)
     result, post = _run_save(inst, _residents(uptime_s=5.0))
     assert post.called is True, 'an unknown capture time must not block a save'
+
+
+def test_non_numeric_uptime_degrades_open():
+    """The 'unknown model' sentinel (uptime_s=None) → unverifiable → send as before."""
+    inst = _make_instance(captured_at=time.time() - 100.0)
+    sentinel = [{'id': 'unknown model', 'uptime_s': None}]
+    result, post = _run_save(inst, sentinel)
+    assert post.called is True, 'a non-numeric uptime must degrade open, not block'
+
+
+def test_skew_window_loads_within_tolerance_are_fresh():
+    """uptime 105 → model loaded ~5 s before the capture+skew threshold → comfortably
+    fresh (well inside the skew window). Uses a margin far larger than the wall-clock
+    drift between the capture-time and load-time snapshots, so the case is stable."""
+    inst = _make_instance(captured_at=time.time() - 100.0)
+    result, post = _run_save(inst, _residents(uptime_s=105.0))
+    assert post.called is True, 'a load within the skew window is treated as fresh'
+
+
+def test_just_past_skew_window_is_stale():
+    """uptime 90 → model loaded ~8 s after the capture+skew threshold → clearly stale."""
+    inst = _make_instance(captured_at=time.time() - 100.0)
+    result, post = _run_save(inst, _residents(uptime_s=90.0))
+    assert post.called is False
+    assert result.status == 'skipped'
+
+
+def test_breaker_suppressed_save_is_transient_not_permanent():
+    """F3: a save suppressed by an ALREADY-OPEN breaker (a sibling's 409) is a transient
+    window to retry, not a permanent refusal of this instance's own session."""
+    inst = _make_instance(digest=None, captured_at=None)
+    with patch.object(state_ops, 'save_state', return_value=None), \
+         patch.object(state_ops, '_kv_save_breaker_open', return_value=True), \
+         patch.object(state_ops, '_cleanup_old_states'):
+        result = state_ops.save_instance_state_result(inst)
+    assert result.saved is False
+    assert result.status == 'failed'
+    assert result.failure_kind == 'transient', 'a sibling-tripped breaker is a transient window'
+
+
+def test_fresh_409_is_permanent():
+    """A save that went out (breaker closed before) and tripped the breaker → permanent."""
+    inst = _make_instance(digest=None, captured_at=None)
+    with patch.object(state_ops, 'save_state', return_value=None), \
+         patch.object(state_ops, '_kv_save_breaker_open', side_effect=[False, True]), \
+         patch.object(state_ops, '_cleanup_old_states'):
+        result = state_ops.save_instance_state_result(inst)
+    assert result.status == 'failed'
+    assert result.failure_kind == 'permanent'

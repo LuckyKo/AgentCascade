@@ -978,12 +978,22 @@ class ToolDispatcher:
         # error is the "abort/defer the swap" contract (never a silent eviction).
         from agent_cascade.settings import KV_SWAP_SAVE_GATE
         _gate_outcome: dict = {}
+
+        def _retry_parent_save(_inst, _reason):
+            # BUG_0481: the bounded retry the gate promises. It fires ONLY from
+            # _gate_permits_swap's single-retry path (the initial save_result was a
+            # transient failure), never as an initial save — so it is not a double-save.
+            return self._save_parent_state_before_delegation(_inst)
+
         _yielded = yield_caller_slot(
             self.pool, self.engine, caller_slot_holder, caller_name,
             log_prefix='SLOT_SYNC_YIELD',
             release_reason='sync child',
             before_action=f"sync child '{instance_name}'",
-            save_fn=None,
+            # Only hand the gate a retry callback when a save actually happened
+            # (is_first_ca). A None save_result must not trigger an initial save:
+            # a non-first call_agent saves nothing by design.
+            save_fn=_retry_parent_save if parent_save_result is not None else None,
             save_gate=KV_SWAP_SAVE_GATE,
             save_result=parent_save_result,
             gate_outcome=_gate_outcome,

@@ -177,3 +177,31 @@ def test_save_parent_state_before_delegation_returns_result():
     assert isinstance(result, KvSaveResult)
     assert result.saved is True
     m.assert_called_once()
+
+
+def test_kv_result_bool_mirrors_saved():
+    """``__bool__`` mirrors ``saved`` — the sole thing keeping every pre-BUG_0481 bool
+    caller (and the ``save_instance_state`` wrapper) correct."""
+    assert bool(KvSaveResult(True, 'saved')) is True
+    assert bool(KvSaveResult(False, 'skipped', 'disabled')) is False
+    assert bool(KvSaveResult(False, 'failed', '503', 'transient')) is False
+
+
+def test_yield_retries_via_save_fn_when_precomputed_result_transient():
+    """F1/F2: a pre-computed transient ``save_result`` PLUS a retry ``save_fn`` must
+    re-run the save once and proceed if the retry succeeds — the delegation-path
+    contract that ``save_fn=None`` previously broke (no retry ever fired)."""
+    caller = make_mock_instance('caller1', slot_release=lambda *a, **k: None)
+    router = _router(caller)
+    pool = make_mock_pool(router, [caller])
+    engine = MagicMock()
+    outcome = {}
+    retry = MagicMock(return_value=_saved())
+    yielded = yield_caller_slot(
+        pool, engine, caller, 'caller1',
+        log_prefix='TEST_YIELD', release_reason='sync child', before_action='sync',
+        save_gate='transient', save_result=_transient_fail(), save_fn=retry,
+        gate_outcome=outcome)
+    assert yielded is True
+    assert outcome.get('blocked') is False
+    retry.assert_called_once(), 'the gate must re-run the save exactly once'

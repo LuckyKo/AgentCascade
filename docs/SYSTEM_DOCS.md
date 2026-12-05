@@ -576,8 +576,8 @@ Instances without a KV block still get their conversation log (always captured) 
 `kv: null`, i.e. cold-start for the LLM but complete conversation state.
 
 **Digest freshness + swap gate (BUG_0481):** a model reload wipes the engine's session catalog, so a
-cached `session_digest` captured under the previous process can only 409. Every save now records the
-digest's capture time (`_session_digest_captured_at`) and, before spending a doomed multi-GB POST,
+cached `session_digest` captured under the previous process can only 409. Every digest capture now
+records its time (`_session_digest_captured_at`) and, before spending a doomed multi-GB POST,
 compares it to the autoloader's reported model load time (`/v1/status` `uptime_s`, gated by
 `KV_DIGEST_FRESHNESS_GUARD`) — a digest that predates the current load is *skipped* (probe hiccup
 degrades open). The save returns a classified `KvSaveResult` (`saved`/`skipped`/`failed`+kind), and

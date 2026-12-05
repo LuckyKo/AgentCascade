@@ -856,7 +856,7 @@ KV_DIGEST_FRESHNESS_GUARD: bool = os.getenv(
 # model's load time from the autoloader's /v1/status. uptime_s is reported to one
 # decimal, so a small window avoids a false "reloaded" on the same load.
 # Env AGENT_CASCADE_KV_DIGEST_RELOAD_SKEW_S.
-KV_DIGEST_RELOAD_SKEW_S: float = float(os.getenv('AGENT_CASCADE_KV_DIGEST_RELOAD_SKEW_S', 2.0))
+KV_DIGEST_RELOAD_SKEW_S: float = max(0.0, float(os.getenv('AGENT_CASCADE_KV_DIGEST_RELOAD_SKEW_S', 2.0)))
 
 # BUG_0481 layer 3: gate an AC-initiated slot-yield/delegation swap on the parent KV
 # save result. 'off' = legacy (release regardless); 'transient' (default) = retry a
@@ -871,8 +871,8 @@ if KV_SWAP_SAVE_GATE not in ('off', 'transient', 'strict'):
 # Seconds to wait before the one transient save retry under KV_SWAP_SAVE_GATE
 # ('transient'/'strict'). 0 = retry immediately.
 # Env AGENT_CASCADE_KV_SWAP_SAVE_GATE_RETRY_WAIT_S.
-KV_SWAP_SAVE_GATE_RETRY_WAIT_S: float = float(
-    os.getenv('AGENT_CASCADE_KV_SWAP_SAVE_GATE_RETRY_WAIT_S', 2.0))
+KV_SWAP_SAVE_GATE_RETRY_WAIT_S: float = max(0.0, float(
+    os.getenv('AGENT_CASCADE_KV_SWAP_SAVE_GATE_RETRY_WAIT_S', 2.0)))
 
 
 # Crash-forensics capture layer (agent_cascade.crash_forensics). Kill switch:

@@ -211,16 +211,22 @@ class TestProductionCallersUseSharedHelper:
     def test_tool_dispatcher_sync_child_routes_through_shared_helper(self):
         """tool_dispatcher's sync-child path routes the caller-slot release through the
         shared yield_caller_slot three-path helper (BUG_0430): a leaked/phantom permit is
-        force-released, not just a live _slot_release. It passes save_fn=None (the parent
-        KV is already saved by _save_parent_state_before_delegation), and gates the finally
-        re-acquire on _yielded — the non-yield path re-stamps activity via pool._mark_activity
-        instead of re-acquiring (a phantom-held permit would otherwise self-deadlock)."""
+        force-released, not just a live _slot_release. It threads the pre-computed save
+        outcome (save_result=parent_save_result) into the BUG_0481 gate and passes a retry
+        save_fn ONLY when a save actually happened (parent_save_result is not None) — a
+        None save_result must not trigger an initial save (no double-save). It gates the
+        finally re-acquire on _yielded — the non-yield path re-stamps activity via
+        pool._mark_activity instead of re-acquiring (a phantom-held permit would
+        otherwise self-deadlock)."""
         from agent_cascade.tool_dispatcher import ToolDispatcher
         src = inspect.getsource(ToolDispatcher._run_child_sync)
         assert 'yield_caller_slot(' in src, (
             'sync-child release must route through the shared yield_caller_slot helper')
-        assert 'save_fn=None' in src, (
-            'sync-child yield must pass save_fn=None (parent KV saved earlier; no double-save)')
+        assert 'save_result=parent_save_result' in src, (
+            'sync-child yield must thread the pre-computed save outcome into the gate')
+        assert 'if parent_save_result is not None else None' in src, (
+            'sync-child yield must pass a retry save_fn ONLY when a save happened '
+            '(a None save_result must not trigger an initial save — no double-save)')
         assert '_mark_activity(' in src, (
             'non-yield path must re-stamp activity instead of re-acquiring')
         # The yielded path still re-acquires via the shared engine helper (not a no-op).

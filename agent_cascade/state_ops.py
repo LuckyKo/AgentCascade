@@ -376,6 +376,11 @@ def save_instance_state_result(instance: 'AgentInstance', set_label: bool = True
         # `label` (flows to the POST body + the returned _state_label); the BARE instance_name
         # arg is still forwarded for the path-traversal check and cleanup prefix.
         kv_label = kv_save_label(instance)
+        # BUG_0481: remember whether the breaker was ALREADY open before this save. An
+        # already-open breaker means a sibling instance's 409 tripped it, so THIS save is
+        # suppressed (no request is sent) — that is a short transient window, not a
+        # permanent refusal of this instance's own session.
+        breaker_was_open = _kv_save_breaker_open((_normalize_api_base(api_base), model))
         if session_digest:
             label = save_state(api_base, model, instance.instance_name,
                                session_digest=session_digest, label=kv_label)
@@ -391,9 +396,15 @@ def save_instance_state_result(instance: 'AgentInstance', set_label: bool = True
             return KvSaveResult(True, 'saved')
 
         # The breaker is tripped only by a digest-bearing 409 (the session is no longer
-        # retained). Everything else (503/500/transport) is transient and retryable.
-        failure_kind = 'permanent' if _kv_save_breaker_open(
-            (_normalize_api_base(api_base), model)) else 'transient'
+        # retained). If the breaker was ALREADY open, this save was suppressed (a sibling
+        # tripped it) → transient (retry after the window lapses). If THIS save went out
+        # and just tripped the breaker → a permanent digest refusal. Anything else
+        # (503/500/transport) is transient.
+        if breaker_was_open:
+            failure_kind = 'transient'
+        else:
+            failure_kind = 'permanent' if _kv_save_breaker_open(
+                (_normalize_api_base(api_base), model)) else 'transient'
         logger.debug('State save returned no label for %s (%s)', instance.instance_name, failure_kind)
         return _save_failed('save returned no label', failure_kind)
 
