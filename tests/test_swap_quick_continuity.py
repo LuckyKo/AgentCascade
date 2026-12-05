@@ -197,8 +197,8 @@ def test_swap_stack_normalizes_running_instances_to_idle(tmp_path, monkeypatch):
     assert pool.instances['sess_a'].state == AgentState.IDLE
 
 
-def test_kv_verify_allows_missing_digest_and_turn_setup_restores_unlimited_slot(monkeypatch):
-    """Leaf KV arms without session_digest_endpoint and restores when needs_slot=False."""
+def test_kv_verify_arms_endpoint_only_block_and_turn_setup_restores_unlimited_slot(monkeypatch):
+    """Leaf KV arms from an endpoint-only block and restores when needs_slot=False."""
     cfg = {'api_base': 'http://127.0.0.1:8080/v1', 'model': 'm1', 'state_save_enabled': True}
     monkeypatch.setattr(
         state_ops, 'resolve_held_endpoint',
@@ -211,8 +211,6 @@ def test_kv_verify_allows_missing_digest_and_turn_setup_restores_unlimited_slot(
         'capable': True,
         'saved': True,
         'label': state_ops.kv_save_label(inst),
-        'session_digest': None,
-        'session_digest_endpoint': None,
         'endpoint_cfg': {'api_base': cfg['api_base'], 'model': cfg['model']},
     }
     assert state_ops.verify_and_restore_instance_kv(None, inst, kv_block) is True

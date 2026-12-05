@@ -116,7 +116,7 @@ class TestFlagOn:
         monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
         labels = []
 
-        def fake_save_state(api_base, model, instance_name, session_digest=None, label=None):
+        def fake_save_state(api_base, model, instance_name, label=None):
             labels.append(label if label is not None else instance_name)
             return label if label is not None else instance_name
 

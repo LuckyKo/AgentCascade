@@ -114,8 +114,6 @@ def _instance(name, *, agent_class='coder', parent=None, depth=0,
         _last_skill_hint_turn=-1,
         _generate_cfg_override=None,
         _last_endpoint_config=cfg,
-        _session_digest='dig-' + name,
-        _session_digest_endpoint=(cfg['api_base'], cfg['model']) if cfg else None,
         # Live-stream flag read by the canonical ``instance_llm_in_flight`` predicate
         # (no ``_stream_reader_done`` here, so this is the authority).
         _llm_call_active=False,
@@ -337,8 +335,7 @@ class TestKvCoverage:
         def saver(inst, kv_cfg):
             saved[inst.instance_name] = True
             return {'capable': True, 'saved': True, 'reason': None,
-                    'label': inst.instance_name, 'session_digest': kv_cfg['session_digest'],
-                    'session_digest_endpoint': kv_cfg['session_digest_endpoint'],
+                    'label': inst.instance_name,
                     'endpoint_cfg': {'api_base': CAPABLE_CFG['api_base'], 'model': CAPABLE_CFG['model']}}
 
         # worker1 streams (capable + slot). parked is capable but idle (no slot) -> null.
@@ -397,8 +394,7 @@ class TestKvCoverage:
         def saver(inst, kv_cfg):
             saved[inst.instance_name] = True
             return {'capable': True, 'saved': True, 'reason': None,
-                    'label': inst.instance_name, 'session_digest': kv_cfg['session_digest'],
-                    'session_digest_endpoint': kv_cfg['session_digest_endpoint'],
+                    'label': inst.instance_name,
                     'endpoint_cfg': {'api_base': CAPABLE_CFG['api_base'],
                                      'model': CAPABLE_CFG['model']}}
 
@@ -430,8 +426,7 @@ class TestKvCoverage:
         def saver(inst, kv_cfg):
             saved.append(inst.instance_name)
             return {'capable': True, 'saved': True, 'reason': None,
-                    'label': inst.instance_name, 'session_digest': kv_cfg['session_digest'],
-                    'session_digest_endpoint': kv_cfg['session_digest_endpoint'],
+                    'label': inst.instance_name,
                     'endpoint_cfg': {'api_base': CAPABLE_CFG['api_base'],
                                      'model': CAPABLE_CFG['model']}}
 
@@ -475,13 +470,12 @@ class TestKvCoverage:
         assert block['saved'] is False
         assert block['reason'] == 'save_failed'
 
-    def test_kv_config_snapshot_freezes_coherent_triple(self):
-        # The recorded triple must reflect one coherent endpoint, deep-copied (not aliased).
+    def test_kv_config_snapshot_freezes_endpoint(self):
+        # The recorded endpoint config must be deep-copied (not aliased).
         inst = _instance('coder_worker1', cfg=dict(CAPABLE_CFG))
         frozen = snapshot._kv_config_snapshot(inst)
         inst._last_endpoint_config['model'] = 'MUTATED'
         assert frozen['endpoint_cfg']['model'] == CAPABLE_CFG['model']
-        assert list(frozen['session_digest_endpoint']) == [CAPABLE_CFG['api_base'], CAPABLE_CFG['model']]
 
     def test_saved_kv_block_is_deep_copied_not_aliased(self, monkeypatch):
         # The block the snapshot RECORDS must not alias the live instance's config,
@@ -493,9 +487,7 @@ class TestKvCoverage:
         block = snapshot._save_streaming_kv(inst, snapshot._kv_config_snapshot(inst))
         # Mutate the live instance AFTER capture; the recorded block must be unaffected.
         inst._last_endpoint_config['model'] = 'MUTATED'
-        inst._session_digest_endpoint = ('mutated', 'pair')
         assert block['endpoint_cfg']['model'] == 'm1'
-        assert list(block['session_digest_endpoint']) == ['http://x/v1', 'm1']
 
 
 class TestDeepCopyDiscipline:
@@ -708,8 +700,7 @@ def _recording_saver(sink):
     def saver(inst, kv_cfg):
         sink.append(inst.instance_name)
         return {'capable': True, 'saved': True, 'reason': None,
-                'label': inst.instance_name, 'session_digest': kv_cfg['session_digest'],
-                'session_digest_endpoint': kv_cfg['session_digest_endpoint'],
+                'label': inst.instance_name,
                 'endpoint_cfg': {'api_base': CAPABLE_CFG['api_base'], 'model': CAPABLE_CFG['model']}}
     return saver
 

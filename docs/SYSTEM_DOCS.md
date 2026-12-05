@@ -567,23 +567,16 @@ every instance keeps a cached/effective endpoint, so idle siblings and callers b
 saving them is refused (400/409) after a multi-GB attempt, and can race the live stream on a shared
 concurrency-1 slot. The finishing root's stream has ended and its slot is released by the time the
 snapshot runs, but its retained session is the freshest and is exactly what a later resume wants.
-A save refused with **409 on a request that carried a `session_digest`** (the engine's session-digest
-guard: the slot turned over, so this session's cell is no longer retained) opens a short per-endpoint
-window in `state_ops.save_state` — further saves for that `(endpoint, model)` return without a request
-until the window lapses, a save succeeds, or `reset_kv_save_breaker()` clears it. Retryable refusals
-(503/500/transport) and digest-less 409s never open it.
+Saves carry only a `label` (`<instance_name>_<kv_birth_ts>`) plus the endpoint `model`; the
+autoloader saves whatever is currently loaded under that label.
 Instances without a KV block still get their conversation log (always captured) and restore with
 `kv: null`, i.e. cold-start for the LLM but complete conversation state.
 
-**Digest freshness + swap gate (BUG_0481):** a model reload wipes the engine's session catalog, so a
-cached `session_digest` captured under the previous process can only 409. Every digest capture now
-records its time (`_session_digest_captured_at`) and, before spending a doomed multi-GB POST,
-compares it to the autoloader's reported model load time (`/v1/status` `uptime_s`, gated by
-`KV_DIGEST_FRESHNESS_GUARD`) — a digest that predates the current load is *skipped* (probe hiccup
-degrades open). The save returns a classified `KvSaveResult` (`saved`/`skipped`/`failed`+kind), and
-AC-initiated slot swaps gate the release on it via `KV_SWAP_SAVE_GATE` (default `transient`: retry a
-transient failure once, refuse the swap if it persists; a permanent 409 proceeds cold so a lost
-session can't deadlock the caller; `strict` blocks on any failed save; `off` is legacy).
+**Swap gate (BUG_0481):** The save returns a classified `KvSaveResult`
+(`saved`/`skipped`/`failed`+kind), and AC-initiated slot swaps gate the release on it via
+`KV_SWAP_SAVE_GATE` (default `transient`: retry a transient failure once, refuse the swap if it
+persists; a permanent failure proceeds cold so a lost session can't deadlock the caller; `strict`
+blocks on any failed save; `off` is legacy).
 
 **Single-state model (BUG_0478):** each stack keeps only its newest frozen state — a save **overwrites**
 the root session file's `stack_state`; there is no retention rotation and no per-stack history

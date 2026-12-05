@@ -52,8 +52,9 @@ def _gate_permits_swap(result, gate, save_fn, caller_inst, release_reason,
 
     ``off``      — legacy: always proceed.
     ``transient``— retry a transient failure once; if it still fails, refuse the swap.
-                   A permanent 409 proceeds with an explicit ``[KV_SWAP_UNSAVED]`` log
-                   (the session is already gone; blocking cannot recover it).
+                   A permanent failure proceeds with an explicit ``[KV_SWAP_UNSAVED]`` log
+                   (defensive — no current code path emits a permanent failure; blocking
+                   cannot recover it).
     ``strict``   — never proceed on any ``failed`` save.
 
     ``skipped`` / ``saved`` never block, in any mode.
@@ -67,10 +68,10 @@ def _gate_permits_swap(result, gate, save_fn, caller_inst, release_reason,
     if failure_kind == 'permanent':
         if gate == 'strict':
             logger.warning('[KV_SWAP_BLOCKED] %s — session no longer retained (permanent '
-                           'digest refusal); strict gate refuses the slot swap', caller_name)
+                           'failure); strict gate refuses the slot swap', caller_name)
             return False
-        logger.warning('[KV_SWAP_UNSAVED] %s — session no longer retained (permanent digest '
-                       'refusal); proceeding cold', caller_name)
+        logger.warning('[KV_SWAP_UNSAVED] %s — session no longer retained (permanent '
+                       'failure); proceeding cold', caller_name)
         return True
 
     # Transient failure: one bounded retry, then refuse (strict and transient both).
@@ -85,11 +86,11 @@ def _gate_permits_swap(result, gate, save_fn, caller_inst, release_reason,
             if retry_kind == 'permanent':
                 if gate == 'strict':
                     logger.warning('[KV_SWAP_BLOCKED] %s — session no longer retained '
-                                   '(permanent digest refusal); strict gate refuses the slot '
+                                   '(permanent failure); strict gate refuses the slot '
                                    'swap', caller_name)
                     return False
                 logger.warning('[KV_SWAP_UNSAVED] %s — session no longer retained (permanent '
-                               'digest refusal); proceeding cold', caller_name)
+                               'failure); proceeding cold', caller_name)
                 return True
 
     logger.warning('[KV_SWAP_BLOCKED] %s — KV save failed transiently; refusing the slot swap '

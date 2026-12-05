@@ -844,24 +844,10 @@ POST_YIELD_REACQUIRE_TIMEOUT: float = 120.0
 # for rigs with slower cold-starts.
 STATE_HTTP_TIMEOUT: float = float(os.getenv('AGENT_CASCADE_STATE_HTTP_TIMEOUT', 120.0))
 
-# BUG_0481: refuse a KV save whose cached session digest provably predates the
-# current model load. A reload wipes the engine's in-memory session catalog, so the
-# cached digest can only 409; skipping avoids a doomed multi-GB round-trip. 1 = on
-# (default), 0 = off (byte-identical legacy behavior).
-# Env AGENT_CASCADE_KV_DIGEST_FRESHNESS_GUARD.
-KV_DIGEST_FRESHNESS_GUARD: bool = os.getenv(
-    'AGENT_CASCADE_KV_DIGEST_FRESHNESS_GUARD', '1').strip().lower() not in ('0', 'false', 'off', 'no')
-
-# Clock-skew tolerance, in seconds, when comparing the digest capture time to the
-# model's load time from the autoloader's /v1/status. uptime_s is reported to one
-# decimal, so a small window avoids a false "reloaded" on the same load.
-# Env AGENT_CASCADE_KV_DIGEST_RELOAD_SKEW_S.
-KV_DIGEST_RELOAD_SKEW_S: float = max(0.0, float(os.getenv('AGENT_CASCADE_KV_DIGEST_RELOAD_SKEW_S', 2.0)))
-
 # BUG_0481 layer 3: gate an AC-initiated slot-yield/delegation swap on the parent KV
 # save result. 'off' = legacy (release regardless); 'transient' (default) = retry a
-# transient save failure once, then refuse the swap; a permanent 409 proceeds with an
-# explicit loss log (the session is already gone, blocking cannot recover it);
+# transient save failure once, then refuse the swap; a permanent failure proceeds with an
+# explicit loss log (the save cannot land, blocking cannot recover it);
 # 'strict' = never release on any failed save (dedicated cards only; can stall a
 # churned shared endpoint). Env AGENT_CASCADE_KV_SWAP_SAVE_GATE.
 KV_SWAP_SAVE_GATE: str = os.getenv('AGENT_CASCADE_KV_SWAP_SAVE_GATE', 'transient').strip().lower()

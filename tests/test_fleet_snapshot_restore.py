@@ -146,8 +146,6 @@ def _saver(inst, kv_cfg):
         'saved': True,
         'reason': None,
         'label': state_ops.kv_save_label(inst),
-        'session_digest': kv_cfg['session_digest'],
-        'session_digest_endpoint': kv_cfg['session_digest_endpoint'],
         'endpoint_cfg': {'api_base': CAPABLE_CFG['api_base'], 'model': CAPABLE_CFG['model']},
     }
 
@@ -732,12 +730,10 @@ def test_integrity_gate_refuses_missing_log(pool, tmp_path, monkeypatch):
 
 # ── 9.5 KV fail-closed per instance ─────────────────────────────────────────
 
-def _kv_block(name, *, api_base=None, model=None, digest=None, capable=True, saved=True):
+def _kv_block(name, *, api_base=None, model=None, capable=True, saved=True):
     api_base = CAPABLE_CFG['api_base'] if api_base is None else api_base
     model = CAPABLE_CFG['model'] if model is None else model
-    ep = digest if digest is not None else (api_base, model)
     return {'capable': capable, 'saved': saved, 'reason': None, 'label': f'{name}_{KV_TS}',
-            'session_digest': 'd', 'session_digest_endpoint': list(ep),
             'endpoint_cfg': {'api_base': api_base, 'model': model}}
 
 
@@ -779,7 +775,6 @@ def test_kv_verify_fail_closed_cases(monkeypatch):
     cases = [
         ('non-dict', 'not-a-dict'),
         ('label-mismatch', _kv_block('someone_else')),
-        ('digest-incoherent', _kv_block(WORKER, digest=(CAPABLE_CFG['api_base'], 'other-model'))),
         ('not-capable', _kv_block(WORKER, capable=False)),
         ('not-saved', _kv_block(WORKER, saved=False)),
     ]

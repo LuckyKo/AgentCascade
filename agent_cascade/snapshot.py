@@ -540,11 +540,11 @@ def _capture_instance(
 
     Scalar/string fields are read live here: they are CPython-atomic single reads
     and any value is a coherent point-in-time snapshot, so no lock is needed for a
-    read-only writer. The KV triple (endpoint/digest/digest_endpoint) is the one
-    field set that changes as a *group* under the instance ``_state_lock``; it is
-    therefore frozen in Phase 1 via :func:`_kv_config_snapshot` and passed in as a
-    coherent ``kv_block``. S3 restore must still re-validate that digest against
-    the live endpoint (fail-closed backstop), never trust it blind.
+    read-only writer. The KV endpoint config is the one field set that can change
+    under the instance ``_state_lock``; it is therefore frozen in Phase 1 via
+    :func:`_kv_config_snapshot` and passed in as a coherent ``kv_block``. S3 restore
+    must still re-validate it against the live endpoint (fail-closed backstop), never
+    trust it blind.
     """
     # NOTE: block/key layout hand-kept in lock-step with _instantiate_instance
     # (restore side) — add/rename a persisted field in BOTH or keys drift. Guarded by
@@ -651,23 +651,18 @@ def _capture_instance(
 
 
 def _kv_config_snapshot(instance) -> Dict[str, Any]:
-    """Freeze the KV triple under the instance ``_state_lock`` (Phase 1).
+    """Freeze the KV endpoint config under the instance ``_state_lock`` (Phase 1).
 
-    ``_last_endpoint_config`` / ``_session_digest`` / ``_session_digest_endpoint``
-    are written together under that lock during endpoint allocation, so reading them
-    unlocked can capture a torn triple (a digest from config-A paired with the
-    endpoint from config-B). Capturing them inside the lock guarantees the recorded
-    block is internally coherent. Deep-copied so no live object is aliased.
+    ``_last_endpoint_config`` is written under that lock during endpoint allocation,
+    so reading it unlocked can capture a partially-updated config. Capturing it inside
+    the lock guarantees the recorded block is internally coherent. Deep-copied so no
+    live object is aliased.
     """
     lock = getattr(instance, '_state_lock', None)
     with lock if lock else _NullContext():
         cfg = _copy_jsonable(_safe_get(instance, '_last_endpoint_config'), label='kv.endpoint_cfg') or {}
-        digest = _safe_get(instance, '_session_digest')
-        digest_endpoint = _copy_jsonable(_safe_get(instance, '_session_digest_endpoint'), label='kv.digest_endpoint')
     return {
         'endpoint_cfg': cfg,
-        'session_digest': digest,
-        'session_digest_endpoint': digest_endpoint,
     }
 
 
@@ -685,16 +680,16 @@ def _is_streaming(pool, instance, endpoint_cfg: Dict[str, Any], *,
                   retain_cell: bool = False) -> bool:
     """True when ``instance`` is in the actively-streaming set (decision 1).
 
-    A KV save can only capture a session the engine still retains, so the instance
-    must either be mid-stream right now (its stream owns the retained catalog cell)
-    or be an instance whose cell the engine still retains (:attr:`retain_cell` — its
-    cell is the freshest one and is exactly what the snapshot wants to resume from).
+    A KV save can only capture a session the engine still has live, so the instance
+    must either be mid-stream right now (its stream owns the engine's current session)
+    or be an instance the engine still holds (:attr:`retain_cell` — its session is the
+    freshest one and is exactly what the snapshot wants to resume from).
 
     ``state_save_enabled`` plus a resolvable endpoint is NOT sufficient: the endpoint
     resolver returns the instance's cached/effective endpoint whether or not it is
     generating, so idle siblings and callers blocked on a child both look "streaming".
-    Saving them writes sessions the engine no longer retains (the digest is stale by
-    the next turn) and, on a shared concurrency-1 slot, races the live stream's KV.
+    Saving them writes a session the engine no longer has (its KV is stale by the next
+    turn) and, on a shared concurrency-1 slot, races the live stream's KV.
     ``instance_llm_in_flight`` is the canonical live-stream predicate, so an abandoned
     stream whose reader has already finished is not mistaken for an active one.
     """
@@ -740,9 +735,10 @@ def _save_streaming_kv(instance, kv_cfg: Dict[str, Any]) -> Optional[Dict[str, A
 
     Uses the existing ``save_instance_state(..., set_label=False)`` so the save is
     warm-only and no automatic restore is armed — i.e. the snapshot leaves no
-    ``_state_label`` behind on the live instance. The recorded triple comes from the
-    Phase-1 ``kv_cfg`` freeze so it is coherent; the actual save re-reads authoritative
-    config under its own lock. Recorded ``saved`` lets a restore fail closed.
+    ``_state_label`` behind on the live instance. The recorded endpoint config comes
+    from the Phase-1 ``kv_cfg`` freeze so it is coherent; the actual save re-reads
+    authoritative config under its own lock. Recorded ``saved`` lets a restore fail
+    closed.
     """
     from agent_cascade.state_ops import save_instance_state, kv_save_label
 
@@ -758,8 +754,6 @@ def _save_streaming_kv(instance, kv_cfg: Dict[str, Any]) -> Optional[Dict[str, A
         'saved': saved,
         'reason': None if saved else 'save_failed',
         'label': kv_save_label(instance),
-        'session_digest': kv_cfg['session_digest'],
-        'session_digest_endpoint': kv_cfg['session_digest_endpoint'],
         'endpoint_cfg': {
             'api_base': endpoint_cfg.get('api_base', ''),
             'model': endpoint_cfg.get('model', ''),
@@ -924,7 +918,7 @@ def capture_fleet_snapshot(
     # with a transient park halt can't leak the halt into the restored pool.
     compression_halted = [n for n in _snapshot_string_set(pool, '_compression_halted')
                           if n not in excluded]
-    # Freeze the KV triple per instance under each instance's own _state_lock
+    # Freeze the KV endpoint config per instance under each instance's own _state_lock
     # (sequentially, NOT nested under _pool_lock — preserves the lock ordering).
     kv_configs = {name: _kv_config_snapshot(inst) for name, inst in instances.items()}
 

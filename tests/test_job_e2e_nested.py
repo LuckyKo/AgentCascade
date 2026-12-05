@@ -718,10 +718,9 @@ PARENT_ANSWER3 = 'PARENT ANSWER: leaf said the echo said hi'
 
 # snapshot-key -> instance attribute name, for the persisted KV / identity block.
 #
-# The endpoint-allocation triple (_session_digest / _session_digest_endpoint /
-# _last_endpoint_config) is EXCLUDED on purpose. _instantiate_instance builds a fresh
+# The endpoint config (_last_endpoint_config) is EXCLUDED on purpose. _instantiate_instance builds a fresh
 # AgentInstance and re-applies ONLY the continuing-session identity fields verbatim
-# (e.g. kv_birth_ts, snapshot.py:1204-1206); the endpoint digest/config triple is NOT in
+# (e.g. kv_birth_ts, snapshot.py:1204-1206); the endpoint config is NOT in
 # that list — it is re-derived when the instance re-allocates its endpoint on its next
 # turn, so a restored instance legitimately carries None here. That is the same
 # "recomputed on restore" class as the wall-clocks, not immutable persisted state.

@@ -131,8 +131,6 @@ def make_instance(name, *, agent_class='coder', parent=None, depth=0,
         _last_skill_hint_turn=-1,
         _generate_cfg_override=None,
         _last_endpoint_config=cfg,
-        _session_digest='dig-' + name,
-        _session_digest_endpoint=(cfg['api_base'], cfg['model']) if cfg else None,
         # Live-stream flag read by the canonical ``instance_llm_in_flight`` predicate
         # (no ``_stream_reader_done`` here, so this is the authority).
         _llm_call_active=False,

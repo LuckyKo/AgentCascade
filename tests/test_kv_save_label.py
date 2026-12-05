@@ -161,7 +161,6 @@ def _kv_block(inst, label):
     return {
         'capable': True, 'saved': True, 'label': label,
         'endpoint_cfg': {'api_base': cfg['api_base'], 'model': cfg['model']},
-        'session_digest_endpoint': [cfg['api_base'], cfg['model']],
     }
 
 

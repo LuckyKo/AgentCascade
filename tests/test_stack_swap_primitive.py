@@ -62,8 +62,6 @@ def _saver(inst, kv_cfg):
     from tests._snapshot_fleet_double import CAPABLE_CFG
     return {
         'capable': True, 'saved': True, 'reason': None, 'label': inst.instance_name,
-        'session_digest': kv_cfg['session_digest'],
-        'session_digest_endpoint': kv_cfg['session_digest_endpoint'],
         'endpoint_cfg': {'api_base': CAPABLE_CFG['api_base'], 'model': CAPABLE_CFG['model']},
     }
 

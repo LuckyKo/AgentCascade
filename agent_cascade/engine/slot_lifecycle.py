@@ -141,8 +141,7 @@ class SlotLifecycleMixin:
         Same side effects as :meth:`save_before_slot_yield`, but returns a
         :class:`state_ops.KvSaveResult` so a swap-gating caller can tell ``skipped``
         (toggle off / not applicable — never blocks) from ``failed`` (attempted and
-        refused), and from ``failed`` + ``permanent`` (a digest-guard 409: the session
-        is already gone, so retrying cannot land).
+        refused — a transient 503/transport failure, retryable).
 
         Delegates to ``state_ops.save_instance_state_result`` under the instance's
         ``_state_lock``, matching the lock discipline of the compression-halt save

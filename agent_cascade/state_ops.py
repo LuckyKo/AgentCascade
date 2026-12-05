@@ -21,9 +21,7 @@ import weakref
 import httpx
 
 from agent_cascade.log import _AppLoggerProxy
-from agent_cascade.settings import (KV_DIGEST_FRESHNESS_GUARD,
-                                    KV_DIGEST_RELOAD_SKEW_S,
-                                    STATE_HTTP_TIMEOUT)
+from agent_cascade.settings import STATE_HTTP_TIMEOUT
 from agent_cascade import crash_forensics
 
 # Late-bound delegate to the live app logger (see agent_cascade.log._AppLoggerProxy):
@@ -44,19 +42,6 @@ _legacy_cleanup_done_instances: set[str] = set()
 # never-returns stall reaches the executor deadline. +5s is negligible against the
 # default 120s budget while leaving a grace window.
 _RESTORE_TIMEOUT_MARGIN_S = 5.0
-
-
-# Per-endpoint suppression of KV state saves the autoloader's session-digest guard has
-# already refused. A shared slot turns over between a turn and its deferred save, so the
-# retained inventory no longer holds this session's digest and every later save for it is
-# futile (HTTP 409). Keyed by (normalized api_base, model); the value is the monotonic
-# deadline until which saves for that endpoint are skipped without a request.
-# _KV_SAVE_BREAKER_TTL_S: how long one refusal suppresses that endpoint, in seconds.
-# Default 300.0 — long enough to collapse "every turn" into ~1 probe per 5 minutes, short
-# enough that a slot handing back mid-window is picked up soon. <= 0 disables the breaker.
-_KV_SAVE_BREAKER_TTL_S = 300.0
-_KV_SAVE_BREAKERS: dict[tuple[str, str], float] = {}
-_KV_SAVE_BREAKER_LOCK = threading.Lock()
 
 
 # BUG_0353 heartbeat last-state marker: the KV restore currently in flight, so the
@@ -261,9 +246,8 @@ class KvSaveResult:
 
     ``status`` is the gate-facing classification:
       - ``saved``   — the endpoint took the save (a restore is armed when set_label).
-      - ``skipped`` — not applicable (no capable endpoint, toggle off, no digest, or a
-                      digest that provably predates the current model load). Never a
-                      reason to block a swap.
+      - ``skipped`` — not applicable (no capable endpoint, toggle off, or a missing
+                      api_base/model). Never a reason to block a swap.
       - ``failed``  — attempted and refused/transport-failed. ``failure_kind`` says
                       whether a retry could help (``transient``) or not (``permanent``).
 
@@ -287,57 +271,16 @@ def _save_failed(reason: str, failure_kind: str) -> KvSaveResult:
     return KvSaveResult(False, 'failed', reason, failure_kind)
 
 
-def _digest_predates_model_load(api_base: str, model: str,
-                                captured_at: Optional[float]) -> Optional[bool]:
-    """True when the cached digest was captured before the current model load.
-
-    A reload wipes the engine's in-memory session catalog, so a digest captured
-    under the previous process can never match a retained cell (BUG_0481). The
-    autoloader's ``/v1/status`` reports each resident model's process uptime; the
-    load instant is ``now - uptime_s``. Compare that to the digest capture time.
-
-    Returns ``None`` when the answer cannot be trusted (non-numeric timestamp, probe
-    failure, model not listed) so the caller degrades to the legacy send. A status
-    hiccup must never block a save.
-    """
-    if not isinstance(captured_at, (int, float)):
-        return None
-    residents = probe_resident_models(api_base)
-    if not residents:
-        return None
-    model_ci = (model or '').strip().lower()
-    for entry in residents:
-        if not isinstance(entry, dict):
-            continue
-        if (entry.get('id') or '').strip().lower() != model_ci:
-            continue
-        uptime = entry.get('uptime_s')
-        if not isinstance(uptime, (int, float)):
-            return None
-        loaded_at = time.time() - uptime
-        return loaded_at > (captured_at + KV_DIGEST_RELOAD_SKEW_S)
-    return None
-
-
 def save_instance_state_result(instance: 'AgentInstance', set_label: bool = True) -> KvSaveResult:
-    """Save KV cache state for an instance and classify the outcome (BUG_0481).
+    """Save KV cache state for an instance and classify the outcome.
 
     Same side effects as :func:`save_instance_state`, but returns a
     :class:`KvSaveResult` so a swap-gating caller can tell ``skipped`` (not applicable)
-    from ``failed`` (attempted and refused) and from ``failed``+``permanent`` (a
-    digest-guard 409: the session is gone, so a retry cannot land).
-
-    The freshness guard (BUG_0481) drops a digest that provably predates the current
-    model load *before* the HTTP request. It never falls back to a digest-less save:
-    that would target slot 0, which under concurrent fleet traffic holds a sibling's
-    session — the exact cross-session contamination BUG_0187 prevents.
+    from ``failed`` (attempted and refused/transport-failed).
     """
     try:
         with instance._state_lock:
             endpoint_cfg = instance._last_endpoint_config
-            session_digest = getattr(instance, '_session_digest', None)
-            digest_endpoint = getattr(instance, '_session_digest_endpoint', None)
-            digest_captured_at = getattr(instance, '_session_digest_captured_at', None)
 
         if not endpoint_cfg or not isinstance(endpoint_cfg, dict):
             logger.debug('No cached endpoint config for %s', instance.instance_name)
@@ -354,38 +297,11 @@ def save_instance_state_result(instance: 'AgentInstance', set_label: bool = True
             logger.debug('Missing api_base/model for state save on %s', instance.instance_name)
             return _save_skipped('missing api_base/model')
 
-        # BUG_0187: the digest is the NInfer catalog cell the last turn was retained
-        # under. Only forward it when it was produced by THIS endpoint — a digest from
-        # a previous endpoint names a different model's session and must not be sent.
-        if not (isinstance(session_digest, str) and session_digest
-                and isinstance(digest_endpoint, tuple) and len(digest_endpoint) == 2
-                and digest_endpoint == (api_base, model)):
-            session_digest = None
-
-        # BUG_0481: a reload wipes the engine catalog, so a digest captured before the
-        # current load can only 409. Skip the doomed save instead of spending a
-        # multi-GB round-trip on it. Probe failure degrades open (send as before).
-        if session_digest and KV_DIGEST_FRESHNESS_GUARD:
-            stale = _digest_predates_model_load(api_base, model, digest_captured_at)
-            if stale is True:
-                logger.info('[KV_SAVE_SKIP] %s — cached session digest predates the current '
-                            'model load; not sending a doomed save', instance.instance_name)
-                return _save_skipped('stale digest (model reloaded after capture)')
-
         # Single source of the per-session key: <name>_<birthTS>. Passed to save_state as
         # `label` (flows to the POST body + the returned _state_label); the BARE instance_name
         # arg is still forwarded for the path-traversal check and cleanup prefix.
         kv_label = kv_save_label(instance)
-        # BUG_0481: remember whether the breaker was ALREADY open before this save. An
-        # already-open breaker means a sibling instance's 409 tripped it, so THIS save is
-        # suppressed (no request is sent) — that is a short transient window, not a
-        # permanent refusal of this instance's own session.
-        breaker_was_open = _kv_save_breaker_open((_normalize_api_base(api_base), model))
-        if session_digest:
-            label = save_state(api_base, model, instance.instance_name,
-                               session_digest=session_digest, label=kv_label)
-        else:
-            label = save_state(api_base, model, instance.instance_name, label=kv_label)
+        label = save_state(api_base, model, instance.instance_name, label=kv_label)
         if label:
             if set_label:
                 with instance._state_lock:
@@ -395,18 +311,8 @@ def save_instance_state_result(instance: 'AgentInstance', set_label: bool = True
                          'stored' if set_label else 'not stored')
             return KvSaveResult(True, 'saved')
 
-        # The breaker is tripped only by a digest-bearing 409 (the session is no longer
-        # retained). If the breaker was ALREADY open, this save was suppressed (a sibling
-        # tripped it) → transient (retry after the window lapses). If THIS save went out
-        # and just tripped the breaker → a permanent digest refusal. Anything else
-        # (503/500/transport) is transient.
-        if breaker_was_open:
-            failure_kind = 'transient'
-        else:
-            failure_kind = 'permanent' if _kv_save_breaker_open(
-                (_normalize_api_base(api_base), model)) else 'transient'
-        logger.debug('State save returned no label for %s (%s)', instance.instance_name, failure_kind)
-        return _save_failed('save returned no label', failure_kind)
+        logger.debug('State save returned no label for %s', instance.instance_name)
+        return _save_failed('save returned no label', 'transient')
 
     except Exception as e:
         logger.warning('Unexpected error during state save for %s: %s', instance.instance_name, e)
@@ -526,73 +432,9 @@ def restore_instance_state(instance: 'AgentInstance', held_endpoint_cfg: Optiona
         return False
 
 
-def _kv_save_breaker_open(key: tuple[str, str]) -> bool:
-    """True while `key`'s suppression window is open. An expired entry is evicted here."""
-    if _KV_SAVE_BREAKER_TTL_S <= 0:
-        return False
-    with _KV_SAVE_BREAKER_LOCK:
-        open_until = _KV_SAVE_BREAKERS.get(key)
-        if open_until is None:
-            return False
-        if time.monotonic() < open_until:
-            return True
-        _KV_SAVE_BREAKERS.pop(key, None)
-        return False
-
-
-def _kv_save_breaker_trip(key: tuple[str, str]) -> None:
-    """Open `key`'s suppression window for one TTL from now."""
-    if _KV_SAVE_BREAKER_TTL_S <= 0:
-        return
-    with _KV_SAVE_BREAKER_LOCK:
-        _KV_SAVE_BREAKERS[key] = time.monotonic() + _KV_SAVE_BREAKER_TTL_S
-
-
-def _kv_save_breaker_close(key: tuple[str, str]) -> None:
-    """Drop `key`'s entry — the endpoint took the save, so saves are attempted again."""
-    with _KV_SAVE_BREAKER_LOCK:
-        _KV_SAVE_BREAKERS.pop(key, None)
-
-
-def reset_kv_save_breaker(api_base: Optional[str] = None,
-                          model: Optional[str] = None) -> None:
-    """Clear KV-save suppression out of band. Never raises.
-
-    `api_base`/`model` both None clears every entry; `model` None clears that endpoint's
-    entries for all models. Called after an operator-forced model reload, where the next
-    save should be attempted immediately instead of waiting out the window.
-    """
-    try:
-        with _KV_SAVE_BREAKER_LOCK:
-            if api_base is None:
-                _KV_SAVE_BREAKERS.clear()
-                return
-            base = _normalize_api_base(api_base)
-            if model is None:
-                for stale in [k for k in _KV_SAVE_BREAKERS if k[0] == base]:
-                    _KV_SAVE_BREAKERS.pop(stale, None)
-            else:
-                _KV_SAVE_BREAKERS.pop((base, model), None)
-    except Exception as e:
-        logger.debug('KV-save breaker reset failed: %s', e)
-
-
 def save_state(api_base: str, model: str, instance_name: str,
-               session_digest: Optional[str] = None,
                label: Optional[str] = None) -> Optional[str]:
-    """Save KV cache state. Returns label if successful, None on failure.
-
-    ``session_digest`` (BUG_0187) is NInfer's identity for the retained session the
-    caller's last turn produced. The autoloader resolves it to the matching catalog
-    cell and saves THAT cell (with an ``if_digest`` precondition), instead of the old
-    unconditional ``slot 0`` — which under concurrent fleet traffic holds a sibling
-    agent's KV and captured the wrong session. Omitting it preserves the legacy
-    single-slot behaviour for engines that do not publish session digests.
-
-    A digest-guard refusal (409 on a request that carried a digest) opens a short
-    per-endpoint suppression window, so subsequent saves for that ``(endpoint, model)``
-    return None without a request until the window lapses or a save succeeds.
-    """
+    """Save KV cache state. Returns label if successful, None on failure."""
     try:
         # Defensive check: reject obviously dangerous instance_names (belt-and-suspenders).
         # Autoloader also sanitizes labels via _sanitize_label().
@@ -601,12 +443,6 @@ def save_state(api_base: str, model: str, instance_name: str,
             return None
 
         base = _normalize_api_base(api_base)
-        breaker_key = (base, model)
-        if _kv_save_breaker_open(breaker_key):
-            remaining = _KV_SAVE_BREAKERS.get(breaker_key, 0.0) - time.monotonic()
-            logger.debug('[KV_SAVE_BREAKER] suppressing state save for %s (%s): digest-guard '
-                         'refusal still open, re-probe in %.0fs', instance_name, model, remaining)
-            return None
 
         # The caller (save_instance_state) passes the stable per-session key via the `label`
         # kwarg (kv_save_label -> <name>_<birthTS>); fall back to the bare instance_name only
@@ -616,17 +452,12 @@ def save_state(api_base: str, model: str, instance_name: str,
         label = label if label is not None else instance_name
         url = f"{base}/v1/models/{model}/state/save"
         body = {'label': label}
-        if isinstance(session_digest, str) and session_digest:
-            body['session_digest'] = session_digest
         # Must exceed the autoloader's own 120 s slot-action budget: the shortest timeout in the
         # chain always wins, and a 30 s ceiling abandoned a multi-GB save that was still writing
         # (leaving an orphan 1.4 GB .tmp, the save killed by the unload that followed it).
         resp = httpx.post(url, json=body, timeout=STATE_HTTP_TIMEOUT)
 
         if resp.status_code == 200:
-            # The endpoint took the save — its retained inventory holds this digest again,
-            # so resume attempting saves immediately instead of waiting out a window.
-            _kv_save_breaker_close(breaker_key)
             # Cleanup old states for this instance after successful save. Pass the just-saved
             # live label so cleanup NEVER deletes the current session key (E6 — otherwise the
             # save would delete its own <name>_<TS> file on the same call).
@@ -634,14 +465,6 @@ def save_state(api_base: str, model: str, instance_name: str,
             return label
         # Body kept (DEBUG: saves are best-effort and a non-capable endpoint answers 501 on
         # every attempt, so a WARNING here would be periodic noise). See _refusal_detail.
-        # A 409 on a digest-bearing request is the session-digest guard: this session's cell
-        # is no longer retained, so retrying cannot land until the slot turns over. Only that
-        # combination trips — 503/500/transport are transient and stay retryable, and a 409
-        # without a digest is the legacy path with nothing to suppress on.
-        if resp.status_code == 409 and isinstance(session_digest, str) and session_digest:
-            _kv_save_breaker_trip(breaker_key)
-            logger.debug('[KV_SAVE_BREAKER] tripped for %s (%s) on digest-guard refusal: %s',
-                         instance_name, model, _refusal_detail(resp))
         logger.debug('State save refused for %s: HTTP %d %s',
                      instance_name, resp.status_code, _refusal_detail(resp))
         return None
@@ -968,13 +791,7 @@ def verify_and_restore_instance_kv(pool, instance: 'AgentInstance', kv_block) ->
          ``<instance_name>_<kv_birth_ts>`` key) — the label is the deterministic KV
          filename, a mismatch would load ANOTHER instance's KV. Exact equality is valid
          because E1b carries ``kv_birth_ts`` verbatim across rehydration.
-      3. ``session_digest_endpoint`` is coherent with ``endpoint_cfg`` (a torn block
-         means the save was interrupted between the digest and the endpoint pair).
-         ``_session_digest`` itself may be None — a stale-digest SOFT signal, not a
-         refusal; the endpoint match is the real guard. Both sides normalized with
-         ``_normalize_api_base`` (the STATE_OPS normalizer — same one P5's guard uses;
-         NOT the router's, or the comparison goes inert across the two normalizers);
-      4. the endpoint ``resolve_held_endpoint`` says the engine will USE next still
+      3. the endpoint ``resolve_held_endpoint`` says the engine will USE next still
          matches the saved ``endpoint_cfg`` — so we arm only where a load would land.
 
     Only then, under ``instance._state_lock``: set ``_state_label`` (never overwrite an
@@ -995,17 +812,6 @@ def verify_and_restore_instance_kv(pool, instance: 'AgentInstance', kv_block) ->
     rec_base = endpoint_cfg.get('api_base', '') or ''
     rec_model = endpoint_cfg.get('model', '') or ''
     norm_rec_base = _normalize_api_base(rec_base)
-    digest_ep = kv_block.get('session_digest_endpoint')
-    if digest_ep is not None:
-        if not isinstance(digest_ep, (list, tuple)) or len(digest_ep) != 2:
-            logger.info('[FLEET_RESTORE] %s KV session_digest_endpoint torn, refusing arm', inst_name)
-            return False
-        dig_base = _normalize_api_base(digest_ep[0] or '')
-        dig_model = digest_ep[1] or ''
-        if (dig_base, dig_model) != (norm_rec_base, rec_model):
-            logger.info('[FLEET_RESTORE] %s KV digest/endpoint incoherent %s/%s != %s/%s, refusing arm',
-                        inst_name, dig_base, dig_model, norm_rec_base, rec_model)
-            return False
     held = resolve_held_endpoint(pool, instance)
     if held is None:
         logger.info('[FLEET_RESTORE] %s no held endpoint, refusing KV arm (message-only cold start)', inst_name)

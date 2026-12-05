@@ -130,7 +130,6 @@ def _saved_kv(label):
     """A saved-KV block matching what capture stores (KV-bearing shape for the never-touched tests)."""
     return {
         'capable': True, 'saved': True, 'reason': None, 'label': label,
-        'session_digest': 'd', 'session_digest_endpoint': ('http://x/v1', 'm'),
         'endpoint_cfg': {'api_base': CAPABLE_CFG['api_base'], 'model': CAPABLE_CFG['model']},
     }
 
