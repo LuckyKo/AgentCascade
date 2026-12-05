@@ -1863,6 +1863,21 @@ def _inject_killed_tool_result(pool, inst, name: str, *, skip_call_agent: bool =
         logger.debug('[STACK_OPS] could not log killed-tool result for %s: %s', name, e)
 
 
+def _mark_park_truncated(inst) -> None:
+    """BUG_0471 REOPEN: stamp the park-truncation marker on an instance truncated by a
+    park primitive (:func:`_force_halt_turn` / :func:`_suspend_turn`) so run_child_core
+    refuses to harvest the truncated run as a completion — the fake
+    ``"[Agent 'X' Completed …]"`` wrapper that closes the parent's still-open
+    ``call_agent`` before capture and strands the restore machinery.
+
+    DEDICATED marker — NOT ``_run_interrupted_by_swap`` (set only at the run-loop swap
+    gate) — so ``_blocking_edges`` and the captured ``blocking_calls`` stay
+    byte-identical. ENABLE_STACK_SWAP-gated (flag-off = never stamped)."""
+    if not settings.ENABLE_STACK_SWAP:
+        return
+    inst._park_truncated = True
+
+
 def _force_halt_turn(pool, inst, name: str, *, skip_call_agent: bool = False) -> Optional[str]:
     """Force-halt + discard one wedged in-flight turn at its last coherent point.
 
@@ -1879,6 +1894,7 @@ def _force_halt_turn(pool, inst, name: str, *, skip_call_agent: bool = False) ->
     Returns ``None`` when it was ALREADY halted before this call, i.e. a genuine
     pre-existing (manual/compression) halt the snapshot must preserve.
     """
+    _mark_park_truncated(inst)
     _kill_instance_tools(pool, name)
     halted = getattr(pool, '_halted_instances', None)
     was_already_halted = halted is not None and name in halted  # check BEFORE the add
@@ -1922,6 +1938,7 @@ def _suspend_turn(pool, inst, name: str) -> None:
     Returns ``None`` always: unlike a newly-forced force-halt there is nothing to exclude
     from the captured halted-set.
     """
+    _mark_park_truncated(inst)
     _kill_instance_tools(pool, name)
     halted = getattr(pool, '_halted_instances', None)
     # Do NOT add: a suspend is transient. If it was already halted, that genuine durable

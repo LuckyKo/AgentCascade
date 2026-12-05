@@ -458,18 +458,20 @@ def test_extract_instance_output_suppresses_warning_under_swap_marker():
 # _run_finalize) so each fix is genuinely covered.
 
 def test_run_child_core_raises_only_on_swap_marker_plus_answered_tool_no_prose(monkeypatch):
-    """Change 2 red→green: run_child_core raises ChildAgentInterruptedBySwap ONLY when
+    """Change 2 red→green: run_child_core raises ChildAgentInterruptedBySwap when
     (a) the child carries the swap marker AND (b) the conversation tail is an already-
-    answered tool result with NO final assistant prose (_conv_ends_on_answered_tool_no_prose).
-    This pins run_child_core's RAISE CONDITION only — it synthesizes the marker on a hand-
-    built namespace, so it does NOT exercise where the marker is SET.
+    answered tool result with NO final assistant prose (_conv_ends_on_answered_tool_no_prose),
+    OR (BUG_0471 REOPEN) the child carries the dedicated _park_truncated park marker (any
+    prose). This pins run_child_core's RAISE CONDITION only — it synthesizes the markers on
+    a hand-built namespace, so it does NOT exercise where the marker is SET.
 
     Non-vacuity:
       - Remove the detector term (always harvest) → the answered-tool-no-prose case would
         NOT raise → the pytest.raises below fails.
       - Marker FALSE (arm (d), by hand) → the same tail harvests instead of raising → the
-        control assertion below fails. This pins that the raise needs BOTH the marker AND
-        the detector; it is NOT coverage of the run-loop setter (that is the separate
+        control assertion below fails. For the SWAP leg this pins that the raise needs BOTH the
+        swap marker AND the detector (the REOPEN park leg needs only its marker, any prose); it
+        is NOT coverage of the run-loop setter (that is the separate
         test_run_loop_swap_gate_sets_run_interrupted_by_swap_marker, which drives the real
         run() gate and asserts the marker lands on the instance).
       - Final assistant prose present (harvest case) must NOT raise in either state.

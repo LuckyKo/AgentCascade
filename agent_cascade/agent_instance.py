@@ -304,6 +304,10 @@ class AgentInstance:
     # Default False → flag-off / no-swap paths are byte-identical.
     _run_interrupted_by_swap: bool = False  # set True at the swap gate when a nested call_agent child is parked mid-run
     _preserve_waiting_ancestor: bool = False  # set True on the swap-interrupt clean-exit so _run_finalize preserves the ancestor SLEEPING
+    # BUG_0471 REOPEN: set True by snapshot._mark_park_truncated when a park primitive truncates
+    # this run, so run_child_core refuses to harvest it as "Completed" (see that helper's docstring
+    # for the DEDICATED-marker / byte-identity rationale).
+    _park_truncated: bool = False
     _current_turn: int = field(default=0)  # Current turn number during execution (for system_info display)
     _turn_consumed: bool = field(
         default=False

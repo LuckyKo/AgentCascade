@@ -23,15 +23,21 @@ class ChildAgentFailedError(Exception):
 
 
 class ChildAgentInterruptedBySwap(Exception):
-    """BUG_0471: raised by run_child_core when a child's run was truncated at the
-    session-swap gate (instance._run_interrupted_by_swap) AND the child has no final
-    assistant answer — it ends on an already-answered tool result.
+    """BUG_0471: raised by run_child_core when a child's run was TRUNCATED — not
+    completed — and has no real final answer to deliver:
+
+    * park-truncated (REOPEN): the park primitives (snapshot._force_halt_turn /
+      _suspend_turn) stamped ``instance._park_truncated`` — fires even when the child
+      emitted progress prose before the park cut it; or
+    * swap-gate-truncated: ``instance._run_interrupted_by_swap`` is set AND the child
+      ends on an already-answered tool result with no prose anywhere.
 
     Harvesting such a truncated run would close the parent's still-open ``call_agent``
-    with the "terminated with a tool result" WARNING and lose the real answer. Raising
-    instead leaves the parent's ``call_agent`` OPEN so the parked chain is continued on
-    restore (see BUG_0471 corrected plan Change 3b). Dispatchers must NOT catch this as a
-    generic failure — they re-raise so the parent winds down at its own swap gate."""
+    with a fake completion ("terminated with a tool result" WARNING / "[Agent 'X'
+    Completed …]" wrapper) and lose the real answer. Raising instead leaves the
+    parent's ``call_agent`` OPEN so the parked chain is continued on restore (see
+    BUG_0471 corrected plan Change 3b). Dispatchers must NOT catch this as a generic
+    failure — they re-raise so the parent winds down at its own swap gate."""
     pass
 
 
@@ -447,22 +453,33 @@ def run_child_core(
     # Check stopped/terminated/halted status
     was_stopped, was_terminated = _check_status(pool, instance_name)
 
-    # BUG_0471 Change 2: if this child's run was truncated at the session-swap gate and it
-    # has NOT yet produced a final answer (tail is an already-answered tool result), do NOT
-    # harvest it as completed. Harvesting would close the parent's still-open call_agent with
-    # extract_instance_output's "terminated with a tool result" WARNING and lose the real
-    # answer. Raise so the dispatcher leaves the parent's call open for restore continuation.
-    # If the child DID produce final assistant prose, fall through and harvest it normally.
+    # BUG_0471 Change 2 + REOPEN: do NOT harvest a TRUNCATED child as completed — raising
+    # leaves the parent's still-open call_agent intact for restore continuation instead of
+    # closing it with extract_instance_output's fallback body (the fake "[Agent 'X' Completed
+    # …]" wrapper / "terminated with a tool result" WARNING) and losing the real answer.
+    # Two independent legs (either fires the refusal):
+    #   (a) park-truncated: the park primitives (snapshot._force_halt_turn / _suspend_turn)
+    #       stamped _park_truncated — fires REGARDLESS of progress prose (the REOPEN case:
+    #       the swap-gate flag is never set on a park halt and prose defeats the no-prose leg);
+    #   (b) swap-gate-truncated: _run_interrupted_by_swap AND the conversation tail is an
+    #       already-answered tool result with NO prose anywhere (the original Change 2 shape).
     # Guard (BUG_0471 POLISH #1): a USER-stopped or TERMINATED child is dead — restore will
     # never continue it — so it must NOT raise here (that would strand the parent on an open
     # call_agent against a dead child). Fall through to the was_terminated/was_stopped
     # ChildAgentFailedError dismiss path below, exactly as before this fix.
+    # Strict `is True`: the markers are only ever set to the literal True/False in
+    # production, so a MagicMock test double (whose getattr returns a truthy mock, not
+    # False) does NOT fire a leg — a bare truthiness check would raise here for any
+    # mock-backed instance and break the AFK/system-error harvest paths.
+    _park_truncated = getattr(inst, '_park_truncated', False) is True
+    _swap_truncated = (getattr(inst, '_run_interrupted_by_swap', False) is True
+                      and _conv_ends_on_answered_tool_no_prose(conv))
     if (not (was_stopped or was_terminated)
-            and getattr(inst, '_run_interrupted_by_swap', False)
-            and _conv_ends_on_answered_tool_no_prose(conv)):
+            and (_park_truncated or _swap_truncated)):
         logger.info(
-            f"{prefix} child '{instance_name}' interrupted by session swap at an answered-tool "
-            f"boundary — not harvesting; parent call_agent left open for restore continuation."
+            f"{prefix} child '{instance_name}' was truncated "
+            f"(park={_park_truncated} swap={_swap_truncated}) — not harvesting; "
+            f"parent call_agent left open for restore continuation."
         )
         raise ChildAgentInterruptedBySwap(instance_name)
 
