@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import List
 
 from agent_cascade import settings
 from agent_cascade.agent_instance import AgentState
@@ -44,7 +43,7 @@ logger = _AppLoggerProxy()
 
 #: Driver threads spawned so far (pruned on completion). :func:`wait_for_drivers`
 #: is the test seam that lets a synchronous caller observe the hand-off settle.
-_DRIVER_THREADS: List[threading.Thread] = []
+_DRIVER_THREADS: list[threading.Thread] = []
 _DRIVER_LOCK = threading.Lock()
 
 #: Captured run states whose member still owed an engine re-entry (the legacy
