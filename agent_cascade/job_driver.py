@@ -264,21 +264,25 @@ def _redispatch_pending_tool(pool, inst, pending) -> bool:
 
 
 def _append_open_call_agent_result(parent_inst, answer: str, *,
-                                   tool_success: bool = True) -> Optional[Message]:
+                                   tool_success: bool = True,
+                                   function_id: Optional[str] = None) -> Optional[Message]:
     """Delivery step 3-4: append the leaf's REAL answer as the parent's open ``call_agent`` result.
 
     ``tool_success=False`` marks a FAILURE delivery (BUG_0483 A5: the child died before
     answering) so the parent's replay distinguishes a real result from a dead-child close.
 
-    Finds the parent's still-open trailing ``call_agent`` and appends
+    Finds the parent's still-open ``call_agent`` and appends
     ``Message(role=FUNCTION, name='call_agent', content=answer, extra={'function_id': fid,
     'tool_success': tool_success})`` under the parent's ``_compression_lock``, deduped against a
-    single ``answered`` set built under the same lock (one check — no re-scan). Returns
-    the appended Message (the JSONL mirror logs the exact delivered record) or ``None``
-    when there is nothing to answer: the trailing call is not an open ``call_agent``, its
-    id is already answered, or the conversation is not an appendable list. Appending
-    anyway would be a dangling or duplicate FUNCTION result — an invalid shape on the
-    next replay — so the caller must leave the parent open.
+    single ``answered`` set built under the same lock (one check — no re-scan).
+    ``function_id`` pairs the delivery to a SPECIFIC open edge: a parent holding several
+    ``call_agent`` calls at once needs each answer on its own edge, and the trailing call
+    is not necessarily the right target. Without it, the trailing-edge scan is the
+    single-edge fallback. Returns the appended Message (the JSONL mirror logs the exact
+    delivered record) or ``None`` when there is nothing to answer: no matching open
+    ``call_agent``, its id is already answered, or the conversation is not an appendable
+    list. Appending anyway would be a dangling or duplicate FUNCTION result — an invalid
+    shape on the next replay — so the caller must leave the parent open.
 
     Scan delta vs the capture-side dangling predicate ``snapshot._conversation_ends_dangling``:
     this scan SKIPS a plain-text trailing assistant to find an EARLIER unanswered
@@ -296,18 +300,34 @@ def _append_open_call_agent_result(parent_inst, answer: str, *,
             for m in conv if snapshot._msg_get(m, 'role') == FUNCTION
         }
         answered.discard(None)
-        trailing = next(
-            (m for m in reversed(conv)
-             if snapshot._msg_get(m, 'role') == ASSISTANT and snapshot._msg_get(m, 'function_call')),
-            None,
-        )
-        fc = snapshot._msg_get(trailing, 'function_call') if trailing is not None else None
-        fc_name = snapshot._msg_get(fc, 'name') if fc else None
-        fid = ((snapshot._msg_get(trailing, 'extra') or {}).get('function_id')
-               if trailing is not None else None)
+        if function_id is not None:
+            # Pair THIS delivery to its own open edge: the assistant message whose
+            # extra.function_id matches, wherever it sits in the conversation (the
+            # trailing one is not necessarily the target when several calls are open).
+            target = next(
+                (m for m in conv
+                 if snapshot._msg_get(m, 'role') == ASSISTANT
+                 and snapshot._msg_get(m, 'function_call')
+                 and (snapshot._msg_get(m, 'extra') or {}).get('function_id') == function_id),
+                None,
+            )
+            fc = snapshot._msg_get(target, 'function_call') if target is not None else None
+            fc_name = snapshot._msg_get(fc, 'name') if fc else None
+            fid = function_id
+        else:
+            trailing = next(
+                (m for m in reversed(conv)
+                 if snapshot._msg_get(m, 'role') == ASSISTANT and snapshot._msg_get(m, 'function_call')),
+                None,
+            )
+            fc = snapshot._msg_get(trailing, 'function_call') if trailing is not None else None
+            fc_name = snapshot._msg_get(fc, 'name') if fc else None
+            fid = ((snapshot._msg_get(trailing, 'extra') or {}).get('function_id')
+                   if trailing is not None else None)
         if fc_name != 'call_agent' or not fid or fid in answered:
-            # Not an open call_agent tail — never append a dangling/duplicate FUNCTION.
-            logger.debug('[JOB] parent %s has no open trailing call_agent; no delivery',
+            # Not an open call_agent edge for this delivery — never append a
+            # dangling/duplicate FUNCTION.
+            logger.debug('[JOB] parent %s has no open call_agent edge to answer; no delivery',
                          getattr(parent_inst, 'instance_name', '?'))
             return None
         conv_obj = getattr(parent_inst, 'conversation', None)
@@ -350,14 +370,15 @@ def _deliver_child_failure_to_parent(pool, parent_inst, op: dict) -> None:
     (absent from the pool) or terminated at restore, the parent would otherwise hang
     forever on an open call that can never be answered. Append a FAILURE result
     (``tool_success=False``) naming the child so the parent's turn can complete, and
-    mirror the record. Best-effort: no open trailing ``call_agent`` → no append (the
-    helper's shape/dedup guard owns that), logged not raised.
+    mirror the record. Best-effort: no open ``call_agent`` edge for this op → no append
+    (the helper's shape/dedup guard owns that), logged not raised.
     """
     child_name = snapshot._call_agent_child_name(op) or '<child>'
     answer = (f"WARNING: Sub-agent '{child_name}' failed before delivering an answer "
               f"(no live instance at restore). Closing this call_agent with a failure "
               'result — continue without it.')
-    fn_msg = _append_open_call_agent_result(parent_inst, answer, tool_success=False)
+    fn_msg = _append_open_call_agent_result(parent_inst, answer, tool_success=False,
+                                            function_id=op.get('function_id'))
     if fn_msg is None:
         logger.warning('[PARK_RESUME] A5: parent %s has no open trailing call_agent for '
                        'dead child %s — failure delivery skipped',

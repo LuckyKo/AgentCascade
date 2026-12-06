@@ -24,11 +24,13 @@ Run:  python -m pytest tests/test_bug0483_qpl_completed_child.py -q
 """
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from agent_cascade import park_resume, snapshot
 from agent_cascade.agent_instance import AgentState
+from agent_cascade.job_driver import _append_open_call_agent_result
 from agent_cascade.llm.schema import FUNCTION
 from agent_cascade.snapshot import ParkState
 
@@ -45,6 +47,13 @@ PARENT = 'coder_qpl_parent'
 CHILD = 'coder_qpl_child'
 CALL_FID = 'call_parent_to_child'
 CHILD_ANSWER = 'FINAL ANSWER: the task is done'
+
+CHILD_A = 'coder_qpl_child_a'
+CHILD_B = 'coder_qpl_child_b'
+FID_A = 'call_parent_to_child_a'
+FID_B = 'call_parent_to_child_b'
+ANSWER_A = 'FINAL ANSWER A: the first task is done'
+ANSWER_B = 'FINAL ANSWER B: the second task is done'
 
 
 def _field(m, key):
@@ -165,3 +174,155 @@ def test_completed_undelivered_child_delivered_on_restore(tmp_path, monkeypatch)
     #    (persisted via the envelope write-back in production).
     assert parent_snap.park_state == ParkState.IDLE_PARKED.value
     assert ops[0]['resolved_on_restore'] is True
+
+
+def test_two_completed_children_each_answer_own_edge(tmp_path, monkeypatch):
+    """A parent holding TWO simultaneously-open ``call_agent`` children whose
+    answers both land before the park: capture must emit one op per edge, each
+    carrying its OWN ``function_id`` and its own harvested ``captured_result``,
+    and restore must deliver each answer on its OWN edge. The trailing edge
+    belongs to the SECOND child, so trailing-only pairing would put ANSWER_A on
+    fidB's edge and leave fidA's open (mispair + dropped answer)."""
+    args_a = json.dumps({'instance_name': CHILD_A, 'task': 'first job'})
+    args_b = json.dumps({'instance_name': CHILD_B, 'task': 'second job'})
+
+    pool = PoolDouble(log_dir=tmp_path)
+    parent = make_instance(PARENT, agent_class='orchestrator', depth=0, cfg=None)
+    child_a = make_instance(CHILD_A, parent=PARENT, depth=1, cfg=None)
+    child_b = make_instance(CHILD_B, parent=PARENT, depth=1, cfg=None)
+    parent._pool_ref = pool
+    child_a._pool_ref = pool
+    child_b._pool_ref = pool
+    parent.state = AgentState.RUNNING     # blocked parent, mid-dispatch
+    child_a.state = AgentState.IDLE       # both children cleanly completed
+    child_b.state = AgentState.IDLE
+    parent.conversation = [
+        {'role': 'user', 'content': 'do both tasks'},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'call_agent', 'arguments': args_a},
+         'extra': {'function_id': FID_A}},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'call_agent', 'arguments': args_b},
+         'extra': {'function_id': FID_B}},
+    ]
+    child_a.conversation = [
+        {'role': 'user', 'content': 'first job'},
+        {'role': 'assistant', 'content': ANSWER_A},
+    ]
+    child_b.conversation = [
+        {'role': 'user', 'content': 'second job'},
+        {'role': 'assistant', 'content': ANSWER_B},
+    ]
+    register(pool, parent)
+    register(pool, child_a)
+    register(pool, child_b)
+    pool.children = {PARENT: [CHILD_A, CHILD_B]}
+
+    # Both open edges must survive the restore rebuild (the log carries the full
+    # dict shape incl. each assistant's own extra.function_id), and each child's
+    # plain-text final answer must survive for the capture-side harvest.
+    _open_call_jsonl(tmp_path, 'parent.jsonl', PARENT, [
+        {'role': 'user', 'content': 'do both tasks'},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'call_agent', 'arguments': args_a},
+         'extra': {'function_id': FID_A}},
+        {'role': 'assistant', 'content': '',
+         'function_call': {'name': 'call_agent', 'arguments': args_b},
+         'extra': {'function_id': FID_B}},
+    ])
+    _open_call_jsonl(tmp_path, 'child_a.jsonl', CHILD_A, [
+        {'role': 'user', 'content': 'first job'},
+        {'role': 'assistant', 'content': ANSWER_A},
+    ])
+    _open_call_jsonl(tmp_path, 'child_b.jsonl', CHILD_B, [
+        {'role': 'user', 'content': 'second job'},
+        {'role': 'assistant', 'content': ANSWER_B},
+    ])
+    pool.instance_loggers = {
+        PARENT: LoggerDouble(str(tmp_path / 'parent.jsonl')),
+        CHILD_A: LoggerDouble(str(tmp_path / 'child_a.jsonl')),
+        CHILD_B: LoggerDouble(str(tmp_path / 'child_b.jsonl')),
+    }
+
+    # 1. REAL capture: one op per open edge, each carrying its OWN function_id
+    #    and its own harvested answer.
+    env = snapshot.capture_fleet_snapshot(pool)
+    parent_snap = env.instances[PARENT]
+    assert parent_snap.park_state == ParkState.REISSUE.value
+    ops = parent_snap.pending_op_ledger
+    assert len(ops) == 2 and all(op['kind'] == 'call_agent_child' for op in ops)
+    ops_by_fid = {op.get('function_id'): op for op in ops}
+    assert set(ops_by_fid) == {FID_A, FID_B}, (
+        'each call_agent_child op must carry its open edge function_id')
+    assert ops_by_fid[FID_A].get('captured_result') == ANSWER_A
+    assert ops_by_fid[FID_B].get('captured_result') == ANSWER_B
+
+    # 2. REAL restore into a fresh pool + REAL driver (only the LLM seam stubbed).
+    pool2 = PoolDouble(log_dir=tmp_path)
+    pool2.instance_loggers = dict(pool.instance_loggers)
+    snapshot.restore_fleet_snapshot(pool2, env)
+
+    kicked = []
+
+    def _execute(pool_arg, instance_name, prompt, ui_cfg=None, **kwargs):
+        kicked.append(instance_name)
+        return iter(())
+
+    monkeypatch.setattr('agent_cascade.api_integration_pkg.runner.execute_agent_turn',
+                        _execute)
+    park_resume.resume_parked_chain(pool2, env)
+
+    # 3. Delivery: exactly one call_agent result PER edge, each carrying its own
+    #    child's answer — no mispair, no dropped answer.
+    parent_r = pool2.instances[PARENT]
+    delivered = [m for m in parent_r.conversation
+                 if _field(m, 'role') == FUNCTION and _field(m, 'name') == 'call_agent']
+    assert len(delivered) == 2, (
+        f'expected one result per open edge; got {len(delivered)} — trailing-only '
+        'pairing mispairs/drops when a parent holds several call_agent children')
+    by_fid = {(_field(m, 'extra') or {}).get('function_id'): _field(m, 'content')
+              for m in delivered}
+    assert by_fid == {FID_A: ANSWER_A, FID_B: ANSWER_B}
+
+    # 4. Neither member stranded SLEEPING; the parent is kicked exactly once and
+    #    the cleanly-completed children are never re-driven.
+    assert parent_r.state is not AgentState.SLEEPING
+    assert pool2.instances[CHILD_A].state is not AgentState.SLEEPING
+    assert pool2.instances[CHILD_B].state is not AgentState.SLEEPING
+    assert kicked == [PARENT], f'unexpected kick set: {kicked}'
+
+    # 5. Consume-once: both ops resolved on the driven envelope copy.
+    assert all(op['resolved_on_restore'] is True for op in ops)
+
+
+def test_append_open_call_agent_result_pairing_legs():
+    """The delivery primitive's pairing legs, driven directly: WITHOUT
+    ``function_id`` it still pairs the trailing open edge (the back-compat leg —
+    older envelopes carry no fid on the op), and a ``function_id`` that matches
+    no open edge appends NOTHING (no mispair, no dangling result)."""
+    def _parent_with_open_call(fid):
+        return SimpleNamespace(
+            instance_name=PARENT,
+            conversation=[
+                {'role': 'user', 'content': 'do the task'},
+                {'role': 'assistant', 'content': '',
+                 'function_call': {'name': 'call_agent', 'arguments': '{}'},
+                 'extra': {'function_id': fid}},
+            ],
+        )
+
+    # Trailing fallback: no function_id -> the open edge is answered.
+    parent = _parent_with_open_call('fidX')
+    fn_msg = _append_open_call_agent_result(parent, 'X')
+    assert fn_msg is not None
+    assert _field(fn_msg, 'role') == FUNCTION
+    assert _field(fn_msg, 'name') == 'call_agent'
+    assert _field(fn_msg, 'content') == 'X'
+    assert (_field(fn_msg, 'extra') or {}).get('function_id') == 'fidX'
+    assert len(parent.conversation) == 3
+
+    # Missing edge: a function_id matching no open call_agent -> no append at all.
+    parent2 = _parent_with_open_call('fidX')
+    before = len(parent2.conversation)
+    assert _append_open_call_agent_result(parent2, 'X', function_id='fidZZZ') is None
+    assert len(parent2.conversation) == before

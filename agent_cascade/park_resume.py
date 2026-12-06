@@ -223,7 +223,8 @@ def _drive_member(pool, name: str, snap, *, ui_cfg=None,
                 # own bottom-up re-drive" would strand both members — deliver the
                 # captured answer into THIS member's open call_agent directly (the
                 # same steps _deliver_leaf_answer_to_parent uses), then kick.
-                fn_msg = _append_open_call_agent_result(inst, op['captured_result'])
+                fn_msg = _append_open_call_agent_result(inst, op['captured_result'],
+                                                        function_id=op.get('function_id'))
                 if fn_msg is not None:
                     _mirror_function_record(pool, name, fn_msg)
                     # BUG_0483 follow-up #2 (A): close the child's async registry

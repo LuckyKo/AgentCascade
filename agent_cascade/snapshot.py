@@ -679,11 +679,13 @@ def _trim_never_created_call(instance, call: dict) -> None:
 def _capture_prepared_child_ops(instance, *, trim_never_created: bool = False) -> List[Dict[str, Any]]:
     """BUG_0483 A4 (§9.3): one ledger op per OPEN ``call_agent`` the member carries.
 
-    ``kind='call_agent_child'`` carrying the re-dispatchable ``arguments`` plus the A6
-    consume-once flag. The op deliberately carries NO launch phase and NO ``function_id``:
-    the driver decides child liveness from the LIVE pool at drive time (a captured phase
-    would be stale by definition), and A5's failure delivery pairs against the parent's
-    own trailing call — neither reads anything but ``arguments`` off the op.
+    ``kind='call_agent_child'`` carrying the re-dispatchable ``arguments``, the
+    ``function_id`` of the parent's open ``call_agent`` edge, and the A6 consume-once
+    flag. The ``function_id`` lets the driver pair an op's delivery (harvested
+    ``captured_result`` or a dead-child failure close) to the CORRECT open edge when
+    a parent holds several ``call_agent`` calls at once. The op carries NO launch
+    phase: the driver decides child liveness from the LIVE pool at drive time (a
+    captured phase would be stale by definition).
 
     BUG_0483 follow-up (completed-but-undelivered child): when the named child EXISTS,
     has STARTED (non-empty conversation — an unstarted child's harvest would be the
@@ -737,6 +739,7 @@ def _capture_prepared_child_ops(instance, *, trim_never_created: bool = False) -
                 _trim_never_created_call(instance, c)
             continue
         op = {'kind': 'call_agent_child', 'arguments': c.get('arguments'),
+              'function_id': c.get('function_id'),
               'resolved_on_restore': False}
         if (child is not None and not getattr(child, 'is_terminated', False)
                 and _conversation_snapshot(child)
