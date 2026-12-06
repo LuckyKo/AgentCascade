@@ -301,13 +301,11 @@ def _drive_member(pool, name: str, snap, *, ui_cfg=None,
     # sweep exempts blocked parents from suspend/force-halt (no REISSUE ledger),
     # and a parent mid-call_agent dispatch never reaches a turn boundary, so the
     # two sets are disjoint in every park-minted topology — no double-fire.
-    # ACCEPTED LIMITATION (BUILD #3, sibling multi-member topology): delivery
-    # closes the parent's open TRAILING call_agent only. If two frozen children
-    # share one parent, the first answer closes one edge and kicks the parent —
-    # its tail moves on — so the SECOND child's answer can strand (no open
-    # trailing call_agent left to close). Park mints a single suspended leaf per
-    # chain, so this is a residual for force-halt-minted sibling sets, not a
-    # regression; tracked as a follow-up.
+    # Multi-child pairing: each edge carries the function_id of the open
+    # call_agent it names, so a parent holding several simultaneously-open
+    # children gets every answer on its OWN edge even after the parent's tail
+    # moves on. An edge minted without an id (older envelope) falls through to
+    # the trailing-edge scan.
     edges = _chain_edges(pool, name)
     if edges:
         _deliver_leaf_answer_to_parent(pool, name, edges, ui_cfg,
@@ -352,11 +350,12 @@ def _settle_dispatchable(pool, inst, name: str) -> None:
 def _chain_edges(pool, name: str) -> list:
     """The member's ancestor delivery edges, child-first, from the open-call graph.
 
-    Each edge ``{'parent': P, 'child': C}`` is included only when P's restored
-    conversation still carries an unanswered ``call_agent`` whose arguments name C
-    (function_id pairing). Walking up while edges resolve gives the full chain, so
-    :func:`agent_cascade.job_driver._deliver_leaf_answer_to_parent` can recurse and
-    every open call_agent lands exactly once.
+    Each edge ``{'parent': P, 'child': C, 'function_id': FID}`` is included only
+    when P's restored conversation still carries an unanswered ``call_agent`` whose
+    arguments name C — the matched call's own ``function_id`` rides on the edge so
+    delivery pairs each answer to its OWN open edge. Walking up while edges resolve
+    gives the full chain, so :func:`agent_cascade.job_driver._deliver_leaf_answer_to_parent`
+    can recurse and every open call_agent lands exactly once.
     """
     from agent_cascade.snapshot import _find_open_tool_calls
 
@@ -370,10 +369,15 @@ def _chain_edges(pool, name: str) -> list:
             break
         parent = pool.instances[parent_name]
         opens = _find_open_tool_calls(parent, include_call_agent=True)
-        if not any(c.get('name') == 'call_agent' and _call_agent_targets(c, current)
-                   for c in opens):
+        matched = next(
+            (c for c in opens
+             if c.get('name') == 'call_agent' and _call_agent_targets(c, current)),
+            None,
+        )
+        if matched is None:
             break
-        edges.append({'parent': parent_name, 'child': current})
+        edges.append({'parent': parent_name, 'child': current,
+                      'function_id': matched.get('function_id')})
         seen.add(parent_name)
         current = parent_name
     return edges

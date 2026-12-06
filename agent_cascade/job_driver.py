@@ -452,8 +452,9 @@ def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[di
     Contract (plan change C):
       1. resolve ``leaf_name``'s parent edge from the persisted ``blocking_calls``;
       2. harvest the leaf's finished answer (``extract_instance_output``);
-      3. find the parent's still-open trailing ``call_agent`` call and its
-         ``function_id``; if the trailing call is NOT an open ``call_agent`` (already
+      3. find the parent's open ``call_agent`` paired to this edge by
+         ``function_id`` when the edge carries one, else its still-open TRAILING
+         ``call_agent`` (older envelopes); if there is no such open call (already
          answered, a different tool, or absent) do NOTHING — never append a dangling
          or duplicate FUNCTION result;
       4. append the REAL answer as that call's ``FUNCTION`` result (mirrors
@@ -472,11 +473,17 @@ def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[di
     from agent_cascade.run_agent_unified import run_agent_thread_unified
     from contextlib import nullcontext
 
-    parent_name = next(
-        (e.get('parent') for e in (blocking_calls or [])
+    edge = next(
+        (e for e in (blocking_calls or [])
          if isinstance(e, dict) and e.get('child') == leaf_name and e.get('parent')),
         None,
     )
+    parent_name = edge.get('parent') if edge is not None else None
+    # The edge's own function_id when it carries one: pairs THIS answer to its
+    # own open call_agent edge (a parent holding several simultaneously-open
+    # children needs each answer on its own edge). None (older envelope) falls
+    # through to the trailing-edge scan unchanged.
+    edge_fid = edge.get('function_id') if edge is not None else None
     if parent_name is None:
         _warn_park_truncated_strand(pool, leaf_name, None, 'no parent edge in blocking_calls')
         return
@@ -504,15 +511,16 @@ def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[di
         _warn_park_truncated_strand(pool, leaf_name, parent_name, 'no deliverable answer')
         return
 
-    # 3-4. Append the answer under the parent's still-open trailing call_agent (the
-    # scan + pairing live in the helper — see its docstring for the delta vs
+    # 3-4. Append the answer under the parent's open call_agent — paired to this
+    # edge's function_id when present, else the still-open trailing one (the scan +
+    # pairing live in the helper — see its docstring for the delta vs
     # snapshot._conversation_ends_dangling), then mirror the delivered record to the
     # parent's JSONL log (best-effort; WARNING on failure — the mirror is
     # coherence-load-bearing, a silent miss re-strands the chain).
-    fn_msg = _append_open_call_agent_result(parent_inst, answer)
+    fn_msg = _append_open_call_agent_result(parent_inst, answer, function_id=edge_fid)
     if fn_msg is None:
         _warn_park_truncated_strand(pool, leaf_name, parent_name,
-                                    'parent has no open trailing call_agent')
+                                    'parent has no open call_agent edge for this delivery')
         return
     _mirror_function_record(pool, parent_name, fn_msg)
 
