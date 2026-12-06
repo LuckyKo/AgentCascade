@@ -1,27 +1,23 @@
-"""BUG_0471 4th reopen — FREEZE-the-stack catch-tests.
+"""BUG_0471 4th reopen — FREEZE-the-stack catch-tests (QPL model, BUG_0483).
 
 The answered-tail incident: a nested ``call_agent`` leaf parked mid-turn with an
-ANSWERED tool tail (no final prose) recorded NOTHING resumable — ``pending_tool_call``
-is only captured for a trailing OPEN call — so the restore collapsed the leaf, the
-delivery bailed on the "no deliverable answer" shape, and the parent's open
-``call_agent`` stranded. The freeze fix records the resume-needed shape for BOTH
-sub-shapes (answered-tail and security-await) at park time and re-drives the chain
-from the open-call graph at activation.
+ANSWERED tool tail (no final prose) recorded NOTHING resumable, so the restore
+collapsed the leaf, the delivery bailed on the "no deliverable answer" shape, and
+the parent's open ``call_agent`` stranded. Under the QPL model the freeze records
+membership as ``park_state`` (``reissue`` vs ``idle_parked``) plus the
+``pending_op_ledger`` of resumable ops, stamped from ``_park_state_before`` by the
+real park primitives, and the resume driver replays the ledger at activation.
 
-Harness honesty (per the catch-test skill): every marker is MINTED by the real park
-primitives (``park_active_stack`` grace expiry -> ``_suspend_turn`` /
+Harness honesty (per the catch-test skill): every stamp/ledger entry is MINTED by
+the real park primitives (``park_active_stack`` grace expiry -> ``_suspend_turn`` /
 ``_force_halt_turn``), never hand-set, and the assertions drive the real consumers
 (capture, ``activate_stack``/restore, the resume driver, ``_deliver_leaf_answer_to_parent``).
-Only the LLM-bearing seam (``execute_agent_turn``) is stubbed.
-
-Capture-side fields are read via ``getattr(snap, ..., None)`` so this file stays
-IMPORTABLE and RUNNABLE on the pre-fix tree (where the fields do not exist yet and
-the assertions fail loudly instead of erroring at collection).
+Only the LLM-bearing seam (``execute_agent_turn`` / ``run_agent_thread_unified``)
+is stubbed.
 
 Run:  python -m pytest tests/test_bug0471r4_freeze_stack.py -n 0 -q
 """
 
-import inspect
 import json
 import threading
 import time
@@ -30,11 +26,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from agent_cascade import snapshot
+from agent_cascade import settings, snapshot
 from agent_cascade.agent_instance import AgentInstance, AgentState
 from agent_cascade.compression.helpers import extract_instance_output
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, FunctionCall, Message
 from agent_cascade.operation_manager import OperationManager
+from agent_cascade.snapshot import ParkState
 
 from tests._snapshot_fleet_double import (
     LoggerDouble,
@@ -62,18 +59,12 @@ from tests.test_job_e2e_nested import (
 
 @pytest.fixture(autouse=True)
 def _enable_freeze(monkeypatch):
-    """Swap ON, zero grace, suspend ON, freeze flag ON.
-
-    ``raising=False`` keeps this file runnable on the pre-fix tree, where
-    ``PARK_EXACT_PRESERVATION`` does not exist yet (monkeypatch creates and then
-    removes the attribute around each test).
-    """
+    """Swap ON, zero grace, suspend ON, freeze flag ON (the QPL gate)."""
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     monkeypatch.setattr('agent_cascade.settings.SNAPSHOT_GRACE_SECONDS', 0)
-    monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', True,
-                        raising=False)
-    monkeypatch.setattr('agent_cascade.settings.PARK_EXACT_PRESERVATION', True,
-                        raising=False)
+    monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', True)
+    monkeypatch.setattr('agent_cascade.settings.PARK_EXACT_PRESERVATION', True)
+    assert settings.park_exact_preservation_active()
 
 
 # ── T1: answered-tail freeze + re-drive (the 4th-reopen incident) ─────────────
@@ -81,8 +72,9 @@ def test_answered_tail_leaf_freezes_and_redrives_to_real_parent_answer(tmp_path,
     """A REAL RUNNING leaf holding an ANSWERED tool result is frozen by the REAL
     park (grace expiry) and the freeze is DURABLE:
 
-    * the snapshot records ``resume_needed=True`` / ``mid_turn_boundary=
-      'awaiting_llm'`` / the PRE-PARK state (RUNNING — not the primitive's IDLE
+    * the snapshot records ``park_state=reissue`` from the ``_park_state_before``
+      stamp minted by the real ``_suspend_turn`` (empty ledger — the tail is
+      ANSWERED) and the PRE-PARK state (RUNNING — not the primitive's IDLE
       landing), and the child is never closed with a killed-result;
     * ``activate_stack`` re-drives the leaf to a real answer and delivers it into
       the parent's OPEN ``call_agent`` (exactly one FUNCTION result, the real
@@ -110,19 +102,17 @@ def test_answered_tail_leaf_freezes_and_redrives_to_real_parent_answer(tmp_path,
     assert env is not None, 'park is a no-op with ENABLE_STACK_SWAP off'
 
     snap = env.instances[LEAF]
-    assert getattr(snap, 'resume_needed', None) is True, (
-        'the frozen answered-tail leaf was not recorded as resume-needed')
-    assert getattr(snap, 'mid_turn_boundary', None) == 'awaiting_llm', (
-        'an answered-tail freeze must record the awaiting_llm boundary')
+    assert snap.park_state == ParkState.REISSUE.value, (
+        'the frozen answered-tail leaf was not recorded as a reissue member')
+    assert snap.pending_op_ledger == [], (
+        'an answered tail leaves no pending ops — membership rides the stamp')
     assert snap.state['state'] == 'RUNNING', (
         'the snapshot must record the PRE-PARK state, not the IDLE landing')
-    assert snap.suspended is True, 'the leaf sub-shape is the park suspend'
     main_snap = env.instances[MAIN]
-    assert getattr(main_snap, 'resume_needed', None) is not True, (
-        'a blocked parent (open call_agent only) must NOT be a resume member')
+    assert main_snap.park_state == ParkState.IDLE_PARKED.value, (
+        'a blocked parent (open call_agent only) must NOT be a reissue member')
 
-    # Restore + re-drive. The kwarg is signature-checked so this file stays
-    # runnable on the pre-fix tree (where activate_stack has no resume hook).
+    # Restore + re-drive with the resume hand-off hook.
     _activate_with_resume(pool, env)
     _settle_drivers()
 
@@ -251,22 +241,14 @@ def _stub_kick_seam(monkeypatch, pool, kicked, answers=None):
 
 
 def _activate_with_resume(pool, envelope):
-    """activate_stack with the resume hook when the tree has it (post-fix), else
-    plain activation — keeps this file runnable on the pre-fix tree."""
-    kw = {}
-    if 'resume_on_activate' in inspect.signature(snapshot.activate_stack).parameters:
-        kw['resume_on_activate'] = True
-    snapshot.activate_stack(pool, envelope, gate_checked=True, normalize_states=True, **kw)
+    """activate_stack with the resume hand-off hook (BUG_0483 QPL)."""
+    snapshot.activate_stack(pool, envelope, gate_checked=True, normalize_states=True,
+                            resume_on_activate=True)
 
 
 def _settle_drivers(timeout=10.0):
-    """Join any in-flight freeze driver threads; a no-op on the pre-fix tree
-    (the driver module does not exist there — the re-drive assertions fail
-    loudly instead of this helper erroring)."""
-    try:
-        from agent_cascade import park_resume
-    except ImportError:
-        return
+    """Join any in-flight freeze driver threads."""
+    from agent_cascade import park_resume
     park_resume.wait_for_drivers(timeout=timeout)
 
 
@@ -449,19 +431,19 @@ def _saver(inst, kv_cfg):
 
 # ── T2: security-await freeze ─────────────────────────────────────────────────
 def test_security_await_leaf_freezes_with_rid_and_approval_survives(tmp_path, monkeypatch):
-    """A child blocked in a REAL security approval is frozen by the REAL park with
-    ``mid_turn_boundary='security_await'`` and its pending request id captured
-    durably; the approval is NOT silently rejected by the park, and the member
-    lands SLEEPING (not IDLE-collapsed) on restore.
+    """A child blocked in a REAL security approval is frozen by the REAL park as
+    a reissue member: the open call rides the ledger as an ``async_tool`` op and
+    the pending approval is POPPED from the store into the ledger (A2:
+    resolved_on_restore=True) — it is NOT silently rejected, and the
+    member lands SLEEPING (not IDLE-collapsed) on restore.
 
     Honest boundary: the real approval stack IS driven (``request_user_approval``
-    blocks a real thread; the rid is minted by the production API and captured
-    through the production ``_find_pending_security_rid`` chain via
-    ``pool.operation_manager``). What is NOT driven is a live tool frame blocked
-    inside ``request_user_approval`` — the security gate lives inside the tool
-    implementation, so the test's blocked waiter thread stands in for the child's
-    blocked frame. The freeze fields are minted by the REAL capture path, never
-    hand-set.
+    blocks a real thread; the rid is minted by the production API and consumed by
+    the production pop chain via ``pool.operation_manager``). What is NOT driven
+    is a live tool frame blocked inside ``request_user_approval`` — the security
+    gate lives inside the tool implementation, so the test's blocked waiter thread
+    stands in for the child's blocked frame. The ledger entries are minted by the
+    REAL capture path, never hand-set.
     """
     pool = _open_tail_fleet(tmp_path, monkeypatch)
     mgr = OperationManager(base_dir=str(tmp_path / 'ops'), agent_pool=None)
@@ -474,28 +456,34 @@ def test_security_await_leaf_freezes_with_rid_and_approval_survives(tmp_path, mo
     # Wire the production capture chain: instance -> pool -> operation_manager.
     pool.get_instance(LEAF)._pool_ref = pool
     pool.operation_manager = mgr
+    # BUG_0483 A2: the park POPS the record from the store, so keep the handle —
+    # the test releases the waiter through the record's Event in the finally.
+    rec = mgr.pending[rid]
 
     try:
         env = snapshot.park_active_stack(pool, trigger='swap', grace_seconds=0.0)
         assert env is not None
         snap = env.instances[LEAF]
-        assert getattr(snap, 'resume_needed', None) is True, (
-            'a security-blocked child must be recorded as resume-needed')
-        assert getattr(snap, 'mid_turn_boundary', None) == 'security_await', (
-            'a child blocked in an approval must record the security_await boundary')
-        assert getattr(snap, 'pending_security_request_id', None) == rid, (
-            'the pending approval rid must be captured durably')
-        opens = getattr(snap, 'open_tool_calls', None) or []
-        assert [c['function_id'] for c in opens] == [SEC_FID], (
-            f'the blocked open call must be recorded; got {opens}')
+        assert snap.park_state == ParkState.REISSUE.value, (
+            'a security-blocked child must be recorded as a reissue member')
+        ledger = snap.pending_op_ledger
+        tool_ops = [op for op in ledger if op.get('kind') == 'async_tool']
+        assert [op.get('function_id') for op in tool_ops] == [SEC_FID], (
+            f'the blocked open call must ride the ledger; got {ledger}')
+        assert tool_ops[0].get('resolved_on_restore') is False
+        approval_ops = [op for op in ledger if op.get('kind') == 'approval']
+        assert len(approval_ops) == 1, (
+            f'the pending approval must be consumed into the ledger; got {ledger}')
+        assert approval_ops[0].get('resolved_on_restore') is True
         assert snap.state['state'] == 'RUNNING', (
             'the snapshot must record the PRE-PARK state, not the IDLE landing')
-        assert snap.suspended is True
 
-        # The park did NOT silently reject the approval.
-        assert verdicts == [], 'the park must not consume/reject the pending approval'
-        assert any(e['request_id'] == rid for e in mgr.list_pending_approvals()), (
-            'the approval must still be pending after the park')
+        # A2: the park POPPED the approval from the store into the ledger — it is
+        # no longer pending, and nothing resolved it (the re-dispatched tool frame
+        # blocks as a FRESH caller awaiting a FRESH verdict).
+        assert verdicts == [], 'the park must not resolve/reject the pending approval'
+        assert rid not in [e['request_id'] for e in mgr.list_pending_approvals()], (
+            'the approval must be popped from the store into the ledger at park')
 
         # Restore WITHOUT the resume hook: the member lands SLEEPING, not
         # IDLE-collapsed, and its blocked call is never closed with a killed-result.
@@ -505,13 +493,18 @@ def test_security_await_leaf_freezes_with_rid_and_approval_survives(tmp_path, mo
         leaf_r = pool.get_instance(LEAF)
         assert leaf_r.state == AgentState.SLEEPING, (
             'a freeze member must land SLEEPING, not be IDLE-collapsed')
-        assert getattr(leaf_r, '_park_resume_needed', None) is True
+        assert leaf_r._park_state == ParkState.REISSUE.value
         texts = [_content(m) or '' for m in leaf_r.conversation]
         assert not any(KILLED_RESULT_MARK in t for t in texts), (
             'the security-blocked child was closed with a killed-result (poison)')
         assert kicked == [], 'no re-drive was requested (activation without the resume hook)'
     finally:
-        mgr.user_reject(rid)          # release the waiter through the verdict path
+        # Release the waiter through the popped record's Event: the store path is
+        # dead post-pop (A2), user_reject would only log "not found".
+        if not rec.event.is_set():
+            rec.approved = False
+            rec.outcome_reason = 'rejected by test teardown'
+            rec.event.set()
         waiter.join(timeout=10.0)
         mgr.approval_timeout_seconds = old_timeout
     assert len(verdicts) == 1 and verdicts[0][0] is False, (
@@ -522,10 +515,10 @@ def test_security_await_leaf_freezes_with_rid_and_approval_survives(tmp_path, mo
 def test_security_verdict_after_restore_is_consumed_exactly_once(tmp_path, monkeypatch):
     """The approval resolves AFTER the restore: the verdict lands on the restored
     conversation as its tool result, and the freeze re-drive must consume it
-    EXACTLY ONCE per rid — the recorded open call is deduped against the already
-    answered ``function_id`` (the durable verdict gate), the tool is never
-    re-dispatched, no orphan duplicate result appears, and a second verdict for
-    the same rid is refused by the approval store itself.
+    EXACTLY ONCE per rid — the ledger's ``async_tool`` op re-dispatch ATTEMPT is
+    deduped against the already answered ``function_id`` in the conversation, the
+    tool is never re-dispatched, no orphan duplicate result appears, and a second
+    verdict for the same rid is refused (the record was popped at park, A2).
 
     Same honest boundary as T2 for the blocked frame. The fake here is ONLY the
     tool dispatcher seam (the real one would execute the shell command), and it
@@ -544,12 +537,21 @@ def test_security_verdict_after_restore_is_consumed_exactly_once(tmp_path, monke
     assert rid
     pool.get_instance(LEAF)._pool_ref = pool
     pool.operation_manager = mgr
+    # BUG_0483 A2: keep the popped record's handle — the test releases the waiter
+    # through its Event (the store path is dead post-pop).
+    rec = mgr.pending[rid]
 
     try:
         env = snapshot.park_active_stack(pool, trigger='swap', grace_seconds=0.0)
         snap = env.instances[LEAF]
-        assert getattr(snap, 'mid_turn_boundary', None) == 'security_await'
-        assert getattr(snap, 'pending_security_request_id', None) == rid
+        assert snap.park_state == ParkState.REISSUE.value
+        ledger = snap.pending_op_ledger
+        approval_ops = [op for op in ledger if op.get('kind') == 'approval']
+        assert len(approval_ops) == 1
+        assert approval_ops[0].get('resolved_on_restore') is True
+        tool_ops = [op for op in ledger if op.get('kind') == 'async_tool']
+        assert [op.get('function_id') for op in tool_ops] == [SEC_FID]
+        assert tool_ops[0].get('resolved_on_restore') is False
 
         kicked = []
         _stub_kick_seam(monkeypatch, pool, kicked)
@@ -582,18 +584,24 @@ def test_security_verdict_after_restore_is_consumed_exactly_once(tmp_path, monke
         assert dispatches == [('shell_cmd', 'control_fid')]
         dispatches.clear()
 
-        # The verdict resolves through the REAL approval API, exactly once.
-        assert mgr.user_approve(rid).startswith('Approved')
-        assert mgr.user_approve(rid).startswith('ERROR'), (
-            'a second verdict for the same rid must be refused (no orphan re-approve)')
+        # The verdict arrives AFTER the restore. The record was POPPED from the
+        # store at park (A2), so the store path is dead: release the waiter
+        # through the popped record's Event — the re-dispatched tool frame would
+        # block as a FRESH caller; here the waiter stands in for it.
+        rec.approved = True
+        rec.outcome_reason = 'approved by test'
+        rec.event.set()
         waiter.join(timeout=10.0)
         assert len(verdicts) == 1 and verdicts[0][0] is True
         assert not mgr.list_pending_approvals()
+        assert mgr.user_approve(rid).startswith('ERROR'), (
+            'a second verdict for the same rid must be refused (no orphan re-approve)')
         assert len(_fid_results(leaf_r, SEC_FID)) == 1, (
             'the verdict must land exactly once on the restored conversation')
 
-        # The re-drive: the recorded open call dedups against the answered fid —
-        # the tool is NEVER re-dispatched and no orphan duplicate appears.
+        # The re-drive: the ledger async_tool op is re-dispatched ATTEMPT and
+        # _redispatch_pending_tool's conversation-fid dedup skips the answered
+        # SEC_FID — the tool is NEVER re-dispatched, no orphan duplicate appears.
         from agent_cascade import park_resume
         park_resume.spawn_resume_driver(pool, env)
         assert park_resume.wait_for_drivers(timeout=10.0)
@@ -618,8 +626,10 @@ def test_security_verdict_after_restore_is_consumed_exactly_once(tmp_path, monke
         park_resume.resume_parked_chain(pool, env)
         assert kicked == kicked_before, 'a driven member must never be re-driven'
     finally:
-        if rid and any(e['request_id'] == rid for e in mgr.list_pending_approvals()):
-            mgr.user_reject(rid)
+        if not rec.event.is_set():
+            rec.approved = False
+            rec.outcome_reason = 'rejected by test teardown'
+            rec.event.set()
         waiter.join(timeout=10.0)
         mgr.approval_timeout_seconds = old_timeout
 
@@ -644,12 +654,13 @@ def test_three_level_chain_redrives_bottom_up_each_edge_lands_once(tmp_path, mon
 
     env = snapshot.park_active_stack(pool, trigger='swap', grace_seconds=0.0)
     snap = env.instances[LEAF]
-    assert getattr(snap, 'resume_needed', None) is True
-    assert getattr(snap, 'mid_turn_boundary', None) == 'awaiting_llm'
+    assert snap.park_state == ParkState.REISSUE.value
+    assert snap.pending_op_ledger == [], (
+        'an answered tail leaves no pending ops — membership rides the stamp')
     mid_snap = env.instances[MID]
-    assert getattr(mid_snap, 'resume_needed', None) is not True, (
-        'the leaf\u0027s direct parent (blocked on its open call_agent) is not a '
-        'resume member — its kick comes from the delivery cascade')
+    assert mid_snap.park_state == ParkState.IDLE_PARKED.value, (
+        "the leaf's direct parent (blocked on its open call_agent) is not a "
+        'reissue member — its kick comes from the delivery cascade')
 
     _activate_with_resume(pool, env)
     _settle_drivers()
@@ -701,7 +712,7 @@ def test_boot_normalize_keeps_frozen_member_and_driver_redrives(tmp_path, monkey
     _stub_kick_seam(monkeypatch, pool, kicked)
 
     env = snapshot.park_active_stack(pool, trigger='swap', grace_seconds=0.0)
-    assert getattr(env.instances[LEAF], 'resume_needed', None) is True
+    assert env.instances[LEAF].park_state == ParkState.REISSUE.value
 
     # Boot-style activation WITHOUT the resume hook, then the REAL boot pass.
     snapshot.activate_stack(pool, env, gate_checked=True, normalize_states=False)
@@ -773,7 +784,7 @@ def test_swap_rollback_never_fires_the_resume_driver(tmp_path, monkeypatch):
     assert leaf_r is not None, 'rollback must restore the source fleet'
     assert leaf_r.state == AgentState.SLEEPING, (
         'the rolled-back member must stay frozen (SLEEPING), not re-driven')
-    assert getattr(leaf_r, '_park_resume_needed', None) is True, (
+    assert leaf_r._park_state == ParkState.REISSUE.value, (
         'non-vacuity: the source envelope must carry the freeze member, else '
         '"driver did not fire" proves nothing')
     main_r = pool.get_instance(MAIN)
@@ -784,19 +795,17 @@ def test_swap_rollback_never_fires_the_resume_driver(tmp_path, monkeypatch):
 # ── T6: force-halt minting sub-case ──────────────────────────────────────────
 def test_force_halt_mints_marker_freeze_fields_and_redrive_proceeds(tmp_path, monkeypatch):
     """The OTHER park sub-shape: the REAL ``_force_halt_turn`` over an in-flight
-    child mints ``_park_truncated`` (strict identity), closes its dangling call
-    with the killed-result (the pre-existing poison contract), and leaves the
-    parent's edge untouched. The freeze capture records the member from the
-    MARKER leg (the killed close answered the dangling call, so the boundary is
-    ``awaiting_llm`` with no open calls left), and the re-drive then proceeds and
-    delivers the leaf's real answer into the parent's still-OPEN ``call_agent``
-    exactly once."""
+    child stamps ``_park_state_before`` (strict identity), closes its dangling
+    call with the killed-result (the pre-existing poison contract), and leaves
+    the parent's edge untouched. The freeze capture records the member from the
+    STAMP leg (the killed close answered the dangling call, so the ledger stays
+    EMPTY), and the re-drive then proceeds and delivers the leaf's real answer
+    into the parent's still-OPEN ``call_agent`` exactly once."""
     pool = _open_tail_fleet(tmp_path, monkeypatch)
     leaf = pool.get_instance(LEAF)
 
     halted = snapshot._force_halt_turn(pool, leaf, LEAF)
     assert halted == LEAF, 'a first-time force-halt must report the instance'
-    assert leaf._park_truncated is True, 'the force-halt must mint the truncated marker'
     assert getattr(leaf, '_park_state_before', None) == AgentState.RUNNING, (
         'the force-halt must preserve the pre-park state under the freeze gate')
     assert LEAF in pool._halted_instances
@@ -818,14 +827,11 @@ def test_force_halt_mints_marker_freeze_fields_and_redrive_proceeds(tmp_path, mo
     _stub_kick_seam(monkeypatch, pool, kicked)
     env = snapshot.park_active_stack(pool, trigger='swap', grace_seconds=0.0)
     snap = env.instances[LEAF]
-    assert getattr(snap, 'resume_needed', None) is True, (
-        'the force-halt marker leg must record the member')
-    assert getattr(snap, 'mid_turn_boundary', None) == 'awaiting_llm', (
+    assert snap.park_state == ParkState.REISSUE.value, (
+        'the force-halt stamp leg must record the member')
+    assert snap.pending_op_ledger == [], (
         'the killed close answered the dangling call; nothing is left to re-dispatch')
-    assert not getattr(snap, 'open_tool_calls', None), (
-        'no open call may remain after the killed close')
     assert snap.state['state'] == 'RUNNING'
-    assert snap.suspended is not True, 'this sub-shape is the force-halt, not the suspend'
 
     _activate_with_resume(pool, env)
     _settle_drivers()
@@ -846,13 +852,12 @@ def test_force_halt_mints_marker_freeze_fields_and_redrive_proceeds(tmp_path, mo
 
 # ── T7: flag-off byte-identity ───────────────────────────────────────────────
 def test_flag_off_is_byte_identical_to_pre_freeze_behavior(tmp_path, monkeypatch):
-    """PARK_EXACT_PRESERVATION=0: the capture payload OMITS the freeze fields,
-    the recorded state is the IDLE landing (no pre-park preference), the restore
-    does NOT land SLEEPING and does NOT mirror the carriers, the resume driver is
-    never invoked even when ``resume_on_activate=True`` is passed — and the
-    LEGACY job_driver resume path (the :819 call-site shape) still kicks the leaf
-    and delivers its real answer into the parent's open call exactly once. This
-    is the byte-identity contract with HEAD for the shape driven here."""
+    """PARK_EXACT_PRESERVATION=0: the capture payload OMITS the QPL freeze
+    fields (``park_state`` / ``pending_op_ledger``), the recorded state is the
+    IDLE landing (no pre-park preference), the restore does NOT land SLEEPING and
+    does NOT mirror the ``_park_state`` carrier, and the resume driver is never
+    invoked even when ``resume_on_activate=True`` is passed. This is the
+    legacy-shape byte-identity contract for the shape driven here."""
     monkeypatch.setattr('agent_cascade.settings.PARK_EXACT_PRESERVATION', False)
     pool = _answered_tail_fleet(tmp_path, monkeypatch)
     kicked = []
@@ -860,19 +865,17 @@ def test_flag_off_is_byte_identical_to_pre_freeze_behavior(tmp_path, monkeypatch
 
     env = snapshot.park_active_stack(pool, trigger='swap', grace_seconds=0.0)
     snap = env.instances[LEAF]
-    assert getattr(snap, 'resume_needed', None) is not True
-    assert getattr(snap, 'mid_turn_boundary', None) is None
-    assert not getattr(snap, 'open_tool_calls', None)
-    assert getattr(snap, 'pending_security_request_id', None) is None
+    # Derivation gated off: the QPL fields fall back to their defaults ...
+    assert snap.park_state == ParkState.IDLE_PARKED.value
     payload = snap.to_dict()
-    for key in ('resume_needed', 'mid_turn_boundary', 'open_tool_calls',
-                'pending_security_request_id'):
+    # ... and to_dict OMITS both under the gate (byte-identity with pre-QPL).
+    for key in ('park_state', 'pending_op_ledger'):
         assert key not in payload, f'flag-off payload must omit {key}'
     # The pre-park state preference is gated off: the IDLE landing is recorded.
     assert snap.state['state'] == 'IDLE'
     snap2 = snapshot.InstanceSnapshot.from_dict(payload)
-    assert snap2.resume_needed is not True
-    assert snap2.mid_turn_boundary is None
+    assert snap2.park_state == ParkState.IDLE_PARKED.value
+    assert snap2.pending_op_ledger == []
 
     # Activation with the resume hook PASSED (inert under the gate): no driver,
     # no SLEEPING landing, no carriers.
@@ -881,44 +884,29 @@ def test_flag_off_is_byte_identical_to_pre_freeze_behavior(tmp_path, monkeypatch
     assert kicked == [], 'flag-off must not invoke the resume driver'
     leaf_r = pool.get_instance(LEAF)
     assert leaf_r.state == AgentState.IDLE, 'no SLEEPING landing with the flag off'
-    assert getattr(leaf_r, '_park_resume_needed', None) is not True
+    assert getattr(leaf_r, '_park_state', None) != ParkState.REISSUE.value
 
-    # The LEGACY resume path is intact: the call-site shape kicks the leaf and
-    # delivers its real answer into the parent's OPEN call_agent exactly once.
-    before = extract_instance_output(list(leaf_r.conversation), LEAF,
-                                     pool=pool, instance=leaf_r)
-    assert not before or not before.strip() or before.startswith('WARNING:')
-    blocking_calls = list(getattr(getattr(env, 'pool_state', None), 'blocking_calls', []) or [])
-    from agent_cascade.job_driver import resume_restored_chain
-    resume_restored_chain(pool, LEAF, blocking_calls)
-    assert kicked == [LEAF, MAIN], f'legacy path kick order; got {kicked}'
-    after = extract_instance_output(list(leaf_r.conversation), LEAF,
-                                    pool=pool, instance=leaf_r)
-    assert after == REAL_LEAF_ANSWER
-    main_r = pool.get_instance(MAIN)
-    delivered = _call_agent_results(main_r)
-    assert len(delivered) == 1
-    assert _content(delivered[0]) == REAL_LEAF_ANSWER
-    assert _extra(delivered[0]).get('function_id') == OPEN_PARENT_FID
+
 # ── T8: WS-wired /quick path — SLEEPING-aware resume hand-off (Finding 1) ─────
 def test_ws_wired_quick_path_wakes_sleeping_member_and_delivers(tmp_path, monkeypatch):
     """WS-wired /quick catch-test: with send_queue+loop wired, run_job suppresses
-    the freeze driver at activation (resume_on_activate=False) and phase 5b2 lands
-    the resume member SLEEPING. The REAL resume hand-off —
-    ``resume_restored_chain(pool, leaf, blocking_calls, ..., send_queue, loop)``,
-    the exact call ws_handlers._start_resumed_chain_thread makes — must wake the
-    SLEEPING leaf before the streaming kick (the engine's IDLE entry guard raises
-    otherwise), re-drive it to a real answer, deliver it bottom-up exactly once,
-    and set the consume-once driven mark so a later driver pass cannot double-fire.
+    the activation-side freeze driver (resume_on_activate=False) and phase 5b2
+    lands the resume member SLEEPING. The REAL resume hand-off is now the driver
+    run_job itself spawns in its finally (``spawn_resume_driver`` with
+    send_queue+loop wired): it must wake the SLEEPING leaf before the streaming
+    kick (the engine's IDLE entry guard raises otherwise), re-drive it to a real
+    answer, deliver it bottom-up exactly once, and flip the envelope
+    ``park_state`` so a later driver pass cannot double-fire (consume-once).
 
     Harness honesty: park/capture/restore/delivery are all REAL; only the
     LLM-bearing streaming seam (``run_agent_thread_unified``) is stubbed, and it
     REPLICATES the engine's IDLE entry guard — the production failure contract
     the wake block prevents — so a SLEEPING kick fails loudly instead of passing
-    silently. Kicks run synchronously: no threads are spawned.
+    silently.
     """
     from types import SimpleNamespace
-    from agent_cascade.job_driver import run_job, resume_restored_chain
+    from agent_cascade import park_resume
+    from agent_cascade.job_driver import run_job
 
     pool = _answered_tail_fleet(tmp_path, monkeypatch)
     kicks = []
@@ -975,17 +963,14 @@ def test_ws_wired_quick_path_wakes_sleeping_member_and_delivers(tmp_path, monkey
     assert result['will_resume'] is True
     assert result['resume_leaf'] == LEAF
     assert result['blocking_calls'], 'the MAIN->LEAF waiting edge must ride the envelope'
-    # Driver suppression: only the job's own turn kicked during run_job.
-    assert kicks == minted, 'the freeze driver must not fire on the WS-wired path'
+    # The WS-wired hand-off: run_job's own 5b driver re-drives the SLEEPING leaf
+    # (activation-side driver stays suppressed — resume_on_activate=False — so the
+    # member is driven exactly once, no double-fire). The SLEEPING landing itself
+    # is transient here (the driver has already woken the member); its assertion
+    # lives in T2/T5a/T9.
+    assert park_resume.wait_for_drivers(timeout=10.0), 'the resume driver must settle'
 
     leaf_r = pool.get_instance(LEAF)
-    assert leaf_r.state == AgentState.SLEEPING, 'phase 5b2 freeze landing'
-    assert getattr(leaf_r, '_park_resume_needed', None) is True
-
-    # The REAL WS resume hand-off (synchronous here — no thread is spawned).
-    resume_restored_chain(pool, result['resume_leaf'], result['blocking_calls'],
-                          send_queue=wired, loop=wired)
-
     # The kick did not raise (entry guard): leaf re-driven first, parent follows.
     assert kicks == minted + [LEAF, MAIN], f'unexpected kick sequence: {kicks}'
     after = extract_instance_output(list(leaf_r.conversation), LEAF,
@@ -995,29 +980,28 @@ def test_ws_wired_quick_path_wakes_sleeping_member_and_delivers(tmp_path, monkey
     assert len(delivered) == 1, f'expected exactly one call_agent result; got {len(delivered)}'
     assert _content(delivered[0]) == REAL_LEAF_ANSWER
     assert _extra(delivered[0]).get('function_id') == OPEN_PARENT_FID
-    assert leaf_r._park_resume_driven is True
-
-    # Consume-once: a driver pass over the same envelope must skip the driven member.
-    from agent_cascade import park_resume
+    # Consume-once: _drive_member flipped the envelope park_state, so a second
+    # driver pass over the same envelope must skip the driven member.
+    assert parks[0].instances[LEAF].park_state == ParkState.IDLE_PARKED.value
     park_resume.resume_parked_chain(pool, parks[0])
     assert kicks == minted + [LEAF, MAIN], (
-        'the driven mark must prevent a second driver pass from re-kicking')
+        'a driven member must never be re-driven')
 
 
 # ── T9: clean-wind-down swap marker freeze (Finding 2) ────────────────────────
 def test_clean_wind_down_swap_marker_freezes_and_redrives_to_real_parent_answer(
         tmp_path, monkeypatch):
     """Clean-wind-down sub-case catch-test: the turn-boundary swap gate
-    (run_loop.py:167-177) stamps ``_run_interrupted_by_swap`` and breaks WITHOUT
-    the park primitives — so for a child that answered its tail and wound down
-    cleanly the marker is the ONLY membership signal. Drives the REAL gate
-    (precedent: test_swap_quick_continuity.py's marker-setter test), then proves
-    the freeze predicate captures it: the REAL park records resume_needed=True /
-    'awaiting_llm' from the marker ALONE (no suspend/truncate stamp), restore
+    (run_loop.py) stamps ``_park_state_before`` and breaks WITHOUT the park
+    primitives — so for a child that answered its tail and wound down cleanly
+    the stamp is the ONLY membership signal. Drives the REAL gate (precedent:
+    test_swap_quick_continuity.py's marker-setter test), then proves the freeze
+    predicate captures it: the REAL park records ``park_state=reissue`` from the
+    stamp ALONE (empty ledger — the tail is answered, nothing dangling), restore
     lands SLEEPING, and the driver body re-drives to a real answer delivered
     bottom-up into the parent's open call_agent.
 
-    The marker is stamped by the production gate — NEVER hand-set. The IDLE
+    The stamp is minted by the production gate — NEVER hand-set. The IDLE
     landing after the break is _run_finalize_state_transition's preserve=False
     contract (a cleanly wound-down child is not a waiting ancestor); it is
     modeled here because post-break finalize on a double is out of scope for
@@ -1056,13 +1040,12 @@ def test_clean_wind_down_swap_marker_freezes_and_redrives_to_real_parent_answer(
         # stamped BEFORE the break, so only the gate is under test here.
         list(rl.run(leaf))
 
-    assert getattr(leaf, '_run_interrupted_by_swap', None) is True, (
-        'the real swap gate did not stamp _run_interrupted_by_swap')
+    assert leaf._park_state_before == AgentState.RUNNING, (
+        'the real swap gate did not stamp _park_state_before')
     leaf.state = AgentState.IDLE  # preserve=False finalize contract (see docstring)
-    # Non-vacuity: the marker is the ONLY membership signal — no park primitive
+    # Non-vacuity: the stamp is the ONLY membership signal — no park primitive
     # touched this leaf and its answered tail still yields no deliverable answer.
-    assert getattr(leaf, '_park_truncated', None) is not True
-    assert getattr(leaf, '_suspended_park', None) is not True
+    assert leaf._park_state_before is not None
     before = extract_instance_output(list(leaf.conversation), LEAF, pool=pool, instance=leaf)
     assert not before or not before.strip() or before.startswith('WARNING:'), (
         f'precondition: answered-tail leaf must yield no deliverable answer; got {before!r}')
@@ -1071,16 +1054,15 @@ def test_clean_wind_down_swap_marker_freezes_and_redrives_to_real_parent_answer(
     env = snapshot.park_active_stack(pool, trigger='swap', grace_seconds=0.0)
     assert env is not None
     snap = env.instances[LEAF]
-    assert getattr(snap, 'resume_needed', None) is True, (
-        'a cleanly wound-down swap member must be recorded as resume-needed')
-    assert getattr(snap, 'mid_turn_boundary', None) == 'awaiting_llm'
-    assert snap.state['state'] == 'IDLE', (
-        'clean wind-down leaves no pre-park preference: the IDLE landing is recorded')
-    assert snap.suspended is not True, (
-        'membership must come from the swap marker ALONE (no suspend stamp)')
+    assert snap.park_state == ParkState.REISSUE.value, (
+        'a cleanly wound-down swap member must be recorded as a reissue member')
+    assert snap.pending_op_ledger == [], (
+        'the stamp is the ONLY membership signal — nothing left to re-dispatch')
+    assert snap.state['state'] == 'RUNNING', (
+        'the stamp overrides the live IDLE landing under the freeze gate (QPL contract)')
     main_snap = env.instances[MAIN]
-    assert getattr(main_snap, 'resume_needed', None) is not True, (
-        'a blocked parent is not a resume member (its kick comes from delivery)')
+    assert main_snap.park_state == ParkState.IDLE_PARKED.value, (
+        'a blocked parent is not a reissue member (its kick comes from delivery)')
 
     # ── Leg 3: freeze landing + driver re-drive + bottom-up delivery. ──
     # Restore WITHOUT the resume hook for a deterministic SLEEPING landing (the
@@ -1090,7 +1072,7 @@ def test_clean_wind_down_swap_marker_freezes_and_redrives_to_real_parent_answer(
     leaf_r = pool.get_instance(LEAF)
     main_r = pool.get_instance(MAIN)
     assert leaf_r.state == AgentState.SLEEPING, 'phase 5b2 freeze landing'
-    assert getattr(leaf_r, '_park_resume_needed', None) is True
+    assert leaf_r._park_state == ParkState.REISSUE.value
 
     park_resume.resume_parked_chain(pool, env)
     _settle_drivers()  # no-op here; keeps the settle-seam contract explicit
@@ -1103,7 +1085,8 @@ def test_clean_wind_down_swap_marker_freezes_and_redrives_to_real_parent_answer(
     assert len(delivered) == 1, f'expected exactly one call_agent result; got {len(delivered)}'
     assert _content(delivered[0]) == REAL_LEAF_ANSWER
     assert _extra(delivered[0]).get('function_id') == OPEN_PARENT_FID
-    assert leaf_r._park_resume_driven is True
+    assert snap.park_state == ParkState.IDLE_PARKED.value, (
+        'the driver flipped the envelope park_state (consume-once)')
     assert main_r.state == AgentState.RUNNING
 
 
@@ -1113,13 +1096,10 @@ def _real_instance_open_call_fleet(tmp_path, monkeypatch):
     ``AgentInstance``, RUNNING, OPEN ``run_command`` tail).
 
     The leaf is the freeze member and it is REAL on purpose — that is the whole point.
-    On a production ``AgentInstance`` (``@dataclass(slots=True)``) ``_suspended_park``
-    is NOT a declared slot, so ``_suspend_turn``'s ``inst._suspended_park = True``
-    raises and is swallowed: the capture's legacy ``suspended`` marker stays False even
-    though the leaf froze (``_park_truncated`` IS a declared slot, so ``resume_needed``
-    is True). The ``SimpleNamespace`` doubles used everywhere else silently ACCEPT that
-    write, so they cannot reproduce this. Only the real instance drives the Phase 5f
-    poison-skip on the durable freeze fields."""
+    Only a real ``AgentInstance`` (``@dataclass(slots=True)``) with a REAL open tool
+    tail exercises the Phase 5f poison-skip keyed on the ledger's ``async_tool`` op:
+    the ``SimpleNamespace`` doubles used everywhere else cannot reproduce the real
+    capture path end to end."""
     pool = _PoolDouble(log_dir=tmp_path)
     main = make_instance(MAIN, agent_class='orchestrator', display='Maine', depth=0, cfg=None)
     main.state = AgentState.RUNNING
@@ -1175,18 +1155,14 @@ def _real_instance_open_call_fleet(tmp_path, monkeypatch):
 
 def test_real_slotted_instance_leaf_redrives_without_poison(tmp_path, monkeypatch):
     """M1 (the 4th-reopen BLOCKER): a REAL slotted ``AgentInstance`` leaf parked
-    mid-tool must re-drive to its REAL tool result with NO killed-close poison — even
-    though the legacy ``suspended`` marker is dead on a production instance.
+    mid-tool must re-drive to its REAL tool result with NO killed-close poison.
 
-    On a real ``AgentInstance`` (``@dataclass(slots=True)``) ``_suspended_park`` is NOT
-    a declared slot, so ``_suspend_turn``'s write raises and is swallowed: the capture's
-    ``suspended`` is False. The ``SimpleNamespace`` doubles accept that write, so every
-    other test in this suite is blind to it. The Phase 5f poison-skip must therefore key
-    on the DURABLE freeze fields (``mid_turn_boundary`` / ``open_tool_calls``), not
-    ``suspended`` — otherwise ``_inject_killed_tool_result`` closes the leaf's open
-    ``run_command`` with a killed-result, and the re-drive's conversation function_id
-    dedup (``_redispatch_pending_tool``) reads that fake close as the answer, so the
-    REAL tool result never lands.
+    The Phase 5f poison-skip keys on the LEDGER: a member whose
+    ``pending_op_ledger`` carries an OPEN ``async_tool`` op is exempted from
+    ``_inject_killed_tool_result`` (snapshot.py). Otherwise the capture would close
+    the leaf's open ``run_command`` with a killed-result, and the re-drive's
+    conversation function_id dedup (``_redispatch_pending_tool``) would read that
+    fake close as the answer, so the REAL tool result never lands.
 
     Drives the REAL primitives end to end: park (grace expiry) -> capture -> restore ->
     ``resume_parked_chain`` re-drive. Only the LLM seam (``execute_agent_turn``) and the
@@ -1203,22 +1179,20 @@ def test_real_slotted_instance_leaf_redrives_without_poison(tmp_path, monkeypatc
     assert env is not None, 'park is a no-op with ENABLE_STACK_SWAP off'
 
     snap = env.instances[LEAF]
-    # The legacy suspend marker is DEAD on a real slotted instance — this is the
-    # production truth M1 hinges on (the write in _suspend_turn raised + was swallowed).
-    assert snap.suspended is False, (
-        '_suspended_park must NOT be readable on a real AgentInstance (undeclared slot)')
-    # ... yet the leaf DID freeze and is durably recorded as a resume member.
-    assert snap.resume_needed is True, (
-        'the real frozen leaf was not recorded as resume-needed')
-    assert snap.mid_turn_boundary == 'open_tool_call', (
-        'a mid-tool freeze must record the open_tool_call boundary')
-    assert bool(snap.open_tool_calls) is True, (
-        'the capture must record the leaf open tool calls')
+    assert snap.park_state == ParkState.REISSUE.value, (
+        'the real frozen leaf was not recorded as a reissue member')
+    tool_ops = [op for op in snap.pending_op_ledger if op.get('kind') == 'async_tool']
+    assert len(tool_ops) == 1, (
+        f'the capture must record the leaf open tool call; got {snap.pending_op_ledger}')
+    assert tool_ops[0].get('name') == PENDING_TOOL
+    assert tool_ops[0].get('function_id') == PENDING_FID
+    assert tool_ops[0].get('arguments') == PENDING_ARGS
+    assert tool_ops[0].get('resolved_on_restore') is False
     assert snap.state['state'] == 'RUNNING', (
         'the snapshot must record the PRE-PARK state, not the IDLE landing')
     main_snap = env.instances[MAIN]
-    assert main_snap.resume_needed is not True, (
-        'a blocked parent (open call_agent only) must NOT be a resume member')
+    assert main_snap.park_state == ParkState.IDLE_PARKED.value, (
+        'a blocked parent (open call_agent only) must NOT be a reissue member')
 
     # Restore WITHOUT the resume hook for a deterministic SLEEPING landing, then re-drive
     # synchronously through the driver body (no thread). The recording dispatcher is

@@ -1,29 +1,30 @@
 """BUG_0471 phase-3 (3rd reopen) — the force-halt + no-answer stranding windows.
 
-Covers the two zero-coverage windows the phase-2 catch-tests left open
-(``plans/BUG_0471_reopen3_timing_windows_findings.md`` §3/§4):
+Covers the stranding windows the phase-2 catch-tests left open
+(``plans/BUG_0471_reopen3_timing_windows_findings.md`` §3/§4), migrated onto the
+BUG_0483 QPL park/restore model:
 
 * **W2 — force-halt strand.** ``park_active_stack``'s grace-expiry path
-  (``snapshot._force_halt_turn``) stamps ``_park_truncated`` AND adds the child to
-  ``pool._halted_instances``, so the child_runner guard's ``not (was_stopped or
-  was_terminated)`` clause used to SKIP the refusal → the parent's open ``call_agent``
-  was closed with a ``[Stopped]``/``[Agent 'X' Completed …]`` wrapper. The guard now lets
-  a PARK-forced halt outrank the halted-set membership (a user ``/stop`` never stamps the
-  marker), and ``_blocking_edges``' second pass honors the same marker so the parent edge
-  survives capture.
+  (``snapshot._force_halt_turn``) stamps the durable ``_park_state_before`` marker
+  (an ``AgentState``) AND adds the child to ``pool._halted_instances``. The BUG_0483
+  harvest guard keys on the stamp ALONE — halted-set membership grants no exemption —
+  so the parent's open ``call_agent`` is never closed with a ``[Stopped]``/
+  ``[Agent 'X' Completed …]`` wrapper, and ``_blocking_edges``' second pass honors
+  the same stamp so the parent edge survives capture.
 * **W4/W8 — no-answer orphan.** A park-truncated leaf whose tail is an answered tool
-  result has no deliverable answer, so ``_deliver_leaf_answer_to_parent`` bailed out
-  SILENTLY and the parent kept a dangling ``call_agent`` with nothing in the log to show
-  for it. The bail-outs now report the strand explicitly.
+  result has no deliverable answer, so ``_deliver_leaf_answer_to_parent`` bails. The
+  bail must report the strand explicitly (W4), and the re-drive driver
+  (``park_resume.resume_parked_chain``) must report the no-edge outcome explicitly
+  instead of collapsing silently (W8).
 * **W7 — lost edge at the real finally-pop timing.** The child pops itself off
   ``active_stack`` in ``_create_and_run_agent``'s ``finally`` BEFORE capture, so the
-  on-stack pass emits nothing; the marker-gated second pass is the only edge source.
+  on-stack pass emits nothing; the stamp-gated second pass is the only edge source.
 
-Harness honesty (per the catch-test skill): every marker is MINTED by the real park
-primitive (``snapshot._force_halt_turn`` / ``_suspend_turn``), never hand-set, and the
-assertions drive the real consumers (``run_child_core``, ``_blocking_edges``,
-``capture_fleet_snapshot``, ``resume_restored_chain``). Only the LLM-bearing seams are
-stubbed.
+Harness honesty (per the catch-test skill): every stamp is MINTED by the real park
+primitive (``snapshot._force_halt_turn`` / ``_suspend_turn``), never hand-set, and
+the assertions drive the real consumers (``run_child_core``, ``_blocking_edges``,
+``capture_fleet_snapshot``, ``park_resume.resume_parked_chain``). Only the
+LLM-bearing seams are stubbed.
 
 Run:  python -m pytest tests/test_bug0471r3_park_strand_windows.py -n 0 -q
 """
@@ -34,12 +35,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from agent_cascade import job_driver, snapshot
+from agent_cascade import job_driver, park_resume, snapshot
 from agent_cascade.agent_instance import AgentState
 from agent_cascade.child_runner import ChildAgentInterruptedBySwap, _check_status, run_child_core
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, FunctionCall, Message
+from agent_cascade.snapshot import ParkState, PoolStateSnapshot, SnapshotEnvelope
 
 from tests._snapshot_fleet_double import (
+    KV_TS,
     LoggerDouble,
     make_instance,
     register,
@@ -59,8 +62,14 @@ EDGE = {'parent': MAIN, 'child': LEAF}
 
 @pytest.fixture(autouse=True)
 def _enable_swap(monkeypatch):
-    """Swap ON + zero grace, matching the job-e2e suite (park force-halts immediately)."""
+    """Swap ON + freeze gate ON + zero grace (park force-halts immediately).
+
+    The dual gate (BUG_0483) is required for the capture side to record
+    park_state/pending_op_ledger and the pre-park stamp read, which the re-drive
+    driver consumes.
+    """
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
+    monkeypatch.setattr('agent_cascade.settings.PARK_EXACT_PRESERVATION', True)
     monkeypatch.setattr('agent_cascade.settings.SNAPSHOT_GRACE_SECONDS', 0)
 
 
@@ -70,22 +79,22 @@ def test_force_halted_child_is_not_harvested_as_stopped():
     instead of harvesting.
 
     The non-vacuity leg is the point of this test: the real force-halt puts the child in
-    ``pool._halted_instances``, so the real ``_check_status`` reports ``was_stopped=True``
-    — exactly the value that made the pre-fix guard skip the refusal and mint the fake
-    ``[Stopped]`` / ``[Agent 'X' Completed …]`` close of the parent's open ``call_agent``.
-    Raising is what leaves that call OPEN for the restore machinery.
+    ``pool._halted_instances``, so the real ``_check_status`` reports ``was_stopped=True`` —
+    yet the BUG_0483 harvest guard keys on the ``_park_state_before`` stamp ALONE, so
+    halted-set membership grants no exemption. Raising is what leaves the parent's open
+    ``call_agent`` OPEN for the restore machinery (a dead child is closed via
+    ``_deliver_child_failure_to_parent``).
     """
     inst = _make_leaf('halt_leaf')
     pool = _make_pool(inst)
 
-    # Drive the REAL grace-expiry park primitive (no hand-set marker).
+    # Drive the REAL grace-expiry park primitive (no hand-set stamp).
     snapshot._force_halt_turn(pool, inst, inst.instance_name)
 
     # The child really does read as stopped — the guard must still refuse to harvest.
     was_stopped, was_terminated = _check_status(pool, inst.instance_name)
     assert was_stopped is True and was_terminated is False
-    assert getattr(inst, '_park_truncated', False) is True
-    assert getattr(inst, '_run_interrupted_by_swap', False) is False
+    assert isinstance(inst._park_state_before, AgentState)
 
     with pytest.raises(ChildAgentInterruptedBySwap):
         result = run_child_core(
@@ -95,15 +104,15 @@ def test_force_halted_child_is_not_harvested_as_stopped():
 
 
 def test_user_stop_still_yields_a_stopped_harvest():
-    """Negative control: a child in ``_halted_instances`` WITHOUT the park marker is a
-    genuine user ``/stop`` — it must still fall through to the stopped/terminated dismiss
-    path, never raise (raising would strand the parent on an open call against a dead
-    child). The marker is written only by the park primitives, so its absence is the
-    discriminator."""
+    """Negative control: a child in ``_halted_instances`` WITHOUT the ``_park_state_before``
+    stamp is a genuine user ``/stop`` — the guard does not fire and it is harvested as
+    before (raising would strand the parent on an open call against a dead child; A5's
+    failure delivery closes it instead). The stamp is written only by the park primitives
+    and the run-loop swap gate, so its absence is the discriminator."""
     inst = _make_leaf('user_stop_leaf')
     pool = _make_pool(inst)
     pool._halted_instances.add(inst.instance_name)  # a manual halt: NOT a park truncation
-    assert not getattr(inst, '_park_truncated', False)
+    assert getattr(inst, '_park_state_before', None) is None
 
     result = run_child_core(
         _HaltEngine(pool, inst, halt=False), pool, 'generalist', inst.instance_name,
@@ -112,14 +121,14 @@ def test_user_stop_still_yields_a_stopped_harvest():
 
 
 def test_flag_off_is_byte_identical(monkeypatch):
-    """Flag-off arm: ``_mark_park_truncated`` is ENABLE_STACK_SWAP-gated, so with the flag
-    off nothing is stamped and ``run_child_core`` harvests the truncated run exactly as
-    before the fix."""
+    """Flag-off arm: ``snapshot._stamp_pre_park_state`` is ENABLE_STACK_SWAP-gated, so with
+    the flag off nothing is stamped and ``run_child_core`` harvests the truncated run as
+    before."""
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
     inst = _make_leaf('flag_off_leaf')
     pool = _make_pool(inst)
     snapshot._force_halt_turn(pool, inst, inst.instance_name)
-    assert getattr(inst, '_park_truncated', False) is False
+    assert getattr(inst, '_park_state_before', None) is None
 
     result = run_child_core(
         _HaltEngine(pool, inst), pool, 'generalist', inst.instance_name,
@@ -133,7 +142,7 @@ def test_blocking_edges_emit_for_force_halted_off_stack_child(tmp_path, monkeypa
     ``_create_and_run_agent`` finally-pop) and force-halted by the real park primitive
     still emits its parent→child edge.
 
-    Non-vacuity: the same child with the marker removed emits NO edge (the marker is the
+    Non-vacuity: the same child with the stamp cleared emits NO edge (the stamp is the
     gate), and with ENABLE_STACK_SWAP off the second pass is inert.
     """
     parent = make_instance(MAIN, agent_class='orchestrator', depth=0, cfg=None)
@@ -144,17 +153,17 @@ def test_blocking_edges_emit_for_force_halted_off_stack_child(tmp_path, monkeypa
     instances = {MAIN: parent, LEAF: child}
     active_stack = [(MAIN, 0)]                      # child popped before capture
 
-    snapshot._force_halt_turn(pool, child, LEAF)    # mints _park_truncated (real primitive)
+    snapshot._force_halt_turn(pool, child, LEAF)    # stamps _park_state_before (real primitive)
     assert {'parent': MAIN, 'child': LEAF} in snapshot._blocking_edges(instances, active_stack), \
         'force-halted off-stack child emitted no parent edge'
 
-    # Non-vacuity: no marker -> no edge.
-    child._park_truncated = False
+    # Non-vacuity: no stamp -> no edge.
+    child._park_state_before = None
     assert snapshot._blocking_edges(instances, active_stack) == [], \
-        'edge emitted without a park-truncation marker (not inert)'
+        'edge emitted without the pre-park stamp (not inert)'
 
     # Non-vacuity: the second pass stays gated on ENABLE_STACK_SWAP.
-    child._park_truncated = True
+    child._park_state_before = AgentState.RUNNING
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
     assert snapshot._blocking_edges(instances, active_stack) == []
 
@@ -239,53 +248,62 @@ def test_answered_tail_leaf_reports_an_explicit_strand(tmp_path, monkeypatch, ca
 
 
 def test_missing_parent_edge_reports_an_explicit_strand(tmp_path, monkeypatch, caplog):
-    """W8 (lost-edge shape), driven through the REAL entry point.
+    """W8 (lost-edge shape), driven through the REAL re-drive driver.
 
-    When the child was popped off ``active_stack`` before capture, ``blocking_calls`` comes
-    back EMPTY, so ``resume_restored_chain``'s ``has_parent`` is False and
-    ``_deliver_leaf_answer_to_parent`` is never called at all — the leaf is kicked, the
-    parent keeps its dangling ``call_agent``, and (before the fix) NOTHING was logged. The
-    strand must be reported from that branch instead.
+    When the parent's open-call graph no longer names the child (the edge was lost
+    before capture), ``park_resume.resume_parked_chain`` still re-drives the REISSUE
+    leaf, but with no edge above it to deliver into. That outcome must be reported
+    explicitly (naming the leaf) instead of collapsing silently — and the parent
+    keeps its conversation and state untouched.
 
-    Also asserts the new branch stays marker-gated: the same no-edge shape with a
-    NON-park-truncated leaf is a healthy chain and must stay silent.
+    Also pins the driver's gate: a member captured IDLE_PARKED (no stamp, nothing
+    open) is not a resume member at all — the driver never touches it.
     """
-    pool = _force_halted_leaf_fleet(tmp_path, monkeypatch)
+    pool = _force_halted_leaf_fleet(tmp_path, monkeypatch, parent_edge_names_leaf=False)
     leaf = pool.get_instance(LEAF)
     parent = pool.get_instance(MAIN)
     before = list(parent.conversation)
     state_before = parent.state
 
-    with caplog.at_level(logging.WARNING):
-        job_driver.resume_restored_chain(
-            pool, LEAF, [], {}, send_queue=None, loop=None)
+    envelope = _single_member_envelope(leaf)
+    assert envelope.instances[LEAF].park_state == ParkState.REISSUE.value, \
+        'the stamped leaf did not capture as a resume member'
 
-    assert _strand_warned(caplog, LEAF), (
-        f'lost-edge shape stranded the parent silently; '
+    with caplog.at_level(logging.INFO):
+        park_resume.resume_parked_chain(pool, envelope, ui_cfg={})
+
+    assert pool._test_kicks == [LEAF], 'the REISSUE leaf was not re-driven'
+    assert _no_edge_reported(caplog, LEAF), (
+        f'lost-edge shape re-drove the leaf without an explicit report; '
         f'logs={[r.message for r in caplog.records]}')
     assert len(parent.conversation) == len(before), \
         'a synthetic result was appended to the parent on the lost-edge path'
     assert parent.state == state_before, 'the parent was silently re-stated'
 
-    # Marker-gating: a no-edge leaf that was NOT park-truncated is a healthy chain.
-    leaf._park_truncated = False
+    # Gate: the same shape without the barrier stamp captures IDLE_PARKED and the
+    # driver skips it entirely — no kick, no report.
+    leaf._park_state_before = None
     caplog.clear()
-    with caplog.at_level(logging.WARNING):
-        job_driver.resume_restored_chain(
-            pool, LEAF, [], {}, send_queue=None, loop=None)
-    assert not _strand_warned(caplog, LEAF), (
-        f'a healthy no-edge chain must stay silent; '
+    pool._test_kicks.clear()
+    idle_envelope = _single_member_envelope(leaf)
+    assert idle_envelope.instances[LEAF].park_state == ParkState.IDLE_PARKED.value
+    with caplog.at_level(logging.INFO):
+        park_resume.resume_parked_chain(pool, idle_envelope, ui_cfg={})
+    assert pool._test_kicks == [], 'an IDLE_PARKED member must not be re-driven'
+    assert not _no_edge_reported(caplog, LEAF), (
+        f'an IDLE_PARKED member must stay silent; '
         f'logs={[r.message for r in caplog.records]}')
 
 
 def test_deliverable_answer_stays_silent_and_delivers(tmp_path, monkeypatch, caplog):
-    """Negative control: a leaf that DOES answer still delivers quietly — the new WARNING
-    must not fire on the healthy path (it is scoped to park-truncated leaves)."""
+    """Negative control: a leaf that DOES answer still delivers quietly through the REAL
+    re-drive driver — the strand report must not fire on the healthy path (it is scoped
+    to stamped, undeliverable leaves)."""
     pool = _force_halted_leaf_fleet(tmp_path, monkeypatch, leaf_answer=REAL_LEAF_ANSWER)
 
     with caplog.at_level(logging.WARNING):
-        job_driver.resume_restored_chain(
-            pool, LEAF, [EDGE], {}, send_queue=None, loop=None)
+        park_resume.resume_parked_chain(
+            pool, _single_member_envelope(pool.get_instance(LEAF)), ui_cfg={})
 
     assert not _strand_warned(caplog, LEAF), (
         f'a healthy delivery must not report a strand; '
@@ -314,6 +332,37 @@ def _strand_warned(caplog, leaf_name):
                for r in caplog.records)
 
 
+def _no_edge_reported(caplog, leaf_name):
+    """True when the driver's explicit no-edge report for ``leaf_name`` was logged."""
+    return any('no open call_agent edge' in r.message and leaf_name in r.message
+               for r in caplog.records)
+
+
+def _capture_member(inst):
+    """Direct ``_capture_instance`` call with the fixed kwargs the mirrors need
+    (same pattern as tests/test_bug0483_qpl_park_restore.py)."""
+    return snapshot._capture_instance(
+        inst,
+        now_wall=1000.0,
+        now_mono=500.0,
+        log_ref={'path': 'x.jsonl', 'message_count': 0},
+        kv_block=None,
+        display_name=inst.instance_name,
+        birth_stamp=KV_TS,
+        pop_approvals=False,
+    )
+
+
+def _single_member_envelope(inst):
+    """A one-member park envelope carrying ``inst``'s freshly captured snapshot —
+    the shape ``park_resume.resume_parked_chain`` consumes."""
+    return SnapshotEnvelope(
+        snapshot_id='s1', stack_id='st1', created_at=1000.0, trigger='park',
+        instances={inst.instance_name: _capture_member(inst)},
+        pool_state=PoolStateSnapshot(),
+    )
+
+
 class _HaltEngine:
     """Engine double that parks the child mid-turn via a REAL park primitive, then returns
     the truncated run exactly like ``engine._create_and_run_agent`` would."""
@@ -325,7 +374,8 @@ class _HaltEngine:
         if self._halt:
             snapshot._force_halt_turn(self._pool, self._inst, self._inst.instance_name)
         # Conversation is swapped in POST-park: the park primitives run against the initial
-        # conversation, and only the anti-harvest guard reads the tail shape.
+        # conversation; the BUG_0483 harvest guard keys on the _park_state_before stamp,
+        # not the tail shape.
         self._inst.conversation = _incident_conv()
         return self._inst, self._inst.conversation
 
@@ -353,19 +403,26 @@ def _orphan_conv():
     ]
 
 
-def _force_halted_leaf_fleet(tmp_path, monkeypatch, *, leaf_answer=None):
+def _force_halted_leaf_fleet(tmp_path, monkeypatch, *, leaf_answer=None,
+                             parent_edge_names_leaf=True):
     """MAIN (open ``call_agent``, left IDLE by the park) -> LEAF, the leaf park-truncated by
-    the REAL ``_force_halt_turn`` and carrying an ANSWERED tool tail — the W4/W8 orphan shape.
+    the REAL ``_force_halt_turn`` from a mid-turn state and carrying an ANSWERED tool tail —
+    the W4/W8 orphan shape.
 
     ``leaf_answer`` is what the stubbed continuation appends to the leaf; ``None``
-    reproduces the orphan (no final answer). The real force-halt also puts the leaf in
-    ``_halted_instances``, which is exactly the membership that made W2 strand.
+    reproduces the orphan (no final answer). ``parent_edge_names_leaf`` controls whether
+    MAIN's live open ``call_agent`` arguments name the leaf — False is the W8 lost-edge
+    shape (the open-call graph does not resolve the edge). The real force-halt also puts
+    the leaf in ``_halted_instances``, which is exactly the membership that made W2
+    strand. ``pool._test_kicks`` records every stubbed engine re-entry.
     """
     pool = _PoolDouble(log_dir=tmp_path)
     main = make_instance(MAIN, agent_class='orchestrator', display='Maine', depth=0, cfg=None)
     leaf = make_instance(LEAF, parent=MAIN, depth=1, cfg=None)
     main.state = AgentState.IDLE
-    leaf.state = AgentState.IDLE
+    leaf.state = AgentState.RUNNING   # in-flight at the barrier: the stamp records mid-turn
+    main._pool_ref = pool
+    leaf._pool_ref = pool
     register(pool, main)
     register(pool, leaf)
     pool._halted_instances = set()
@@ -373,7 +430,7 @@ def _force_halted_leaf_fleet(tmp_path, monkeypatch, *, leaf_answer=None):
     pool.stopped = False
     pool.terminated_instances = set()
     pool.children = {MAIN: [LEAF]}
-    snapshot._force_halt_turn(pool, leaf, LEAF)   # REAL park primitive mints the marker
+    snapshot._force_halt_turn(pool, leaf, LEAF)   # REAL park primitive stamps _park_state_before
     leaf.conversation = _orphan_conv()            # answered tool tail, no final answer
 
     _open_call_jsonl(tmp_path, 'main.jsonl', MAIN, [
@@ -388,11 +445,15 @@ def _force_halted_leaf_fleet(tmp_path, monkeypatch, *, leaf_answer=None):
         MAIN: LoggerDouble(str(tmp_path / 'main.jsonl')),
         LEAF: LoggerDouble(str(tmp_path / 'leaf.jsonl')),
     }
-    # MAIN's live conversation mirrors its log, so its open call_agent is the delivery target.
+    # MAIN's live conversation mirrors its log, so its open call_agent is the delivery
+    # target; ``parent_edge_names_leaf`` decides whether the open-call graph resolves it.
     main.conversation = [
         Message(role='user', content='do the task'),
         Message(role=ASSISTANT, content='',
-                function_call=FunctionCall(name='call_agent', arguments='{}'),
+                function_call=FunctionCall(
+                    name='call_agent',
+                    arguments=(json.dumps({'instance_name': LEAF})
+                               if parent_edge_names_leaf else '{}')),
                 extra={'function_id': OPEN_PARENT_FID}),
     ]
     pool._async_shell_tracker = MagicMock()
@@ -401,10 +462,14 @@ def _force_halted_leaf_fleet(tmp_path, monkeypatch, *, leaf_answer=None):
 
     import agent_cascade.api_integration_pkg.runner as runner_mod
 
+    kicks = []
+    pool._test_kicks = kicks
+
     def execute(p, name, prompt, ui_cfg):
         """The stubbed LLM turn: with ``leaf_answer`` it lands the leaf's real answer (the
         healthy path); without it the leaf's continuation produces nothing, which is the
         W4 orphan shape (a park-truncated turn that never reaches a final answer)."""
+        kicks.append(name)
         inst = p.instances[name]
         inst.state = AgentState.RUNNING
         if leaf_answer is not None:

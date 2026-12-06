@@ -263,12 +263,16 @@ def _redispatch_pending_tool(pool, inst, pending) -> bool:
     return True
 
 
-def _append_open_call_agent_result(parent_inst, answer: str) -> Optional[Message]:
+def _append_open_call_agent_result(parent_inst, answer: str, *,
+                                   tool_success: bool = True) -> Optional[Message]:
     """Delivery step 3-4: append the leaf's REAL answer as the parent's open ``call_agent`` result.
+
+    ``tool_success=False`` marks a FAILURE delivery (BUG_0483 A5: the child died before
+    answering) so the parent's replay distinguishes a real result from a dead-child close.
 
     Finds the parent's still-open trailing ``call_agent`` and appends
     ``Message(role=FUNCTION, name='call_agent', content=answer, extra={'function_id': fid,
-    'tool_success': True})`` under the parent's ``_compression_lock``, deduped against a
+    'tool_success': tool_success})`` under the parent's ``_compression_lock``, deduped against a
     single ``answered`` set built under the same lock (one check — no re-scan). Returns
     the appended Message (the JSONL mirror logs the exact delivered record) or ``None``
     when there is nothing to answer: the trailing call is not an open ``call_agent``, its
@@ -276,12 +280,11 @@ def _append_open_call_agent_result(parent_inst, answer: str) -> Optional[Message
     anyway would be a dangling or duplicate FUNCTION result — an invalid shape on the
     next replay — so the caller must leave the parent open.
 
-    Scan delta vs ``snapshot._find_pending_tool_call``: this scan SKIPS a plain-text
-    trailing assistant to find an EARLIER unanswered ``call_agent``; that helper reads
-    only the trailing-most assistant and returns ``None`` when it carries no call. The
-    difference is load-bearing (a parent may have already continued with prose since its
-    call), so the scan is expressed here via ``snapshot._msg_get`` rather than reusing
-    that helper.
+    Scan delta vs the capture-side dangling predicate ``snapshot._conversation_ends_dangling``:
+    this scan SKIPS a plain-text trailing assistant to find an EARLIER unanswered
+    ``call_agent``; that predicate reads only the trailing-most assistant. The difference is
+    load-bearing (a parent may have already continued with prose since its call), so the
+    scan is expressed here via ``snapshot._msg_get`` rather than reusing it.
     """
     from contextlib import nullcontext
 
@@ -312,7 +315,7 @@ def _append_open_call_agent_result(parent_inst, answer: str) -> Optional[Message
             return None
         fn_msg = Message(
             role=FUNCTION, name='call_agent', content=answer,
-            extra={'function_id': fid, 'tool_success': True},
+            extra={'function_id': fid, 'tool_success': tool_success},
         )
         conv_obj.append(fn_msg)
     return fn_msg
@@ -340,22 +343,49 @@ def _mirror_function_record(pool, parent_name: str, fn_msg: Message) -> None:
         logger.warning('[JOB] failed to mirror delivered answer for %s', parent_name, exc_info=True)
 
 
+def _deliver_child_failure_to_parent(pool, parent_inst, op: dict) -> None:
+    """BUG_0483 A5 (§9.5): close the parent's still-open ``call_agent`` against a DEAD child.
+
+    When the re-drive driver finds a captured ``call_agent_child`` op whose child is gone
+    (absent from the pool) or terminated at restore, the parent would otherwise hang
+    forever on an open call that can never be answered. Append a FAILURE result
+    (``tool_success=False``) naming the child so the parent's turn can complete, and
+    mirror the record. Best-effort: no open trailing ``call_agent`` → no append (the
+    helper's shape/dedup guard owns that), logged not raised.
+    """
+    child_name = snapshot._call_agent_child_name(op) or '<child>'
+    answer = (f"WARNING: Sub-agent '{child_name}' failed before delivering an answer "
+              f"(no live instance at restore). Closing this call_agent with a failure "
+              'result — continue without it.')
+    fn_msg = _append_open_call_agent_result(parent_inst, answer, tool_success=False)
+    if fn_msg is None:
+        logger.warning('[PARK_RESUME] A5: parent %s has no open trailing call_agent for '
+                       'dead child %s — failure delivery skipped',
+                       getattr(parent_inst, 'instance_name', '?'), child_name)
+        return
+    _mirror_function_record(pool, getattr(parent_inst, 'instance_name', ''), fn_msg)
+
+
 def _warn_park_truncated_strand(pool, leaf_name: str, parent_name: Optional[str], reason: str) -> None:
-    """BUG_0471 F3b: make a park-truncated leaf's undelivered answer LOUD, never silent.
+    """BUG_0471 F3b: make a barrier-truncated leaf's undelivered answer LOUD, never silent.
 
     When the delivery path cannot hand the leaf's answer to its parent (no parent edge,
     no deliverable answer, or no open ``call_agent`` to answer), the parent would otherwise
     keep its stale state and its dangling ``call_agent`` with nothing in the log to show
-    for it. Only a PARK-TRUNCATED leaf is reported: for every other shape (a clean chain
-    whose leaf simply has no answer, a terminated parent, a flag-off pool) the bail-out is
-    by design and stays silent.
+    for it. Only a BARRIER-TRUNCATED leaf is reported: for every other shape (a clean
+    chain whose leaf simply has no answer, a terminated parent, a flag-off pool) the
+    bail-out is by design and stays silent.
 
     The re-drive of a truncated leaf's interrupted turn belongs to the seamless
-    park/restore plan (it needs the leaf's execution frame re-created), so this reports and
-    leaves the parent as-is rather than forcing a half-resume.
+    park/restore driver (it needs the leaf's execution frame re-created), so this reports
+    and leaves the parent as-is rather than forcing a half-resume.
     """
     leaf_inst = pool.get_instance(leaf_name)
-    if getattr(leaf_inst, '_park_truncated', False) is not True:
+    # BUG_0483 (§10): the ONE durable "was truncated at the barrier" trace is the
+    # _park_state_before stamp. isinstance-checked so a MagicMock double (whose
+    # getattr auto-creates a truthy mock) cannot fire the warning leg.
+    from agent_cascade.agent_instance import AgentState
+    if not isinstance(getattr(leaf_inst, '_park_state_before', None), AgentState):
         return
     logger.warning(
         '[JOB] leaf %s was park-truncated and its answer could not be delivered to %s '
@@ -369,7 +399,7 @@ def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[di
     """BUG_0471 F2: deliver the finished leaf's REAL answer into its parent's still-open
     ``call_agent``, then drive the parent so the chain unwinds bottom-up.
 
-    ``resume_restored_chain`` kicks only the leaf via ``run_agent_thread_unified`` /
+    The re-drive driver (``park_resume``) kicks only the leaf via ``run_agent_thread_unified`` /
     ``execute_agent_turn``, which bypass ``run_child_core`` — the sole path that ever
     wrote a child's result into the parent's ``call_agent`` FUNCTION slot. Without this
     step the parent's open ``call_agent`` dangles forever: the leaf's finished answer
@@ -434,7 +464,7 @@ def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[di
 
     # 3-4. Append the answer under the parent's still-open trailing call_agent (the
     # scan + pairing live in the helper — see its docstring for the delta vs
-    # snapshot._find_pending_tool_call), then mirror the delivered record to the
+    # snapshot._conversation_ends_dangling), then mirror the delivered record to the
     # parent's JSONL log (best-effort; WARNING on failure — the mirror is
     # coherence-load-bearing, a silent miss re-strands the chain).
     fn_msg = _append_open_call_agent_result(parent_inst, answer)
@@ -482,119 +512,6 @@ def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[di
     if parent_has_parent:
         _deliver_leaf_answer_to_parent(pool, parent_name, blocking_calls, ui_cfg,
                                        send_queue=send_queue, loop=loop)
-
-
-def resume_restored_chain(
-    pool,
-    leaf_name: str,
-    blocking_calls: list,
-    ui_cfg=None,
-    *,
-    send_queue=None,
-    loop=None,
-) -> None:
-    """Resume a restored ``call_agent`` chain bottom-up: kick the LEAF, then deliver.
-
-    The leaf's own interrupted turn is resumed first: re-dispatch its park-suspended
-    pending tool call ONCE (so the turn completes against its real result), then
-    continue the leaf — streaming via ``run_agent_thread_unified`` when ``send_queue``
-    and ``loop`` are wired, else headless ``execute_agent_turn``.
-
-    BUG_0471 F2 (delivery delta): the leaf kick bypass ``run_child_core`` — the only
-    path that ever wrote a child's result into the parent's ``call_agent`` FUNCTION
-    slot — so the parent's open call would otherwise dangle forever. Once the leaf's
-    continuation completes, :func:`_deliver_leaf_answer_to_parent` delivers the leaf's
-    REAL answer into its parent's still-open ``call_agent`` and drives the parent; if
-    the parent itself sits on a parked parent edge, it recurses so the whole chain
-    unwinds bottom-up. Gated on ``ENABLE_STACK_SWAP`` (byte-identical when off).
-
-    ``blocking_calls`` carries the chain edges: ``has_parent`` decides the leaf's
-    ``emit_done`` (the leaf closes the user-facing turn only when no parent awaits it)
-    and gates the bottom-up delivery.
-    """
-    from contextlib import nullcontext
-
-    from agent_cascade.api_integration_pkg.runner import execute_agent_turn
-    from agent_cascade.run_agent_unified import run_agent_thread_unified
-
-    latch = getattr(pool, '_pending_swap_event', None)
-    if pool.stopped or (latch is not None and latch.is_set()):
-        return
-    if leaf_name not in pool.instances:
-        return
-
-    # A park-suspended leaf carries an open pending tool call; re-dispatch it ONCE so the
-    # turn completes against its real result before continuing. Best-effort: on failure we
-    # fall through to the re-drive-only behavior (never worse than before the fix).
-    leaf_inst = pool.get_instance(leaf_name)
-    pending = getattr(leaf_inst, '_pending_tool_call', None) if leaf_inst is not None else None
-    if pending is not None:
-        if not _redispatch_pending_tool(pool, leaf_inst, pending):
-            logger.warning('[JOB] leaf %s pending-tool re-dispatch failed; falling back to re-drive',
-                           leaf_name)
-        if leaf_inst is not None:
-            try:
-                leaf_inst._pending_tool_call = None  # consume: do not re-dispatch on a later pass
-            except Exception:
-                pass
-
-    # Freeze-the-stack wake: restore lands resume_needed members SLEEPING and the
-    # re-drive driver is normally the sole wake source — but on the WS-wired path the
-    # driver is suppressed (run_job computes resume_on_activate=False) and THIS
-    # function is the wake source. The engine's IDLE entry guard (_run_preflight)
-    # rejects a non-IDLE entry, so perform the same single wake transition the driver
-    # owns: SLEEPING -> IDLE under the instance state lock, paired with the
-    # consume-once driven mark so a later driver pass never double-fires the kick.
-    # MIRRORS park_resume._drive_member's wake (the headless path's wake) — keep the
-    # two in sync; see the cross-reference comment there.
-    # Dual-gated: with the freeze flag off members never land SLEEPING here, so the
-    # wake is inert and the path stays byte-identical.
-    # ACCEPTED LIMITATION (BUILD #5): the WS-wired path re-drives only the SINGLE
-    # legacy leaf resolved above (from the main-chain gate), NOT every frozen member
-    # of the envelope — the full multi-member bottom-up re-drive is the headless
-    # driver's job. A WS-wired park that froze more than the one leaf can leave the
-    # extra members for a later headless activation; the single-leaf topology (the
-    # common case) is fully covered here.
-    if settings.park_exact_preservation_active() and leaf_inst is not None:
-        state_lock = getattr(leaf_inst, '_state_lock', None)
-        with (state_lock if state_lock is not None else nullcontext()):
-            if leaf_inst.state is AgentState.SLEEPING:
-                leaf_inst.state = AgentState.IDLE
-            leaf_inst._park_resume_driven = True
-
-    # emit_done only when the leaf tops its own turn (no parent awaiting its result); a
-    # nested leaf feeds its parent's still-open call_agent rather than closing the UI turn.
-    has_parent = any(
-        isinstance(e, dict) and e.get('child') == leaf_name
-        for e in (blocking_calls or [])
-    )
-    if send_queue is not None and loop is not None:
-        run_agent_thread_unified(
-            pool=pool,
-            instance_name=leaf_name,
-            system_message_content=None,
-            ui_cfg=ui_cfg or {},
-            send_queue=send_queue,
-            loop=loop,
-            preserve_active_stack=True,
-            emit_done=not has_parent,
-        )
-    else:
-        list(execute_agent_turn(pool, leaf_name, None, ui_cfg))
-
-    # BUG_0471 F2: the leaf kick bypasses run_child_core, so the parent's open
-    # call_agent has no delivery path of its own — deliver the leaf's finished answer
-    # into it and drive the parent (bottom-up cascade). No-op when the flag is off or
-    # the parent's tail is not an open call_agent.
-    if has_parent:
-        _deliver_leaf_answer_to_parent(pool, leaf_name, blocking_calls, ui_cfg,
-                                       send_queue=send_queue, loop=loop)
-    else:
-        # BUG_0471 F3b: no edge means the delivery is never even attempted, so this is the
-        # one place a park-truncated leaf's strand can go completely unreported — the leaf
-        # is kicked, the parent keeps its dangling call_agent, and nothing is logged.
-        _warn_park_truncated_strand(pool, leaf_name, None,
-                                    'no parent edge: delivery not attempted')
 
 
 def run_job(
@@ -801,9 +718,9 @@ def run_job(
             logger.exception('[JOB] job-stack park during swap-back failed for %r', job_id)
         try:
             # Headless swap-back: hand the frozen chain to the re-drive driver at
-            # activation (it is the sole wake source for resume_needed members). On
-            # the WS-wired path on_complete launches the streaming resume thread
-            # instead, so the driver must NOT fire there — that would double-drive.
+            # activation (it is the sole wake source for REISSUE members). On the
+            # WS-wired path the streaming driver is spawned in 5b below, so the
+            # activation-side driver must NOT fire there — that would double-drive.
             snapshot.activate_stack(pool, main_env, gate_checked=True, normalize_states=True,
                                     resume_on_activate=(send_queue is None or loop is None))
             # Surface the restored main stack's root id so an on_complete consumer
@@ -831,25 +748,35 @@ def run_job(
         # run un-stopped. Only touched when we actually cleared it.
         if stopped_toggled:
             pool.stopped = _prior_stopped
-        # 5b. Auto-resume the interrupted nested chain (BUG_0377).
-        # No synthetic user prompt is injected into the leaf's conversation; the leaf
-        # continues directly and unwinds any suspended call_agent parents bottom-up.
-        # When WS streaming is wired (send_queue + loop), on_complete handles UI resync
-        # and launches the streaming resume thread; otherwise run headlessly here.
+        # 5b. Auto-resume the interrupted nested chain (BUG_0483 §10: the SOLE wake
+        # source is the park_resume re-drive driver — resume_restored_chain is deleted).
+        # No synthetic user prompt is injected into the leaf's conversation; the driver
+        # re-enters each member's ledger ops and unwinds any open call_agent parents
+        # bottom-up. Headless: activate_stack above already spawned the driver at
+        # activation (resume_on_activate); WS-wired (send_queue + loop): spawn it here
+        # so the streaming kick stays ordered, and on_complete only does the UI resync.
         blocking_calls = list(getattr(getattr(main_env, 'pool_state', None), 'blocking_calls', []) or [])
         will_resume = bool(_resume_mid_turn and not pool.stopped and _resume_leaf in pool.instances)
         if will_resume and send_queue is not None and loop is not None:
             result['will_resume'] = True
             result['resume_leaf'] = _resume_leaf
             result['blocking_calls'] = blocking_calls
-        elif will_resume and not settings.park_exact_preservation_active():
-            # Freeze-the-stack ON: activate_stack above already spawned the re-drive
-            # driver, which is the sole kick source for resume_needed members — the
-            # legacy leaf kick here would double-drive. OFF: keep the legacy path.
-            try:
-                resume_restored_chain(pool, _resume_leaf, blocking_calls, ui_cfg)
-            except Exception:
-                logger.exception('[JOB] leaf-resume kick failed for job %r', job_id)
+            if settings.park_exact_preservation_active():
+                # The driver owns the UI ``generating`` latch release —
+                # hand the WS consumer an event that is set exactly once when the
+                # drive settles (spawn failure sets it up front: nothing to wait
+                # for, and the latch must not strand).
+                resume_done = threading.Event()
+                result['resume_done'] = resume_done
+                try:
+                    from agent_cascade import park_resume
+                    park_resume.spawn_resume_driver(
+                        pool, main_env, ui_cfg=ui_cfg,
+                        send_queue=send_queue, loop=loop,
+                        on_complete=resume_done.set)
+                except Exception:
+                    resume_done.set()
+                    logger.exception('[JOB] resume-driver spawn failed for job %r', job_id)
         # 6. Notify the caller (if any) that the job finished and the swap-back ran.
         # This is the LAST step of the finally so it fires regardless of whether the
         # job itself raised, the job-stack park failed, or main's activation failed —

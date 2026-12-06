@@ -492,7 +492,8 @@ def _open_call_jsonl(tmp_path, fname, meta_name, extra_lines):
     never round-trips through the restore path (Phase 5a rebuilds the conversation from
     the log via the real ``_build_restored_messages`` -> ``Message(**dict)``). This writes
     the full dict shape so the PARENT's open ``call_agent`` survives restore and the
-    unwind in ``resume_restored_chain`` can close it with the leaf's real answer.
+    unwind in the park-resume driver (``park_resume.resume_parked_chain``) can close
+    it with the leaf's real answer.
     """
     lines = [json.dumps({'metadata': {'instance_name': meta_name}})]
     lines.extend(json.dumps(d) for d in extra_lines)
@@ -602,7 +603,8 @@ def test_run_job_completes_midturn_leaf_tool_and_returns_real_parent_answer(monk
 
     Fleet: MAIN -> LEAF, both mid-turn, leaf stopped WITH an open ``run_command`` call and
     MAIN's log carrying an open ``call_agent``. With ``SUSPEND_NESTED_CHAIN_ON_PARK`` ON the
-    leaf is SUSPENDED (tool left open, recorded), so ``resume_restored_chain`` re-dispatches
+    leaf is SUSPENDED (tool left open, recorded in the pending-op ledger), so the
+    park-resume driver (``park_resume.resume_parked_chain``) re-dispatches
     that one call and drives the leaf's continuation; the unwind then closes MAIN's
     ``call_agent`` with the leaf's real answer.
 
@@ -1086,12 +1088,14 @@ def test_run_job_suspends_leaf_with_sleeping_intermediate_parent(monkeypatch, tm
 
 # ── BUG_0471 Fix A/B — swap-interrupted waiting-ancestor preservation (park side) ──
 # The swap-broken child pops itself off active_stack before capture (F3), so the
-# on_stack edge is lost and the ancestor collapses to IDLE. Fix B emits the edge from
-# the child's parent_instance when _run_interrupted_by_swap is set; combined with Fix A
-# (run-side SLEEPING) the ancestor is restored WAITING, call_agent OPEN, byte-identical.
-# Both fire only on the swap marker → every existing byte-identity test is unchanged.
+# on_stack edge is lost and the ancestor would collapse to IDLE. QPL (BUG_0483):
+# capture preserves the ancestor via its OWN parked-state classification — the swap
+# gate's _park_state_before stamp plus the open call_agent in its conversation mark
+# it REISSUE — never via a child-side marker. Combined with Fix A (run-side SLEEPING)
+# the ancestor is restored WAITING, call_agent OPEN, byte-identical, and the
+# park-resume driver re-drives the chain bottom-up.
 def _swap_interrupt_fleet(tmp_path, *, parent_state=AgentState.RUNNING):
-    """MAIN -> LEAF with a CLEANLY swap-broken leaf (flagged + off active_stack + tail is
+    """MAIN -> LEAF with a CLEANLY swap-broken leaf (off active_stack + tail is
     an already-answered tool result with NO final prose) and MAIN carrying an OPEN
     call_agent in its log.
 
@@ -1107,8 +1111,7 @@ def _swap_interrupt_fleet(tmp_path, *, parent_state=AgentState.RUNNING):
     register(p, main)                      # parent on-stack (root of the chain)
     register(p, leaf, on_stack=False)      # leaf popped off the stack before capture (F3)
     leaf.state = AgentState.RUNNING        # still inflight at the swap gate
-    # Swap-broken signature: marked truncated, tail = answered tool result, no final prose.
-    leaf._run_interrupted_by_swap = True
+    # Swap-broken signature: off active_stack, tail = answered tool result, no final prose.
     leaf.conversation = [
         Message(role=ASSISTANT, content='',
                 function_call=FunctionCall(name=PENDING_TOOL, arguments=PENDING_ARGS),
@@ -1139,7 +1142,7 @@ def _swap_interrupt_fleet(tmp_path, *, parent_state=AgentState.RUNNING):
 
 def test_run_job_swap_interrupted_ancestor_running_continues_with_answer(monkeypatch, tmp_path):
     """BUG_0471 e2e (THE live repro shape): a 2-level chain whose LEAF is swap-broken
-    (flagged, off active_stack, tail = answered tool result + no final prose). Fix B keeps
+    (off active_stack, tail = answered tool result + no final prose). Fix B keeps
     the parent edge alive at park, so MAIN is preserved (never force-halted / collapsed)
     with its open call_agent; on restore the leaf is continued and its REAL answer is
     delivered into MAIN's open call_agent, and MAIN is driven past the call.

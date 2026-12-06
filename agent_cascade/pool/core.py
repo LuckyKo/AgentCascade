@@ -322,6 +322,10 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # (run_loop reads it with getattr default; a missing attribute is inert).
         if settings.ENABLE_STACK_SWAP:
             self._pending_swap_event = threading.Event()
+            # A1: True across the capture/clear window of park_active_stack
+            # (snapshot._swap_guarded); the run-loop turn boundary reads it with a
+            # getattr default, so the flag-off pool never carries the attribute.
+            self._swap_in_progress = False
 
         # ── Version counter for lazy sync of instance_conversations ──
         self._instances_version = 0  # increments on create/remove/dismiss/reset

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -177,6 +178,47 @@ def write_session_file(session_file: SessionFile, sessions_dir) -> Path:
         os.fsync(f.fileno())
     os.replace(tmp_path, final_path)
     return final_path
+
+
+# ── BUG_0483 A7 (§9.5): session-manifest RMW serialization ───────────────────
+# ``write_session_file`` is atomic per write (tmp + fsync + os.replace), but the
+# manifest writers do read-modify-write (resolve -> mutate -> write): a field one
+# writer sets (e.g. the park's ``stack_state``) can be silently dropped by a
+# concurrent writer that loaded the manifest before the first write landed (lost
+# update). One RLock per sessions-dir serializes the whole RMW; the mint writers
+# route through it too so their check-then-mint cannot interleave either.
+#
+# Lock order: the manifest lock is a LEAF — held only around plain file I/O, never
+# while holding a pool/instance/compression lock, and it never acquires one. The
+# chapter-rotation path therefore takes it AFTER the conversation step
+# (compression/core.py Phase-3 ``_compression_lock``), never before, and no
+# inversion is possible from any other site.
+
+_SESSION_DIR_LOCKS: Dict[str, threading.RLock] = {}
+_SESSION_DIR_LOCKS_GUARD = threading.Lock()
+
+
+def _session_dir_lock(sessions_dir):
+    """The shared per-sessions-dir :class:`threading.RLock`, created lazily."""
+    key = os.path.normcase(os.path.abspath(str(sessions_dir)))
+    with _SESSION_DIR_LOCKS_GUARD:
+        lock = _SESSION_DIR_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _SESSION_DIR_LOCKS[key] = lock
+        return lock
+
+
+def locked_session_rmw(sessions_dir, mutator):
+    """Run the zero-arg ``mutator()`` under the sessions-dir lock (BUG_0483 A7).
+
+    ``mutator`` performs the whole read-modify-write — resolve/load the manifest,
+    mutate it, :func:`write_session_file` — so concurrent writers on the same dir
+    can never interleave a stale read with a write. Returns whatever ``mutator``
+    returns; the lock is re-entrant, so a nested RMW on the same dir is safe.
+    """
+    with _session_dir_lock(sessions_dir):
+        return mutator()
 
 
 def load_session_file(path) -> Optional[SessionFile]:

@@ -961,12 +961,15 @@ def extract_instance_output(
         msg_role = getattr(last_msg, 'role', '')
 
     if msg_role == FUNCTION:
-        # BUG_0471 Change 2d (defense-in-depth): a child parked at an answered-tool boundary
-        # by a session swap is NOT "terminated with a tool result" — its run was truncated
-        # and its parent's call_agent is being continued on restore. Suppress the WARNING so
-        # any caller that still reaches here under the swap marker gets a neutral empty result.
-        # Marker is ENABLE_STACK_SWAP-gated, so this is inert when swap is off.
-        if getattr(instance, '_run_interrupted_by_swap', False):
+        # BUG_0483 (§10): a child truncated at the barrier is NOT "terminated with a tool
+        # result" — its run was cut short and its parent's call_agent is being continued on
+        # restore. Suppress the WARNING so any caller that still reaches here under the
+        # barrier stamp gets a neutral empty result. The stamp is ENABLE_STACK_SWAP-gated
+        # (snapshot._stamp_pre_park_state / the run-loop swap gate), so inert when swap is off.
+        # isinstance-checked so a MagicMock double (whose getattr auto-creates a truthy
+        # mock) cannot read as stamped.
+        from agent_cascade.agent_instance import AgentState
+        if isinstance(getattr(instance, '_park_state_before', None), AgentState):
             return ''
         log_hint = _get_log_path_hint()
         return (f"WARNING: Sub-agent {instance_name} terminated with a tool result "

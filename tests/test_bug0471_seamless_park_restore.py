@@ -1,7 +1,8 @@
 """BUG_0471 regression suite: seamless park/restore for a swap-broken call_agent chain.
 
 The live repro: a sync-nested ``call_agent`` parent whose child is swap-broken mid-run
-(flagged ``_run_interrupted_by_swap``, popped off ``active_stack``) parks while the child
+(stamped ``_park_state_before`` at the barrier — the ONE durable "was live at the
+barrier" trace per BUG_0483 §10 — and popped off ``active_stack``) parks while the child
 still runs. The new contract:
 
   (a) the blocked parent is preserved (never IDLE-collapsed) across park/restore and ends

@@ -47,7 +47,9 @@ import os
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
@@ -107,6 +109,20 @@ def wall_to_monotonic(value: float, *, now_wall: float, now_mono: float) -> floa
 
 # ── Dataclasses ──────────────────────────────────────────────────────────────
 
+
+class ParkState(str, Enum):
+    """BUG_0483 (§9.1): the QPL park state — ONE durable classification per member.
+
+    ``REISSUE``: the restore driver must re-enter this member's turn (pending ledger
+    ops, a dangling tail, or truncated at the park barrier). ``IDLE_PARKED``: the
+    member parks quiescent; the driver skips it. ``str``-mixin so the persisted value
+    is a plain JSON string; the default keeps older/flag-off envelopes quiescent.
+    """
+
+    IDLE_PARKED = 'idle_parked'
+    REISSUE = 'reissue'
+
+
 @dataclass
 class InstanceSnapshot:
     """One instance's restorable fields plus a *reference* to its log.
@@ -129,35 +145,17 @@ class InstanceSnapshot:
     memory_hints: Dict[str, Any]
     llm_override: Dict[str, Any]
     kv: Optional[Dict[str, Any]] = None
-    #: Set only for a leaf suspended at park (a resumable mid-turn call_agent chain
-    #: end): the trailing unanswered tool call ``{name, function_id, arguments}`` the
-    #: resume path re-dispatches. ``None`` for every normal instance/old envelope.
-    pending_tool_call: Optional[Dict[str, Any]] = None
-    #: Marks a park-suspended leaf so restore skips the killed-tool-result close and the
-    #: job-resume path re-dispatches ``pending_tool_call``. ``False`` for non-suspended.
-    suspended: bool = False
-    #: Freeze-the-stack capture (``settings.PARK_EXACT_PRESERVATION``): True when the
-    #: park interrupted this instance mid-turn and the restore path must re-drive it —
-    #: a park-suspended leaf, a force-halted leaf, or any instance still holding an
-    #: open tool call / pending security approval. False for every normal instance and
-    #: every flag-off/older envelope.
-    resume_needed: bool = False
-    #: Why re-drive is needed, evaluated at capture time (after the park primitives'
-    #: killed-close injection): ``'security_await'`` (a tool call waits on a security
-    #: verdict), ``'open_tool_call'`` (an unanswered re-dispatchable tool call is in
-    #: the captured tail), or ``'awaiting_llm'`` (the turn simply continues at its next
-    #: model step — e.g. an answered tool tail). None when ``resume_needed`` is False.
-    mid_turn_boundary: Optional[str] = None
-    #: Every unanswered tool call in the captured conversation (``call_agent`` EXCLUDED —
-    #: that edge belongs to the delivery graph and is closed by the answer-delivery path,
-    #: not re-dispatched), each ``{name, function_id, arguments}``. Empty when none.
-    open_tool_calls: List[Dict[str, Any]] = field(default_factory=list)
-    #: Security request id this instance's open tool call waits on, captured from the
-    #: pool's pending approvals at park time. OBSERVABILITY ONLY — the re-drive path
-    #: dedups verdicts by the conversation function_id scan in
-    #: ``job_driver._redispatch_pending_tool``; this id is not a dedup key.
-    #: None when no approval was pending for this instance.
-    pending_security_request_id: Optional[str] = None
+    #: BUG_0483 (§9.1): the QPL park state — ``'reissue'`` when the restore driver must
+    #: re-enter this member's turn, ``'idle_parked'`` when it parks quiescent. Default
+    #: ``'idle_parked'`` → older/flag-off envelopes load quiescent.
+    park_state: str = ParkState.IDLE_PARKED.value
+    #: BUG_0483 (§9.1): the pending-op ledger — one entry per unresolved operation the
+    #: member carried at park: ``async_tool`` (re-dispatchable open tool calls),
+    #: ``call_agent_child`` (open call_agent edges), ``approval``
+    #: (popped at park capture). Each carries ``resolved_on_restore`` (False at capture;
+    #: the driver sets True after resolving — the A6 consume-once mark, persisted with
+    #: the envelope). Empty when the member parks quiescent.
+    pending_op_ledger: List[Dict[str, Any]] = field(default_factory=list)
 
     #: Ordered ``json_key == attribute name`` pairs — SINGLE SOURCE OF TRUTH shared
     #: by ``to_dict`` (emits in this order) and ``from_dict`` (reads in this order).
@@ -171,14 +169,13 @@ class InstanceSnapshot:
         'llm_override',
     )
     _FIELDS = _REQUIRED_FIELDS + (
-        'kv', 'pending_tool_call', 'suspended',
-        'resume_needed', 'mid_turn_boundary', 'open_tool_calls', 'pending_security_request_id',
+        'kv', 'park_state', 'pending_op_ledger',
     )
     #: The freeze-the-stack fields. ``to_dict`` OMITS them while the dual gate is off
     #: so flag-off envelopes stay byte-identical to the pre-freeze payload; ``from_dict``
     #: always reads them (with defaults) so older/flag-off envelopes load unchanged.
     _FREEZE_FIELDS = (
-        'resume_needed', 'mid_turn_boundary', 'open_tool_calls', 'pending_security_request_id',
+        'park_state', 'pending_op_ledger',
     )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -196,16 +193,16 @@ class InstanceSnapshot:
         _validate_state_block(raw['state'])
         data = {name: raw[name] for name in cls._REQUIRED_FIELDS}   # strict: KeyError on missing
         data['kv'] = raw.get('kv')                                  # optional: defaults to None
-        # suspend fields were added later: absent on every older envelope -> defaults,
-        # so a pre-suspend snapshot loads unchanged (treated as non-suspended).
-        data['pending_tool_call'] = raw.get('pending_tool_call')
-        data['suspended'] = bool(raw.get('suspended', False))
-        # Freeze-the-stack fields: absent on older/flag-off envelopes -> defaults (no
-        # resume). Strict `is True` so a truthy-but-not-True value never fires a leg.
-        data['resume_needed'] = raw.get('resume_needed', False) is True
-        data['mid_turn_boundary'] = raw.get('mid_turn_boundary')
-        data['open_tool_calls'] = raw.get('open_tool_calls') or []
-        data['pending_security_request_id'] = raw.get('pending_security_request_id')
+        # BUG_0483 QPL fields: absent on older/flag-off envelopes -> defaults (quiescent,
+        # empty ledger), so an older snapshot loads unchanged (its resume info is lost —
+        # the old marker/freeze fields are deleted, §10). park_state is validated against
+        # the enum values so a garbage string never fires a driver leg.
+        ps = raw.get('park_state')
+        data['park_state'] = (ps if ps in (ParkState.IDLE_PARKED.value, ParkState.REISSUE.value)
+                              else ParkState.IDLE_PARKED.value)
+        ledger = raw.get('pending_op_ledger')
+        data['pending_op_ledger'] = ([dict(op) for op in ledger if isinstance(op, dict)]
+                                     if isinstance(ledger, list) else [])
         return cls(**data)
 
 
@@ -555,9 +552,10 @@ def _answered_function_ids(msgs: list) -> set:
 def _find_open_tool_calls(instance, *, include_call_agent: bool = False) -> List[Dict[str, Any]]:
     """Every unanswered assistant tool call in ``instance``'s conversation, in order.
 
-    Each entry is ``{name, function_id, arguments}``. Generalizes
-    :func:`_find_pending_tool_call` from the single trailing call to a whole-conversation
-    scan (a tool batch can leave several calls unanswered). ``call_agent`` is EXCLUDED by
+    Each entry is ``{name, function_id, arguments}``. Whole-conversation scan (a tool
+    batch can leave several calls unanswered); per BUG_0483 §10 it is the SOLE open-call
+    scanner — the legacy trailing-only ``_find_pending_tool_call`` is deleted and its
+    trailing predicate folded into :func:`_conversation_ends_dangling`. ``call_agent`` is EXCLUDED by
     default: an open ``call_agent`` is the delivery graph's edge — closed by
     :func:`agent_cascade.job_driver._append_open_call_agent_result` when the child's real
     answer arrives — not a re-dispatchable tool call; the freeze re-drive discovers those
@@ -589,65 +587,107 @@ def _find_open_tool_calls(instance, *, include_call_agent: bool = False) -> List
     return open_calls
 
 
-def _find_pending_security_rid(instance) -> Optional[str]:
-    """The security request id this instance's open tool call waits on, or ``None``.
+def _conversation_ends_dangling(instance) -> bool:
+    """True when the captured tail ends on an UNANSWERED assistant tool call (BUG_0483 §9.2).
 
-    Captured from the pool's pending approvals (``operation_manager.list_pending_approvals``
-    returns dicts with ``request_id`` + ``agent_name``). OBSERVABILITY ONLY: the
-    re-drive path dedups verdicts by the conversation function_id scan in
-    ``job_driver._redispatch_pending_tool`` — the in-memory ``attempted`` set is
-    caller-owned and process-lifetime (it does NOT survive a park), and this id is
-    not a dedup key. ``None`` when the pool exposes no operation_manager or no
-    approval is pending for this instance (the common case).
-    """
-    pool = getattr(instance, '_pool_ref', None)
-    op_manager = getattr(pool, 'operation_manager', None)
-    if op_manager is None or not hasattr(op_manager, 'list_pending_approvals'):
-        return None
-    try:
-        pending = op_manager.list_pending_approvals() or []
-    except Exception:  # noqa: BLE001 — capture must never abort on approval-store errors
-        return None
-    name = getattr(instance, 'instance_name', None)
-    for entry in pending:
-        if isinstance(entry, dict) and entry.get('agent_name') == name:
-            rid = entry.get('request_id')
-            if rid:
-                return str(rid)
-    return None
-
-
-def _find_pending_tool_call(instance) -> Optional[Dict[str, Any]]:
-    """Return ``{name, function_id, arguments}`` for ``instance``'s trailing unanswered
-    assistant tool call, or ``None`` if the conversation is not mid-tool-call.
-
-    Legacy park-suspend capture point (feeds ``pending_tool_call``): reads only the
-    TRAILING-most assistant message — if it carries no ``function_call`` the turn already
-    finished, and if its ``function_id`` is already answered there is nothing pending. The
-    call id must be present to be re-dispatchable (the engine always stamps it on a tool
-    result), so an id-less orphan is treated as no pending call. Unlike
-    :func:`_find_open_tool_calls` this keeps ``call_agent`` (the legacy scan never filtered
-    it) and returns a single dict, so existing callers and tests are unchanged.
+    Folds in the legacy ``_find_pending_tool_call`` trailing predicate (deleted, §10):
+    reads only the TRAILING-most assistant message — plain text means the turn finished,
+    and an answered or id-less call is not dangling. ``call_agent`` tails COUNT here (a
+    blocked parent's edge is a dangling tail; its resolution rides the ledger's
+    ``call_agent_child`` op instead of this predicate).
     """
     msgs = _conversation_snapshot(instance)
     if msgs is None:
-        return None
+        return False
     answered_ids = _answered_function_ids(msgs)
     for m in reversed(msgs):
         if _msg_get(m, 'role') != 'assistant':
             continue
         fc = _msg_get(m, 'function_call')
         if fc is None:
-            return None  # trailing assistant is plain text -> turn finished, nothing pending
+            return False  # trailing assistant is plain text -> turn finished
         fid = (_msg_get(m, 'extra') or {}).get('function_id')
-        if fid is None or fid in answered_ids:
-            return None  # id-less orphan or already answered -> not re-dispatchable
-        return {
-            'name': _msg_get(fc, 'name') or _msg_get(m, 'name'),
-            'function_id': fid,
-            'arguments': _msg_get(fc, 'arguments'),
-        }
-    return None
+        return fid is not None and fid not in answered_ids
+    return False
+
+
+def _call_agent_child_name(call: dict) -> Optional[str]:
+    """The ``instance_name`` a ``call_agent`` call's arguments name, or ``None``."""
+    args = call.get('arguments')
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except (ValueError, TypeError):
+            return None
+    return args.get('instance_name') if isinstance(args, dict) else None
+
+
+def _capture_async_tool_ops(instance) -> List[Dict[str, Any]]:
+    """BUG_0483 A3 (§9.2): one ledger op per OPEN re-dispatchable tool call.
+
+    ``kind='async_tool'`` carrying the re-dispatchable core ``{name, function_id,
+    arguments}`` (the old ``open_tool_calls`` entries — the field is deleted, §10, and
+    the ledger supersedes it) plus the A6 consume-once flag. ``resolved_on_restore``
+    starts False; the driver sets it True after re-dispatching and the flag persists
+    with the envelope, so a second driver pass never double-fires.
+    """
+    return [{'kind': 'async_tool', 'name': c.get('name'),
+             'function_id': c.get('function_id'), 'arguments': c.get('arguments'),
+             'resolved_on_restore': False}
+            for c in _find_open_tool_calls(instance)]
+
+
+def _capture_prepared_child_ops(instance) -> List[Dict[str, Any]]:
+    """BUG_0483 A4 (§9.3): one ledger op per OPEN ``call_agent`` the member carries.
+
+    ``kind='call_agent_child'`` carrying the re-dispatchable ``arguments`` plus the A6
+    consume-once flag. The op deliberately carries NO launch phase and NO ``function_id``:
+    the driver decides child liveness from the LIVE pool at drive time (a captured phase
+    would be stale by definition), and A5's failure delivery pairs against the parent's
+    own trailing call — neither reads anything but ``arguments`` off the op.
+    """
+    ops = []
+    for c in _find_open_tool_calls(instance, include_call_agent=True):
+        if c.get('name') != 'call_agent':
+            continue
+        ops.append({'kind': 'call_agent_child', 'arguments': c.get('arguments'),
+                    'resolved_on_restore': False})
+    return ops
+
+
+def _capture_approval_op(instance) -> Optional[Dict[str, Any]]:
+    """BUG_0483 A2 (§9.2): atomically pop this member's pending approval at PARK capture.
+
+    The pop (under the operation_manager's lock) IS the consumption — the pending store
+    must not leak across stacks, and the restore re-dispatch of the member's tool call
+    recreates a FRESH verdict cycle server-side (the old captured rid was
+    observability-only). The ledger entry carries ONLY the keys with a reader —
+    ``request_id``, plus the verdict when it already landed before the pop (AFK
+    auto-reject) — with ``resolved_on_restore=True`` so the driver's consume-once skips
+    it. The audit payload (tool name/args/description/preview/timestamp) is
+    deliberately NOT persisted: the pop is the effect, and the ledger rides the park
+    envelope — dead payload is dead weight. ``None`` when no approval is pending (the
+    common case) or the pool exposes no operation_manager.
+    """
+    pool = getattr(instance, '_pool_ref', None)
+    op_manager = getattr(pool, 'operation_manager', None)
+    if op_manager is None or not hasattr(op_manager, 'pop_parked_approval'):
+        return None
+    try:
+        popped = op_manager.pop_parked_approval(getattr(instance, 'instance_name', None))
+    except Exception:  # noqa: BLE001 — capture must never abort on approval-store errors
+        return None
+    if not popped:
+        return None
+    op = {'kind': 'approval', 'request_id': popped.get('request_id'),
+          'resolved_on_restore': True}
+    if popped.get('resolved_before_pop'):
+        # The verdict already landed before the pop (AFK auto-reject): carry it so the
+        # ledger records what the store held at park time.
+        op['resolved_before_pop'] = True
+        op['approved'] = popped.get('approved')
+        op['outcome_reason'] = popped.get('outcome_reason')
+    return op
 
 
 def _capture_instance(
@@ -659,6 +699,7 @@ def _capture_instance(
     kv_block: Optional[Dict[str, Any]],
     display_name: str,
     birth_stamp: Optional[str],
+    pop_approvals: bool = False,
 ) -> InstanceSnapshot:
     """Assemble one :class:`InstanceSnapshot` from an already-queried instance.
 
@@ -690,11 +731,13 @@ def _capture_instance(
         # rehydrated instance keeps the SAME KV save key and the arm guard arms, not refuses.
         'kv_birth_ts': _safe_get(instance, 'kv_birth_ts'),
     }
-    # Freeze-the-stack: prefer the pre-park state stamped by the park primitives
-    # (_force_halt_turn/_suspend_turn record _park_state_before BEFORE the IDLE
-    # transition) so the envelope records SLEEPING/RUNNING, not the IDLE landing.
-    # Absent (flag off / untouched instance) -> live state, i.e. the legacy value.
-    _pre_park_state = _safe_get(instance, '_park_state_before', None)
+    # BUG_0483 (§10): the pre-park stamp (_park_state_before, written by the park
+    # primitives AND the run-loop swap gate) is now swap-gated because it feeds live
+    # instance predicates (_blocking_edges, the park_state derivation, the harvest
+    # guard) — so the ENVELOPE read stays freeze-gated: flag-off envelopes keep the
+    # legacy live-state value byte-identical. Absent stamp -> live state (legacy).
+    _pre_park_state = (_safe_get(instance, '_park_state_before', None)
+                       if settings.park_exact_preservation_active() else None)
     _state_obj = _pre_park_state if _pre_park_state is not None else _safe_get(instance, 'state')
     state = {
         'state': getattr(_state_obj, 'name', _state_obj) if _state_obj is not None else 'IDLE',
@@ -754,46 +797,27 @@ def _capture_instance(
     }
     llm_override = {'generate_cfg_override': _copy_jsonable(_safe_get(instance, '_generate_cfg_override'), label='llm_override')}
 
-    # A park-suspended leaf (marked by _suspend_turn) records its trailing unanswered
-    # tool call + the suspend marker so restore/resume re-dispatch it instead of letting
-    # the killed-tool-result close sever the interrupted turn. Non-suspended instances
-    # stay (None, False) -> current behavior.
-    suspended = bool(getattr(instance, '_suspended_park', False))
-    pending_tool_call = _find_pending_tool_call(instance) if suspended else None
-
-    # Freeze-the-stack capture: record WHY this instance must be re-driven and at which
-    # boundary, so restore can re-enter the turn exactly instead of collapsing the
-    # instance and stranding the parent's open call_agent. One predicate, evaluated once
-    # per instance, consumed by the envelope fields, the restore landing/skip, and the
-    # re-drive driver. Boundary is computed here (after the park primitives' killed-close
-    # injection already ran) so a force-halted mid-tool instance with suspend OFF reads
-    # its answered-tail shape -> awaiting_llm (kick-only).
-    resume_needed = False
-    mid_turn_boundary = None
-    open_tool_calls: List[Dict[str, Any]] = []
-    pending_security_rid = None
+    # BUG_0483 (§9.2): QPL pending-op ledger + park_state derivation — derived from the
+    # conversation and the live stores ONLY (the marker trio is deleted, §10). The single
+    # "was live at the barrier" trace is _park_state_before (stamped by the park
+    # primitives and the run-loop swap gate). REISSUE when the member carries pending
+    # ops, ends on a dangling tail, or was truncated at the barrier; IDLE_PARKED for a
+    # quiescent member. Approval pop is PARK-path only (pop_approvals): cadence/manual
+    # captures must never steal a live approval.
+    park_state = ParkState.IDLE_PARKED.value
+    pending_op_ledger: List[Dict[str, Any]] = []
     if settings.park_exact_preservation_active():
-        open_tool_calls = _find_open_tool_calls(instance)
-        pending_security_rid = _find_pending_security_rid(instance)
-        # The clean-wind-down swap break (engine run loop's swap gate) stamps
-        # _run_interrupted_by_swap and exits WITHOUT the park primitives — so it is
-        # the only marker for a child that answered its tail and wound down cleanly.
-        # _blocking_edges reads the same marker to preserve the ancestor edge; the
-        # freeze predicate must not miss the sub-case.
-        resume_needed = (
-            getattr(instance, '_suspended_park', None) is True
-            or getattr(instance, '_park_truncated', None) is True
-            or getattr(instance, '_run_interrupted_by_swap', None) is True
-            or bool(open_tool_calls)
-            or pending_security_rid is not None
-        )
-        if resume_needed:
-            if pending_security_rid is not None:
-                mid_turn_boundary = 'security_await'
-            elif open_tool_calls:
-                mid_turn_boundary = 'open_tool_call'
-            else:
-                mid_turn_boundary = 'awaiting_llm'
+        pending_op_ledger = _capture_async_tool_ops(instance)
+        pending_op_ledger.extend(_capture_prepared_child_ops(instance))
+        if pop_approvals:
+            approval_op = _capture_approval_op(instance)
+            if approval_op is not None:
+                pending_op_ledger.append(approval_op)
+        park_state = (ParkState.REISSUE.value
+                      if pending_op_ledger
+                      or _conversation_ends_dangling(instance)
+                      or getattr(instance, '_park_state_before', None) is not None
+                      else ParkState.IDLE_PARKED.value)
 
     return InstanceSnapshot(
         identity=identity,
@@ -809,12 +833,8 @@ def _capture_instance(
         memory_hints=memory_hints,
         llm_override=llm_override,
         kv=kv_block,
-        pending_tool_call=pending_tool_call,
-        suspended=suspended,
-        resume_needed=resume_needed,
-        mid_turn_boundary=mid_turn_boundary,
-        open_tool_calls=open_tool_calls,
-        pending_security_request_id=pending_security_rid,
+        park_state=park_state,
+        pending_op_ledger=pending_op_ledger,
     )
 
 
@@ -970,33 +990,29 @@ def _blocking_edges(instances: Dict[str, Any], active_stack: List[tuple]) -> Lis
         if parent and parent in on_stack:
             edges.append({'parent': parent, 'child': name})
 
-    # BUG_0471 Fix B (marker-gated second pass): a cleanly swap-broken child pops itself off
+    # BUG_0483 (§10) marker-gated second pass: a cleanly swap-broken child pops itself off
     # active_stack before capture, so the on_stack pass above emits NO parent->child edge and
     # the swap-interrupted ancestor collapses to IDLE across park/restore (the lower-branch-
     # node strand). Emit the edge from the child's parent_instance regardless of stack
-    # membership, but ONLY for a child a park primitive truncated: the run-loop swap gate
-    # (_run_interrupted_by_swap, the clean-wind-down sub-case) or a park force-halt/suspend
-    # (_park_truncated — the grace-expiry sub-case, which _force_halt_turn ALSO adds to
-    # _halted_instances, so it needs its own leg here). Both markers are written only under
-    # ENABLE_STACK_SWAP. One edge feeds all three consumers: park blocked_parents, persisted
+    # membership, but ONLY for a child truncated at the barrier. The ONE durable
+    # "was live at the barrier" trace is now ``_park_state_before`` (stamped by the park
+    # primitives via _stamp_pre_park_state AND by the run-loop swap gate — the marker trio
+    # is deleted). One edge feeds all three consumers: park blocked_parents, persisted
     # ps.blocking_calls, and restore Phase 5e skip_names (which keys on blocking_calls ALONE,
     # not the restored stack) → the captured ancestor survives non-IDLE.
-    # Gate = ENABLE_STACK_SWAP (BUG_0471 POLISH #5): aligned with Fix A and the marker-set
-    # sites, NOT SUSPEND_NESTED_CHAIN_ON_PARK. The two MUST share a gate or the documented-legal
-    # combo (swap ON, suspend OFF) preserves the ancestor SLEEPING run-side then drops the edge
-    # park-side → re-strand. The per-child marker check inside keeps this inert off-swap.
-    # Byte-identity: inert for the synthetic tests — they never set the marker, and their
-    # children are on-stack (already handled by the first pass) → blocking_calls / has_parent
-    # / emit_done unchanged.
+    # Gate = ENABLE_STACK_SWAP (BUG_0471 POLISH #5): aligned with the stamp-set sites,
+    # NOT SUSPEND_NESTED_CHAIN_ON_PARK. The per-child stamp check inside keeps this inert
+    # off-swap. Byte-identity: inert for the synthetic tests — they never stamp, and their
+    # children are on-stack (already handled by the first pass) → blocking_calls /
+    # has_parent / emit_done unchanged.
     if settings.ENABLE_STACK_SWAP:
+        from agent_cascade.agent_instance import AgentState
         for name, child in instances.items():
             if name in on_stack:
                 continue
-            # Strict `is True`: the markers are literal True/False in production, so a
-            # MagicMock double (truthy auto-attribute) does not mint a spurious edge.
-            truncated = (_safe_get(child, '_run_interrupted_by_swap', False) is True
-                         or _safe_get(child, '_park_truncated', False) is True)
-            if not truncated:
+            # isinstance(AgentState): production stamps an AgentState or leaves None, so a
+            # MagicMock double (auto-attribute) does not mint a spurious edge.
+            if not isinstance(_safe_get(child, '_park_state_before', None), AgentState):
                 continue
             parent = _safe_get(child, 'parent_instance')
             if parent and parent in instances and not _safe_get(instances[parent], 'is_terminated', False):
@@ -1012,6 +1028,7 @@ def capture_fleet_snapshot(
     kv_saver=None,
     retain_cell: Optional[Iterable[str]] = None,
     only_streaming: bool = False,
+    pop_approvals: bool = False,
     exclude_halted: Iterable[str] = frozenset(),
 ) -> Optional[SnapshotEnvelope]:
     """Build a versioned fleet-snapshot envelope from the live pool.
@@ -1140,6 +1157,7 @@ def capture_fleet_snapshot(
             log_ref=log_refs[name],
             kv_block=kv_blocks[name],
             display_name=display_name,
+            pop_approvals=pop_approvals,
             birth_stamp=agent_identity.birth_stamp(name),
         )
 
@@ -1282,23 +1300,34 @@ def retire_snapshots_for_log(pool, log_path) -> int:
     if not target:
         return 0
     session_id = _session_id_for_log_path(log_path)
-    retired = 0
-    for path, sf in _iter_root_session_files(pool):
-        raw = sf.stack_state
-        if not isinstance(raw, dict) or not raw:
-            continue
-        if not any(_envelope_log_snapshots(raw, target, session_id=session_id)):
-            continue
-        try:
-            from datetime import datetime
 
-            from agent_cascade.session_file import write_session_file
-            sf.stack_state = {}
-            sf.last_update = datetime.now().isoformat()
-            write_session_file(sf, path.parent)
-            retired += 1
-        except Exception as exc:  # best-effort: one failure must not abort the rest
-            logger.debug('[STACK_SWAP] could not retire stack_state on %s: %s', path.name, exc)
+    # BUG_0483 A7 (§9.5): the scan and every clear-write run as ONE locked RMW pass
+    # over the pool's sessions dir, so a concurrent manifest writer (park's
+    # stack_state, rotation repoint, lazy mint) cannot interleave a stale read with
+    # a write and have its fields silently dropped.
+    from agent_cascade.session_file import locked_session_rmw
+
+    def _rmw() -> int:
+        retired = 0
+        for path, sf in _iter_root_session_files(pool):
+            raw = sf.stack_state
+            if not isinstance(raw, dict) or not raw:
+                continue
+            if not any(_envelope_log_snapshots(raw, target, session_id=session_id)):
+                continue
+            try:
+                from datetime import datetime
+
+                from agent_cascade.session_file import write_session_file
+                sf.stack_state = {}
+                sf.last_update = datetime.now().isoformat()
+                write_session_file(sf, path.parent)
+                retired += 1
+            except Exception as exc:  # best-effort: one failure must not abort the rest
+                logger.debug('[STACK_SWAP] could not retire stack_state on %s: %s', path.name, exc)
+        return retired
+
+    retired = locked_session_rmw(_sessions_dir(pool), _rmw)
     if retired:
         logger.info('[STACK_SWAP] retired %d stack_state(s) invalidated by log rewrite %s',
                     retired, log_path)
@@ -1359,14 +1388,13 @@ def _instantiate_instance(
     # Freeze-the-stack carriers: mirror the DURABLE captured resume point onto the live
     # instance so the normalization passes (which run AFTER the envelope is gone, e.g.
     # boot-restore) and the re-drive driver can key on it without re-reading the snapshot.
-    # Gated: with the freeze gate off the attributes keep their declared defaults
-    # (False/None — they are AgentInstance dataclass fields, never "absent") and every
-    # consumer's getattr-guard reads the default -> legacy behavior.
+    # BUG_0483 (§9.1): mirror the DURABLE park_state onto the instance so the
+    # normalization passes that run AFTER the envelope is gone (boot-restore) can key
+    # on it (_freeze_resume_names). Gated: with the freeze gate off the attribute keeps
+    # its declared default (None — an AgentInstance dataclass field, never "absent") and
+    # every consumer's getattr-guard reads the default -> legacy behavior.
     if settings.park_exact_preservation_active():
-        inst._park_resume_needed = snap.resume_needed is True
-        inst._park_resume_boundary = snap.mid_turn_boundary
-        inst._park_open_tool_calls = list(snap.open_tool_calls or [])
-        inst._park_pending_security_rid = snap.pending_security_request_id
+        inst._park_state = snap.park_state
     inst.is_terminated = bool(snap.state['is_terminated'])
     inst._terminated_reason = snap.state['terminated_reason']
     inst.restricted_shell = bool(snap.state['restricted_shell'])
@@ -1538,29 +1566,14 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
     blocked_parents = {edge['parent'] for edge in ps.blocking_calls if isinstance(edge, dict) and 'parent' in edge}
     for name, snap in envelope.instances.items():
         inst = pool.instances[name]
-        if getattr(snap, 'suspended', False):
-            # Park-suspended leaf: its trailing tool call is left OPEN and re-dispatched by
-            # the job-resume path, so injecting a killed-close here would re-poison it.
-            # Surface the recorded pending tool call on the live instance for the resume.
-            ptc = getattr(snap, 'pending_tool_call', None)
-            if ptc:
-                try:
-                    inst._pending_tool_call = ptc
-                except Exception:  # noqa: BLE001 — best-effort attach, never block restore
-                    logger.debug('[FLEET_RESTORE] could not attach pending tool call to %s', name, exc_info=True)
-            continue
-        # Freeze-the-stack poison skip: a member captured mid-turn with an OPEN
-        # re-dispatchable tool call (or awaiting a security verdict) must NOT be
-        # closed with the killed-result here — the re-drive driver re-dispatches
-        # the open call against its REAL result, and a killed close on the same
-        # function_id would poison it (the conversation dedup scan in
-        # _redispatch_pending_tool would then read the fake close as the answer).
-        # Keyed on the DURABLE captured fields: the legacy ``suspended`` marker
-        # above cannot be set on a production AgentInstance (undeclared slot — the
-        # _suspend_turn write raises and is swallowed), so it never fires there.
+        # Freeze-the-stack poison skip (BUG_0483 §9.2): a member whose ledger carries an
+        # OPEN re-dispatchable tool call must NOT be closed with the killed-result here —
+        # the re-drive driver re-dispatches the open call against its REAL result, and a
+        # killed close on the same function_id would poison it (the conversation dedup
+        # scan in _redispatch_pending_tool would then read the fake close as the answer).
         if (settings.park_exact_preservation_active()
-                and (snap.mid_turn_boundary in ('open_tool_call', 'security_await')
-                     or bool(snap.open_tool_calls))):
+                and any(isinstance(op, dict) and op.get('kind') == 'async_tool'
+                        for op in (snap.pending_op_ledger or []))):
             continue
         _inject_killed_tool_result(pool, inst, name, skip_call_agent=(name in blocked_parents))
 
@@ -1578,20 +1591,20 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
             # else: captured IDLE stays IDLE; captured RUNNING/SLEEPING kept verbatim
             # (never blanket to IDLE/RUNNING — plan §6 "Never blanket").
 
-    # Phase 5b2 — freeze-the-stack landing: a resume member lands SLEEPING (the frozen,
-    # non-in-flight state) rather than its captured RUNNING/SLEEPING, so the re-drive
-    # driver owns the single wake transition and a later park never grace-waits on it as
-    # an "in-flight" turn. Keyed on the DURABLE captured field via the instance carrier,
-    # never on live state. Terminated members are left untouched.
+    # BUG_0483 (§9.1) freeze-the-stack landing: a REISSUE member lands SLEEPING (the
+    # frozen, non-in-flight state) rather than its captured RUNNING/SLEEPING, so the
+    # re-drive driver owns the single wake transition and a later park never grace-waits
+    # on it as an "in-flight" turn. Keyed on the DURABLE captured park_state (envelope
+    # is in scope here); terminated members are left untouched.
     if settings.park_exact_preservation_active():
         for name, snap in envelope.instances.items():
             inst = pool.instances[name]
-            if getattr(inst, '_park_resume_needed', None) is not True or inst.is_terminated:
+            if snap.park_state != ParkState.REISSUE.value or inst.is_terminated:
                 continue
             with inst._state_lock:
                 inst.state = AgentState.SLEEPING
-            logger.info('[FLEET_RESTORE] %s resume member -> SLEEPING (boundary=%s, driver-owned)',
-                        name, getattr(inst, '_park_resume_boundary', None))
+            logger.info('[FLEET_RESTORE] %s reissue member -> SLEEPING (driver-owned wake)',
+                        name)
 
     # Phase 5c — re-seed the call graph from captured ORDERING only (m2). active_stack is
     # a concrete List[tuple] guarded by _execution._state_lock (parallel_manager.py:24-27),
@@ -1744,17 +1757,24 @@ def _envelope_from_stack_state(raw: Any, *, source: str = 'stack_state') -> Snap
         raise ValueError(f'{source} does not match the snapshot schema: {exc}') from exc
 
 
-def _write_stack_state(pool, envelope: SnapshotEnvelope) -> bool:
+def _write_stack_state(pool, envelope: SnapshotEnvelope, *,
+                       only_if_current: bool = False) -> bool:
     """Embed ``envelope`` as the root session file's ``stack_state`` (BUG_0478 Phase 2).
 
     Resolves the stack's root session file through the live pool's logger registry, so a
     park/snapshot always lands on the manifest of the stack it captured. Best-effort:
     returns False (with a warning) when no manifest can be resolved — the in-memory
     envelope the caller holds stays valid for an in-process rollback either way.
+
+    ``only_if_current``: skip the write when the manifest already
+    holds a NEWER capture of the same stack — the resume driver's post-drive
+    write-back must not clobber a park that completed mid-drive. Checked under the
+    A7 dir lock, so compare-and-write is atomic.
     """
     from datetime import datetime
 
-    from agent_cascade.session_file import SCHEMA_VERSION, resolve_session_file, write_session_file
+    from agent_cascade.session_file import (SCHEMA_VERSION, locked_session_rmw,
+                                            resolve_session_file, write_session_file)
 
     log_path = _resolve_instance_log_path(pool, envelope.stack_id)
     if not log_path:
@@ -1765,26 +1785,98 @@ def _write_stack_state(pool, envelope: SnapshotEnvelope) -> bool:
         logger.warning('[STACK_SWAP] cannot resolve a session log for stack %r; '
                        'stack_state not persisted', envelope.stack_id)
         return False
-    sf = resolve_session_file(log_path)
-    if sf is None:
+
+    # BUG_0483 A7 (§9.5): resolve -> mutate -> write is ONE locked RMW on the pool's
+    # sessions dir, so a concurrent manifest writer cannot drop this stack_state
+    # (lost update) and this write cannot drop theirs.
+    def _rmw() -> Optional[bool]:
+        sf = resolve_session_file(log_path)
+        if sf is None:
+            return None
+        if only_if_current:
+            # Currency guard: never clobber a NEWER capture of
+            # the same stack persisted while this caller's envelope was in flight.
+            persisted = getattr(sf, 'stack_state', None)
+            if (isinstance(persisted, dict)
+                    and persisted.get('stack_id') == envelope.stack_id
+                    and isinstance(persisted.get('created_at'), (int, float))
+                    and persisted['created_at'] > envelope.created_at):
+                logger.info('[STACK_SWAP] stale write-back skipped — stack %r '
+                            'superseded by a newer capture', envelope.stack_id)
+                return False
+        try:
+            sf.stack_state = envelope.to_dict()
+            sf.schema_version = SCHEMA_VERSION
+            sf.last_update = datetime.now().isoformat()
+            write_session_file(sf, _sessions_dir(pool))
+        except OSError as exc:
+            logger.warning('[STACK_SWAP] failed to persist stack_state for %r: %s',
+                           envelope.stack_id, exc)
+            return False
+        return True
+
+    outcome = locked_session_rmw(_sessions_dir(pool), _rmw)
+    if outcome is None:
         logger.warning('[STACK_SWAP] no session manifest for stack %r (log %s); '
                        'stack_state not persisted', envelope.stack_id, log_path)
         return False
-    try:
-        sf.stack_state = envelope.to_dict()
-        sf.schema_version = SCHEMA_VERSION
-        sf.last_update = datetime.now().isoformat()
-        write_session_file(sf, _sessions_dir(pool))
-    except OSError as exc:
-        logger.warning('[STACK_SWAP] failed to persist stack_state for %r: %s',
-                       envelope.stack_id, exc)
-        return False
-    return True
+    return outcome
 
 
 def _persist_active_stack(stack_id: Optional[str]) -> None:
     from agent_cascade.session_state_store import save_active_stack_id
     save_active_stack_id(stack_id)
+
+
+# ── BUG_0483 A1 (§9.4): swap-in-progress barrier ─────────────────────────────
+
+_SWAP_GUARD_REGISTRY_LOCK = threading.Lock()
+
+
+def _swap_guard_lock(pool):
+    """The per-pool park/swap guard RLock, created lazily (double-checked)."""
+    guard = getattr(pool, '_swap_guard', None)
+    if guard is None:
+        with _SWAP_GUARD_REGISTRY_LOCK:
+            guard = getattr(pool, '_swap_guard', None)
+            if guard is None:
+                guard = threading.RLock()
+                pool._swap_guard = guard
+    return guard
+
+
+@contextmanager
+def _swap_guarded(pool):
+    """Serialize the park/swap barrier per pool — edge 1 (double-swap latch).
+
+    Two concurrent parks interleaved: both latched, both force-halted, both captured
+    (the second seeing a half-cleared pool), both cleared — corrupting the envelope
+    and the pool state. The barrier makes the second caller an idempotent no-op: a
+    different thread that finds it held short-circuits without touching the pool;
+    same-thread re-entry (``swap_stack`` -> ``park_active_stack``) proceeds, and the
+    depth counter keeps ``_swap_in_progress`` set until the OUTERMOST frame exits.
+
+    Yields ``True`` when this frame owns the barrier, ``False`` when it
+    short-circuited. The run-loop swap gate (``engine/run_loop.py``) reads
+    ``pool._swap_in_progress`` so a turn that starts inside the capture window winds
+    down at its next boundary instead of racing the pool clear.
+    """
+    guard = _swap_guard_lock(pool)
+    if not guard.acquire(blocking=False):
+        logger.debug('[STACK_SWAP] swap barrier held by another thread — no-op '
+                     '(BUG_0483 A1)')
+        yield False
+        return
+    depth = getattr(pool, '_swap_guard_depth', 0)
+    pool._swap_guard_depth = depth + 1
+    pool._swap_in_progress = True
+    try:
+        yield True
+    finally:
+        pool._swap_guard_depth = depth
+        if depth == 0:
+            pool._swap_in_progress = False
+        guard.release()
 
 
 def register_active_stack(stack_id: str) -> None:
@@ -2077,26 +2169,16 @@ def _inject_killed_tool_result(pool, inst, name: str, *, skip_call_agent: bool =
         logger.debug('[STACK_OPS] could not log killed-tool result for %s: %s', name, e)
 
 
-def _mark_park_truncated(inst) -> None:
-    """BUG_0471 REOPEN: stamp the park-truncation marker on an instance truncated by a
-    park primitive (:func:`_force_halt_turn` / :func:`_suspend_turn`) so run_child_core
-    refuses to harvest the truncated run as a completion — the fake
-    ``"[Agent 'X' Completed …]"`` wrapper that closes the parent's still-open
-    ``call_agent`` before capture and strands the restore machinery.
-
-    DEDICATED marker — NOT ``_run_interrupted_by_swap`` (set only at the run-loop swap
-    gate) — so ``_blocking_edges`` and the captured ``blocking_calls`` stay
-    byte-identical. ENABLE_STACK_SWAP-gated (flag-off = never stamped)."""
-    if not settings.ENABLE_STACK_SWAP:
-        return
-    inst._park_truncated = True
-
-
 def _stamp_pre_park_state(inst, name: str) -> None:
-    """Freeze-the-stack: record the pre-park state BEFORE any IDLE transition so the
-    capture records SLEEPING/RUNNING (the truth) instead of the IDLE landing.
-    Dual-gated; the stamp must never abort the park."""
-    if settings.park_exact_preservation_active():
+    """Record the pre-park state BEFORE any IDLE transition (BUG_0483 §10).
+
+    The ONE durable "was live at the barrier" trace: the capture's park_state
+    derivation, ``_blocking_edges``' second pass, and run_child_core's harvest guard
+    all key on it. ENABLE_STACK_SWAP-gated (not the freeze gate) because it feeds
+    LIVE-instance predicates; the envelope's state-block read of the stamp stays
+    freeze-gated in ``_capture_instance`` (flag-off byte-identity). The stamp must
+    never abort the park."""
+    if settings.ENABLE_STACK_SWAP:
         try:
             inst._park_state_before = inst.state
         except Exception:  # noqa: BLE001 — the stamp must never abort the park
@@ -2104,16 +2186,16 @@ def _stamp_pre_park_state(inst, name: str) -> None:
 
 
 def _freeze_resume_names(pool) -> Optional[set]:
-    """Pool instance names carrying the freeze resume marker (``_park_resume_needed``).
+    """Pool instance names whose mirrored carrier marks them REISSUE members.
 
-    Keys on the DURABLE carrier mirrored onto the instance at restore (never live
-    state), so it works for normalization passes that run AFTER the envelope is
-    gone (boot-restore). Dual-gated: ``None`` when the freeze gate is off or no
-    member carries the marker — callers treat ``None`` as "nothing to skip"."""
+    Keys on the DURABLE ``_park_state`` carrier mirrored onto the instance at restore
+    (never live state), so it works for normalization passes that run AFTER the envelope
+    is gone (boot-restore). Dual-gated: ``None`` when the freeze gate is off or no
+    member is a REISSUE member — callers treat ``None`` as "nothing to skip"."""
     if not settings.park_exact_preservation_active():
         return None
     return {n for n, i in pool.instances.items()
-            if getattr(i, '_park_resume_needed', None) is True} or None
+            if getattr(i, '_park_state', None) == ParkState.REISSUE.value} or None
 
 
 def _force_halt_turn(pool, inst, name: str, *, skip_call_agent: bool = False) -> Optional[str]:
@@ -2132,7 +2214,6 @@ def _force_halt_turn(pool, inst, name: str, *, skip_call_agent: bool = False) ->
     Returns ``None`` when it was ALREADY halted before this call, i.e. a genuine
     pre-existing (manual/compression) halt the snapshot must preserve.
     """
-    _mark_park_truncated(inst)
     _stamp_pre_park_state(inst, name)
     _kill_instance_tools(pool, name)
     halted = getattr(pool, '_halted_instances', None)
@@ -2166,9 +2247,9 @@ def _suspend_turn(pool, inst, name: str) -> None:
     tools (same M4 teardown, so nothing still-writing can emit a result for a turn we are
     checkpointing), transitions it to ``IDLE`` at the turn boundary (so its wedged run
     thread unwinds at the swap-latch exactly as a force-halt does), but leaves the trailing
-    unanswered tool call OPEN so the capture records it as ``pending_tool_call`` and the
-    job-resume path re-dispatches it — completing the turn against its real result instead
-    of closing it with a killed-result and re-driving from a poisoned point.
+    unanswered tool call OPEN so the capture's ledger records it as an ``async_tool`` op
+    and the re-drive driver re-dispatches it — completing the turn against its real result
+    instead of closing it with a killed-result and re-driving from a poisoned point.
 
     A park-suspend is transient (the run loop is already stopped at the swap boundary), so
     — mirroring the BUG_0377 ``was_already_halted`` rule — it is NOT added to
@@ -2177,7 +2258,6 @@ def _suspend_turn(pool, inst, name: str) -> None:
     Returns ``None`` always: unlike a newly-forced force-halt there is nothing to exclude
     from the captured halted-set.
     """
-    _mark_park_truncated(inst)
     _stamp_pre_park_state(inst, name)
     _kill_instance_tools(pool, name)
     halted = getattr(pool, '_halted_instances', None)
@@ -2200,11 +2280,6 @@ def _suspend_turn(pool, inst, name: str) -> None:
             pass
     if was_already_halted:
         logger.debug('[STACK_SWAP] leaf %s suspended but already halted (durable halt preserved)', name)
-    # Signal to capture: this is a resumable leaf, record pending tool call + suspend marker.
-    try:
-        inst._suspended_park = True
-    except Exception:  # noqa: BLE001 — attribute set must never abort the park
-        logger.debug('[STACK_SWAP] could not mark %s as park-suspended', name, exc_info=True)
     return None
 
 
@@ -2277,6 +2352,31 @@ def _clear_pool_state(pool) -> None:
 
 
 def park_active_stack(
+    pool,
+    *,
+    trigger: str = 'swap',
+    stack_id: Optional[str] = None,
+    grace_seconds: Optional[float] = None,
+    kv_saver=None,
+    sleeper=time.sleep,
+    clock=time.monotonic,
+    persist_active: bool = False,
+) -> Optional[SnapshotEnvelope]:
+    """Public park entry — BUG_0483 A1 (§9.4) serializes it behind the per-pool
+    swap barrier: a second concurrent park from another thread short-circuits to
+    ``None`` (idempotent no-op) instead of interleaving two barriers over one
+    pool. Same-thread re-entry (``swap_stack`` -> park) proceeds. See
+    :func:`_swap_guarded`; the full park sequence is documented on
+    :func:`_park_active_stack_impl`."""
+    with _swap_guarded(pool) as owned:
+        if not owned:
+            return None
+        return _park_active_stack_impl(
+            pool, trigger=trigger, stack_id=stack_id, grace_seconds=grace_seconds,
+            kv_saver=kv_saver, sleeper=sleeper, clock=clock, persist_active=persist_active)
+
+
+def _park_active_stack_impl(
     pool,
     *,
     trigger: str = 'swap',
@@ -2409,7 +2509,7 @@ def park_active_stack(
     # 5. Capture the snapshot (read-only copy-out) — this is the retained-in-memory
     #    envelope used for rollback if the subsequent activation fails.
     env = capture_fleet_snapshot(pool, trigger=trigger, stack_id=stack_id, kv_saver=kv_saver,
-                                 exclude_halted=forced_new)
+                                 exclude_halted=forced_new, pop_approvals=True)
     if env is None:
         # capture_fleet_snapshot is itself gated; a flip between our gate check and here
         # (or an empty pool) yields None. The fleet was latched + any wedged turns force-
@@ -2498,7 +2598,7 @@ def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = Fal
 
     ``resume_on_activate=True`` hands freeze-the-stack re-driving to a background driver
     (the headless kick is a blocking full turn, so it must never run inline on the caller's
-    thread) for envelope members captured mid-turn (``resume_needed``). Call sites that own
+    thread) for envelope members captured mid-turn (``park_state == REISSUE``). Call sites that own
     the resumed stack's continuation pass it explicitly (boot, swap target, UI stack-resume,
     headless job restore); the swap ROLLBACK activation must NOT pass it.
     """
@@ -2531,7 +2631,7 @@ def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = Fal
     # captured mid-turn; it runs on its own thread (the headless kick is a blocking full
     # turn). Lazy import breaks the snapshot <-> park_resume <-> job_driver cycle.
     if resume_on_activate and settings.park_exact_preservation_active():
-        if any(getattr(snap, 'resume_needed', False) is True
+        if any(snap.park_state == ParkState.REISSUE.value
                for snap in envelope.instances.values()):
             from agent_cascade import park_resume
             park_resume.spawn_resume_driver(pool, envelope)
@@ -2569,6 +2669,28 @@ def _prevalidate_target(pool, target_stack_id: str,
 
 
 def swap_stack(
+    pool,
+    target_stack_id: str,
+    target_snapshot_id: Optional[str] = None,
+    *,
+    trigger: str = 'swap',
+    **park_kwargs,
+) -> None:
+    """Public swap entry — BUG_0483 A1 (§9.4) serializes it behind the per-pool
+    swap barrier: a second concurrent swap/park from another thread short-circuits
+    (idempotent no-op) instead of interleaving barriers over one pool. The
+    pre-validate-before-park guarantee and the rollback contract are documented on
+    :func:`_swap_stack_impl`. The inner ``park_active_stack`` call is a same-thread
+    re-entry and proceeds under the same barrier ownership.
+    """
+    with _swap_guarded(pool) as owned:
+        if not owned:
+            return
+        _swap_stack_impl(pool, target_stack_id, target_snapshot_id,
+                         trigger=trigger, **park_kwargs)
+
+
+def _swap_stack_impl(
     pool,
     target_stack_id: str,
     target_snapshot_id: Optional[str] = None,
@@ -2804,19 +2926,27 @@ def delete_snapshot(pool, stack_id: str, snapshot_id: str) -> Dict[str, Any]:
     """
     from datetime import datetime
 
-    from agent_cascade.session_file import write_session_file
-    _path, sf = _find_root_session_for_stack(pool, stack_id)
-    if sf is None:
-        raise ValueError(f'unknown stack {stack_id!r}')
-    raw = sf.stack_state
-    if not isinstance(raw, dict) or not raw:
-        raise ValueError(f'unknown stack {stack_id!r}')
-    if raw.get('snapshot_id') != snapshot_id:
-        raise ValueError(f'unknown snapshot {snapshot_id!r} in stack {stack_id!r}')
-    sf.stack_state = {}
-    sf.last_update = datetime.now().isoformat()
-    write_session_file(sf, _path.parent)
-    return {'stack_id': stack_id, 'snapshot_id': snapshot_id, 'removed_stack': True}
+    from agent_cascade.session_file import locked_session_rmw, write_session_file
+
+    # BUG_0483 A7 (§9.5): resolve -> validate -> clear -> write is ONE locked RMW
+    # pass on the pool's sessions dir — the same dir _find_root_session_for_stack
+    # scans — so the check and the clear-write cannot interleave with a concurrent
+    # manifest writer. A ValueError from the mutator propagates unchanged.
+    def _rmw() -> Dict[str, Any]:
+        _path, sf = _find_root_session_for_stack(pool, stack_id)
+        if sf is None:
+            raise ValueError(f'unknown stack {stack_id!r}')
+        raw = sf.stack_state
+        if not isinstance(raw, dict) or not raw:
+            raise ValueError(f'unknown stack {stack_id!r}')
+        if raw.get('snapshot_id') != snapshot_id:
+            raise ValueError(f'unknown snapshot {snapshot_id!r} in stack {stack_id!r}')
+        sf.stack_state = {}
+        sf.last_update = datetime.now().isoformat()
+        write_session_file(sf, _path.parent)
+        return {'stack_id': stack_id, 'snapshot_id': snapshot_id, 'removed_stack': True}
+
+    return locked_session_rmw(_sessions_dir(pool), _rmw)
 
 
 def maybe_autosave_on_task_end(pool, instance_name: str) -> None:

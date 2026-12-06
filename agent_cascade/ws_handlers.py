@@ -316,6 +316,11 @@ class WsMessageHandler:
         self._session_lock = session_lock
         self.app = app  # Store app reference for security handler wiring
         self.client_id = client_id
+        # Strong refs to fire-and-forget asyncio tasks spawned by this handler.
+        # The event loop only keeps weak references, so a task with no strong
+        # reference can be GC'd mid-execution (e.g. before its latch-release
+        # completes) — keeping it here and discarding on done prevents that.
+        self._background_tasks: set = set()
 
     # ── High-level command logging ────────────────────────────────────────
     # High-impact lifecycle/control commands; dispatch logs these with the
@@ -972,35 +977,6 @@ class WsMessageHandler:
                 logger.exception('[JOB] failed to schedule /quick start swap to UI')
         return _on_job_start
 
-    def _start_resumed_chain_thread(self, leaf_name: str, blocking_calls: list, loop) -> None:
-        """Launch streaming bottom-up chain continuation on a daemon thread."""
-        gen_id = self._start_generation()
-        ui_cfg = dict(self.session.get('generate_cfg') or {})
-
-        def _worker():
-            try:
-                from agent_cascade.job_driver import resume_restored_chain
-                resume_restored_chain(
-                    self.agent_pool,
-                    leaf_name,
-                    blocking_calls,
-                    ui_cfg,
-                    send_queue=self.send_queue,
-                    loop=loop,
-                )
-            except Exception:
-                logger.exception('[JOB] streaming chain resume failed for %s', leaf_name)
-            finally:
-                with self._session_lock:
-                    if self.session.get('generation_id') == gen_id:
-                        self.session['generating'] = False
-
-        threading.Thread(
-            target=_worker,
-            name=f'quick-resume-{leaf_name}',
-            daemon=True,
-        ).start()
-
     def _make_quick_on_complete(self, loop) -> Callable[[dict], None]:
         """Build the ``/quick`` job-completion callback bound to the UI event loop.
 
@@ -1017,7 +993,8 @@ class WsMessageHandler:
         **only when the current session target is no longer a live pool instance** (a
         still-valid child session must never be downgraded), pushes the job result as a
         ghost message, refreshes the UI state, and — if an interrupted chain needs to
-        continue — launches streaming chain resumption on the leaf.
+        continue — leaves the streaming continuation to the re-drive driver spawned by
+        ``run_job`` (BUG_0483 §10: single wake source).
         """
         def _on_job_done(result: dict) -> None:
             try:
@@ -1034,7 +1011,6 @@ class WsMessageHandler:
                 main_name = result.get('main_stack_root')
                 will_resume = bool(result.get('will_resume'))
                 resume_leaf = result.get('resume_leaf')
-                blocking_calls = list(result.get('blocking_calls') or [])
 
                 async def _push():
                     # Re-sync routing identity BEFORE pushing so the ghost target and the
@@ -1048,9 +1024,31 @@ class WsMessageHandler:
                             and main_name in self.agent_pool.instances):
                         self.session['session_name'] = main_name
                     target = self._resolve_instance_name({})
-                    if will_resume and resume_leaf and self.agent_pool and resume_leaf in self.agent_pool.instances:
+                    # BUG_0483: the ``generating`` latch gates message
+                    # intake, so the gate-ON driver must RELEASE it when its drive
+                    # settles — run_job hands back ``resume_done`` (set exactly
+                    # once, up front on the spawn-failure path) and a small task
+                    # waits on it, then clears under the session lock. With the
+                    # gate OFF no driver runs, so never set the latch (the retired
+                    # _start_resumed_chain_thread used to clear it).
+                    resume_done = result.get('resume_done')
+                    if (settings.park_exact_preservation_active()
+                            and will_resume and resume_leaf
+                            and self.agent_pool and resume_leaf in self.agent_pool.instances):
                         with self._session_lock:
                             self.session['generating'] = True
+                        if resume_done is not None:
+                            async def _release_latch():
+                                await asyncio.to_thread(resume_done.wait)
+                                with self._session_lock:
+                                    self.session['generating'] = False
+                            # Hold a strong ref: the loop keeps only weak refs to
+                            # tasks, so an unreferenced fire-and-forget task can be
+                            # GC'd before it clears the latch, stranding the UI in
+                            # 'generating' forever.
+                            _task = asyncio.create_task(_release_latch())
+                            self._background_tasks.add(_task)
+                            _task.add_done_callback(self._background_tasks.discard)
                     else:
                         with self._session_lock:
                             self.session['generating'] = False
@@ -1061,8 +1059,9 @@ class WsMessageHandler:
                     })
                     # Force-resync the (now-correct) session so its chat re-renders.
                     await self.handle_request_state({WsEnvelope.INSTANCE: target})
-                    if will_resume and resume_leaf and self.agent_pool and resume_leaf in self.agent_pool.instances:
-                        self._start_resumed_chain_thread(resume_leaf, blocking_calls, loop)
+                    # BUG_0483 (§10): the streaming resume driver is spawned by
+                    # run_job itself (5b, WS-wired branch) — on_complete only does the
+                    # UI resync; the retired quick-resume thread is deleted.
 
                 coro = _push()
                 try:
@@ -1341,7 +1340,7 @@ class WsMessageHandler:
             else:
                 try:
                     # UI stack-resume of a frozen stack: the re-drive driver is the
-                    # sole wake source for resume_needed members.
+                    # sole wake source for REISSUE members.
                     await asyncio.to_thread(snapshot.activate_stack, pool, env,
                                             resume_on_activate=True)
                     snapshot.normalize_boot_restore_states(pool)   # match boot (api_server.py)

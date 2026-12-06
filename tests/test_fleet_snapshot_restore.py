@@ -1201,7 +1201,7 @@ class TestCadenceAutosave:
         assert len(calls) == 0
 
 
-def test_every_captured_field_key_is_read_back_at_restore(pool):
+def test_every_captured_field_key_is_read_back_at_restore(pool, monkeypatch):
     """Mirror-pair guard: the hand-maintained _capture_instance <->
     _instantiate_instance pair must stay in lock-step.
 
@@ -1215,6 +1215,12 @@ def test_every_captured_field_key_is_read_back_at_restore(pool):
                            EXACT partition of every captured 'block.key', and the two
                            sets are disjoint. A new capture key that is neither read
                            back nor deferred fails this.
+      (e) flat QPL pin   — BUG_0483 §9.1: the two FLAT freeze fields
+                           (park_state/pending_op_ledger, no 'block.' structure) are
+                           value-validated, survive the to_dict/from_dict round-trip,
+                           re-bind onto the inst._park_state carrier when the gate is
+                           ON, and are OMITTED from to_dict when it is OFF
+                           (byte-identical flag-off envelope).
 
     log and kv are passed into _capture_instance as arguments and carried through
     verbatim; they are not blocks the capture body builds, so they are excluded from
@@ -1260,3 +1266,18 @@ def test_every_captured_field_key_is_read_back_at_restore(pool):
         f'unaccounted captured keys={sorted(all_captured - accounted)}; '
         f'stale read/deferred entries={sorted(accounted - all_captured)}'
     )
+
+    # (e) flat QPL pin (BUG_0483 §9.1) — the two flat freeze fields.
+    assert snap.park_state in (snapshot.ParkState.IDLE_PARKED.value,
+                               snapshot.ParkState.REISSUE.value)
+    assert isinstance(snap.pending_op_ledger, list)
+    rebound = snapshot.InstanceSnapshot.from_dict(json.loads(json.dumps(snap.to_dict())))
+    assert rebound.park_state == snap.park_state
+    assert rebound.pending_op_ledger == snap.pending_op_ledger
+    # Gate ON (autouse _enable_swap + PARK_EXACT_PRESERVATION default): the durable
+    # park_state re-binds onto the live instance carrier read at (b).
+    assert getattr(restored, '_park_state', None) == snap.park_state
+    # Gate OFF: to_dict omits BOTH freeze fields — the byte-identical legacy payload.
+    monkeypatch.setattr(settings, 'PARK_EXACT_PRESERVATION', False)
+    raw_off = snap.to_dict()
+    assert 'park_state' not in raw_off and 'pending_op_ledger' not in raw_off

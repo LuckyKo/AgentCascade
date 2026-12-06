@@ -348,6 +348,7 @@ def _ensure_session_file_for_log(log_path: str, log_dir: Path) -> None:
     try:
         from agent_cascade.session_file import (
             SessionFile,
+            locked_session_rmw,
             session_file_path,
             session_files_dir_for_log_dir,
             write_session_file,
@@ -365,11 +366,20 @@ def _ensure_session_file_for_log(log_path: str, log_dir: Path) -> None:
             return
         if metadata.get('parent_instance'):
             return            # subagent log → no manifest (BUG_0478 root-only minting)
-        write_session_file(
-            SessionFile.from_metadata(session_id=p.stem, metadata=metadata,
-                                      active_log_path=str(p)),
-            sessions_dir,
-        )
+
+        def _rmw():
+            # BUG_0483 A7 (§9.5): the check-then-mint is re-verified under the
+            # sessions-dir lock, so two concurrent loaders cannot interleave into a
+            # duplicate mint, and the write cannot drop a concurrent RMW's fields.
+            if session_file_path(sessions_dir, p.stem).exists():
+                return        # another loader minted it while we read line-1
+            write_session_file(
+                SessionFile.from_metadata(session_id=p.stem, metadata=metadata,
+                                          active_log_path=str(p)),
+                sessions_dir,
+            )
+
+        locked_session_rmw(sessions_dir, _rmw)
     except Exception as e:
         logger.debug(f"Lazy session-file upgrade skipped for {log_path}: {e}")
 
@@ -1483,7 +1493,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     if agent_pool and boot_stack_env is not None:
         try:
             # Boot restore of a frozen stack: the re-drive driver is the sole wake
-            # source for resume_needed members (they land SLEEPING, skipped by the
+            # source for REISSUE members (they land SLEEPING, skipped by the
             # normalization pass below).
             snapshot.activate_stack(agent_pool, boot_stack_env, resume_on_activate=True)
             # A boot-restore has no live run threads, so normalize any

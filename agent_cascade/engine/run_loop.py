@@ -167,13 +167,26 @@ class RunLoopMixin:
                 if _ac_settings.ENABLE_STACK_SWAP:
                     _swap_pending = getattr(self.pool, '_pending_swap_event', None)
                     _identity_lost = instance is not getattr(self.pool, 'instances', {}).get(inst_name)
-                    if (_swap_pending is not None and _swap_pending.is_set()) or _identity_lost:
+                    # BUG_0483 A1 (§9.4): a park/swap barrier is owned (capture/clear
+                    # window) — wind down at the boundary instead of racing the clear.
+                    # Strict `is True`: a MagicMock pool default must not read as held.
+                    _swap_busy = getattr(self.pool, '_swap_in_progress', False) is True
+                    if ((_swap_pending is not None and _swap_pending.is_set())
+                            or _identity_lost or _swap_busy):
                         logger.debug('[STACK_SWAP] %s stopping at turn boundary '
-                                     '(swap pending or identity lost)', inst_name)
-                        # BUG_0471 Change 1: mark this run as swap-truncated so run_child_core
-                        # knows a harvest here is not a completed child (see ChildAgentInterruptedBySwap).
-                        # Gated by the ENABLE_STACK_SWAP wrapper at this gate, so flag-off is inert.
-                        instance._run_interrupted_by_swap = True
+                                     '(swap pending, identity lost, or barrier busy)', inst_name)
+                        # BUG_0483 (§10): stamp the ONE durable "was live at the barrier"
+                        # trace (_park_state_before — the marker trio is deleted) so the
+                        # capture's park_state derivation flags this member REISSUE and
+                        # run_child_core refuses to harvest the truncated run as a
+                        # completion (see ChildAgentInterruptedBySwap). Gated by the
+                        # ENABLE_STACK_SWAP wrapper at this gate, so flag-off is inert.
+                        # Hand-stamped rather than via snapshot._stamp_pre_park_state:
+                        # this gate is already inside the ENABLE_STACK_SWAP check and
+                        # ``instance`` is the live, writable loop object — the helper's
+                        # flag re-check and never-abort guard exist for the park/capture
+                        # path, where the instance may be detached.
+                        instance._park_state_before = instance.state
                         break
 
                 # Track current turn on instance for system_info tool access
@@ -759,28 +772,17 @@ class RunLoopMixin:
         self._discard_stale_permit(instance, instance.instance_name,
                                    context='run() entry stale permit', action='drop-stale-guard')
         instance._compression_suspended_at = 0.0  # Reset per-run suspension marker (BUG-4/8 exit-finally)
-        # BUG_0471 Change 1: clear the swap-interrupt marker at run start so a reused/re-run
-        # instance never carries a stale marker. Gated like the swap gate for flag-off byte-identity:
-        # it is only ever SET under ENABLE_STACK_SWAP, and all readers use getattr(..., False), so a
-        # missing attribute reads False — consistent to leave gated.
-        if _ac_settings.ENABLE_STACK_SWAP:
-            instance._run_interrupted_by_swap = False
-        # BUG_0471 REOPEN: run_child_core READS _park_truncated unconditionally (the guard leg), so
-        # the run-start reset must ALSO be unconditional — a live ENABLE_STACK_SWAP ON->OFF toggle on
-        # a persisted instance would otherwise leave a stale True, and the guard leg (which keys on the
-        # marker alone) would then refuse a NORMAL completion
-        # and strand the parent on an open call_agent. Mirrors the _preserve_waiting_ancestor reset below.
-        instance._park_truncated = False
         # BUG_0471 POLISH: _run_finalize READS _preserve_waiting_ancestor unconditionally, so the
         # run-start reset must ALSO be unconditional. A live ENABLE_STACK_SWAP ON->OFF toggle on a
         # persisted instance would otherwise leave a stale True and mis-finalize a later run to
         # SLEEPING. Setting it False is inert when swap is off (nothing ever sets it True then).
         instance._preserve_waiting_ancestor = False
-        # The park primitives STAMP _park_state_before (the pre-park state the capture records
-        # as the envelope state) under the freeze flag, but the capture-side READ is not gated
-        # by it — so a live freeze ON->OFF toggle would let a stale stamp from an earlier park
-        # feed a later capture. Reset unconditionally, like the two markers above; inert when
-        # the flag is off (nothing ever stamps it then, and the field already defaults to None).
+        # The park primitives and the run-loop swap gate STAMP _park_state_before (the
+        # pre-park state the capture records as the envelope state and every barrier trace
+        # reads), but the capture-side READ is freeze-gated — so a live freeze ON->OFF
+        # toggle would let a stale stamp from an earlier park feed a later capture. Reset
+        # unconditionally, like the _preserve_waiting_ancestor reset above; inert when the
+        # flag is off (nothing ever stamps it then, and the field already defaults to None).
         instance._park_state_before = None
 
     def _run_acquire_initial_slot(self, instance: AgentInstance) -> bool:

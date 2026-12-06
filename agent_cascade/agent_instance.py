@@ -297,28 +297,25 @@ class AgentInstance:
     _token_warned_90: bool = False  # 90% token warning already emitted this run
     _token_final_fired: bool = False  # Final token-budget cut already fired this run
     _token_last_warn_past: int = 0  # Last logged token "past" count (debounce for warnings)
-    # BUG_0471: swap-park / ancestor-preservation runtime state, written by run_loop
+    # BUG_0471/0483: swap-park / ancestor-preservation runtime state, written by run_loop
     # (_run_preflight reset + swap-gate / clean-exit sets). MUST be declared here — the
     # write sites assign to them directly, so undeclared attributes raise AttributeError
     # on this slotted dataclass (a fresh AgentInstance crashes at _run_preflight).
     # Default False → flag-off / no-swap paths are byte-identical.
-    _run_interrupted_by_swap: bool = False  # set True at the swap gate when a nested call_agent child is parked mid-run
     _preserve_waiting_ancestor: bool = False  # set True on the swap-interrupt clean-exit so _run_finalize preserves the ancestor SLEEPING
-    # BUG_0471 REOPEN: set True by snapshot._mark_park_truncated when a park primitive truncates
-    # this run, so run_child_core refuses to harvest it as "Completed" (see that helper's docstring
-    # for the DEDICATED-marker / byte-identity rationale).
-    _park_truncated: bool = False
-    # Freeze-the-stack resume carriers: mirror the DURABLE captured resume point onto the
-    # live instance (written by snapshot._instantiate_instance at restore, read by the
-    # normalization passes and the park_resume re-drive driver). Declared here because
-    # AgentInstance is a slotted dataclass — undeclared attributes raise AttributeError on
-    # assignment. Defaults keep flag-off / no-park paths byte-identical.
-    _park_resume_needed: bool = False  # this member was frozen mid-turn and must be re-driven
-    _park_resume_boundary: Optional[str] = None  # awaiting_llm | open_tool_call | security_await
-    _park_open_tool_calls: Optional[List[dict]] = None  # captured {name, function_id, arguments}
-    _park_pending_security_rid: Optional[str] = None  # captured approval request id (observability)
-    _park_resume_driven: bool = False  # consume-once mark: the driver has re-driven this member
+    # BUG_0483 (§10): the park-marker trio (_run_interrupted_by_swap / _park_truncated /
+    # _suspended_park) and the freeze resume carriers (_park_resume_needed /
+    # _park_resume_boundary / _park_open_tool_calls / _park_pending_security_rid /
+    # _park_resume_driven) are DELETED — the durable QPL classification (snapshot
+    # ``park_state`` + ``pending_op_ledger``) supersedes them. What remains:
+    # _park_state_before is the ONE durable "was live at the barrier" trace (stamped by
+    # snapshot._stamp_pre_park_state and the run-loop swap gate; read by the capture's
+    # park_state derivation, _blocking_edges' second pass, and run_child_core's harvest
+    # guard); _park_state mirrors the DURABLE captured park_state onto the live instance
+    # (written by snapshot._instantiate_instance under the freeze gate, read by
+    # _freeze_resume_names in the boot path's normalization passes).
     _park_state_before: Optional[AgentState] = None  # pre-park state stamped before any IDLE transition
+    _park_state: Optional[str] = None  # mirrored snapshot park_state ('idle_parked' | 'reissue'); None until restore
     _current_turn: int = field(default=0)  # Current turn number during execution (for system_info display)
     _turn_consumed: bool = field(
         default=False
@@ -365,12 +362,6 @@ class AgentInstance:
     # dropped → over-offer on reload). Seeded from the replayed marker count on session reload
     # (pool/session_io) so post-reload discriminators continue past the existing ones.
     _mcp_unload_seq: int = field(default=0)  # count of MCP unload markers emitted this instance
-    # BUG_0465: the single pending tool call of a park-SUSPENDED leaf, attached by
-    # restore_fleet_snapshot Phase 5f so the job-resume path can re-dispatch it. MUST be a
-    # declared field: this dataclass is slots=True, so an undeclared attribute would raise
-    # AttributeError on the Phase 5f attach and silently drop the re-dispatch. None by
-    # default → non-suspended instances (and the flag-OFF path) are byte-identical.
-    _pending_tool_call: Optional[Dict[str, Any]] = None
     compression_summary: Optional[str] = None  # Current cumulative summary (if any)
     _compression_lock: threading.RLock = field(
         default_factory=threading.RLock)  # RLock: recovery paths may re-acquire via instance_conversations.__setitem__

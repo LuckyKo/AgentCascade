@@ -557,26 +557,36 @@ def _update_session_manifest_after_rotation(
     """
     from pathlib import Path
 
-    from agent_cascade.session_file import (SessionFile, resolve_session_file,
-                                           session_files_dir_for_log_dir, write_session_file)
+    from agent_cascade.session_file import (SessionFile, locked_session_rmw,
+                                            resolve_session_file,
+                                            session_files_dir_for_log_dir, write_session_file)
 
     try:
-        sf = resolve_session_file(old_log_path)
-        if sf is None:
-            if is_subagent:
-                return            # subagent log → no manifest (BUG_0478 root-only)
-            sf = SessionFile.from_metadata(
-                session_id=session_id, metadata=new_metadata, active_log_path=old_log_path)
-        sf.active_log_path = new_log_path
-        if old_log_path not in sf.chapter_log_paths:
-            sf.chapter_log_paths.append(old_log_path)
-        if new_metadata.get('l2_spine'):
-            sf.l2_spine = list(new_metadata['l2_spine'])
-        if new_metadata.get('caption'):
-            sf.caption = new_metadata['caption']
-        if new_metadata.get('display_name'):
-            sf.display_name = new_metadata['display_name']
-        write_session_file(sf, session_files_dir_for_log_dir(Path(new_log_path).parent))
+        sessions_dir = session_files_dir_for_log_dir(Path(new_log_path).parent)
+
+        # BUG_0483 A7 (§9.5): resolve -> mutate -> write is ONE locked RMW on the
+        # sessions dir, so a concurrent manifest writer cannot drop the rotation's
+        # repoint (lost update). The lock is a leaf (plain file I/O only) and is
+        # taken here — AFTER the rotation's conversation step — never before.
+        def _rmw():
+            sf = resolve_session_file(old_log_path)
+            if sf is None:
+                if is_subagent:
+                    return            # subagent log → no manifest (BUG_0478 root-only)
+                sf = SessionFile.from_metadata(
+                    session_id=session_id, metadata=new_metadata, active_log_path=old_log_path)
+            sf.active_log_path = new_log_path
+            if old_log_path not in sf.chapter_log_paths:
+                sf.chapter_log_paths.append(old_log_path)
+            if new_metadata.get('l2_spine'):
+                sf.l2_spine = list(new_metadata['l2_spine'])
+            if new_metadata.get('caption'):
+                sf.caption = new_metadata['caption']
+            if new_metadata.get('display_name'):
+                sf.display_name = new_metadata['display_name']
+            write_session_file(sf, sessions_dir)
+
+        locked_session_rmw(sessions_dir, _rmw)
     except Exception as e:
         logger.warning(f"Session-manifest update after chapter rotation failed for "
                        f"'{session_id}' (non-fatal): {e}")

@@ -567,6 +567,7 @@ class AgentInstanceLogger:
             from pathlib import Path
             from agent_cascade.session_file import (
                 SessionFile,
+                locked_session_rmw,
                 session_files_dir_for_log_dir,
                 write_session_file,
             )
@@ -581,7 +582,14 @@ class AgentInstanceLogger:
                 metadata=self.data['metadata'],
                 active_log_path=self.log_path,
             )
-            write_session_file(manifest, session_files_dir_for_log_dir(log_path.parent))
+            sessions_dir = session_files_dir_for_log_dir(log_path.parent)
+
+            def _rmw():
+                # BUG_0483 A7 (§9.5): the mint runs under the sessions-dir lock so it
+                # cannot interleave with a concurrent manifest RMW on the same dir.
+                write_session_file(manifest, sessions_dir)
+
+            locked_session_rmw(sessions_dir, _rmw)
         except Exception as e:
             logger.warning(f"Session-file mint (non-critical) for {self.instance_name}: {e}")
 

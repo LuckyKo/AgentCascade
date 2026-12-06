@@ -12,7 +12,7 @@ from agent_cascade.agent_instance import AgentState
 from agent_cascade.engine.turn_setup import TurnSetupMixin
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, SYSTEM, USER, FunctionCall, Message
 from agent_cascade.ws_handlers import MsgType, WsEnvelope, WsMessageHandler
-from tests._snapshot_fleet_double import (LoggerDouble, PoolDouble, make_instance,
+from tests._snapshot_fleet_double import (KV_TS, LoggerDouble, PoolDouble, make_instance,
                                           point_sessions_dir, register, seed_root_manifest,
                                           write_jsonl)
 
@@ -30,21 +30,24 @@ def _open_call_agent_conv(inst_name: str, child_name: str, call_id: str):
         Message(
             role=ASSISTANT,
             content='',
-            function_call=FunctionCall(name='call_agent', arguments=f'{{"instance": "{child_name}"}}'),
+            function_call=FunctionCall(name='call_agent', arguments=f'{{"instance_name": "{child_name}"}}'),
             extra={'function_id': call_id},
         ),
     ]
 
 
-def test_park_and_restore_preserves_call_agent_on_root_and_branches(tmp_path):
-    """Root/Branch keep their open call_agent across park; Leaf's tool call stays OPEN (suspended).
+def test_park_and_restore_preserves_call_agent_on_root_and_branches(tmp_path, monkeypatch):
+    """Root/Branch keep their open call_agent across park; Leaf's tool call stays OPEN
+    and is recorded on the snapshot as a QPL ledger op (BUG_0483 §9).
 
-    Under ``SUSPEND_NESTED_CHAIN_ON_PARK`` (ON by default) the deepest in-flight leaf is
-    SUSPENDED, not force-halted: its trailing tool call is left unanswered and recorded on the
-    snapshot (``suspended`` + ``pending_tool_call``) for resumable re-drive instead of being
-    closed with a killed-tool-result. INTENTIONAL contract change: this test previously asserted
+    The deepest in-flight leaf is not force-halted: its trailing tool call is left
+    unanswered and captured in ``pending_op_ledger`` as an ``async_tool`` op carrying
+    the re-dispatchable core plus the A6 consume-once flag, with ``park_state``
+    ``reissue`` — the restore driver re-dispatches it instead of closing it with a
+    killed-tool-result. INTENTIONAL contract change: this test previously asserted
     the leaf tool WAS closed at park -- the old buggy behavior this fix removes.
     """
+    monkeypatch.setattr('agent_cascade.settings.PARK_EXACT_PRESERVATION', True)
     pool = PoolDouble(log_dir=tmp_path)
     pool.get_instance = lambda n: pool.instances.get(n)
     root = make_instance('root', agent_class='orchestrator', depth=0, cfg=None)
@@ -73,8 +76,8 @@ def test_park_and_restore_preserves_call_agent_on_root_and_branches(tmp_path):
     env = snapshot.park_active_stack(pool, trigger='job')
     assert env is not None
 
-    # Pre-clear: park must NOT have closed call_agent on root or branch. Under the flag-ON
-    # suspend path the leaf's tool call ALSO stays open (recorded on the snapshot for
+    # Pre-clear: park must NOT have closed call_agent on root or branch. The QPL capture
+    # leaves the leaf's tool call open too (recorded on the snapshot's ledger for
     # re-drive), so no FUNCTION is appended to the leaf either.
     assert not any(getattr(m, 'role', None) == FUNCTION for m in root.conversation), (
         f'root call_agent was spuriously closed on park: {root.conversation}'
@@ -83,13 +86,21 @@ def test_park_and_restore_preserves_call_agent_on_root_and_branches(tmp_path):
         f'branch call_agent was spuriously closed on park: {branch.conversation}'
     )
     assert not any(getattr(m, 'role', None) == FUNCTION for m in leaf.conversation), (
-        f'leaf tool was spuriously closed on park (suspend leaves it open): {leaf.conversation}'
+        f'leaf tool was spuriously closed on park (re-drive leaves it open): {leaf.conversation}'
     )
     leaf_snap = env.instances['leaf']
-    assert leaf_snap.suspended is True, f'leaf not marked suspended; suspended={leaf_snap.suspended}'
-    ptc = leaf_snap.pending_tool_call
-    assert ptc is not None and ptc.get('function_id') == 'call_leaf_tool', (
-        f'leaf pending tool call not recorded on snapshot; pending_tool_call={ptc}'
+    assert leaf_snap.park_state == snapshot.ParkState.REISSUE.value, (
+        f'leaf not marked reissue; park_state={leaf_snap.park_state}'
+    )
+    ops = leaf_snap.pending_op_ledger
+    assert len(ops) == 1 and ops[0]['kind'] == 'async_tool', (
+        f'leaf open tool call not recorded as async_tool ledger op; ledger={ops}'
+    )
+    assert ops[0]['name'] == 'shell_cmd' and ops[0]['function_id'] == 'call_leaf_tool', (
+        f'ledger op does not carry the leaf tool call core; op={ops[0]}'
+    )
+    assert ops[0]['resolved_on_restore'] is False, (
+        f'fresh ledger op must be unconsumed (A6); op={ops[0]}'
     )
 
     snapshot.activate_stack(pool, env, gate_checked=True, normalize_states=True)
@@ -99,16 +110,20 @@ def test_park_and_restore_preserves_call_agent_on_root_and_branches(tmp_path):
 
 
 def test_resume_restored_chain_kicks_leaf_and_delivers_bottom_up(monkeypatch, tmp_path):
-    """resume_restored_chain kicks the leaf, then delivers its real answer BOTTOM-UP.
+    """park_resume.resume_parked_chain kicks the REISSUE leaf, then delivers its real
+    answer BOTTOM-UP (BUG_0483 §9).
 
-    The BUG_0471 F2 contract: the leaf kick bypasses run_child_core, so after the leaf's
+    The driver iterates the envelope's REISSUE members deepest-first and re-dispatches
+    their open ops; the leaf kick bypasses run_child_core, so after the leaf's
     continuation lands, its REAL answer is delivered into branch's open call_agent and
     branch is driven; branch's continuation answer is then delivered into root's open
     call_agent and root is driven. Exactly one delivered FUNCTION result per ancestor,
     carrying the real answer under the open call's function_id — no synthetic/killed
-    placeholders, no duplicates. (The OLD contract left ancestors intact but stranded on
-    dangling open calls; the assertions below fail on it.)
+    placeholders, no duplicates.
     """
+    from agent_cascade import park_resume
+
+    monkeypatch.setattr('agent_cascade.settings.PARK_EXACT_PRESERVATION', True)
     pool = PoolDouble(log_dir=tmp_path)
     pool.get_instance = lambda n: pool.instances.get(n)
     pool.stopped = False
@@ -127,6 +142,24 @@ def test_resume_restored_chain_kicks_leaf_and_delivers_bottom_up(monkeypatch, tm
         register(pool, inst)
     pool.children = {'root': ['branch'], 'branch': ['leaf']}
 
+    # The leaf was cut mid-turn at the barrier: the ONE durable "was live at the barrier"
+    # trace (BUG_0483 §10) makes its snapshot REISSUE with an empty ledger.
+    leaf._park_state_before = AgentState.RUNNING
+
+    def _capture(inst):
+        return snapshot._capture_instance(
+            inst, now_wall=1000.0, now_mono=500.0,
+            log_ref={'path': 'x.jsonl', 'message_count': 0},
+            kv_block=None, display_name=inst.instance_name,
+            birth_stamp=KV_TS, pop_approvals=False)
+
+    envelope = snapshot.SnapshotEnvelope(
+        snapshot_id='s1', stack_id='st1', created_at=1000.0, trigger='swap',
+        instances={n: _capture(i)
+                   for n, i in (('root', root), ('branch', branch), ('leaf', leaf))},
+        pool_state=snapshot.PoolStateSnapshot(),
+    )
+
     calls = []
 
     def _fake_exec(p, name, prompt, ui_cfg=None):
@@ -137,11 +170,7 @@ def test_resume_restored_chain_kicks_leaf_and_delivers_bottom_up(monkeypatch, tm
 
     monkeypatch.setattr('agent_cascade.api_integration_pkg.runner.execute_agent_turn', _fake_exec)
 
-    blocking = [
-        {'parent': 'root', 'child': 'branch'},
-        {'parent': 'branch', 'child': 'leaf'},
-    ]
-    job_driver.resume_restored_chain(pool, 'leaf', blocking)
+    park_resume.resume_parked_chain(pool, envelope)
 
     # Bottom-up kick order: leaf first, then its parent, then the root. No synthetic prompt.
     assert calls == [('leaf', None), ('branch', None), ('root', None)], \
@@ -163,6 +192,12 @@ def test_resume_restored_chain_kicks_leaf_and_delivers_bottom_up(monkeypatch, tm
         assert extra.get('function_id') == fid, f'{name} wrong function_id; extra={extra}'
         assert getattr(hits[0], 'content', None) == answer, \
             f'{name} delivered {getattr(hits[0], 'content', None)!r}, expected {answer!r}'
+
+    # Consume-once (BUG_0483 §9): the members' park_state flipped to idle_parked on the
+    # envelope during the drive, so a second pass over the same envelope is a no-op.
+    park_resume.resume_parked_chain(pool, envelope)
+    assert calls == [('leaf', None), ('branch', None), ('root', None)], \
+        f'second driver pass must be a no-op; got {calls}'
 
 
 def test_swap_stack_normalizes_running_instances_to_idle(tmp_path, monkeypatch):
@@ -243,7 +278,8 @@ def test_kv_verify_arms_endpoint_only_block_and_turn_setup_restores_unlimited_sl
 
 
 def test_quick_on_start_and_on_complete_swap_ui_and_launch_resume(monkeypatch):
-    """_make_quick_on_start swaps UI to job session; _make_quick_on_complete launches resume."""
+    """_make_quick_on_start swaps UI to job session; _make_quick_on_complete resyncs the
+    UI only — the resume driver belongs to run_job's finally-block (BUG_0483 §10)."""
     broadcasts = []
     scheduled = []
 
@@ -281,8 +317,10 @@ def test_quick_on_start_and_on_complete_swap_ui_and_launch_resume(monkeypatch):
     handler._broadcast = _fake_broadcast
     handler.handle_request_state = _fake_req_state
 
-    resumed = []
-    handler._start_resumed_chain_thread = lambda leaf, bc, lp: resumed.append((leaf, bc))
+    from agent_cascade import park_resume
+    spawned = []
+    monkeypatch.setattr(park_resume, 'spawn_resume_driver',
+                        lambda *a, **k: spawned.append((a, k)))
 
     on_start = handler._make_quick_on_start(loop=object())
     on_start('job-quick_123')
@@ -305,7 +343,9 @@ def test_quick_on_start_and_on_complete_swap_ui_and_launch_resume(monkeypatch):
     asyncio.run(scheduled.pop(0))
     assert session['session_name'] == 'root'
     assert session['generating'] is True
-    assert resumed == [('leaf', [{'parent': 'root', 'child': 'leaf'}])]
+    # BUG_0483 §10: the completion handler resyncs the UI only — it must NOT spawn a
+    # resume driver; that is run_job's finally-block job (park_resume.spawn_resume_driver).
+    assert spawned == [], f'on_complete must not spawn a resume driver; got {spawned}'
 
 
 def test_quick_job_uses_settings_agent_class(monkeypatch, tmp_path):
@@ -347,26 +387,29 @@ def test_quick_job_uses_settings_agent_class(monkeypatch, tmp_path):
     assert minted == ['generalist']
 
 
-# ── BUG_0471 Fix A/B — park-side waiting-ancestor preservation (unit pins) ────────
-# Fix A makes _run_finalize keep a swap-interrupted ancestor SLEEPING (waiting) at
-# RUN time; Fix B keeps the swap-broken child's parent->child edge alive across park so
-# Phase 5e does not collapse the ancestor to IDLE on restore. Both fire ONLY on the
-# swap marker (ENABLE_STACK_SWAP-gated), so every non-swap run is byte-identical.
+# ── BUG_0471 — park-side waiting-ancestor preservation (unit pins) ────────────────
+# The run-side finalize keeps a barrier-interrupted ancestor SLEEPING (waiting) at RUN
+# time; the park side keeps the swap-broken child's parent->child edge alive across park
+# so Phase 5e does not collapse the ancestor to IDLE on restore. Both fire ONLY on the
+# _park_state_before barrier stamp (ENABLE_STACK_SWAP-gated), so every non-swap run is
+# byte-identical.
 def test_blocking_edges_second_pass_for_swap_broken_child(monkeypatch):
-    """Fix B unit: an off-active_stack child flagged _run_interrupted_by_swap still emits a
-    parent->child edge, so the parent is recognized as a blocked (skip_names) parent.
+    """An off-active_stack child stamped _park_state_before at the barrier (BUG_0483 §10)
+    still emits a parent->child edge, so the parent is recognized as a blocked
+    (skip_names) parent.
 
-    Non-vacuity: WITHOUT the marker the same off-stack child emits NO edge (the marker is the
-    gate), and WITH the marker but ENABLE_STACK_SWAP off the second pass is also inert (Fix B's
-    gate is ENABLE_STACK_SWAP, aligned with Fix A). Acceptance: swap ON / suspend OFF — the
-    documented-legal combo where Fix A preserves the ancestor SLEEPING — STILL emits the edge.
+    Non-vacuity: WITHOUT the stamp the same off-stack child emits NO edge (the stamp is
+    the gate), and WITH the stamp but ENABLE_STACK_SWAP off the second pass is also inert
+    (the gate is ENABLE_STACK_SWAP, aligned with the run-side finalize). Acceptance: swap
+    ON / suspend OFF — the documented-legal combo where the run-side finalize preserves
+    the ancestor SLEEPING — STILL emits the edge.
     """
     from agent_cascade.snapshot import _blocking_edges
 
     parent = make_instance('bug471_parent', agent_class='orchestrator', depth=0, cfg=None)
     child = make_instance('bug471_child', parent='bug471_parent', depth=1, cfg=None)
     child.state = AgentState.IDLE  # cleanly swap-broken: off-stack, not in-flight
-    child._run_interrupted_by_swap = True
+    child._park_state_before = AgentState.RUNNING  # the barrier stamp (BUG_0483 §10)
     instances = {'bug471_parent': parent, 'bug471_child': child}
     active_stack = [('bug471_parent', 0)]  # child popped off the stack before capture
 
@@ -377,20 +420,20 @@ def test_blocking_edges_second_pass_for_swap_broken_child(monkeypatch):
     # Phase 5e skip_names; re-deriving a set off this just-asserted edge would be vacuous.
 
     # Acceptance (BUG_0471 POLISH #5): swap ON / suspend OFF is the documented-legal combo
-    # where Fix A preserves the ancestor SLEEPING run-side. Fix B's edge MUST still be
+    # where the run-side finalize preserves the ancestor SLEEPING. The edge MUST still be
     # emitted (gate = ENABLE_STACK_SWAP, NOT SUSPEND_NESTED_CHAIN_ON_PARK) — else the
     # preserved-SLEEPING ancestor is dropped park-side and re-strands.
     monkeypatch.setattr('agent_cascade.settings.SUSPEND_NESTED_CHAIN_ON_PARK', False)
     assert {'parent': 'bug471_parent', 'child': 'bug471_child'} in _blocking_edges(instances, active_stack), \
         'edge dropped with SUSPEND_NESTED_CHAIN_ON_PARK off (would re-strand a swap-ON ancestor)'
 
-    # Non-vacuity: same shape WITHOUT the swap marker -> no edge (marker is the gate).
-    del child._run_interrupted_by_swap
+    # Non-vacuity: same shape WITHOUT the barrier stamp -> no edge (stamp is the gate).
+    child._park_state_before = None
     assert _blocking_edges(instances, active_stack) == [], \
-        'edge emitted without the swap marker (not inert)'
+        'edge emitted without the barrier stamp (not inert)'
 
-    # Non-vacuity: the second pass is gated on ENABLE_STACK_SWAP (aligned with Fix A).
-    child._run_interrupted_by_swap = True
+    # Non-vacuity: the second pass is gated on ENABLE_STACK_SWAP.
+    child._park_state_before = AgentState.RUNNING
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
     assert _blocking_edges(instances, active_stack) == [], \
         'edge emitted with ENABLE_STACK_SWAP off (not inert)'
@@ -426,10 +469,11 @@ def test_force_halt_sweep_skips_sleeping_ancestor():
 
 
 def test_extract_instance_output_suppresses_warning_under_swap_marker():
-    """Fix A/B companion (Change 2d) direct unit: extract_instance_output suppresses the
-    'terminated with a tool result' WARNING when the instance carries the swap marker.
+    """extract_instance_output suppresses the 'terminated with a tool result' WARNING when
+    the instance carries the barrier stamp (``_park_state_before``, BUG_0483 §10): a
+    barrier-truncated tail is not a harvestable answer.
 
-    Non-vacuity: without the marker the WARNING still fires (pins non-swap behavior).
+    Non-vacuity: without the stamp the WARNING still fires (pins non-swap behavior).
     """
     from agent_cascade.compression.helpers import extract_instance_output
 
@@ -442,44 +486,42 @@ def test_extract_instance_output_suppresses_warning_under_swap_marker():
          'extra': {'function_id': 'call_leaf_tool', 'tool_success': True}},
     ]
 
-    flagged = SimpleNamespace(_run_interrupted_by_swap=True)
+    flagged = SimpleNamespace(_park_state_before=AgentState.RUNNING)
     out_flagged = extract_instance_output(conv, 'bug471_leaf', instance=flagged)
     assert 'terminated with a tool result' not in out_flagged, out_flagged
-    assert out_flagged == '', f'expected neutral empty result under marker; got {out_flagged!r}'
+    assert out_flagged == '', f'expected neutral empty result under the stamp; got {out_flagged!r}'
 
-    # Non-vacuity: a plain instance (no marker) still gets the WARNING — non-swap unchanged.
+    # Non-vacuity: a plain instance (no stamp) still gets the WARNING — non-swap unchanged.
     plain = SimpleNamespace()
     out_plain = extract_instance_output(conv, 'bug471_leaf', instance=plain)
     assert 'terminated with a tool result' in out_plain, \
-        f'WARNING must still fire without the swap marker; got {out_plain!r}'
+        f'WARNING must still fire without the barrier stamp; got {out_plain!r}'
 
 
-# ── BUG_0471 run-side red→green pins (BUILD-review merge condition) ──────────────
-# The e2e tests synthesize the swap marker / parent_state in fixtures, so removing
-# Change 1 / Change 2 / Fix A would fail NONE of them. These two pins exercise the REAL
-# run-side decision code (run_child_core's raise condition and run()'s clean-exit →
-# _run_finalize) so each fix is genuinely covered.
+# ── BUG_0471 run-side pins ──────────────
+# The e2e tests synthesize the barrier stamp / parent_state in fixtures, so removing the
+# run-side raise / finalize logic would fail NONE of them. These two pins exercise the
+# REAL run-side decision code (run_child_core's raise condition and run()'s clean-exit →
+# _run_finalize) so each is genuinely covered.
 
 def test_run_child_core_raises_on_truncation_marker_regardless_of_prose(monkeypatch):
-    """Change 2 + REOPEN red→green: run_child_core raises ChildAgentInterruptedBySwap when
-    the child carries a truncation marker — the swap-gate marker (_run_interrupted_by_swap,
-    set by the clean-wind-down park/swap) OR the dedicated _park_truncated marker (set by
-    the force-halt park primitives) — REGARDLESS of progress prose. This pins
-    run_child_core's RAISE CONDITION only — it synthesizes the markers on a hand-built
-    namespace, so it does NOT exercise where the marker is SET.
+    """run_child_core raises ChildAgentInterruptedBySwap when the child carries the
+    barrier stamp (``_park_state_before``, set by the clean-wind-down park/swap gate per
+    BUG_0483 §10) — REGARDLESS of progress prose. This pins run_child_core's RAISE
+    CONDITION only — it synthesizes the stamp on a hand-built namespace, so it does NOT
+    exercise where the stamp is SET.
 
-    The REOPEN fix dropped the original no-prose detector: a child truncated by the gate is
-    NOT completed, so it must never be harvested as "Completed" with or without progress
-    prose (the clean-wind-down park sets _run_interrupted_by_swap, not _park_truncated, and
-    a progress-prose child defeats any no-prose predicate).
+    A child truncated at the barrier is NOT completed, so it must never be harvested as
+    "Completed" with or without progress prose (a progress-prose child defeats any
+    no-prose predicate).
 
     Non-vacuity:
-      - Remove the marker term (always harvest) → the marker cases below would NOT raise →
+      - Remove the stamp term (always harvest) → the stamped cases below would NOT raise →
         the pytest.raises assertions fail.
-      - Marker FALSE (arm (d), by hand) → the same tail harvests instead of raising → the
-        control assertion below fails. It is NOT coverage of the run-loop setter (that is the
-        separate test_run_loop_swap_gate_sets_run_interrupted_by_swap_marker, which drives
-        the real run() gate and asserts the marker lands on the instance).
+      - Stamp ABSENT (arm (d), by hand) → the same tail harvests instead of raising → the
+        control assertion below fails. It is NOT coverage of the run-loop setter (that is
+        the separate test_run_loop_swap_gate_stamps_park_state_before_marker, which drives
+        the real run() gate and asserts the stamp lands on the instance).
     """
     from agent_cascade import child_runner as cr
     from agent_cascade.child_runner import ChildAgentInterruptedBySwap
@@ -509,20 +551,20 @@ def test_run_child_core_raises_on_truncation_marker_regardless_of_prose(monkeypa
     _run = lambda inst, conv: cr.run_child_core(
         _Engine(inst, conv), pool, 'coder', 'swap_child', {}, 'parent', 1, force_fresh=True)
 
-    # (b) Swap marker + no-prose tail -> RAISES (not harvested).
+    # (b) Barrier stamp + no-prose tail -> RAISES (not harvested).
     with pytest.raises(ChildAgentInterruptedBySwap):
-        _run(SimpleNamespace(_run_interrupted_by_swap=True), _tail_with_prose(False))
+        _run(SimpleNamespace(_park_state_before=AgentState.RUNNING), _tail_with_prose(False))
 
-    # (c) REOPEN: swap marker + FINAL ASSISTANT PROSE present -> STILL RAISES. A gate-truncated
+    # (c) REOPEN: barrier stamp + FINAL ASSISTANT PROSE present -> STILL RAISES. A gate-truncated
     #     child is never "completed", so progress prose must not defeat the refusal.
     with pytest.raises(ChildAgentInterruptedBySwap):
-        _run(SimpleNamespace(_run_interrupted_by_swap=True), _tail_with_prose(True))
+        _run(SimpleNamespace(_park_state_before=AgentState.RUNNING), _tail_with_prose(True))
 
-    # (d) Non-vacuity: same tail WITHOUT the swap marker harvests (no raise) — proving the
-    #     raise keys on the marker ALONE, not the tail shape.
-    res_no_marker = _run(SimpleNamespace(_run_interrupted_by_swap=False), _tail_with_prose(False))
+    # (d) Non-vacuity: same tail WITHOUT the stamp harvests (no raise) — proving the
+    #     raise keys on the stamp ALONE, not the tail shape.
+    res_no_marker = _run(SimpleNamespace(), _tail_with_prose(False))
     assert isinstance(res_no_marker, str), \
-        f'without the swap marker run_child_core must harvest, not raise; got {res_no_marker!r}'
+        f'without the barrier stamp run_child_core must harvest, not raise; got {res_no_marker!r}'
 
 
 def test_run_side_swap_interrupt_finalizes_waiting_ancestor_sleeping(monkeypatch):
@@ -600,23 +642,24 @@ def test_run_side_swap_interrupt_finalizes_waiting_ancestor_sleeping(monkeypatch
 
 
 
-def test_run_loop_swap_gate_sets_run_interrupted_by_swap_marker(monkeypatch):
-    """Change 1 (marker SETTER) red→green: drive the REAL run_loop.run() top-of-loop swap
-    gate (run_loop.py:167-177) by setting pool._pending_swap_event, and assert the
-    `_run_interrupted_by_swap = True` setter (line 176) lands on the instance. This is the
-    ONLY test that exercises the production setter line; the run_child_core tests only
-    synthesize the marker on a hand-built namespace, so deleting line 176 broke nothing.
+def test_run_loop_swap_gate_stamps_park_state_before_marker(monkeypatch):
+    """Barrier-stamp SETTER pin: drive the REAL run_loop.run() top-of-loop swap gate
+    (run_loop.py:167-185) by setting pool._pending_swap_event, and assert the
+    ``instance._park_state_before = instance.state`` stamp lands on the instance (the ONE
+    durable "was live at the barrier" trace per BUG_0483 §10). This is the ONLY test that
+    exercises the production stamp site; the run_child_core tests only synthesize the
+    stamp on a hand-built namespace, so deleting the stamp broke nothing.
 
     The latch is the ONLY trigger here: the instance is registered in pool.instances, so
-    _identity_lost is False and the marker is set purely by the swap-pending gate.
+    _identity_lost is False and the stamp is set purely by the swap-pending gate.
 
-    Non-vacuity (control): with ENABLE_STACK_SWAP OFF the gate (and its setter) is skipped,
-    so the marker is NEVER set → the assertion below proves line 176 is gated by
-    ENABLE_STACK_SWAP. Moving the setter outside the gate, or deleting it, flips exactly
+    Non-vacuity (control): with ENABLE_STACK_SWAP OFF the gate (and its stamp) is skipped,
+    so the stamp is NEVER set → the assertion below proves the stamp site is gated by
+    ENABLE_STACK_SWAP. Moving the stamp outside the gate, or deleting it, flips exactly
     one of these two assertions.
 
-    We only assert the marker (set at line 176, BEFORE the loop break); post-loop finalize
-    on the double is out of scope and exercised by
+    We only assert the stamp (set BEFORE the loop break); post-loop finalize on the
+    double is out of scope and exercised by
     test_run_side_swap_interrupt_finalizes_waiting_ancestor_sleeping.
     """
     import contextlib
@@ -656,24 +699,24 @@ def test_run_loop_swap_gate_sets_run_interrupted_by_swap_marker(monkeypatch):
         rl._get_pool_setting = lambda key, default: default
         return rl
 
-    # (1) swap ON + latch set → the real gate sets the marker on the instance.
+    # (1) swap ON + latch set → the real gate stamps the instance's pre-park state.
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     inst = _Inst()
     rl = _mk_run_loop(inst)
     rl.pool._pending_swap_event.set()
     with contextlib.suppress(Exception):
-        # Post-break finalize touches unstubbed double internals; the marker is already set
-        # at line 176 before the break, so only that is under test.
+        # Post-break finalize touches unstubbed double internals; the stamp is already set
+        # at the gate before the break, so only that is under test.
         list(rl.run(inst))
-    assert getattr(inst, '_run_interrupted_by_swap', False) is True, \
-        'Change 1: the run-loop swap gate did not set _run_interrupted_by_swap on the instance'
+    assert getattr(inst, '_park_state_before', None) is AgentState.RUNNING, \
+        'the run-loop swap gate did not stamp _park_state_before with the instance state'
 
-    # (2) Control: swap OFF → gate (and setter) skipped → marker never set.
+    # (2) Control: swap OFF → gate (and stamp) skipped → stamp never set.
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
     inst2 = _Inst()
     rl2 = _mk_run_loop(inst2)
     rl2.pool._pending_swap_event.set()  # even with the latch set, an off-swap run skips the gate
     with contextlib.suppress(Exception):
         list(rl2.run(inst2))
-    assert getattr(inst2, '_run_interrupted_by_swap', False) is False, \
-        'Change 1 setter is not ENABLE_STACK_SWAP-gated (marker set with swap off)'
+    assert getattr(inst2, '_park_state_before', None) is None, \
+        'the barrier stamp is not ENABLE_STACK_SWAP-gated (set with swap off)'

@@ -1,27 +1,37 @@
-"""Freeze-the-stack re-drive driver.
+"""Freeze-the-stack re-drive driver (BUG_0483 §9 QPL).
 
-When a stack is parked mid-turn, the capture side records WHY each interrupted
-member must be re-driven (``resume_needed``), at which boundary
-(``mid_turn_boundary``: ``awaiting_llm`` / ``open_tool_call`` / ``security_await``),
-and what its open tool calls are. Restore lands those members SLEEPING and skips
-them in both normalization passes; this module is the SOLE wake source: after
-activation it re-enters each member's turn at its captured boundary and unwinds
-the chain bottom-up so every open ``call_agent`` lands exactly once.
+When a stack is parked mid-turn, the capture side records ONE durable
+classification per member (``park_state``: ``reissue`` when the member was cut at
+the barrier) and ONE ``pending_op_ledger`` of what it left open — ``async_tool``
+ops (re-dispatchable tool calls, A3), ``call_agent_child`` ops (open
+``call_agent`` edges (liveness decided from the live pool at drive time, A4) and
+``approval`` ops (popped under the approval lock at capture, A2). Restore lands
+REISSUE members SLEEPING and skips them in both normalization passes; this module
+is the SOLE wake source: after activation it re-enters each member's turn at its
+captured ops and unwinds the chain bottom-up so every open ``call_agent`` lands
+exactly once.
 
 Edges are derived from the OPEN-CALL GRAPH — the parent's conversation, scanned
 for an unanswered ``call_agent`` whose arguments name the child (function_id
 pairing) — never from stack membership, persisted edges, or stale markers.
 
+Consume-once (A6, §9.2): every ledger op carries ``resolved_on_restore`` — the
+driver sets it True after re-dispatching (``async_tool``) or after closing /
+deferring the edge (``call_agent_child``), and flipping the member's
+``park_state`` back to ``idle_parked``; the mutated envelope is written back to
+the session file after the drive, so neither a second in-process pass nor a
+post-restart reload double-fires. A DEAD child (absent or terminated at
+restore) never strands the parent: A5's
+:func:`agent_cascade.job_driver._deliver_child_failure_to_parent` closes the
+open ``call_agent`` with a failure result instead of hanging.
+
 Threading: activation is synchronous and the headless kick is a blocking full
 turn, so the driver never runs inline on the caller's thread; :func:`
-spawn_resume_driver` hands the work to a daemon thread. Each member is consumed
-exactly once (``_park_resume_driven``), mirroring the ``_pending_tool_call``
-consume in :func:`agent_cascade.job_driver.resume_restored_chain`.
+spawn_resume_driver` hands the work to a daemon thread.
 """
 
 from __future__ import annotations
 
-import json
 import threading
 import time
 from typing import List
@@ -36,17 +46,30 @@ logger = _AppLoggerProxy()
 _DRIVER_THREADS: List[threading.Thread] = []
 _DRIVER_LOCK = threading.Lock()
 
+#: Captured run states whose member still owed an engine re-entry (the legacy
+#: ``awaiting_llm`` boundary): a REISSUE member with NO open ledger op is woken and
+#: kicked only when its captured state was mid-turn.
+_MID_TURN_STATES = ('RUNNING', 'SLEEPING', 'COMPLETING')
 
-def spawn_resume_driver(pool, envelope, *, ui_cfg=None) -> threading.Thread:
+
+def spawn_resume_driver(pool, envelope, *, ui_cfg=None,
+                        send_queue=None, loop=None, on_complete=None) -> threading.Thread:
     """Hand the frozen chain's re-drive to a background daemon thread.
 
     Returns the already-started thread so a caller CAN join it (the
     :func:`wait_for_drivers` test seam does); production callers ignore the
     return — fire-and-forget, a driver failure is logged, never raised into
-    the activation caller.
+    the activation caller. ``send_queue``/``loop`` wire the WS-streaming kick
+    (``run_agent_thread_unified``); headless callers leave them None.
+
+    ``on_complete`` fires exactly once — success, no-op,
+    or failure — when the drive settles: the WS caller releases the session's
+    ``generating`` latch (which gates message intake) from it. A raising
+    callback is logged, never propagated into the driver's exit.
     """
     thread = threading.Thread(
-        target=_run_driver, args=(pool, envelope, ui_cfg),
+        target=_run_driver,
+        args=(pool, envelope, ui_cfg, send_queue, loop, on_complete),
         name=f'park-resume-{getattr(envelope, 'stack_id', '?')}', daemon=True)
     with _DRIVER_LOCK:
         _DRIVER_THREADS[:] = [t for t in _DRIVER_THREADS if t.is_alive()]
@@ -55,12 +78,22 @@ def spawn_resume_driver(pool, envelope, *, ui_cfg=None) -> threading.Thread:
     return thread
 
 
-def _run_driver(pool, envelope, ui_cfg) -> None:
+def _run_driver(pool, envelope, ui_cfg, send_queue, loop, on_complete=None) -> None:
     try:
-        resume_parked_chain(pool, envelope, ui_cfg=ui_cfg)
+        resume_parked_chain(pool, envelope, ui_cfg=ui_cfg,
+                            send_queue=send_queue, loop=loop)
     except Exception:  # noqa: BLE001 — a driver failure must not surface into activation
         logger.exception('[PARK_RESUME] resume driver failed for stack %s',
                          getattr(envelope, 'stack_id', '?'))
+    finally:
+        # The natural exit point — the latch owner (WS handler) waits
+        # on this, so it must fire on EVERY path (success, failure, no-op).
+        if on_complete is not None:
+            try:
+                on_complete()
+            except Exception:  # noqa: BLE001
+                logger.exception('[PARK_RESUME] on_complete callback failed for stack %s',
+                                 getattr(envelope, 'stack_id', '?'))
 
 
 def wait_for_drivers(timeout: float = 30.0) -> bool:
@@ -82,21 +115,24 @@ def wait_for_drivers(timeout: float = 30.0) -> bool:
     return settled
 
 
-def resume_parked_chain(pool, envelope, *, ui_cfg=None) -> None:
+def resume_parked_chain(pool, envelope, *, ui_cfg=None,
+                        send_queue=None, loop=None) -> None:
     """Re-drive every frozen member of ``envelope`` bottom-up (deepest first).
 
-    Consume-once: a member already marked ``_park_resume_driven`` (or terminated,
-    or absent from the pool) is skipped, so a second activation of the same
-    envelope can never double-fire a kick.
+    Consume-once (A6): :func:`_drive_member` flips each driven member's
+    ``park_state`` to ``idle_parked`` and marks its open ledger ops
+    ``resolved_on_restore``, so a second pass over the same envelope can never
+    double-fire a kick; the mutated envelope is persisted afterwards so a
+    restart cannot re-fire either. Terminated or absent members are skipped.
     """
+    from agent_cascade.snapshot import ParkState, _write_stack_state
+
     members = []
     for name, snap in envelope.instances.items():
-        if getattr(snap, 'resume_needed', False) is not True:
+        if snap.park_state != ParkState.REISSUE.value:
             continue
         inst = pool.instances.get(name)
         if inst is None or inst.is_terminated:
-            continue
-        if getattr(inst, '_park_resume_driven', None) is True:
             continue
         members.append((getattr(inst, '_nest_depth', 0), name))
     members.sort(key=lambda item: item[0], reverse=True)
@@ -109,55 +145,115 @@ def resume_parked_chain(pool, envelope, *, ui_cfg=None) -> None:
     logger.info('[PARK_RESUME] re-driving %d frozen member(s) bottom-up: %s',
                 len(members), [name for _, name in members])
     for _depth, name in members:
-        _drive_member(pool, name, ui_cfg=ui_cfg)
+        _drive_member(pool, name, envelope.instances[name],
+                      ui_cfg=ui_cfg, send_queue=send_queue, loop=loop)
+
+    # A6 (§9.2) persistence: the consume-once marks live on the envelope, so the
+    # mutated copy must be written back — otherwise a restart reloads the stale
+    # envelope and the driver fires again. ``_write_stack_state`` is the routed
+    # RMW writer (A7); like every caller it is best-effort (False + warning when
+    # no manifest resolves) and the in-memory marks stay valid for this process.
+    # ``only_if_current``: a park completing mid-drive persists a
+    # NEWER envelope — the A7 dir lock serializes individual RMWs, not this
+    # cross-time compare-and-write, so the currency check runs INSIDE it.
+    _write_stack_state(pool, envelope, only_if_current=True)
 
 
-def _drive_member(pool, name: str, *, ui_cfg=None) -> None:
-    """One member: boundary re-entry, single wake transition, kick, delivery."""
-    from agent_cascade.job_driver import _deliver_leaf_answer_to_parent, _redispatch_pending_tool
+def _drive_member(pool, name: str, snap, *, ui_cfg=None,
+                  send_queue=None, loop=None) -> None:
+    """One member: ledger re-entry, single wake transition, kick, delivery.
+
+    BUG_0483 (§9): the LEDGER — never live markers — decides what the member left
+    open. ``async_tool`` ops are re-dispatched against their real results;
+    ``call_agent_child`` ops defer to the child's own bottom-up re-drive when the
+    child is alive and are closed with a failure result when it is dead (A5, §9.5).
+    A REISSUE member with no open op is still kicked when its captured state was
+    mid-turn (the legacy ``awaiting_llm`` boundary).
+    """
+    from agent_cascade.job_driver import (
+        _deliver_child_failure_to_parent, _deliver_leaf_answer_to_parent,
+        _redispatch_pending_tool)
+    from agent_cascade.snapshot import ParkState, _call_agent_child_name
 
     inst = pool.instances.get(name)
     if inst is None or inst.is_terminated:
         return
-    boundary = getattr(inst, '_park_resume_boundary', None)
 
-    # Boundary re-entry BEFORE the wake: re-dispatch re-runs the captured call
-    # through its tool implementation, and a security-gated tool then blocks as a
-    # FRESH caller awaiting a FRESH verdict (the server-side approval loop drives
-    # it). SCOPING DECISION (BUILD #4): the captured rid is deliberately NOT wired
-    # in here as a dedup key — verdict dedup is the conversation function_id scan
-    # inside _redispatch_pending_tool (the process-lifetime `attempted` set does
-    # not survive a park), so the rid stays observability-only, matching the field
-    # docstring in snapshot.py.
-    if boundary in ('open_tool_call', 'security_await'):
-        calls = list(getattr(inst, '_park_open_tool_calls', None) or [])
-        pending = getattr(inst, '_pending_tool_call', None)
-        if not calls and pending:
-            calls = [pending]
-        for call in calls:
-            if call and call.get('name') and call.get('function_id'):
-                _redispatch_pending_tool(pool, inst, call)
-        inst._pending_tool_call = None  # consume-once, mirrors resume_restored_chain
+    # Consume-once (A6): the envelope is this driver's in-memory copy — a second
+    # pass skips the member outright (park_state no longer REISSUE).
+    snap.park_state = ParkState.IDLE_PARKED.value
+
+    open_ops = [op for op in (snap.pending_op_ledger or [])
+                if isinstance(op, dict) and not op.get('resolved_on_restore')]
+    kicked = False
+    for op in open_ops:
+        kind = op.get('kind')
+        if kind == 'async_tool':
+            # Re-dispatch BEFORE the wake: the tool runs against its REAL result,
+            # and a security-gated tool then blocks as a FRESH caller awaiting a
+            # FRESH verdict (the server-side approval loop drives it — A2 popped
+            # the stale one at capture).
+            if op.get('name') and op.get('function_id'):
+                _redispatch_pending_tool(pool, inst, {
+                    'name': op.get('name'),
+                    'function_id': op.get('function_id'),
+                    'arguments': op.get('arguments'),
+                })
+                kicked = True
+            else:
+                # Malformed op: consumed below (resolved_on_restore) but never
+                # re-dispatched — log it so the op loss is not silent.
+                logger.warning('[PARK_RESUME] malformed async_tool op consumed '
+                               'unresolvable (member %s): %r', name, op)
+        elif kind == 'call_agent_child':
+            child_name = _call_agent_child_name(op)
+            child = pool.instances.get(child_name) if child_name else None
+            if child is None or child.is_terminated:
+                # A5 (§9.5): the child is gone — close this member's open
+                # call_agent with a failure result so its turn can complete
+                # instead of hanging on an edge that can never be answered.
+                _deliver_child_failure_to_parent(pool, inst, op)
+                kicked = True
+            # Child alive: its own bottom-up re-drive (deepest-first) delivers the
+            # real answer into THIS op's edge — nothing to do here.
+        op['resolved_on_restore'] = True  # consume-once (A6)
+
+    if not kicked and (snap.state or {}).get('state') not in _MID_TURN_STATES:
+        # Nothing open AND the captured turn had already ended — stay parked; a
+        # later user turn drives the member from IDLE.
+        return
 
     # Single wake transition (SLEEPING -> IDLE) immediately before engine re-entry
-    # (_run_preflight raises on a non-IDLE entry), paired with the consume-once
-    # driven mark so this member is never re-driven. MIRRORS the wake in
-    # job_driver.resume_restored_chain (the WS-wired path's single-leaf wake) —
-    # keep the two in sync; see the cross-reference comment there.
+    # (_run_preflight raises on a non-IDLE entry).
     with inst._state_lock:
         if inst.state is not AgentState.IDLE:
             inst.state = AgentState.IDLE
-        inst._park_resume_driven = True
 
-    # The headless kick is a blocking full turn; lazy import so the runner seam
-    # stays monkeypatchable at call time. A failed kick must not wedge the member
+    # The kick is a blocking full turn; lazy imports so the runner seams stay
+    # monkeypatchable at call time. A failed kick must not wedge the member
     # RUNNING with no live thread — restore IDLE (the dispatchable state). The
-    # driven mark above already fired, so this is CONSUME-ONCE even on failure:
-    # this driver will not retry the kick; a later user turn (or a fresh
+    # consume-once marks above already fired, so this is CONSUME-ONCE even on
+    # failure: this driver will not retry the kick; a later user turn (or a fresh
     # park/restore cycle) re-drives the member from IDLE.
-    from agent_cascade.api_integration_pkg.runner import execute_agent_turn
     try:
-        list(execute_agent_turn(pool, name, None, ui_cfg))
+        if send_queue is not None and loop is not None:
+            from agent_cascade.run_agent_unified import run_agent_thread_unified
+            # emit_done only when the member tops its own turn (no parent awaiting
+            # its result); a nested member feeds its parent's open call_agent
+            # through the delivery below instead of closing the user-facing turn.
+            run_agent_thread_unified(
+                pool=pool,
+                instance_name=name,
+                system_message_content=None,
+                ui_cfg=ui_cfg or {},
+                send_queue=send_queue,
+                loop=loop,
+                preserve_active_stack=True,
+                emit_done=not _chain_edges(pool, name),
+            )
+        else:
+            from agent_cascade.api_integration_pkg.runner import execute_agent_turn
+            list(execute_agent_turn(pool, name, None, ui_cfg))
     except Exception:
         logger.exception('[PARK_RESUME] re-drive kick failed for %s — restoring IDLE', name)
         with inst._state_lock:
@@ -168,7 +264,7 @@ def _drive_member(pool, name: str, *, ui_cfg=None) -> None:
     # Delivery up the open-call graph: the member's real answer closes the parent's
     # still-open call_agent and the existing cascade kicks/unwinds each ancestor.
     # A cascade-kicked ancestor can never also be a resume member here: park's
-    # sweep exempts blocked parents from suspend/force-halt (no freeze marker),
+    # sweep exempts blocked parents from suspend/force-halt (no REISSUE ledger),
     # and a parent mid-call_agent dispatch never reaches a turn boundary, so the
     # two sets are disjoint in every park-minted topology — no double-fire.
     # ACCEPTED LIMITATION (BUILD #3, sibling multi-member topology): delivery
@@ -180,7 +276,8 @@ def _drive_member(pool, name: str, *, ui_cfg=None) -> None:
     # regression; tracked as a follow-up.
     edges = _chain_edges(pool, name)
     if edges:
-        _deliver_leaf_answer_to_parent(pool, name, edges, ui_cfg)
+        _deliver_leaf_answer_to_parent(pool, name, edges, ui_cfg,
+                                       send_queue=send_queue, loop=loop)
     else:
         logger.info('[PARK_RESUME] %s re-driven; no open call_agent edge above it — '
                     'turn completed in place', name)
@@ -218,10 +315,5 @@ def _chain_edges(pool, name: str) -> list:
 
 def _call_agent_targets(call: dict, child_name: str) -> bool:
     """True when an open ``call_agent``'s arguments name ``child_name``."""
-    args = call.get('arguments')
-    if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except (ValueError, TypeError):
-            return False
-    return isinstance(args, dict) and args.get('instance_name') == child_name
+    from agent_cascade.snapshot import _call_agent_child_name
+    return _call_agent_child_name(call) == child_name

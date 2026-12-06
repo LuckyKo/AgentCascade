@@ -333,6 +333,36 @@ class ApprovalMixin:
                 'timestamp': a.timestamp,
             } for a in self.pending.values()]
 
+    def pop_parked_approval(self, agent_name: str):
+        """BUG_0483 A2: atomically pop + capture this agent's pending approval at park time.
+
+        Returns the minimal capture — ``request_id`` and ``resolved_before_pop``, plus
+        the verdict (``approved`` / ``outcome_reason``) ONLY when it already landed —
+        or ``None`` when the agent has no pending approval. The audit payload (tool
+        name/args/description/preview/timestamp) is deliberately NOT carried: the pop
+        IS the consumption and the capture rides the park envelope, so unread keys
+        would be dead payload.
+
+        The pop and the capture happen under ``self._lock`` as ONE atomic step, so the
+        rid can never survive the park to dangle against the restored conversation (the
+        §3 loop root cause: a restored member re-presents against a stale verdict).
+        ``resolved_before_pop`` distinguishes a verdict that already landed (the AFK
+        auto-reject path sets the event before the caller's cleanup pop) from a truly
+        unresolved pop, which restore re-presents exactly once.
+        """
+        with self._lock:
+            for rid, approval in list(self.pending.items()):
+                if approval.agent_name != agent_name:
+                    continue
+                self.pending.pop(rid, None)
+                resolved = approval.event.is_set()
+                capture = {'request_id': rid, 'resolved_before_pop': resolved}
+                if resolved:
+                    capture['approved'] = approval.approved is True
+                    capture['outcome_reason'] = approval.outcome_reason
+                return capture
+        return None
+
     def _get_approval_kv_batch_hints(self, request_id: str) -> Tuple[bool, bool]:
         """Return ``(kv_skip_save, kv_defer_restore)`` for a pending approval record.
 

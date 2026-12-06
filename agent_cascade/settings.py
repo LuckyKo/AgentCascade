@@ -1113,7 +1113,7 @@ SUSPEND_NESTED_CHAIN_ON_PARK: bool = os.getenv(
     'AGENT_CASCADE_SUSPEND_NESTED_CHAIN_ON_PARK', '1').strip() in ('1', 'true', 'yes', 'on')
 
 # When ON, a park that interrupts a mid-turn instance records a DURABLE resume point on
-# the snapshot (resume_needed + mid_turn_boundary + the pre-park state) and the restore
+# the snapshot (park_state + pending_op_ledger + the pre-park state) and the restore
 # path re-drives the interrupted chain from the open-call graph instead of collapsing the
 # instance and stranding its parent's open call_agent. Covers BOTH freeze sub-shapes:
 # an answered tool tail (nothing re-dispatchable, the turn just needs to continue) and a
