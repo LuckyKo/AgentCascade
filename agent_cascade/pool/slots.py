@@ -4,6 +4,8 @@ SlotsMixin — endpoint slot acquisition, async call registration, and pause/res
 
 from __future__ import annotations
 
+import os
+import signal
 import time
 from typing import Callable, Optional
 
@@ -25,6 +27,38 @@ except ImportError:  # pragma: no cover — zmq optional
 # and the floor guarantees a safety ceiling even for a tiny window.
 SLOT_QUEUE_WINDOW_MULTIPLIER = 6   # hard cap = 6x the activity window (design target: 300s -> 1800s)
 SLOT_QUEUE_CAP_FLOOR = 60          # minimum hard cap so a tiny window still has a safety ceiling
+
+
+def _fallback_kill_foreground_handle(proc) -> bool:
+    """Last-resort direct kill of ONE foreground handle when the OperationManager
+    tree-kill helper is unreachable (degrade guard).
+
+    A simplified last-resort version of the cross-platform strategy of
+    ``OperationManager._terminate_shell_process`` (which does a two-pass taskkill +
+    WMIC descendant sweep): Windows ``taskkill /F /T`` tree sweep (reusing the shared module-level
+    ``_run_taskkill``), POSIX ``killpg`` on the process group — then ``proc.kill()``
+    as the floor so the Popen handle itself is always signalled. Best-effort: each
+    stage failure is logged and the next stage still runs.
+
+    Returns:
+        True if the handle was killed (``proc.kill()`` did not raise).
+    """
+    pid = getattr(proc, 'pid', None)
+    if pid:
+        try:
+            if os.name == 'nt':
+                from agent_cascade.operation_manager.shell import _run_taskkill
+                _run_taskkill(pid, tree=True)
+            else:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except Exception as e:
+            logger.debug(f'Foreground degrade fallback: tree sweep failed for pid {pid}: {e}')
+    try:
+        proc.kill()
+        return True
+    except Exception as e:
+        logger.debug(f'Foreground degrade fallback: proc.kill failed for pid {pid}: {e}')
+        return False
 
 
 def _queue_limits(pool) -> tuple:
@@ -432,11 +466,22 @@ class SlotsMixin:
             handles = list(self._foreground_processes.get(instance_name, ()))
         if not handles:
             return 0
-        # Reuse the proven cross-platform tree-kill when reachable; degrade gracefully
-        # when operation_manager is absent (tests/mocks) or lacks the helper.
+        # Reuse the proven cross-platform tree-kill when reachable; when
+        # operation_manager is absent (tests/mocks) or lacks the helper, degrade to a
+        # direct per-handle kill (WARNING — a terminate must never be silent) instead
+        # of silently skipping the handles.
         terminate_fn = getattr(getattr(self, 'operation_manager', None), '_terminate_shell_process', None)
         if terminate_fn is None:
-            return 0
+            logger.warning(
+                f'kill_foreground_process_trees: operation_manager._terminate_shell_process '
+                f'unavailable for {instance_name}; falling back to direct per-handle kill '
+                f'of {len(handles)} handle(s)'
+            )
+            killed = 0
+            for proc in handles:
+                if _fallback_kill_foreground_handle(proc):
+                    killed += 1
+            return killed
         killed = 0
         for proc in handles:
             try:

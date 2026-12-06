@@ -169,7 +169,10 @@ class TestShellEffect:
             tracker._tasks['X'] = {1: task}
 
         with patch.object(tracker, '_kill_process_tree') as kill_pt:
-            count = tracker.kill_all('X')
+            # Shrink the BUG_0474 confirm-dead wait: _FakePopen never dies on its
+            # own and the tracking thread (the actual killer) is not running here.
+            with patch('agent_cascade.async_shell_pkg.constants.KILL_WAIT_TIMEOUT', 0.3):
+                count = tracker.kill_all('X')
 
         assert count == 1
         with task._lock:
@@ -182,6 +185,57 @@ class TestShellEffect:
         with task._lock:
             task.completion_delivered = True
         assert tracker.has_active_tasks('X') is False
+
+
+class TestForegroundDegradeGuard:
+    """BUG_0474: with operation_manager ABSENT the foreground degrade guard must
+    not silently skip — it WARNINGs and directly kills the real process tree."""
+
+    def test_degrade_guard_kills_real_process_without_operation_manager(self):
+        import time as _time
+
+        class _DegradePool(SlotsMixin):
+            """Minimal host carrying foreground-registration state but NO
+            operation_manager, so kill_foreground_process_trees hits the
+            terminate_fn-is-None degrade path."""
+
+            def __init__(self):
+                self._foreground_processes = {}
+                self._foreground_lock = threading.Lock()
+
+        pool = _DegradePool()
+        if os.name == 'nt':
+            cmd = ['cmd', '/c', 'ping', '-n', '30', '127.0.0.1']
+        else:
+            cmd = ['sleep', '30']
+        proc = subprocess.Popen(cmd, creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+                                if os.name == 'nt' else 0,
+                                start_new_session=os.name != 'nt',
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with pool._foreground_lock:
+            # Production registers handles in a set (slots.py register_foreground_process);
+            # match that container shape so the test exercises the production path.
+            pool._foreground_processes['degrade_test'] = {proc}
+
+        killed = 0
+        try:
+            with patch('agent_cascade.pool.slots.logger') as mock_logger:
+                killed = pool.kill_foreground_process_trees('degrade_test')
+            assert killed == 1, f'degrade guard killed {killed} of 1 handle'
+            assert mock_logger.warning.called, 'degrade path must log a WARNING (never silent)'
+            # Bounded confirm-dead: the real process must die within 10s.
+            deadline = _time.time() + 10.0
+            while proc.poll() is None and _time.time() < deadline:
+                _time.sleep(0.1)
+            assert proc.poll() is not None, 'degrade guard failed to kill the real process within 10s'
+        finally:
+            # Orphan-proof: never leave a 30s sleeper behind on failure.
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
 
 
 # ────────────────────────────────────────────────────────────────────────────

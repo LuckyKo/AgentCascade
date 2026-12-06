@@ -403,11 +403,57 @@ class TestKillAll:
         task2 = _make_running_task(tool_id=2, pid=1002, process=proc2)
         _setup_task(tracker, task2)
 
-        count = tracker.kill_all('test_agent')
+        # Shrink the BUG_0474 confirm-dead wait: these mocks never die on their
+        # own and no tracking thread (the actual killer) is running here.
+        with patch('agent_cascade.async_shell_pkg.constants.KILL_WAIT_TIMEOUT', 0.3):
+            count = tracker.kill_all('test_agent')
 
         assert count == 2
         assert task1.killed is True
         assert task2.killed is True
+
+    def test_kill_all_confirms_dead_before_returning(self):
+        """BUG_0474: kill_all's confirm-dead wait returns as soon as the flagged
+        procs are confirmed dead (tracking-thread kill modelled via poll
+        side_effect), without a timeout warning."""
+        tracker = AsyncShellTracker(pool=None)
+
+        polls = [0]
+
+        def poll():
+            polls[0] += 1
+            return None if polls[0] == 1 else -1  # alive at flag time, dead by confirm scan
+
+        proc = MagicMock()
+        proc.poll.side_effect = poll
+        task = _make_running_task(tool_id=1, pid=1001, process=proc)
+        _setup_task(tracker, task)
+
+        with patch('agent_cascade.async_shell_pkg.tracker.logger') as mock_logger:
+            count = tracker.kill_all('test_agent')
+
+        assert count == 1
+        assert task.killed is True
+        assert polls[0] >= 2  # the confirm-dead scan polled beyond the flag-time check
+        mock_logger.warning.assert_not_called()
+
+    def test_kill_all_confirm_dead_timeout_warns(self):
+        """BUG_0474: a flagged proc that never dies within KILL_WAIT_TIMEOUT still
+        returns the count, but a WARNING is logged — terminate is never silent."""
+        tracker = AsyncShellTracker(pool=None)
+
+        proc = MagicMock()
+        proc.poll.return_value = None  # never dies
+        task = _make_running_task(tool_id=1, pid=1001, process=proc)
+        _setup_task(tracker, task)
+
+        with patch('agent_cascade.async_shell_pkg.constants.KILL_WAIT_TIMEOUT', 0.3):
+            with patch('agent_cascade.async_shell_pkg.tracker.logger') as mock_logger:
+                count = tracker.kill_all('test_agent')
+
+        assert count == 1
+        assert task.killed is True
+        assert mock_logger.warning.called
 
 
 # ============================================================================

@@ -1900,8 +1900,9 @@ class AsyncShellTracker:
         Called during agent dismissal to clean up background processes.
         Sets killed flags on all active tasks; tracking threads detect these and
         perform the actual process termination. Waits briefly after setting flags
-        to allow tracking threads time to propagate kills, but does not block until
-        every process has fully terminated (use kill_task() for synchronous waits).
+        to allow tracking threads time to propagate kills, then confirms the
+        processes are dead with a bounded poll (KILL_WAIT_TIMEOUT) so the return
+        reflects a confirmed-dead tree rather than a fire-and-forget flag.
 
         Args:
             agent_name: Agent whose shells should be killed
@@ -1933,6 +1934,37 @@ class AsyncShellTracker:
         # Wait briefly so tracking threads can propagate the kill and flush output.
         if count > 0:
             time.sleep(DRAIN_THREAD_FLUSH_DELAY)
+            # Confirm-dead wait (mirrors kill_task's bounded poll): keep scanning the
+            # flagged procs until they exit or KILL_WAIT_TIMEOUT elapses, so callers
+            # see a confirmed-dead tree rather than a fire-and-forget flag. One shared
+            # deadline across all procs. _PendingSpawn placeholders are excluded — the
+            # tracking thread has not swapped in the real Popen yet, so there is
+            # nothing to confirm.
+            deadline = time.time() + constants.KILL_WAIT_TIMEOUT
+            survivors = []
+            while time.time() < deadline:
+                survivors = []
+                with self._lock:
+                    agent_tasks = dict(self._tasks.get(agent_name, {}))
+                for task in agent_tasks.values():
+                    try:
+                        with task._lock:
+                            proc = task.process
+                        if (proc is not None
+                                and not isinstance(proc, _PendingSpawn)
+                                and proc.poll() is None):
+                            survivors.append(proc)
+                    except Exception as e:
+                        logger.debug(f"[AsyncShell] kill_all confirm-dead scan error: {e}")
+                if not survivors:
+                    break
+                time.sleep(0.1)
+            if survivors:
+                pids = [getattr(p, 'pid', '?') for p in survivors]
+                logger.warning(
+                    f"[AsyncShell] kill_all timed out waiting for PID(s) {pids} "
+                    f"of {agent_name} to die after {constants.KILL_WAIT_TIMEOUT}s"
+                )
 
         with self._lock:
             if agent_name in self._tasks:
