@@ -394,6 +394,29 @@ def _warn_park_truncated_strand(pool, leaf_name: str, parent_name: Optional[str]
     )
 
 
+def _harvest_deliverable_answer(pool, leaf_inst, leaf_name: str):
+    """The leaf's deliverable finished answer, or ``None`` when it has none.
+
+    Single source of truth for the harvest + validity filter, shared by the
+    positive delivery path (:func:`_deliver_leaf_answer_to_parent`) and the
+    BUG_0483 capture-side harvest (``snapshot._capture_prepared_child_ops``), so
+    both accept exactly the same answers. A placeholder harvest — empty, the
+    swap-suppressed empty string, or a "WARNING: ... no text output" fallback —
+    is not an answer. The conversation copy is taken under the leaf's own
+    ``_compression_lock``.
+    """
+    from agent_cascade.compression.helpers import extract_instance_output
+    from contextlib import nullcontext
+
+    leaf_lock = getattr(leaf_inst, '_compression_lock', None)
+    with (leaf_lock if leaf_lock is not None else nullcontext()):
+        leaf_conv = list(getattr(leaf_inst, 'conversation', []) or [])
+    answer = extract_instance_output(leaf_conv, leaf_name, pool=pool, instance=leaf_inst)
+    if not answer or not answer.strip() or answer.startswith('WARNING:'):
+        return None
+    return answer
+
+
 def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[dict], ui_cfg,
                                    *, send_queue=None, loop=None) -> None:
     """BUG_0471 F2: deliver the finished leaf's REAL answer into its parent's still-open
@@ -425,7 +448,6 @@ def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[di
         return
 
     from agent_cascade.api_integration_pkg.runner import execute_agent_turn
-    from agent_cascade.compression.helpers import extract_instance_output
     from agent_cascade.run_agent_unified import run_agent_thread_unified
     from contextlib import nullcontext
 
@@ -445,14 +467,13 @@ def _deliver_leaf_answer_to_parent(pool, leaf_name: str, blocking_calls: list[di
             'parent or leaf missing/terminated at delivery time')
         return
 
-    # 2. Harvest the leaf's finished answer (conversation read under its compression
-    # lock). A placeholder harvest — empty, the swap-suppressed empty string, or a
-    # "WARNING: ... no text output" fallback — is not an answer; never deliver one.
-    leaf_lock = getattr(leaf_inst, '_compression_lock', None)
-    with (leaf_lock if leaf_lock is not None else nullcontext()):
-        leaf_conv = list(getattr(leaf_inst, 'conversation', []) or [])
-    answer = extract_instance_output(leaf_conv, leaf_name, pool=pool, instance=leaf_inst)
-    if not answer or not answer.strip() or answer.startswith('WARNING:'):
+    # 2. Harvest the leaf's finished answer (the shared helper reads the
+    # conversation under the leaf's compression lock and applies the same validity
+    # filter the capture-side harvest uses). A placeholder harvest — empty, the
+    # swap-suppressed empty string, or a "WARNING: ... no text output" fallback —
+    # is not an answer; never deliver one.
+    answer = _harvest_deliverable_answer(pool, leaf_inst, leaf_name)
+    if answer is None:
         # Accepted limitation (BUILD Minor #2): a REAL leaf answer that legitimately
         # begins with "WARNING:" is indistinguishable from the terminated-turn
         # fallback, so it is rejected here too — the parent is left open rather

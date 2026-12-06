@@ -645,13 +645,37 @@ def _capture_prepared_child_ops(instance) -> List[Dict[str, Any]]:
     the driver decides child liveness from the LIVE pool at drive time (a captured phase
     would be stale by definition), and A5's failure delivery pairs against the parent's
     own trailing call — neither reads anything but ``arguments`` off the op.
+
+    BUG_0483 follow-up (completed-but-undelivered child): when the named child EXISTS,
+    has STARTED (non-empty conversation — an unstarted child's harvest would be the
+    no-output placeholder, not an answer) and is QUIESCENT (turn cleanly ended:
+    ``_conversation_ends_dangling`` False), its finished answer is harvested into the
+    op as ``captured_result`` using the SAME harvest + validity filter the positive
+    delivery uses (``job_driver._harvest_deliverable_answer``). Without it, a child
+    that completed its last turn the instant the swap landed parks IDLE_PARKED (never
+    re-driven) while the parent's op defers to that never-happening re-drive — both
+    members strand. The driver delivers ``captured_result`` directly instead.
+    Lazy import: job_driver imports this module at module level.
     """
+    from agent_cascade.job_driver import _harvest_deliverable_answer
+
+    pool = getattr(instance, '_pool_ref', None)
     ops = []
     for c in _find_open_tool_calls(instance, include_call_agent=True):
         if c.get('name') != 'call_agent':
             continue
-        ops.append({'kind': 'call_agent_child', 'arguments': c.get('arguments'),
-                    'resolved_on_restore': False})
+        op = {'kind': 'call_agent_child', 'arguments': c.get('arguments'),
+              'resolved_on_restore': False}
+        child_name = _call_agent_child_name(c)
+        child = (pool.get_instance(child_name)
+                 if pool is not None and child_name else None)
+        if (child is not None and not getattr(child, 'is_terminated', False)
+                and _conversation_snapshot(child)
+                and not _conversation_ends_dangling(child)):
+            answer = _harvest_deliverable_answer(pool, child, child_name)
+            if answer:
+                op['captured_result'] = answer
+        ops.append(op)
     return ops
 
 

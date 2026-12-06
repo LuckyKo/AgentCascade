@@ -171,7 +171,8 @@ def _drive_member(pool, name: str, snap, *, ui_cfg=None,
     mid-turn (the legacy ``awaiting_llm`` boundary).
     """
     from agent_cascade.job_driver import (
-        _deliver_child_failure_to_parent, _deliver_leaf_answer_to_parent,
+        _append_open_call_agent_result, _deliver_child_failure_to_parent,
+        _deliver_leaf_answer_to_parent, _mirror_function_record,
         _redispatch_pending_tool)
     from agent_cascade.snapshot import ParkState, _call_agent_child_name
 
@@ -214,8 +215,22 @@ def _drive_member(pool, name: str, snap, *, ui_cfg=None,
                 # instead of hanging on an edge that can never be answered.
                 _deliver_child_failure_to_parent(pool, inst, op)
                 kicked = True
-            # Child alive: its own bottom-up re-drive (deepest-first) delivers the
-            # real answer into THIS op's edge — nothing to do here.
+            elif op.get('captured_result'):
+                # BUG_0483 follow-up: the capture harvested this quiescent child's
+                # finished answer into the op. The child parks IDLE_PARKED (its
+                # turn already ended) and is never re-driven, so deferring to "its
+                # own bottom-up re-drive" would strand both members — deliver the
+                # captured answer into THIS member's open call_agent directly (the
+                # same steps _deliver_leaf_answer_to_parent uses), then kick.
+                fn_msg = _append_open_call_agent_result(inst, op['captured_result'])
+                if fn_msg is not None:
+                    _mirror_function_record(pool, name, fn_msg)
+                    kicked = True
+                # fn_msg None: the edge is already answered/closed — the wake gate
+                # below decides; there is nothing left to deliver or defer to.
+            # Child alive, no captured result: a true in-flight child — its own
+            # bottom-up re-drive (deepest-first) delivers the real answer into
+            # THIS op's edge; nothing to do here.
         op['resolved_on_restore'] = True  # consume-once (A6)
 
     if not kicked and (snap.state or {}).get('state') not in _MID_TURN_STATES:
