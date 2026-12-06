@@ -258,6 +258,10 @@ class MemoryHintManager:
         # reads it via .get() (never iterates), so a rebind between rescan and render
         # can only make a breadcrumb one rescan late — display-only, never a crash.
         self._hubs: Dict[str, str] = {}
+        # rel → vault root, for absolute hint paths / sidecar routing. Rebuilt in
+        # full under _index_lock on every rescan; read via .get() only, same
+        # display-only discipline as _hubs above.
+        self._vault_of: Dict[str, Path] = {}
         self._index_lock = threading.RLock()
 
         # Adaptive signal floor: EWMA of per-turn top-1 scores (in-memory only —
@@ -479,19 +483,24 @@ class MemoryHintManager:
                 # (first vault wins); correctness of dedup is the priority.
                 merged = {}
                 hubs = {}
-                for idx in self._vault_indexes.values():
+                vault_of = {}
+                for root, idx in self._vault_indexes.items():
                     for rel, doc in idx.documents.items():
-                        # First vault wins on collision; keep that same vault's hub slug.
+                        # First vault wins on collision; keep that same vault's hub slug
+                        # and recorded root.
                         if rel in merged:
                             continue
                         merged[rel] = doc
+                        vault_of[rel] = root
                         # 4th tuple element is the leaf's hub slug (Feature B), None if absent.
                         if len(doc) > 3 and doc[3]:
                             hubs[rel] = doc[3]
                 self._matcher.set_documents(merged)
-                # Rebind the hub map atomically under the same lock the matcher is set under,
-                # so _process_job renders breadcrumbs for exactly the indexed doc set.
+                # Rebind the hub map and the vault-root map atomically under the same lock
+                # the matcher is set under, so breadcrumbs and absolute hint paths render
+                # for exactly the indexed doc set.
                 self._hubs = hubs
+                self._vault_of = vault_of
             # Rescan completion is a meaningful state change (index rebuilt) — INFO.
             logger.info('[MEMORY_HINT] rescan_vaults: %d vault(s), %d lesson(s), changed=%s',
                         len(self._vault_indexes), len(merged), changed)
@@ -970,26 +979,41 @@ class MemoryHintManager:
         except Exception as e:  # noqa: BLE001 — best-effort, never break the hint path
             logger.debug('[MEMORY_HINT] memory bandit fire-rate update failed: %s', e)
 
+    def _vault_root_for(self, rel_posix: str, roots: Optional[List[Path]] = None) -> Optional[Path]:
+        """Resolve a POSIX vault-relative lesson path to the vault ROOT that holds it.
+
+        Order: the recorded rel → root map (filled at index-build time, so the root
+        stays correct even if the file has since moved or been deleted) → last-resort
+        ``is_file()`` walk over the candidate roots (first hit wins) → ``None``.
+        ``roots`` is an ordered snapshot captured under ``_index_lock`` at match time;
+        when omitted, the live ``_vault_indexes`` keys are snapshotted here.
+        """
+        root = self._vault_of.get(rel_posix)
+        if root is not None:
+            return root
+        if roots is not None:
+            candidates = list(roots)
+        else:
+            with self._index_lock:
+                candidates = list(self._vault_indexes.keys())
+        for cand_root in candidates:
+            if (cand_root / rel_posix).is_file():
+                return cand_root
+        return None
+
     def _resolve_vault_root(self, rel: str, roots: Optional[List[Path]] = None):
         """Resolve a vault-relative lesson path to the vault ROOT that holds it.
 
-        Memory analogue of :meth:`_display_path`'s first-hit-wins walk — walks the candidate
-        vault roots and returns the first root under which ``(root / rel)`` exists as a FILE.
-        Returns ``None`` when no vault holds it (or none exist), which callers treat as "skip
+        Consults the recorded rel → root map first, then falls back to the
+        first-hit-wins ``is_file()`` walk over the candidate vault roots. Returns
+        ``None`` when no vault holds it (or none exist), which callers treat as "skip
         the durable per-vault write". Best-effort, never raises. Routes the weight-gated
         ``hints`` ledger bump to the correct vault sidecar.
         """
         rel = str(rel)
         normalized = rel.replace('\\', '/')
         try:
-            if roots is not None:
-                candidates = list(roots)
-            else:
-                with self._index_lock:
-                    candidates = list(self._vault_indexes.keys())
-            for root in candidates:
-                if (root / normalized).is_file():
-                    return root
+            return self._vault_root_for(normalized, roots)
         except Exception as e:  # noqa: BLE001 — best-effort, never raise
             logger.debug('[MEMORY_HINT] _resolve_vault_root failed for %s: %s', rel, e)
         return None
@@ -1909,17 +1933,17 @@ class MemoryHintManager:
     def _display_path(self, rel: str, roots: Optional[List[Path]] = None) -> str:
         """Resolve a vault-relative lesson path to an ABSOLUTE display string.
 
-        Multiple vaults can hold same-named lessons, so the hint must show which
-        file to read. Walk the candidate vault roots (first hit wins — consistent with
-        the merged-index "first vault wins" rule) and return the first root under
-        which ``(root / rel)`` exists as a file. If no vault holds it (e.g. the
-        vault was removed since the index was built), fall back to ``rel`` unchanged:
-        this is a best-effort display feature and must never crash.
+        Resolution order (see :meth:`_vault_root_for`): the recorded rel → root map
+        first — the root captured at index-build time, emitted as an absolute path
+        EVEN IF the file has since moved or been deleted (a correct-root stale path
+        beats a fabricated session-relative one) — then the first-hit-wins ``is_file()``
+        walk over the candidate vault roots as a last resort. Only for a rel unknown to
+        both does it fall back to ``rel`` unchanged. Best-effort; never crashes.
 
         Args:
             rel: Vault-relative lesson path (bare identity used by bookkeeping).
             roots: Ordered snapshot of vault roots captured at match time. When given,
-                resolution walks THIS list instead of the live ``self._vault_indexes``
+                the fallback walk uses THIS list instead of the live ``self._vault_indexes``
                 dict — so a concurrent rescan can't change iteration order or drop a
                 vault between scoring and display (keeps first-vault-wins consistent).
                 When omitted, falls back to the live dict under ``_index_lock``.
@@ -1932,14 +1956,9 @@ class MemoryHintManager:
         # joining against a Windows root resolves correctly.
         normalized = rel.replace('\\', '/')
         try:
-            if roots is not None:
-                candidates = list(roots)
-            else:
-                with self._index_lock:
-                    candidates = list(self._vault_indexes.keys())
-            for root in candidates:
-                if (root / normalized).is_file():
-                    return str(root / normalized)
+            root = self._vault_root_for(normalized, roots)
+            if root is not None:
+                return str(root / normalized)
         except Exception as e:  # noqa: BLE001 — best-effort, never raise
             logger.debug('[MEMORY_HINT] _display_path failed for %s: %s', rel, e)
         return rel

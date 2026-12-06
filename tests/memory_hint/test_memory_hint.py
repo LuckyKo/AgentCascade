@@ -394,6 +394,12 @@ class TestManagerDedup:
             _write_lesson(v, 'shared-lesson.md', 'Shared Lesson',
                           'How to debug compression hangs in the engine loop',
                           'When compression hangs check the daemon thread and lock ordering.')
+        # A lesson that exists ONLY in the non-first (project) vault: its display
+        # path must resolve to THAT vault's root, never the first/workspace one.
+        # Unrelated topic tokens so it cannot compete with the compression query.
+        _write_lesson(v2, 'only-in-project.md', 'Project Only Lesson',
+                      'Media pipeline scheduling notes for the render farm',
+                      'Render farm scheduling notes: batch jobs by queue priority and worker pool size.')
 
         inst = _FakeInst()
         pool = MagicMock()
@@ -425,6 +431,23 @@ class TestManagerDedup:
         assert in_v1 != in_v2, \
             f'display path must point to exactly one vault dir: {disp!r} (v1={in_v1}, v2={in_v2})'
 
+        # A lesson existing ONLY in the non-first (project) vault resolves to that
+        # vault's absolute path — the recorded root, not the first/workspace vault.
+        disp2 = mgr._display_path('only-in-project.md')
+        assert os.path.isabs(disp2), f'project-only display path must be absolute, got {disp2!r}'
+        assert os.path.isfile(disp2), f'project-only display path must exist: {disp2!r}'
+        assert str(v2) in disp2, \
+            f'project-only lesson must resolve into the project vault: {disp2!r}'
+        assert str(v1) not in disp2, \
+            f'project-only lesson must NOT resolve into the first vault: {disp2!r}'
+
+        # _vault_of records the indexed root per rel, first-vault-wins on collisions
+        # (mirrors merged/_hubs): the shared lesson maps to v1, the project-only to v2.
+        assert mgr._vault_of['shared-lesson.md'] == v1, \
+            f'collision must map to the FIRST vault root: {mgr._vault_of.get('shared-lesson.md')!r}'
+        assert mgr._vault_of['only-in-project.md'] == v2, \
+            f'project-only lesson must map to the project vault root: {mgr._vault_of.get('only-in-project.md')!r}'
+
         # End-to-end: the delivered hint carries that absolute path.
         job = {'instance_name': 'w', 'query': 'debugging a compression hang in the engine loop',
                'agent_class': 'test_agent', 'submitted_at': time.monotonic(), 'turn': 3}
@@ -432,6 +455,62 @@ class TestManagerDedup:
         assert len(inst._tool_warnings) == 1
         hint = inst._tool_warnings[0]
         assert disp in hint, f'absolute display path missing from hint: {hint}'
+
+    def test_display_path_survives_deleted_file_without_rescan(self, tmp_path):
+        """Staleness hardening: a lesson deleted after indexing still displays its
+        RECORDED absolute vault path (no rescan) — never a bare rel, never a
+        workspace-rooted fabrication."""
+        import os
+
+        mgr, inst = self._manager_with_lesson(tmp_path)
+        v = tmp_path / 'proj' / '.agent_lessons'
+        lesson = v / 'compression-debug.md'
+
+        # The rel is indexed; then the file vanishes and we do NOT rescan.
+        assert 'compression-debug.md' in mgr._vault_of
+        lesson.unlink()
+
+        disp = mgr._display_path('compression-debug.md')
+        assert os.path.isabs(disp), f'stale rel must still show an absolute path, got {disp!r}'
+        assert disp == str(v / 'compression-debug.md'), \
+            f'stale rel must keep its recorded vault root: {disp!r}'
+        assert not os.path.isfile(disp), 'precondition: the file is gone on disk'
+
+    def test_resolve_vault_root_uses_recorded_map_without_disk_hit(self, tmp_path):
+        """_resolve_vault_root returns the recorded root for a known rel even when
+        the file no longer exists on disk (sidecar routing stays correct)."""
+        mgr, inst = self._manager_with_lesson(tmp_path)
+        v = tmp_path / 'proj' / '.agent_lessons'
+        (v / 'compression-debug.md').unlink()  # no rescan: the walk would find nothing
+
+        assert mgr._resolve_vault_root('compression-debug.md') == v, \
+            'recorded root must win over the (now-empty) disk walk'
+        assert mgr._resolve_vault_root('never-indexed.md') is None, \
+            'unknown rel must still resolve to None'
+
+    def test_dedup_stays_keyed_on_bare_rel(self, tmp_path):
+        """Regression guard for the display-only vault-root map: dedup keys on the
+        BARE rel even though _vault_of holds absolute roots — an absolute key must
+        never leak into _memories_read / _recently_hinted."""
+        mgr, inst = self._manager_with_lesson(tmp_path)
+        q = 'debugging a compression hang in the engine loop'
+        job = {'instance_name': 'w', 'query': q,
+               'agent_class': 'test_agent', 'submitted_at': time.monotonic(), 'turn': 3}
+        mgr._process_job(job)
+        assert len(inst._tool_warnings) == 1
+        # Cooldown recorded under the bare rel only.
+        assert 'compression-debug.md' in inst._recently_hinted
+        assert all('\\' not in k and '/' not in k for k in inst._recently_hinted), \
+            f'cooldown keys must stay bare rels: {list(inst._recently_hinted)}'
+        # Marking the bare rel as read dedups the next hint; the absolute display
+        # path is never what dedup consults.
+        with inst._compression_lock:
+            inst._recently_hinted.clear()
+            inst._memories_read.add('compression-debug.md')
+        job2 = {'instance_name': 'w', 'query': q,
+                'agent_class': 'test_agent', 'submitted_at': time.monotonic(), 'turn': 4}
+        mgr._process_job(job2)
+        assert len(inst._tool_warnings) == 1, 'bare-rel read tracking must still dedup'
 
     def test_process_job_dedup_already_read(self, tmp_path):
         """A lesson already in _memories_read is never re-hinted."""

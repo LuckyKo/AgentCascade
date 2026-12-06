@@ -1712,7 +1712,7 @@ A "vault" is a `.agent_lessons/` directory directly under one of the working dir
 - on **work-folder change** (`set_extra_work_folders` callback), and
 - as a **safety net** each idle worker tick when `pool._config_version` advances.
 
-Each vault keeps an mtime map so `rescan()` rebuilds only changed files and drops deleted ones; the merged index is keyed by bare vault-relative path (first-vault-wins on cross-vault filename collisions). Display paths are resolved to absolute strings at match time using a root snapshot captured under the same lock, keeping "first vault wins" consistent between scoring and display.
+Each vault keeps an mtime map so `rescan()` rebuilds only changed files and drops deleted ones; the merged index is keyed by bare vault-relative path (first-vault-wins on cross-vault filename collisions). Alongside the merged index and hub map, each rescan also rebuilds a `rel → vault root` map under the same lock, recording which vault each lesson was indexed from. Hint display paths and stats-sidecar routing consult that recorded map first, so a hinted path always carries the vault root the matcher actually scored — even if the file has since moved or been deleted (the path is then stale-but-correct-root, never session-relative). The first-hit-wins `is_file()` walk over a root snapshot captured under the same lock remains only as a last-resort fallback for rels the map does not know, keeping "first vault wins" consistent between scoring and display.
 
 ### 9.10 Settings
 

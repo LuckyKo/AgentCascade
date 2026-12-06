@@ -260,6 +260,43 @@ class TestMemoryHintE2E:
                 f'memory hint must never be injected as a message, found in: {content!r}'
 
     # ------------------------------------------------------------------ #
+    # 1b. Second-vault lesson: the delivered hint line is an ABSOLUTE,
+    #     existing path into that vault (recorded vault-root resolution)
+    # ------------------------------------------------------------------ #
+
+    def test_hint_path_absolute_for_second_vault_lesson(self, tmp_path):
+        """A lesson living ONLY in a second (extra-RW) vault is hinted with that
+        vault's absolute path — os.path.isabs + os.path.isfile, never a bare or
+        workspace-rooted path."""
+        import os
+
+        engine, inst, pool, run, mgr = self._make_pool(tmp_path, max_turns=2).__next__()
+
+        # Move the matching lesson OUT of the first vault into a second vault so
+        # the only indexed doc lives in the non-first root.
+        (tmp_path / 'proj' / '.agent_lessons' / 'compression-debug.md').unlink()
+        v2 = tmp_path / 'projB' / '.agent_lessons'
+        v2.mkdir(parents=True)
+        _write_lesson(v2, 'compression-debug.md', 'Compression Debug',
+                      'How to debug compression hangs in the engine loop daemon thread lock ordering',
+                      'Debugging a compression hang in the engine loop: check the daemon '
+                      'thread and lock ordering first.')
+        # discover_vaults() appends .agent_lessons to each working folder, so the
+        # RW entry must be the PARENT of the vault dir.
+        pool.operation_manager.extra_work_folders_rw = [str(v2.parent)]
+        mgr.rescan_vaults()  # rebuild the index with the second vault discovered
+
+        run()
+        assert self._wait_for_hint(inst), 'expected a memory hint on _tool_warnings'
+        hint = inst._tool_warnings[0]
+        entry_lines = [ln[4:] for ln in hint.splitlines() if ln.startswith('  - ')]
+        assert entry_lines, f'no lesson entry line in hint: {hint!r}'
+        path = entry_lines[0]
+        assert os.path.isabs(path), f'hint path must be absolute: {path!r}'
+        assert os.path.isfile(path), f'hint path must point to a real file: {path!r}'
+        assert str(v2) in path, f'hint path must point into the second vault: {path!r}'
+
+    # ------------------------------------------------------------------ #
     # 2. Disabled → no hint (feature OFF by default)
     # ------------------------------------------------------------------ #
 
