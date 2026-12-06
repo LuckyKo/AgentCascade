@@ -301,3 +301,82 @@ def test_real_silent_child_reaped_before_deadline():
                     tracker._kill_process_tree(proc, 'test_agent', 1, expect_root_exited=True)
                 except Exception:
                     pass
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# (f) BUG_0486 — file-redirected runs are exempt from the stall kill.
+# A command like "python -m pytest -q > out.txt 2>&1" captures NOTHING on
+# stdout/stderr (output goes to the file), so last_output_at never advances and
+# the watchdog used to false-kill a perfectly-progressing run at the kill floor.
+# The exemption keys on task.redirect_target (minted by launch() from the
+# command); the hard timeout stays the only backstop for such runs.
+# ──────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('command,expected', [
+    ('python -m pytest -q > out.txt 2>&1', 'out.txt'),
+    ('echo hi >> log.txt', 'log.txt'),
+    ('make build 2> e.txt', 'e.txt'),
+    ('cmd &> o.txt', 'o.txt'),
+    ('cmd 1> f.txt', 'f.txt'),
+    ('pytest -q 2>&1', None),          # fd dup only -> not a file redirect
+    ('pytest -q 1>&2', None),          # fd dup only -> not a file redirect
+    ('pytest -q', None),               # no redirect at all
+    ('git log 2>&1 | head -5', None),  # fd dup + pipe, no file target
+])
+def test_detect_file_redirect(command, expected):
+    assert tracker_mod._detect_file_redirect(command) == expected
+
+
+def test_launch_mints_redirect_target_from_command():
+    """Real launch() path stamps task.redirect_target via _detect_file_redirect.
+
+    _track_task is stubbed so no process spawns; launch() still runs its real
+    task-construction code, proving the marker is minted in production, not by hand.
+    """
+    tracker = AsyncShellTracker(pool=None)
+    with patch.object(tracker, '_track_task'):
+        tool_id, _pid, _early, _completed, _rc = tracker.launch(
+            'test_agent', 'python -m pytest -q > out.txt 2>&1', timeout=60)
+    task = tracker._tasks['test_agent'][tool_id]
+    assert task.redirect_target == 'out.txt'
+
+
+def _run_exempt_poll_loop(tracker, task, proc):
+    """Drive the real _poll_loop with a tiny stall floor and a long-silent task."""
+    task.last_output_at = time.time() - 1000.0   # silent far past the stall floor
+    with patch.object(tracker_mod, 'ASYNC_SHELL_STALL_KILL_DEFAULT', 0.05), \
+         patch.object(tracker_mod, 'ASYNC_SHELL_STALL_KILL_FRACTION', 1.0), \
+         patch.object(tracker_mod, 'ASYNC_SHELL_STALL_WARN_FRACTION', 0.0), \
+         patch.object(tracker_mod, 'HEARTBEAT_CHECK_INTERVAL', 0.01), \
+         patch.object(tracker, '_kill_process_tree') as kill_tree:
+        timed_out = tracker._poll_loop('test_agent', 1, proc, task, None, None)
+    return timed_out, kill_tree
+
+
+def test_poll_loop_file_redirected_run_exempt_stall_kill_hard_timeout_stops():
+    """Redirected silent run survives past the stall floor; only the hard
+    timeout stops it (stall_kill never latches, poll loop never kills)."""
+    tracker = AsyncShellTracker(pool=None)
+    proc = _FakeProc(rc=None)
+    task = _make_task(timeout=2, command='python -m pytest -q > out.txt')
+    task.redirect_target = 'out.txt'   # minted by launch() (covered by test above)
+
+    timed_out, kill_tree = _run_exempt_poll_loop(tracker, task, proc)
+
+    assert task.stall_kill_requested is False   # stall floor long past, yet exempt
+    assert timed_out is True                    # hard timeout is the only stop
+    kill_tree.assert_not_called()               # poll loop must never kill
+
+
+def test_poll_loop_non_redirected_silent_run_still_stall_killed():
+    """Regression guard: the paired non-redirected run IS stall-killed at the
+    same floor — protective behavior preserved for the normal case."""
+    tracker = AsyncShellTracker(pool=None)
+    proc = _FakeProc(rc=None)
+    task = _make_task(timeout=600, command='sleep 9999')   # redirect_target stays None
+
+    timed_out, kill_tree = _run_exempt_poll_loop(tracker, task, proc)
+
+    assert task.stall_kill_requested is True
+    assert timed_out is False
+    kill_tree.assert_not_called()               # poll loop must never kill

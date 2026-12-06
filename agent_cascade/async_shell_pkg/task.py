@@ -102,3 +102,9 @@ class AsyncShellTask:
     last_output_at: float = 0.0
     stall_seconds: float = 0.0
     stall_kill_requested: bool = False
+
+    # Target file path when the command redirects its output to a file (> / >> / 2> /
+    # &> / 1>), else None. Such runs capture nothing on stdout/stderr, so the stall
+    # watchdog's silence measurement is meaningless for them and they are exempted
+    # from the stall kill — only the hard timeout can stop them.
+    redirect_target: Optional[str] = None

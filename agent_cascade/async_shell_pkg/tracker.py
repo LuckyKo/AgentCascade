@@ -12,6 +12,7 @@ import atexit
 import csv
 import io
 import os
+import re
 import subprocess
 import threading
 import time
@@ -63,6 +64,29 @@ class _PendingSpawn:
     def poll(self) -> None:
         """Return None to indicate the real process has not started yet."""
         return None
+
+
+# ── File-redirect detection (stall-watchdog exemption) ──────────────────────
+# fd-to-fd duplicates (2>&1, 1>&2, 2>&0) target a descriptor, not a file, so they
+# are stripped before matching; anything left with `>` / `>>` targeting a plain
+# token is a file redirect. Conservative by design: no clear match -> None, which
+# preserves the pre-existing stall-watchdog behavior.
+_FD_DUP_RE = re.compile(r'\d?>\s*&\s*\d')
+_FILE_REDIRECT_RE = re.compile(r'(?:&?>{1,2}|\d?>{1,2})\s*([^\s&>][^\s]*)')
+
+
+def _detect_file_redirect(command: str) -> Optional[str]:
+    """Return the redirect target file path if ``command`` redirects output to a file.
+
+    Handles ``> f``, ``>> f``, ``2> f``, ``&> f`` and ``1> f``; fd-to-fd duplicates
+    (``2>&1`` and friends) are ignored. Returns ``None`` when no clear file redirect
+    is found (missed edge cases fall back to the normal stall-watchdog behavior).
+    """
+    if '>' not in command:
+        return None
+    stripped = _FD_DUP_RE.sub(' ', command)
+    match = _FILE_REDIRECT_RE.search(stripped)
+    return match.group(1) if match else None
 
 
 def _dead_shell_message(agent_name: str, tool_id: int) -> str:
@@ -450,6 +474,7 @@ class AsyncShellTracker:
             heartbeat_interval=heartbeat_interval,
             timeout=timeout,
             console_window=console_window,
+            redirect_target=_detect_file_redirect(command),
         )
 
         # Register the task before launching so tracking thread can find it
@@ -848,6 +873,19 @@ class AsyncShellTracker:
         # the spawn path seeds task.last_output_at so silence is measured from start.
         stall_warn = self._stall_warn_seconds(task)
         stall_kill = self._stall_kill_seconds(task)
+        # File-redirected runs capture nothing on stdout/stderr (output goes to the
+        # file), so stdout silence is not a progress signal — exempt them from the
+        # stall kill; the hard timeout stays the only backstop. The target file's
+        # mtime/size is deliberately NOT used as a progress signal: Python
+        # block-buffers stdout when redirected, so the file updates unreliably.
+        if task.redirect_target and (stall_warn > 0 or stall_kill > 0):
+            logger.info(
+                f"[AsyncShell] Stall watchdog disabled for {self._TOOL_NAME} "
+                f"{agent_name} tool_id={tool_id}: output is file-redirected to "
+                f"'{task.redirect_target}' (stdout/stderr capture stays empty); "
+                f"only the hard timeout ({task.timeout}s) can stop this run.")
+            stall_warn = 0.0
+            stall_kill = 0.0
         stall_watched = stall_warn > 0 or stall_kill > 0
         stall_warned = False
         with task._lock:
