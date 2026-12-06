@@ -184,6 +184,18 @@ def test_chapter_rotation_seals_old_and_opens_working_set_head(monkeypatch, tmp_
     new_msgs = _read_msgs(new_path)
     assert [m['content'] for m in new_msgs] == [m.content for m in inst.conversation]
 
+    # ── The fresh head is TRIMMED to [SYS][L2][M7][tail], NOT a full-history copy ──
+    # (BUG_0472 design §2: the L2 roll-up replaces the whole consolidated window, so the
+    # raw user/assistant turns between M0 and M7 must NOT be re-copied into the head —
+    # that re-copy is the "duplicate-on-rotation" growth this chapter system exists to stop.)
+    new_contents = [m['content'] for m in new_msgs]
+    assert len(new_msgs) < len(old_contents), \
+        'the fresh head must be trimmed (smaller than the sealed chapter)'
+    for i in range(1, 7):  # the consolidated window (between M0 and M7) is dropped
+        assert f'user-{i}' not in new_contents, f'raw turn user-{i} must not be re-copied'
+        assert f'assistant-{i}' not in new_contents, \
+            f'raw turn assistant-{i} must not be re-copied'
+
     # ── SYS refresh: the head's Session Metadata points at the new log ──
     new_sys = next(m for m in new_msgs if m['role'] == SYSTEM)
     assert f'- Your log Path: {new_path}' in new_sys['content']

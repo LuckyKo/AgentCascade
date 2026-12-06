@@ -891,7 +891,15 @@ def _consolidate_markers(
             # Re-select markers to consolidate based on current state
             current_consolidate_indices = current_markers[:-1]
             current_first_idx = current_consolidate_indices[0]
-            current_remove_indices = set(current_consolidate_indices[1:])
+            # BUG_0472 design §2: the fresh head must be the trimmed working set
+            # [SYS][U0][L2][M7][tail], NOT the full history. The L2 roll-up therefore
+            # REPLACES the whole consolidated window — M0..M6 plus every raw message
+            # between them — not just the redundant marker lines. The prior
+            # `set(current_consolidate_indices[1:])` dropped only the markers and
+            # re-copied the raw tail into each new head, so the history inflated on
+            # every rotation (the "duplicate-on-rotation" growth this chapter system
+            # exists to stop).
+            current_remove_indices = set(range(current_first_idx, current_markers[-1]))
 
             # Build the L2 marker here so its timestamp span reflects exactly the markers
             # being consolidated in this (re-read) snapshot. The span is POSITIONAL, not a

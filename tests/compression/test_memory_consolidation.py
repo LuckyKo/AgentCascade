@@ -589,8 +589,11 @@ class TestConsolidateMarkersUnit:
         assert not mock_inst.rebuild_conversation.called
         assert mock_inst._skill_hint_counts == {'stale_skill': 4}
 
-    def test_pool_mutation_preserves_raw_segments(self):
-        """Consolidation should only remove markers, never raw messages between them."""
+    def test_pool_mutation_trims_consolidated_window(self):
+        """Consolidation trims the consolidated window (raw segments between M0 and M7)
+        so the fresh head is [SYS][tail][L2][M7], not a full-history copy (BUG_0472 §2).
+        Only the pre-M0 tail survives; re-copying the raw tail into every new head is the
+        duplicate-on-rotation growth this chapter system exists to stop."""
         from agent_cascade.compression.core import _consolidate_markers
 
         # Build history with identifiable raw segments between markers
@@ -639,8 +642,11 @@ class TestConsolidateMarkersUnit:
                         1 for m in new_history if not _is_compression_marker(m) and m.role != SYSTEM
                     )
 
-                    assert new_raw_count == original_raw_count, \
-                        f"Raw segments lost: {original_raw_count} -> {new_raw_count}"
+                    # The pre-M0 tail (Raw-segment-0-user/assistant) survives; the
+                    # consolidated window (Raw-segment-1..7) is trimmed by the L2 roll-up.
+                    assert new_raw_count == 2, \
+                        (f"consolidated window must be trimmed to the pre-M0 tail "
+                         f"(expected 2 raw msgs, got {new_raw_count})")
 
     def test_l2_marker_includes_combined_timestamp_range(self):
         """L2 marker span = FIRST consolidated marker's start → LAST consolidated marker's end.
@@ -903,7 +909,7 @@ class TestConsolidationIntegration:
         return pool, history
 
     def test_end_to_end_consolidation_flow(self, pool_with_many_markers):
-        """Trigger consolidation and verify marker count reduced, raw segments preserved."""
+        """Trigger consolidation and verify marker count reduced, consolidated window trimmed."""
         from agent_cascade.compression.core import _consolidate_markers
 
         pool, original_history = pool_with_many_markers
@@ -939,10 +945,13 @@ class TestConsolidationIntegration:
         assert new_marker_count < original_marker_count, \
             f"Markers not reduced: {original_marker_count} -> {new_marker_count}"
 
-        # Raw messages should be preserved
+        # This fixture puts M0 immediately after SYS (no pre-M0 tail), so the fresh head
+        # keeps only [SYS] as raw; the consolidated window is trimmed by the L2 roll-up
+        # (BUG_0472 §2) — re-copying it into every new head is the growth we stop.
         new_raw_messages = [m for m in new_history if not _is_compression_marker(m)]
-        assert len(new_raw_messages) == len(original_raw_messages), \
-            f"Raw messages changed: {len(original_raw_messages)} -> {len(new_raw_messages)}"
+        assert len(new_raw_messages) == 1, \
+            (f"consolidated window must be trimmed (expected 1 raw msg — SYS only, "
+             f"got {len(new_raw_messages)})")
 
     def test_tail_sync_invariant(self, pool_with_many_markers):
         """After consolidation, tail past last marker has same count in pool and JSONL."""
@@ -1891,13 +1900,17 @@ class TestConsolidationJsonlSyncRegression:
         assert 'L2' in str(l2_msg.content), \
             f"First marker should be the L2 consolidation marker, got: {str(l2_msg.content)[:80]}"
 
-        # All raw (non-marker) messages are preserved.
+        # This fixture puts M0 immediately after SYS (no pre-M0 tail), so the fresh head
+        # keeps only [SYS] as raw; the consolidated window is trimmed by the L2 roll-up
+        # (BUG_0472 §2) — even on the flag-OFF in-place path, the shared consolidation
+        # trims the window, so the raw tail is no longer re-copied whole.
         new_raw_contents = [
             str(getattr(m, 'content', m.get('content', '')))
             for m in new_history if not _is_compression_marker(m)
         ]
-        assert new_raw_contents == raw_contents, \
-            'Raw message segments must be preserved through consolidation'
+        assert len(new_raw_contents) == 1, \
+            (f"consolidated window must be trimmed (expected 1 raw msg — SYS only, "
+             f"got {len(new_raw_contents)})")
 
         # ── 2. JSONL file on disk: surgically updated, NOT a new/wrong file ──
         # Exactly one JSONL file exists in the log dir (no stray empty file created).
