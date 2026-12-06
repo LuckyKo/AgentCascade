@@ -69,8 +69,11 @@ class _PendingSpawn:
 # ── File-redirect detection (stall-watchdog exemption) ──────────────────────
 # fd-to-fd duplicates (2>&1, 1>&2, 2>&0) target a descriptor, not a file, so they
 # are stripped before matching; anything left with `>` / `>>` targeting a plain
-# token is a file redirect. Conservative by design: no clear match -> None, which
-# preserves the pre-existing stall-watchdog behavior.
+# token is a file redirect. Not quote-aware: a `>` inside a quoted string
+# (e.g. `echo "a > b"`) can false-positive and exempt the run — the consequence is
+# bounded (a false exempt only downgrades a hung run's early stall-kill to the
+# hard-timeout kill, never a hang). No clear match -> None, which preserves the
+# pre-existing stall-watchdog behavior.
 _FD_DUP_RE = re.compile(r'\d?>\s*&\s*\d')
 _FILE_REDIRECT_RE = re.compile(r'(?:&?>{1,2}|\d?>{1,2})\s*([^\s&>][^\s]*)')
 
@@ -883,7 +886,8 @@ class AsyncShellTracker:
                 f"[AsyncShell] Stall watchdog disabled for {self._TOOL_NAME} "
                 f"{agent_name} tool_id={tool_id}: output is file-redirected to "
                 f"'{task.redirect_target}' (stdout/stderr capture stays empty); "
-                f"only the hard timeout ({task.timeout}s) can stop this run.")
+                f"only the hard timeout ({task.timeout}s) can stop this run "
+                f"(barring a manual kill).")
             stall_warn = 0.0
             stall_kill = 0.0
         stall_watched = stall_warn > 0 or stall_kill > 0
