@@ -637,7 +637,46 @@ def _capture_async_tool_ops(instance) -> List[Dict[str, Any]]:
             for c in _find_open_tool_calls(instance)]
 
 
-def _capture_prepared_child_ops(instance) -> List[Dict[str, Any]]:
+def _trim_never_created_call(instance, call: dict) -> None:
+    """BUG_0483 follow-up #3: cut the in-flight ``call_agent`` message whose child
+    was never created (skill-advisor trim).
+
+    Drops the TRAILING assistant ``call_agent`` message carrying ``call``'s
+    ``function_id`` so the captured conversation ends at the last complete turn —
+    a mid-conversation edge is not the trim case and is left alone. Mutates the
+    live conversation under the instance's compression lock (the lock
+    ``_conversation_snapshot`` reads under) and never raises: a failed trim must
+    never abort capture. The append-only JSONL log is deliberately untouched (it
+    is the restore source of truth and earlier envelopes' prefix hashes stay
+    valid); the trimmed tail is inert after restore — no ledger op references it
+    and the engine's turn-start orphan handling closes a dangling edge.
+    """
+    from contextlib import nullcontext
+
+    conversation = getattr(instance, 'conversation', None)
+    fid = call.get('function_id')
+    if conversation is None or not fid:
+        return
+    lock = getattr(instance, '_compression_lock', None)
+    try:
+        with (lock if lock is not None else nullcontext()):
+            if not conversation:
+                return
+            tail = conversation[-1]
+            if _msg_get(tail, 'role') != 'assistant':
+                return
+            tail_call = _msg_get(tail, 'function_call')
+            if not isinstance(tail_call, dict) or tail_call.get('name') != 'call_agent':
+                return
+            if (_msg_get(tail, 'extra') or {}).get('function_id') != fid:
+                return
+            del conversation[-1]
+    except Exception:  # noqa: BLE001 — a failed trim must never abort capture
+        logger.debug('[FLEET_SNAPSHOT] skill-advisor trim failed for %s',
+                     getattr(instance, 'instance_name', '?'), exc_info=True)
+
+
+def _capture_prepared_child_ops(instance, *, trim_never_created: bool = False) -> List[Dict[str, Any]]:
     """BUG_0483 A4 (§9.3): one ledger op per OPEN ``call_agent`` the member carries.
 
     ``kind='call_agent_child'`` carrying the re-dispatchable ``arguments`` plus the A6
@@ -656,6 +695,27 @@ def _capture_prepared_child_ops(instance) -> List[Dict[str, Any]]:
     re-driven) while the parent's op defers to that never-happening re-drive — both
     members strand. The driver delivers ``captured_result`` directly instead.
     Lazy import: job_driver imports this module at module level.
+
+    BUG_0483 follow-up #3 (skill-advisor trim): when the named child was NEVER
+    created — the swap landed inside the skill-advisor gate, which runs BEFORE
+    ``find_or_create_instance`` — the delegation is dropped, not tracked: NO op
+    is emitted (unconditional under the gate; the op-skip is what prevents the
+    synthetic failure), and on the PARK path (``trim_never_created``) the
+    in-flight ``call_agent`` message is trimmed from the captured conversation
+    so the tail ends at the last complete turn. The trim is park-path-only on
+    purpose: it mutates a LIVE conversation, and a cadence/manual/shutdown
+    capture must never del a message from a running member mid-turn.
+    Clean-landing caveat: in the unstamped test world the trimmed member derives
+    IDLE_PARKED and the driver skips it entirely; in production the park barrier
+    stamps ``_park_state_before``, so the member still derives REISSUE and takes
+    a generic mid-turn kick (``park_resume`` wakes it from SLEEPING and re-runs
+    the turn — NOT a call_agent re-drive, and still no synthetic failure); the
+    engine's turn-start orphan handling closes the dangling edge on that turn.
+    A created-then-terminated child IS still in ``pool.instances`` (terminate
+    never evicts — only dismiss does), so a delegation that actually ran and
+    died keeps today's capture and its real failure delivery. Gate-OFF never
+    reaches this function: the op stays uncaptured and the conversation
+    untrimmed, byte-identical to before.
     """
     from agent_cascade.job_driver import _harvest_deliverable_answer
 
@@ -664,11 +724,20 @@ def _capture_prepared_child_ops(instance) -> List[Dict[str, Any]]:
     for c in _find_open_tool_calls(instance, include_call_agent=True):
         if c.get('name') != 'call_agent':
             continue
-        op = {'kind': 'call_agent_child', 'arguments': c.get('arguments'),
-              'resolved_on_restore': False}
         child_name = _call_agent_child_name(c)
         child = (pool.get_instance(child_name)
                  if pool is not None and child_name else None)
+        if child_name and child is None:
+            # Trim is park-path-only: it mutates the LIVE conversation, so a
+            # cadence/manual/shutdown capture (pop_approvals False) must never
+            # del a message from a running member. The op-skip (continue) stays
+            # unconditional under the gate — it is read-only and is what
+            # prevents the synthetic failure on every capture path.
+            if trim_never_created:
+                _trim_never_created_call(instance, c)
+            continue
+        op = {'kind': 'call_agent_child', 'arguments': c.get('arguments'),
+              'resolved_on_restore': False}
         if (child is not None and not getattr(child, 'is_terminated', False)
                 and _conversation_snapshot(child)
                 and not _conversation_ends_dangling(child)):
@@ -832,7 +901,13 @@ def _capture_instance(
     pending_op_ledger: List[Dict[str, Any]] = []
     if settings.park_exact_preservation_active():
         pending_op_ledger = _capture_async_tool_ops(instance)
-        pending_op_ledger.extend(_capture_prepared_child_ops(instance))
+        # BUG_0483 follow-up #3: the never-created-child trim mutates the LIVE
+        # conversation, so it is PARK-path only (``pop_approvals`` is the park-path
+        # marker — park force-halts every in-flight turn before capture, and
+        # cadence/manual captures must never mutate a running member), mirroring the
+        # approval-pop guard below. Off-path captures keep the op and the tail as-is.
+        pending_op_ledger.extend(
+            _capture_prepared_child_ops(instance, trim_never_created=pop_approvals))
         if pop_approvals:
             approval_op = _capture_approval_op(instance)
             if approval_op is not None:

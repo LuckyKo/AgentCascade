@@ -15,9 +15,13 @@ cross-cutting contracts the re-architecture rests on:
   a3  ledger save/rebind         — the ledger survives ``to_dict`` → JSON →
                                    ``from_dict`` and re-binds onto the restored
                                    instance's ``_park_state`` carrier.
-  a4  prepared-launch ops        — ``call_agent_child`` ops carry only the
+  a4  prepared-launch ops        — a spawned ``call_agent_child`` (child in the
+                                   live pool) captures an op carrying only the
                                    parsed target name; liveness is decided from
-                                   the LIVE pool at drive time (no phase key).
+                                   the LIVE pool at drive time (no phase key). A
+                                   never-created child (name known, not in pool)
+                                   captures NO op and, on the park path, trims the
+                                   in-flight call_agent from the conversation.
   a5  child failure closes parent— a dead child never strands the parent: the
                                    failure delivery appends a ``tool_success=False``
                                    FUNCTION result against the open call_agent.
@@ -252,19 +256,29 @@ def _call_agent_parent(pool):
     return inst
 
 
-def test_a4_prepared_launch_allocated(pool):
-    # Name known, instance NOT yet in the pool: the allocation raced ahead of the
-    # launch-thread insertion at capture time.
+def test_a4_never_created_child_no_op(pool):
+    # Child name known, instance NOT in the pool (the launch never completed —
+    # e.g. a swap landed mid-skill-advisor before the child was created). The
+    # op-skip is unconditional under the gate: no call_agent_child op is captured,
+    # so the driver never re-drives a child that was never created.
     inst = _call_agent_parent(pool)
-    snap = _capture(inst)
+    snap = _capture(inst)  # off path: op skipped, live conversation untouched
+    assert snap.pending_op_ledger == []          # no op for a never-created child
+    # Off path does not mutate the live conversation: the dangling tail survives,
+    # so the member still derives REISSUE via the dangling-tail clause.
+    assert len(inst.conversation) == 1
     assert snap.park_state == ParkState.REISSUE.value
-    ops = snap.pending_op_ledger
-    assert len(ops) == 1
-    assert ops[0]['kind'] == 'call_agent_child'
-    assert ops[0]['resolved_on_restore'] is False
-    # Trimmed keys: no launch phase, no function_id — the driver decides liveness
-    # from the LIVE pool and A5 pairs against the parent's own trailing call.
-    assert 'phase' not in ops[0] and 'function_id' not in ops[0]
+
+
+def test_a4_never_created_child_trimmed_on_park(pool):
+    # Park path (pop_approvals=True): the in-flight call_agent is trimmed from the
+    # captured conversation (the LLM may naturally re-issue it; not guaranteed),
+    # no op is captured, and with the tail gone the member lands IDLE_PARKED.
+    inst = _call_agent_parent(pool)
+    snap = _capture(inst, pop_approvals=True)
+    assert snap.pending_op_ledger == []
+    assert inst.conversation == []               # the trailing call_agent was trimmed
+    assert snap.park_state == ParkState.IDLE_PARKED.value
 
 
 def test_a4_prepared_launch_spawned(pool):
