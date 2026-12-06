@@ -28,7 +28,6 @@ from __future__ import annotations
 import atexit
 import collections
 import json
-import os
 import re
 import threading
 from typing import Optional
@@ -197,7 +196,6 @@ def _redispatch_pending_tool(pool, inst, pending) -> bool:
     if dispatcher is None:
         return False
 
-    from agent_cascade.llm.schema import FUNCTION, Message
     from contextlib import nullcontext
     lock = getattr(inst, '_compression_lock', None)
 
