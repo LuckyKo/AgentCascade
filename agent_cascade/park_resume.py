@@ -36,6 +36,7 @@ import threading
 import time
 from typing import List
 
+from agent_cascade import settings
 from agent_cascade.agent_instance import AgentState
 from agent_cascade.log import _AppLoggerProxy
 
@@ -225,6 +226,23 @@ def _drive_member(pool, name: str, snap, *, ui_cfg=None,
                 fn_msg = _append_open_call_agent_result(inst, op['captured_result'])
                 if fn_msg is not None:
                     _mirror_function_record(pool, name, fn_msg)
+                    # BUG_0483 follow-up #2 (A): close the child's async registry
+                    # entry so pool.has_pending() goes False for THIS member —
+                    # otherwise the re-driven turn's _transition_to_sleeping_if_pending
+                    # (engine/sleep_wake.py) re-SLEEPs it inside its own re-run.
+                    # Reuses the existing completion API: abandon_child() marks the
+                    # child's live entry completed (+abandoned, which suppresses the
+                    # stale duplicate result — correct here, the answer was just
+                    # delivered above). No-op when the registry carries no entry for
+                    # the child. Gated on the freeze gate for byte-identity.
+                    if settings.park_exact_preservation_active():
+                        registry = getattr(pool, '_async_registry', None)
+                        if registry is not None:
+                            try:
+                                registry.abandon_child(child_name)
+                            except Exception:  # noqa: BLE001 — best-effort close
+                                logger.exception('[PARK_RESUME] registry close failed '
+                                                 'for delivered child %s', child_name)
                     kicked = True
                 # fn_msg None: the edge is already answered/closed — the wake gate
                 # below decides; there is nothing left to deliver or defer to.
@@ -296,6 +314,38 @@ def _drive_member(pool, name: str, snap, *, ui_cfg=None,
     else:
         logger.info('[PARK_RESUME] %s re-driven; no open call_agent edge above it — '
                     'turn completed in place', name)
+
+    # BUG_0483 follow-up #2 (B1): the kick above is a blocking full turn and this
+    # driver thread exits when _drive_member returns — after that point NO draining
+    # thread exists for the member, yet a re-driven turn can still land SLEEPING
+    # (pending registry work the delivery above could not close). relaunch_idle_agent
+    # refuses non-IDLE states on the "SLEEPING has a live draining thread" invariant,
+    # so such a landing strands the member permanently. As the final act, hand the
+    # member back IDLE (the dispatchable state) when no live engine thread owns it.
+    if settings.park_exact_preservation_active():
+        _settle_dispatchable(pool, inst, name)
+
+
+def _settle_dispatchable(pool, inst, name: str) -> None:
+    """Leave a re-driven member IDLE when no live engine thread can drain it.
+
+    BUG_0483 follow-up #2 (B1): the dispatcher invariant is "SLEEPING implies a live
+    draining thread" (relaunch_idle_agent gates on IDLE). The resume driver's kick is
+    blocking and its thread exits with _drive_member, so a SLEEPING landing here has
+    no drain source and would never wake. If no OTHER thread owns the member, settle
+    it to IDLE — the state the dispatcher can wake from.
+    """
+    threads = getattr(pool, '_instance_threads', None) or {}
+    owner = threads.get(name)
+    live = (owner is not None and owner.is_alive()
+            and owner is not threading.current_thread())
+    if live:
+        return
+    with inst._state_lock:
+        if inst.state is AgentState.SLEEPING:
+            logger.info('[PARK_RESUME] %s re-driven to SLEEPING with no live engine '
+                        'thread — settling IDLE (driver-owned wake)', name)
+            inst.state = AgentState.IDLE
 
 
 def _chain_edges(pool, name: str) -> list:

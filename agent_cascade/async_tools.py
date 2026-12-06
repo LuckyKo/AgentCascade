@@ -340,7 +340,9 @@ class AsyncToolRegistry:
     def abandon_child(self, child_instance_name: str) -> Optional[Tuple[str, Optional[str], bool]]:
         """Resolve all pending handles that reference a child being torn down.
 
-        Called from dismiss_instance when an async child is force-terminated/dismissed.
+        Called from dismiss_instance when an async child is force-terminated/dismissed,
+        and also from the park-resume delivery path (park_resume._drive_member), which
+        resolves the handle once the child's captured answer has been delivered directly.
         Atomically resolves every piece of pending-handle state that references the child:
         pops the _child_to_parent mapping and marks every matching LIVE BackgroundToolEntry in
         _pending as completed + abandoned (so has_pending() reports False and _execute's
