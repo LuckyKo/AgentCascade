@@ -64,6 +64,16 @@ from agent_cascade.engine.compression_exec import (_COMPRESSOR_WINDOW_SAFETY_FAC
 from agent_cascade.engine.helpers import (_get_active_functions_from_template,
                                           _make_token_count_callback, _make_usage_callback)
 
+# ── Loop-recovery fallback compression ───────────────────────────────────────
+#: Max compression fraction for the last-resort forced compression fired when the
+#: inner-loop retry budget is exhausted. Intentionally above COMPRESSION_MAX_FRACTION
+#: (0.9): compress_context bounds explicit fractions to [0, 1] and does not apply the
+#: [0.1, 0.9] runtime clamp, which only governs set_compression_fraction writers.
+_LOOP_RECOVERY_COMPRESSION_FRACTION = 0.99
+#: Note appended to the terminal loop message, and only when that fallback
+#: compression actually fired.
+_LOOP_RECOVERY_FALLBACK_NOTE = ' — max compression fired as loop-recovery fallback'
+
 
 def _build_loop_termination_reason(rollbacks: int, max_rb: int, reason: str) -> str:
     """Machine-readable reason written to ``inst._terminated_reason`` on loop exhaustion.
@@ -970,6 +980,38 @@ class LLMCallMixin:
         except RuntimeError:
             pass  # Already closed/exhausted
 
+    def _fire_loop_recovery_compression(self, instance: AgentInstance, inst_name: str) -> bool:
+        """Best-effort max-fraction forced compression as a last-resort loop recovery.
+
+        Never raises into the terminal path. Returns True only when a compression
+        actually ran: ``_force_compression`` also returns True when the
+        cooldown/overfeeding guards short-circuit, so a real run is confirmed via
+        the forced-compression counter the cooldown gate advances, and the
+        overfeeding cap a suppressed run cannot stay below.
+        """
+        try:
+            if self._is_terminal_stop(inst_name):   # don't spawn a compressor after a Stop
+                return False
+            messages: List[Message] = []
+            llm_messages: List[Message] = []
+            self._rebuild_working_set(messages, llm_messages, inst_name)
+            count_before = getattr(instance, '_force_compress_count', 0)
+            fired = self._force_compression(instance, messages, llm_messages, 100.0,
+                                            fraction=_LOOP_RECOVERY_COMPRESSION_FRACTION)
+            count_after = getattr(instance, '_force_compress_count', 0)
+            cap = getattr(self.pool.settings, 'compression_max_attempts', 100)
+            ran = bool(fired) and count_after > count_before and count_after < cap
+            if ran:
+                logger.info(f"[LOOP-RECOVERY] Fired max forced compression for {inst_name} "
+                            f"(fraction={_LOOP_RECOVERY_COMPRESSION_FRACTION})")
+            else:
+                logger.debug(f"[LOOP-RECOVERY] Compression not fired for {inst_name} "
+                             f"(guard-suppressed or failed)")
+            return ran
+        except Exception as e:
+            logger.warning(f"[LOOP-RECOVERY] Best-effort compression failed for {inst_name}: {e}")
+            return False
+
     def _handle_llm_retry_failure(
         self,
         instance: AgentInstance,
@@ -1102,6 +1144,8 @@ class LLMCallMixin:
             # Give clearer message for loop detection failures
             if isinstance(e, CharacterRunDetected) and 'inner_loop_exhausted' in error_msg:
                 display_msg = f"LLM generation loop detected (exceeded {max_attempts} max attempts)"
+                if self._fire_loop_recovery_compression(instance, inst_name):
+                    display_msg += _LOOP_RECOVERY_FALLBACK_NOTE
             elif isinstance(e, CharacterRunDetected):
                 display_msg = f"LLM generation loop detected (tried {max_attempts} times)"
             elif isinstance(e, MaxTokenExceeded):

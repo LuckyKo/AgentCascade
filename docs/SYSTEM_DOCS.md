@@ -970,6 +970,8 @@ LLM Streaming Delta Arrives
 
 **Configuration:** all tunables live in the `InnerLoopSettings` dataclass in `settings.py` (character-run limit, max-chars guard, two-phase suspicion / confirm / cooldown thresholds, min-chars activation). The `inner_loop_detect_enabled` toggle gates the whole feature and takes effect on the next streaming chunk.
 
+On terminal inner-loop exhaustion (`inner_loop_exhausted`) the engine fires a max (0.99) forced compression as a last-resort fallback before yielding the terminal error message — bounded by the forced-compression cooldown and cap, and the message is annotated only when that compression actually ran.
+
 ### 5.4 Parallel Execution
 
 Agents can spawn sub-agents that run concurrently in a background thread pool, allowing the system to perform multiple independent tasks simultaneously. **All `call_agent` invocations use an async-by-default path**, with automatic fallback to synchronous execution when necessary to prevent deadlocks.

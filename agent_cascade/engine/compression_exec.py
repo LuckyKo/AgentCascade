@@ -199,9 +199,16 @@ class CompressionExecMixin:
         self, instance: AgentInstance, messages: List[Message],
         llm_messages: List[Message], usage_pct: float,
         response: Optional[List[Message]] = None,
-        force_bypass_cooldown: bool = False
+        force_bypass_cooldown: bool = False,
+        fraction: Optional[float] = None
     ) -> bool:
-        """Force compress when token usage exceeds critical threshold. Returns True (continue loop)."""
+        """Force compress when token usage exceeds critical threshold.
+
+        Returns True (continue loop) — note this also covers guard short-circuits
+        (cooldown/overfeeding); callers needing "did it actually run" must check
+        the forced-compression counter, not just the return value. ``fraction``
+        optionally overrides the compression fraction for this call only.
+        """
 
         # Phase 4.2: Delegate to compression_handler (pass response for
         # notification feedback)
@@ -212,7 +219,7 @@ class CompressionExecMixin:
         if self.compression_handler.check_overfeeding(instance, llm_messages, response):
             return True
 
-        return self.compression_handler.execute_force_compression(instance, messages, llm_messages, usage_pct, response)
+        return self.compression_handler.execute_force_compression(instance, messages, llm_messages, usage_pct, response, fraction=fraction)
 
 
     def _proactive_compression_check(

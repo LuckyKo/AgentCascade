@@ -975,7 +975,8 @@ class CompressionHandler:
                                   messages: List[Message],
                                   llm_messages: List[Message],
                                   usage_pct: float,
-                                  response: Optional[List[Message]] = None) -> bool:
+                                  response: Optional[List[Message]] = None,
+                                  fraction: Optional[float] = None) -> bool:
         """Execute forced compression and rebuild working set.
 
         Extracted from _execute_force_compression() - Phase 3.5
@@ -985,6 +986,7 @@ class CompressionHandler:
             messages, llm_messages: Working message sets
             usage_pct: Current token usage percentage
             response: Optional list to append notifications for yielding (fixes compress feedback bug)
+            fraction: Optional compression-fraction override; None keeps the runtime default
 
         Returns:
             True if compression successful (continue loop)
@@ -1022,7 +1024,7 @@ class CompressionHandler:
             result = _compress(
                 agent_pool=self.pool,
                 target_agent_name=inst_name,
-                fraction=_runtime_state.compression_fraction,
+                fraction=fraction if fraction is not None else _runtime_state.compression_fraction,
                 mode='auto',
                 force=True,
             )
