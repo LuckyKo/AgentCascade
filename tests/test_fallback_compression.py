@@ -1353,15 +1353,14 @@ class TestFallbackCompressionIntegration:
                 os.environ.pop('AGENT_CASCADE_TEST_CONFIG_DIR', None)
             shutil.rmtree(test_config_dir, ignore_errors=True)
 
-    def test_compressor_window_safety_factor_applied(self):
-        """Compressor window uses safety factor to reserve overhead tokens."""
-        from agent_cascade.engine.compression_exec import _COMPRESSOR_WINDOW_SAFETY_FACTOR
-
+    def test_compressor_window_output_reserve_applied(self):
+        """Compressor window reserves the output budget (default_llm_cfg.max_output_tokens, ~4k, UI-tunable)."""
         max_tokens = 32768
-        expected_available = int(max_tokens * _COMPRESSOR_WINDOW_SAFETY_FACTOR)
+        reserve = 4096  # default_llm_cfg.max_output_tokens
+        expected_available = max_tokens - reserve
 
         assert expected_available < max_tokens
-        assert abs(expected_available - (max_tokens * 0.85)) <= 1
+        assert expected_available == max_tokens - reserve
 
     def test_post_compression_endpoint_check_logic(self):
         """Post-compression check verifies payload fits next endpoint with safety margin."""

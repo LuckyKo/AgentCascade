@@ -37,11 +37,6 @@ FALLBACK_COMPRESSION_MAX_ROUNDS = 5       # Maximum outer loop iterations before
 FALLBACK_COMPRESSION_INITIAL_FRACTION = 0.70  # Start by discarding 70% of active history
 FALLBACK_COMPRESSION_MIN_SLICE_FRACTION = 0.05  # Minimum slice: prevents degenerate case where a single massive message cannot be compressed
 
-# Compressor window safety factor: we reserve 15% of the compressor's max tokens
-# for system prompt, compression prompt template overhead, and tokenization variance.
-# This prevents edge-case failures when the estimated payload size is close to the limit.
-_COMPRESSOR_WINDOW_SAFETY_FACTOR = 0.85
-
 
 class CompressionExecMixin:
     """Mixin providing engine-side fallback-compression methods."""
