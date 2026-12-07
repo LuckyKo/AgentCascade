@@ -275,6 +275,10 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self._instance_threads: Dict[str,
                                      threading.Thread] = {}  # instance_name -> execution thread (join on dismissal)
         self._instance_threads_lock = threading.Lock()  # guards _instance_threads access
+        # Envelopes whose freeze-the-stack re-drive could not run because the pool was
+        # stopped (``park_resume._arm_deferred_resume``). The ``stopped`` setter drains
+        # this on the stop->run transition so a mid-turn park is not stranded forever.
+        self._deferred_resume: List[Any] = []
         self._pool_lock = threading.RLock()  # guards instances dict + terminated_instances set
         self.children: Dict[str, List[str]] = {}  # parent_name -> [child_names] for cascade termination
         self._children_lock = threading.RLock()  # guards pool.children + _child_instances
@@ -610,6 +614,15 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
             except Exception as e:
                 logger.debug(f"Memory-hint manager restart (non-critical): {e}")
             logger.debug('Stopped flag cleared — ready for new execution')
+            # Freeze-the-stack deferred re-drive: a park restore that landed while the
+            # pool was stopped could not spawn its REISSUE driver (park_resume bails on
+            # a stopped pool). Execution is permitted again, so hand it off now.
+            # Best-effort and a no-op when nothing was deferred.
+            try:
+                from agent_cascade import park_resume
+                park_resume.wake_deferred_resume(self)
+            except Exception as e:  # noqa: BLE001 — resume must never be blocked
+                logger.debug(f"Deferred park-resume wake failed (non-critical): {e}")
 
     def _perform_teardown(self, *, join_threads: bool) -> None:
         """Signal the pool's background services to stop; bounded-join their threads

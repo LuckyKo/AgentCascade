@@ -115,6 +115,50 @@ def wait_for_drivers(timeout: float = 30.0) -> bool:
     return settled
 
 
+def _arm_deferred_resume(pool, envelope) -> None:
+    """Queue ``envelope`` for a re-drive the next time the pool is resumed.
+
+    Best-effort: the queue is an in-memory list on the pool (``_deferred_resume``) so a
+    test double without the attribute still works. Identity de-dup keeps a second parked
+    restore of the same envelope from stacking two drivers (consume-once already makes a
+    duplicate pass a no-op, this just avoids a pointless thread).
+    """
+    try:
+        queue = getattr(pool, '_deferred_resume', None)
+        if queue is None:
+            queue = []
+            pool._deferred_resume = queue
+        if not any(item is envelope for item in queue):
+            queue.append(envelope)
+    except Exception:  # noqa: BLE001 — arming must never break the drive path
+        logger.debug('[PARK_RESUME] could not arm deferred resume', exc_info=True)
+
+
+def wake_deferred_resume(pool) -> None:
+    """Spawn the re-drive for envelopes deferred while the pool was stopped.
+
+    Called by the pool's ``stopped`` setter on the stop->run transition. Drains the queue
+    first so a driver that re-arms (another park during the same window) starts from a
+    clean slate. The wake is headless: the original WS request/session that owned the
+    parked turn is gone by now, so there is no stream to attach to. A driver failure is
+    logged by :func:`_run_driver` and never raised here.
+    """
+    queue = getattr(pool, '_deferred_resume', None)
+    if not queue:
+        return
+    try:
+        envelopes = list(queue)
+        queue.clear()
+    except Exception:  # noqa: BLE001 — a malformed queue must not break resume
+        pool._deferred_resume = []
+        logger.debug('[PARK_RESUME] could not drain deferred resume queue', exc_info=True)
+        return
+    for envelope in envelopes:
+        logger.info('[PARK_RESUME] pool resumed — waking deferred re-drive for stack %s',
+                    getattr(envelope, 'stack_id', '?'))
+        spawn_resume_driver(pool, envelope)
+
+
 def resume_parked_chain(pool, envelope, *, ui_cfg=None,
                         send_queue=None, loop=None) -> None:
     """Re-drive every frozen member of ``envelope`` bottom-up (deepest first).
@@ -139,8 +183,15 @@ def resume_parked_chain(pool, envelope, *, ui_cfg=None,
     if not members:
         return
     if getattr(pool, 'stopped', False):
-        logger.warning('[PARK_RESUME] pool stopped — %d resume member(s) left frozen: %s',
-                       len(members), [name for _, name in members])
+        # A stopped pool refuses turns (``execute_agent_turn`` short-circuits), so the
+        # drive cannot run now — but the members are already landed SLEEPING and would
+        # be stranded forever once the operator resumes (nothing else wakes a REISSUE
+        # member). Arm a one-shot deferred wake that the ``stopped`` setter fires on
+        # resume. The envelope rides in memory (consume-once still applies); a process
+        # restart reloads the on-disk REISSUE state and the boot driver owns it.
+        _arm_deferred_resume(pool, envelope)
+        logger.warning('[PARK_RESUME] pool stopped — %d resume member(s) deferred until '
+                       'resume: %s', len(members), [name for _, name in members])
         return
     logger.info('[PARK_RESUME] re-driving %d frozen member(s) bottom-up: %s',
                 len(members), [name for _, name in members])
@@ -202,8 +253,12 @@ def check_post_swap_health(pool, envelope=None) -> list:
             with lock:
                 if inst.state is AgentState.SLEEPING:
                     inst.state = AgentState.IDLE
+                    # Drop the mirrored resume carrier: this instance is settled, so a
+                    # later boot/boot-normalization must not skip it as "frozen".
+                    inst._park_state = None
         else:
             inst.state = AgentState.IDLE
+            inst._park_state = None
         stranded.append(name)
         logger.warning('[FLEET_HEALTH] %s landed SLEEPING with no driver/owner — '
                        'settled IDLE (post-swap health check)', name)

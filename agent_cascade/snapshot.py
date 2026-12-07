@@ -786,7 +786,7 @@ def _capture_approval_op(instance) -> Optional[Dict[str, Any]]:
     return op
 
 
-def _is_transient_security_instance(instance) -> bool:
+def _is_transient_security_instance(instance, *, has_children: bool = False) -> bool:
     """True for a transient Security advisor (``Security_guard`` / ``Security_skilladvisor``).
 
     A Security turn is a per-request verdict, not durable session work: after a park the
@@ -795,8 +795,17 @@ def _is_transient_security_instance(instance) -> bool:
     advisor turn with a generic kick would answer a request that no longer exists and can
     strand the warm instance, so a park lands it IDLE_PARKED/warm and the QPL driver
     never drives it (BUG_0494).
+
+    A Security-class instance that DELEGATES (has ``call_agent`` children) is not a
+    per-request advisor — it carries durable session work and its open edges must keep
+    the normal REISSUE contract. ``has_children`` is supplied by the capture (from the
+    pool's children map); ``_child_instances`` is the live fallback for direct callers.
     """
-    return getattr(instance, 'agent_class', None) == 'Security'
+    if getattr(instance, 'agent_class', None) != 'Security':
+        return False
+    if has_children or getattr(instance, '_child_instances', None):
+        return False
+    return True
 
 
 def _capture_instance(
@@ -809,6 +818,7 @@ def _capture_instance(
     display_name: str,
     birth_stamp: Optional[str],
     pop_approvals: bool = False,
+    has_children: bool = False,
 ) -> InstanceSnapshot:
     """Assemble one :class:`InstanceSnapshot` from an already-queried instance.
 
@@ -928,7 +938,7 @@ def _capture_instance(
             approval_op = _capture_approval_op(instance)
             if approval_op is not None:
                 pending_op_ledger.append(approval_op)
-        if _is_transient_security_instance(instance):
+        if _is_transient_security_instance(instance, has_children=has_children):
             # BUG_0494: a transient Security advisor is never a resume member. Its
             # in-flight verdict belongs to an approval that park already cancelled, and
             # the caller re-mints a fresh check on re-dispatch. Drop the ledger and land
@@ -1097,7 +1107,8 @@ def _snapshot_string_set(pool, attr: str, *, attempts: int = 3) -> List[str]:
     return []
 
 
-def _blocking_edges(instances: Dict[str, Any], active_stack: List[tuple]) -> List[Dict[str, str]]:
+def _blocking_edges(instances: Dict[str, Any], active_stack: List[tuple],
+                    children: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
     """Derive parent→child ``call_agent`` waiting edges from the active stack.
 
     A ``call_agent`` blocks its parent on the child's result, so a parent that is
@@ -1108,6 +1119,15 @@ def _blocking_edges(instances: Dict[str, Any], active_stack: List[tuple]) -> Lis
     (D-CONTINUE). No live handle is captured.
     """
     on_stack = {entry[0] for entry in active_stack}
+    if children is None:
+        # Derive parent-hood from the frozen instance copy (parent_instance links) so a
+        # caller without the pool's children map still classifies a delegating Security
+        # instance correctly. O(n^2) is fine: capture fleets are small.
+        children = {}
+        for child_name, child_inst in instances.items():
+            parent_name = _safe_get(child_inst, 'parent_instance')
+            if parent_name:
+                children.setdefault(parent_name, []).append(child_name)
     edges: List[Dict[str, str]] = []
     for name in on_stack:
         child = instances.get(name)
@@ -1143,7 +1163,8 @@ def _blocking_edges(instances: Dict[str, Any], active_stack: List[tuple]) -> Lis
             # it from normalization for a delegation that does not exist. Freeze-gated
             # like the rest of the QPL park classification (flag-off byte-identity).
             if (settings.park_exact_preservation_active()
-                    and _is_transient_security_instance(child)):
+                    and _is_transient_security_instance(
+                        child, has_children=bool(children.get(name)))):
                 continue
             # isinstance(AgentState): production stamps an AgentState or leaves None, so a
             # MagicMock double (auto-attribute) does not mint a spurious edge.
@@ -1233,7 +1254,8 @@ def capture_fleet_snapshot(
         # recorded as "on the active stack" (the system-agent reuse eligibility gate),
         # is not chosen as the KV loaded-leaf, and cannot become the captured stack_id.
         active_stack = [(name, depth) for name, depth in active_stack
-                        if not _is_transient_security_instance(instances.get(name))]
+                        if not _is_transient_security_instance(
+                            instances.get(name), has_children=bool(children.get(name)))]
     queue_lock = getattr(pool, '_queue_lock', threading.Lock())
     with queue_lock:
         message_queues = {k: list(v) for k, v in getattr(pool, 'message_queues', {}).items() if v}
@@ -1301,6 +1323,7 @@ def capture_fleet_snapshot(
             display_name=display_name,
             pop_approvals=pop_approvals,
             birth_stamp=agent_identity.birth_stamp(name),
+            has_children=bool(children.get(name)),
         )
 
     if stack_id is None:
@@ -1309,7 +1332,7 @@ def capture_fleet_snapshot(
     pool_state = PoolStateSnapshot(
         active_stack=[[name, depth] for name, depth in active_stack],
         children=children,
-        blocking_calls=_blocking_edges(instances, active_stack),
+        blocking_calls=_blocking_edges(instances, active_stack, children),
         message_queues=message_queues,
         halted_instances=halted_instances,
         compression_halted=compression_halted,

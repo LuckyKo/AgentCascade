@@ -589,13 +589,19 @@ re-drive driver (`park_resume`), the **sole** wake source; `IDLE_PARKED` members
 and are never driven. The authority for *whether/whom* to drive is the restored **envelope's**
 `REISSUE` set, not a pre-park live gate (`pool.active_stack` tracks system agents only, so a main
 agent parked mid-turn can read as "not mid-turn"). A **transient Security advisor**
-(`Security_guard` / `Security_skilladvisor`, `agent_class == 'Security'`) is never a resume member:
-its per-request verdict is cancelled at the park (the blocked `request_user_approval` observes
-`_pending_swap_event` and returns a cancellation), it is dropped from the captured stack / parent
-edges, and it parks `IDLE_PARKED` (warm, reuse-eligible). If the caller's tool call is still open it
-re-dispatches on restore through a **fresh** approval + check. As a final safety net,
-`park_resume.check_post_swap_health` settles any non-`REISSUE` instance left **SLEEPING** with no
-live owner to **IDLE** (and logs `[FLEET_HEALTH]`), so a stray transient can never wedge the fleet.
+(`Security_guard` / `Security_skilladvisor`, `agent_class == 'Security'` **with no
+`call_agent` children** — a delegating Security instance is durable work) is never a resume
+member: its per-request verdict is cancelled at the park (the blocked
+`request_user_approval` observes `_pending_swap_event` and returns a cancellation), it is
+dropped from the captured stack / parent edges, and it parks `IDLE_PARKED` (warm,
+reuse-eligible). If the caller's tool call is still open it re-dispatches on restore through
+a **fresh** approval + check. As a final safety net, `park_resume.check_post_swap_health`
+settles any non-`REISSUE` instance left **SLEEPING** with no live owner to **IDLE** (drops
+its frozen carrier and logs `[FLEET_HEALTH]`), so a stray transient can never wedge the
+fleet. If the restore lands while the **pool is stopped**, the driver cannot kick turns, so
+it arms a one-shot deferred wake on the pool (`_deferred_resume`); the `stopped` setter
+drains it on the stop→run transition (headless), so a mid-turn park is not stranded across
+a stop/resume cycle.
 
 
 **Surfaces (all gated on `ENABLE_STACK_SWAP`; return 501/warning when off):**

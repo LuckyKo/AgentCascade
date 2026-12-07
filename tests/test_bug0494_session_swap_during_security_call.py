@@ -126,6 +126,31 @@ def test_transient_security_dropped_from_captured_stack(tmp_path):
     assert env.instances[GUARD].park_state == ParkState.IDLE_PARKED.value
 
 
+def test_delegating_security_is_not_transient(tmp_path):
+    """A Security-class PARENT with call_agent children is durable work, not a verdict.
+
+    ``Security_guard`` is a leaf advisor; a Security instance that delegates is a
+    different shape and must keep the normal REISSUE contract (BUG_0471's settle suite
+    models exactly this).
+    """
+    pool = PoolDouble(log_dir=tmp_path)
+    parent = _attach_conversation(
+        make_instance('sec_parent', agent_class='Security', depth=0,
+                      state=AgentState.RUNNING),
+        [_open_edit_call()],
+    )
+    parent._child_instances = ['sec_child']
+    child = make_instance('sec_child', parent='sec_parent', depth=1,
+                          state=AgentState.SLEEPING)
+    register(pool, parent)
+    register(pool, child)
+    pool.children = {'sec_parent': ['sec_child']}
+
+    assert not snapshot._is_transient_security_instance(parent)
+    env = snapshot.capture_fleet_snapshot(pool, trigger='job', pop_approvals=True)
+    assert env.instances['sec_parent'].park_state == ParkState.REISSUE.value
+
+
 # ── Swap-back re-drive decision ────────────────────────────────────────────────
 
 def _reissue_env():
@@ -214,9 +239,12 @@ def test_post_swap_health_settles_stray_sleeping_security():
     pool = PoolDouble()
     pool.instances[ROOT] = make_instance(ROOT, agent_class='orchestrator', depth=0,
                                          state=AgentState.SLEEPING)
+    pool.instances[ROOT]._park_state = ParkState.REISSUE.value
     guard = make_instance(GUARD, agent_class='Security', parent=ROOT, depth=1,
                           state=AgentState.SLEEPING)
     guard._state_lock = threading.RLock()
+    # Capture lands a transient advisor IDLE_PARKED; a SLEEPING landing is the stray.
+    guard._park_state = ParkState.IDLE_PARKED.value
     pool.instances[GUARD] = guard
 
     env = SimpleNamespace(instances={
@@ -227,7 +255,87 @@ def test_post_swap_health_settles_stray_sleeping_security():
 
     assert stranded == [GUARD]
     assert guard.state == AgentState.IDLE
+    # Settled -> the frozen carrier is dropped so a later boot pass cannot skip it.
+    assert guard._park_state is None
     assert pool.instances[ROOT].state == AgentState.SLEEPING  # driver-owned, untouched
+    assert pool.instances[ROOT]._park_state == ParkState.REISSUE.value
+
+
+def test_envelope_reissue_names_skips_terminated_member():
+    """A terminated REISSUE member must not trigger a no-op driver + latch hold."""
+    pool = PoolDouble()
+    live = make_instance(ROOT, agent_class='orchestrator', depth=0,
+                         state=AgentState.SLEEPING)
+    dead = make_instance(GUARD, agent_class='coder', parent=ROOT, depth=1,
+                         state=AgentState.SLEEPING)
+    dead.is_terminated = True
+    pool.instances[ROOT] = live
+    pool.instances[GUARD] = dead
+
+    env = SimpleNamespace(instances={
+        ROOT: SimpleNamespace(park_state=ParkState.REISSUE.value),
+        GUARD: SimpleNamespace(park_state=ParkState.REISSUE.value),
+    })
+
+    assert job_driver._envelope_reissue_names(env, pool) == [ROOT]
+
+
+# ── Stopped-pool deferred re-drive ────────────────────────────────────────────
+
+def test_stopped_pool_defers_reissue_member_until_resume(monkeypatch):
+    """A restore landing on a stopped pool arms a wake instead of leaving it frozen."""
+    pool = PoolDouble()
+    pool.stopped = True
+    pool.instances[ROOT] = make_instance(ROOT, agent_class='orchestrator', depth=0,
+                                         state=AgentState.SLEEPING)
+
+    env = snapshot.SnapshotEnvelope(
+        snapshot_id='s', stack_id=ROOT, created_at=0.0, trigger='job',
+        instances={ROOT: SimpleNamespace(park_state=ParkState.REISSUE.value)},
+    )
+
+    driven = []
+    spawned = []
+    monkeypatch.setattr(park_resume, '_drive_member',
+                        lambda p, name, s, **kw: driven.append(name))
+    monkeypatch.setattr(snapshot, '_write_stack_state', lambda *a, **k: True)
+    monkeypatch.setattr(park_resume, 'spawn_resume_driver',
+                        lambda p, e, **kw: spawned.append((p, e, kw)))
+
+    park_resume.resume_parked_chain(pool, env)
+
+    assert driven == []                                   # never kicks a stopped pool
+    assert getattr(pool, '_deferred_resume', []) == [env]
+
+    # The stop->run transition drains the queue exactly once.
+    park_resume.wake_deferred_resume(pool)
+    assert spawned and spawned[0][1] is env
+    assert getattr(pool, '_deferred_resume', None) == []
+
+    park_resume.wake_deferred_resume(pool)                # idempotent — nothing queued
+    assert len(spawned) == 1
+
+
+def test_stopped_setter_wakes_deferred_resume(monkeypatch):
+    """The pool's stop->run transition actually calls the deferred-wake hook."""
+    from agent_cascade.pool.core import AgentPool
+
+    woken = []
+    monkeypatch.setattr(park_resume, 'wake_deferred_resume',
+                        lambda p: woken.append(p))
+    fake = SimpleNamespace(
+        _stopped_event=threading.Event(),
+        _idle=SimpleNamespace(start=lambda: None),
+        _async_registry=None,
+        settings=SimpleNamespace(max_workers=1),
+        memory_hint_manager=None,
+    )
+    fake._stopped_event.set()
+
+    AgentPool.stopped.fset(fake, False)
+
+    assert fake._stopped_event.is_set() is False
+    assert woken == [fake]
 
 
 # ── Approval wait observes the park latch ─────────────────────────────────────

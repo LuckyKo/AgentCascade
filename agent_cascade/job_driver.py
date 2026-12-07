@@ -185,9 +185,18 @@ def _envelope_reissue_names(envelope, pool) -> list:
     if not settings.park_exact_preservation_active():
         return []
     snaps = getattr(envelope, 'instances', None) or {}
-    return [name for name, snap in snaps.items()
-            if getattr(snap, 'park_state', None) == snapshot.ParkState.REISSUE.value
-            and name in pool.instances]
+    names = []
+    for name, snap in snaps.items():
+        if getattr(snap, 'park_state', None) != snapshot.ParkState.REISSUE.value:
+            continue
+        inst = pool.instances.get(name)
+        # Restore keeps terminated members in ``pool.instances``; the driver skips them,
+        # so counting one here would spawn a no-op driver and hold the UI ``generating``
+        # latch for a member that can never be driven.
+        if inst is None or getattr(inst, 'is_terminated', False):
+            continue
+        names.append(name)
+    return names
 
 
 def _redispatch_pending_tool(pool, inst, pending) -> bool:
