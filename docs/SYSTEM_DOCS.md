@@ -1300,8 +1300,9 @@ and `.agent_lessons/afk-admin-productive-re-dispatch-is-by-design.md` for the de
 
 **Cadence & gate.** The idle-nudge gate (`api_server.afk_should_nudge`) fires once per
 `AFK_NUDGE_COOLDOWN` (5 min, `AFK_NUDGE_COOLDOWN = 5*60`) while `afk_enabled` is on, the instance is
-idle (not generating), no work is queued, and the previous nudge's cooldown has elapsed. A
-`_afk_admin_in_flight` flag de-bounces stacked dispatches.
+idle (not generating, state `IDLE`), no work is queued, and the previous nudge's cooldown has
+elapsed. An `_afk_admin_in_flight_ts` lease de-bounces stacked dispatches; it self-expires after
+`AFK_ADMIN_LEASE_TTL` (10 min) so a force-killed/crashed `_afk_admin_nudge` thread cannot wedge the gate forever.
 
 **Warm instance.** The `AFK_Admin` instance is **reused across dispatches** (`force_fresh=False`,
 session-continuing) — its accumulating context is what lets it recall work it already dispatched

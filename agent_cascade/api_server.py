@@ -387,6 +387,11 @@ def _ensure_session_file_for_log(log_path: str, log_dir: Path) -> None:
 # ── AFK idle auto-reply (server-side; replaces the browser's checkAfkAutoReply) ──
 
 AFK_NUDGE_COOLDOWN = 5 * 60  # seconds — server is now the single source of truth for the AFK nudge cooldown
+AFK_ADMIN_LEASE_TTL = 600.0  # seconds — a _afk_admin_nudge in-flight lease self-expires after this long, so a
+                             # force-killed/crashed daemon thread cannot wedge the idle-nudge gate forever.
+                             # Trade-off: the lease is set once at dispatch and never refreshed, so a legit
+                             # Admin review running >TTL can outlive it and allow one stacked dispatch; that
+                             # bounded edge is accepted over a permanent wedge (no heartbeat/refresh added).
 AFK_NUDGE_TICK_SECS = 5.0    # background re-check cadence for the idle AFK nudge loop
 AFK_DEFAULT_MESSAGE = ('User is AFK, continue working on given task or polish/verify '
                        'your work if there are things to improve...')  # server-side default AFK nudge message
@@ -425,8 +430,16 @@ def afk_should_nudge(pool, om: OperationManager, *, instance_name: str, instance
         return False
     if instance is None:
         return False  # instance dismissed mid-run — never resurrect it
-    if getattr(pool, '_afk_admin_in_flight', False):
-        return False  # an Admin trigger is already dispatched this window — do not stack dispatches
+    # A RUNNING/SLEEPING (any non-IDLE) instance is not idle — never nudge it. Mirrors
+    # should_retrigger_stranded(); only an EXPLICIT non-IDLE state blocks, so doubles that
+    # omit .state (which never model fleet state) stay treated as idle.
+    from agent_cascade.agent_instance import AgentState
+    _state = getattr(instance, 'state', None)
+    if _state is not None and _state != AgentState.IDLE:
+        return False
+    ts = getattr(pool, '_afk_admin_in_flight_ts', 0.0)
+    if ts and (now - ts) < AFK_ADMIN_LEASE_TTL:
+        return False  # a fresh Admin dispatch lease is active — do not stack dispatches
     if hasattr(pool, 'has_pending') and pool.has_pending(instance_name):
         return False
     if hasattr(pool, 'has_messages') and pool.has_messages(instance_name):
@@ -1362,8 +1375,10 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         # concurrent run-end threads must share ONE lock and ONE timestamp. See afk_should_nudge().
         agent_pool._afk_last_nudge_ts = 0.0     # monotonic seconds; 0 = never nudged
         agent_pool._afk_nudge_lock = threading.Lock()
-        # AFK admin-mode in-flight flag (owned by the _afk_admin_nudge daemon thread).
-        agent_pool._afk_admin_in_flight = False
+        # AFK admin-mode in-flight lease (monotonic ts; 0 = not in flight), owned by the
+        # _afk_admin_nudge daemon thread. A dead daemon never clears it, so afk_should_nudge()
+        # also self-expires the lease after AFK_ADMIN_LEASE_TTL.
+        agent_pool._afk_admin_in_flight_ts = 0.0
 
     # Initialize concurrency control for Security advisor checks.
     # Security runs on a separate daemon thread, so we use RLock-based locking
@@ -2105,10 +2120,10 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         session-continuing, read-only call_agent child) with the AFK prompt and post
         its TASK-only last message to the root's user queue — no root turn involved.
 
-        Owns the _afk_admin_in_flight flag (a dispatch debounce) spanning the whole run.
-        On any failure the deterministic basic-nudge text is posted instead.
+        Owns the _afk_admin_in_flight_ts lease (a self-expiring dispatch debounce) spanning
+        the whole run. On any failure the deterministic basic-nudge text is posted instead.
         """
-        agent_pool._afk_admin_in_flight = True
+        agent_pool._afk_admin_in_flight_ts = time.monotonic()
         enqueued = False
         try:
             afk_prompt = _afk_admin_build_prompt(instance_name)
@@ -2165,7 +2180,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         except Exception as e:
             logger.warning('[AFK-ADMIN] nudge failed for %s: %s', instance_name, e)
         finally:
-            agent_pool._afk_admin_in_flight = False
+            agent_pool._afk_admin_in_flight_ts = 0.0
             if not enqueued:
                 with agent_pool._afk_nudge_lock:
                     agent_pool._afk_last_nudge_ts = 0.0  # release the claim so the next tick retries

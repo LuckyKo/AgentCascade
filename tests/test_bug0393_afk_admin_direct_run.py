@@ -42,7 +42,7 @@ class _AfkPool:
         self._has_messages = False
         self._afk_nudge_lock = threading.Lock()
         self._afk_last_nudge_ts = 0.0
-        self._afk_admin_in_flight = False
+        self._afk_admin_in_flight_ts = 0.0
         self._acquire_slot_calls = 0
 
     def set_auto_security(self, value):

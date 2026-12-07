@@ -2511,11 +2511,11 @@ class TestAfkIdleNudgeDecision:
 
     def test_afk_nudge_blocked_while_admin_in_flight(self):
         """A running Admin review blocks the periodic nudge; the gate is a no-op when the
-        flag is absent (guards the existing decision tests)."""
+        lease is absent (guards the existing decision tests)."""
         pool = _AfkNudgePool(instance=object())
         om = _AfkNudgeOm(enabled=True)
-        assert _nudge(pool, om) is True  # flag absent -> unchanged behavior
-        pool._afk_admin_in_flight = True
+        assert _nudge(pool, om) is True  # lease absent -> unchanged behavior
+        pool._afk_admin_in_flight_ts = 999.0  # fresh lease relative to _nudge's now=1000.0
         assert _nudge(pool, om) is False
 
 
