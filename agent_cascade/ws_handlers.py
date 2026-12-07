@@ -66,6 +66,7 @@ class MsgType(str, Enum):
     SET_AFK = 'set_afk'
     EDIT_MESSAGE = 'edit_message'
     DELETE_MESSAGES = 'delete_messages'
+    DELETE_RESULT = 'delete_result'
     SELECT_AGENT = 'select_agent'
     SET_SESSION_NAME = 'set_session_name'
     LOAD_SESSION = 'load_session'
@@ -144,6 +145,31 @@ def _msg_identity(msg) -> tuple:
     if content is None:
         content = ''
     return (str(ts), str(content))
+
+
+def _msg_slot_key(msg) -> tuple:
+    """Deletion match key: the logger's PRIMARY key — the timestamp — falling back to
+    content only when a message carries no timestamp.
+
+    The logger treats the timestamp as the primary key for message identity: two records
+    sharing a timestamp are the same "slot" and dedup/update them instead of duplicating
+    (see ``AgentInstanceLogger._format_message``). Compression rewrites a message's
+    *content* while preserving its timestamp slot, so a ``(timestamp, content)`` key no
+    longer matches the on-disk record and a delete keyed that way silently no-ops (the
+    message vanishes from the pool but resurfaces from the un-pruned file on next resync).
+    Keying on timestamp alone keeps the match stable across content drift.
+
+    Falls back to ``content`` when the message has NO timestamp, preserving the prior
+    graceful-degradation behavior for records that never got one. Distinct shape
+    ('ts', ... / 'content', ...) so a content value can never collide with a timestamp
+    value across the two modes.
+    """
+    from agent_cascade.utils.utils import msg_field
+    ts = msg_field(msg, 'timestamp', '') or ''
+    if ts:
+        return ('ts', str(ts))
+    content = msg_field(msg, 'content', '')
+    return ('content', '' if content is None else str(content))
 
 
 def _validate_session_display_name(name: Optional[str]) -> str:
@@ -550,6 +576,55 @@ class WsMessageHandler:
         """Per-instance logger: ``Orchestrator`` for the main session, ``SubAgent`` otherwise."""
         role = 'Orchestrator' if target_name == self.session['session_name'] else 'SubAgent'
         return self.agent_pool.get_logger(target_name, role)
+
+    def _instance_is_generating(self, target_name: str) -> bool:
+        """True when ``target_name``'s generation loop is mutating the pool right now.
+
+        Mirrors the frontend's ``agentData.active`` signal (``state_builder`` maps
+        RUNNING -> active, halt/pause-aware). An agent parked at a per-instance halt or a
+        global pause sits at a clean boundary, so its pool is stable and a delete is safe;
+        only a RUNNING, not-halted, not-paused instance races ``rebuild_conversation``.
+        """
+        if not self.agent_pool:
+            return False
+        inst = self.agent_pool.get_instance(target_name)
+        if inst is None:
+            return False
+        from agent_cascade.agent_instance import AgentState
+        if getattr(inst, 'state', None) != AgentState.RUNNING:
+            return False
+        # Halted/paused agents are parked at a clean boundary — pool is not being mutated.
+        try:
+            if self.agent_pool.is_instance_halted(target_name):
+                return False
+            if bool(self.agent_pool.is_paused()):
+                return False
+        except AttributeError:
+            # Pool without a halt/pause API (e.g. a test double): RUNNING is the signal.
+            pass
+        return True
+
+    async def _send_delete_result(self, target_name: str, deleted: int, refused: int,
+                                  reason: str = '') -> None:
+        """Emit a lightweight ``delete_result`` frame so the client can surface a refused or
+        partially-applied delete instead of letting the bubble silently reappear.
+
+        Broadcast (not a per-client reply) so every connected tab sees the same outcome,
+        matching how other ephemeral frames (warning / ghost_message) are delivered.
+        Best-effort: an undeliverable ack never fails the delete operation itself.
+        """
+        try:
+            await self.broadcast_fn({
+                WsEnvelope.TYPE: MsgType.DELETE_RESULT,
+                WsEnvelope.INSTANCE_NAME: target_name,
+                'deleted': deleted,
+                'refused': refused,
+                'reason': reason,
+            })
+        except Exception:  # noqa: BLE001 — ack is best-effort, never break the operation
+            from agent_cascade.log import logger as _del_logger
+            _del_logger.debug('[ws_delete] delete_result ack failed to deliver')
+
 
     # ── Shared command helpers (used by both WS handlers and REST endpoints) ──
     # These live here (not in api_server.py) so the WebSocket and REST paths share a
@@ -2637,25 +2712,44 @@ class WsMessageHandler:
     async def handle_delete_messages(self, data: dict) -> None:
         """Handle 'delete_messages' — prune messages from conversation.
 
-        Operate on the FULL on-disk history (design §5.2), not the trimmed
-        pool working set. The UI's `indices` refer to the DISPLAYED (trimmed) list, so each
-        is resolved to its file message by identity (timestamp + content), then removed from
-        the full list. The file is rewritten from that full list with the shrink guard ARMED —
-        a normal delete of 1–few messages must never be allowed to drop thousands of
-        pre-marker raw messages.
+        Operate on the FULL on-disk history (design §5.2), not the trimmed pool working set.
+        The UI's `indices` refer to the DISPLAYED (trimmed) list; each is resolved to its file
+        record by ``_msg_slot_key`` — the logger's PRIMARY key (the timestamp), falling back to
+        content only when no timestamp is present. Compression rewrites a message's content while
+        preserving its timestamp slot, so a ``(timestamp, content)`` key misses the on-disk record
+        and the delete silently no-ops (BUG_0496). File and pool are pruned by the SAME key so a
+        deleted bubble never resurfaces from an un-pruned file on the next resync. The file is
+        rewritten from the full list with the shrink guard ARMED — a normal delete of 1–few
+        messages must never be allowed to drop thousands of pre-marker raw messages.
+
+        Two refusal paths surface an explicit ``delete_result`` ack rather than a silent no-op:
+        deleting while the instance is generating (mid-stream pool mutation is unsafe), and a
+        requested target that matches no on-disk record (in-flight or drifted out of range).
         """
         target_name = data.get(WsEnvelope.INSTANCE_NAME) or self.session['session_name']
+
+        # Mid-generation guard: the generation/compression loop mutates the pool, so a delete
+        # now races it. Refuse with a loud reason instead of corrupting the working set.
+        if self._instance_is_generating(target_name):
+            await self._send_delete_result(
+                target_name, deleted=0, refused=len(data.get('indices', [])),
+                reason='cannot delete while generating')
+            return
 
         history = self._pool_conversation(target_name)
 
         indices = data.get('indices', [])
 
-        # Resolve displayed indices → identity keys. The file may hold many more messages than
-        # the trimmed pool, so positional mapping would be wrong — match by identity instead.
+        # Resolve displayed indices → slot keys (timestamp). The file may hold many more
+        # messages than the trimmed pool, so positional mapping is wrong; match by the stable
+        # timestamp key so pool and file agree even when content has drifted.
         target_keys = set()
+        out_of_range = 0
         for idx in indices:
             if isinstance(idx, int) and 0 <= idx < len(history):
-                target_keys.add(_msg_identity(history[idx]))
+                target_keys.add(_msg_slot_key(history[idx]))
+            else:
+                out_of_range += 1
 
         logger_inst = None
         if self.agent_pool:
@@ -2670,22 +2764,24 @@ class WsMessageHandler:
         remaining_keys = set(target_keys)
         new_full = []
         for msg in base:
-            key = _msg_identity(msg)
+            key = _msg_slot_key(msg)
             if key in remaining_keys:
                 remaining_keys.discard(key)  # remove one file message per displayed deletion
                 continue
             new_full.append(msg)
 
-        # A requested identity that was never matched means the pool and
-        # on-disk file have drifted (e.g. content edited elsewhere). Behavior is unchanged, but
-        # surface the desync so it's visible instead of silently dropped.
+        # Keep the trimmed pool working set in sync: drop the same message(s) by the SAME slot
+        # key. Pruning only the pool (the old drift case) is exactly what lets a "deleted"
+        # bubble reappear on the next full snapshot built from the untouched file.
+        new_pool = [m for m in history if _msg_slot_key(m) not in target_keys]
+
+        # A slot key that was requested but never matched a file record means the target is
+        # in-flight (in the pool, not yet committed to the JSONL) or otherwise absent from the
+        # retained raw log. Surface this to the client instead of returning a silent success.
         if remaining_keys:
             from agent_cascade.log import logger as _del_logger
             _del_logger.warning(f"[ws_delete] {len(remaining_keys)} requested deletion(s) for '{target_name}' "
-                                f"were not found in the on-disk history (pool/file identity drift).")
-
-        # Keep the trimmed pool working set in sync: drop the same message(s) by identity.
-        new_pool = [m for m in history if _msg_identity(m) not in target_keys]
+                                f"were not found in the on-disk history (pool/file drift or in-flight).")
 
         if self.agent_pool:
             inst = self.agent_pool.get_instance(target_name)
@@ -2703,6 +2799,16 @@ class WsMessageHandler:
 
         _clear_caches_safely()
         await self._broadcast()
+
+        # Loud, not silent: report a refused/partial delete (no-match targets + out-of-range
+        # indices) so the client can surface it rather than watching the bubble resurface.
+        refused = len(remaining_keys) + out_of_range
+        if refused:
+            await self._send_delete_result(
+                target_name,
+                deleted=len(target_keys) - len(remaining_keys),
+                refused=refused,
+                reason='not found on disk (in-flight or drifted)')
 
     async def handle_select_agent(self, data: dict) -> None:
         """Handle 'select_agent' — update the active agent index."""

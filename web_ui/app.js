@@ -3305,6 +3305,16 @@ function handleServerMessage(data) {
       updateControls();
       break;
 
+    case 'delete_result': {
+      // BUG_0496: a delete that could not fully apply (mid-generation, not found on disk,
+      // or out-of-range) arrives here. Surface it loudly so a bubble reappearing is
+      // explained instead of reading as a silent no-op.
+      if (data.refused) {
+        showInSystemToastBar(`⚠️ Could not delete ${data.refused} message(s): ${data.reason || 'not deletable here'}`);
+      }
+      break;
+    }
+
     case 'export_settings': {
       if (data.settings) {
         const blob = new Blob([JSON.stringify(data.settings, null, 2)], { type: 'application/json' });

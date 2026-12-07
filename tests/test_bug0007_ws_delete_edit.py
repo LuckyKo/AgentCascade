@@ -384,3 +384,151 @@ def test_edit_drifted_identity_not_silently_lost(tmp_path):
     # Confirm we did NOT fall into the pre-fix failure mode: an un-edited full-history write.
     assert len(after) != len(full) or 'DRIFT EDITED' in after_contents, \
         'BUG #1: file kept full-history shape but lacks the claimed edit (un-edited clobber)'
+
+# ──────────────────────────────────────────────
+# BUG_0496 — delete by the logger's PRIMARY key (timestamp), loud acks, mid-generation guard
+# ──────────────────────────────────────────────
+
+
+def _capture_handler(tmp_path, log_file, full_on_disk, pool, *, state=None):
+    """Wire a handler with a RECORDING broadcast_fn so delete_result acks can be asserted.
+
+    Returns (handler, logger_inst, fake_inst, sent). The on-disk file holds FULL history;
+    ``pool`` is the trimmed working set. If ``state`` is given it is set on the instance so
+    _instance_is_generating sees a RUNNING agent.
+    """
+    lines = [json.dumps({'metadata': {'agent_class': 'orchestrator'}})]
+    for m in full_on_disk:
+        lines.append(json.dumps(m))
+    log_file.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    logger_inst = AgentInstanceLogger(
+        agent_class='orchestrator', instance_name='Maine',
+        log_dir=str(tmp_path), log_path=str(log_file))
+    logger_inst.load_history_from_file()
+
+    fake_inst = _FakeInstance(pool)
+    if state is not None:
+        fake_inst.state = state
+    fake_pool = _FakePool(fake_inst, logger_inst)
+
+    sent = []
+
+    async def _record(data, *a, **k):
+        sent.append(data)
+
+    handler = WsMessageHandler(
+        session={'session_name': 'Maine'}, agent_pool=fake_pool, agents=[],
+        send_queue=None, broadcast_fn=_record, build_state_fn=lambda *a, **k: {},
+        start_gen_fn=None, session_lock=threading.Lock(), app=None)
+    return handler, logger_inst, fake_inst, sent
+
+
+def _result_frames(sent):
+    return [f for f in sent if f.get('type') == 'delete_result']
+
+
+def test_bug0496_delete_content_drift_same_timestamp(tmp_path):
+    """(a) Pool content drifted from disk but SHARES the timestamp (compression rewrites
+    content, preserves the slot): the on-disk record must be pruned by the timestamp key."""
+    on_disk = [_user('system', _ts(0)), _user('initial', _ts(1))]
+    for i in range(40):
+        on_disk.append(_user(f"pre {i}", _ts(2 + i)))
+    on_disk.append(_assistant('RAW TAIL', _ts(50)))  # disk copy of the drifted slot
+
+    # Pool shows the SAME slot (_ts(50)) but compressed content → identity key mismatch pre-fix.
+    pool = [on_disk[0], on_disk[1], {**on_disk[-1], 'content': 'COMPRESSED TAIL'}]
+
+    log_file = tmp_path / 'drift496.jsonl'
+    handler, lg, fake_inst, sent = _capture_handler(tmp_path, log_file, on_disk, pool)
+
+    before = _read_msgs(log_file)
+    _run(handler.handle_delete_messages({'indices': [2], 'instance_name': 'Maine'}))
+    after = _read_msgs(log_file)
+
+    # The timestamp-keyed record is gone from the FILE (this is what stops the resurface).
+    assert not any(m.get('timestamp') == _ts(50) for m in after), \
+        'BUG_0496: timestamp-keyed record survived on disk → would resurface on resync'
+    # Gone from the pool too (same key prunes both).
+    assert all(m.get('timestamp') != _ts(50) for m in fake_inst.rebuilt)
+    # All pre-marker raw survive (BUG_0007 invariant).
+    pre = set(_raw_contents([m for m in before if m.get('timestamp') != _ts(50)]))
+    assert pre, 'seed sanity: pre-marker raw present on disk'
+    assert pre <= set(_raw_contents(after)), 'BUG_0007: delete dropped pre-marker raw'
+    # Clean success: no refusal ack.
+    assert _result_frames(sent) == [], 'a successful delete must not emit a refusal ack'
+
+
+def test_bug0496_in_flight_refused_with_reason(tmp_path):
+    """(b) In-flight message (in pool, absent from disk): refused with an explicit ack,
+    not a silent success."""
+    on_disk = [_user('system', _ts(0)), _user('initial', _ts(1)), _assistant('settled', _ts(2))]
+    inflight = {'role': 'assistant', 'content': 'INFLIGHT', 'timestamp': _ts(999)}  # not on disk
+    pool = [on_disk[0], on_disk[1], on_disk[2], inflight]
+
+    log_file = tmp_path / 'inflight496.jsonl'
+    handler, lg, fake_inst, sent = _capture_handler(tmp_path, log_file, on_disk, pool)
+
+    _run(handler.handle_delete_messages({'indices': [3], 'instance_name': 'Maine'}))
+
+    frames = _result_frames(sent)
+    assert frames, 'in-flight delete must yield a delete_result ack, not a silent success'
+    assert frames[-1]['refused'] >= 1, 'ack must report the refused count'
+    assert frames[-1]['reason'], 'ack must carry an explicit reason'
+
+    # The file was never corrupted (in-flight was never on it).
+    after = _read_msgs(log_file)
+    assert all(m.get('timestamp') != _ts(999) for m in after)
+
+
+def test_bug0496_settled_control_still_deletes(tmp_path):
+    """(c) Control: a settled, byte-identical message still deletes cleanly."""
+    on_disk = [_user('system', _ts(0))]
+    for i in range(30):
+        on_disk.append(_user(f"pre {i}", _ts(2 + i)))
+    on_disk.append(_assistant('TARGET', _ts(60)))
+    pool = [on_disk[0], on_disk[1], on_disk[-1]]
+
+    log_file = tmp_path / 'ctrl496.jsonl'
+    handler, lg, fake_inst, sent = _capture_handler(tmp_path, log_file, on_disk, pool)
+
+    before = _read_msgs(log_file)
+    _run(handler.handle_delete_messages({'indices': [2], 'instance_name': 'Maine'}))
+    after = _read_msgs(log_file)
+
+    assert 'TARGET' not in _raw_contents(after), 'settled control should delete'
+    assert len(after) == len(before) - 1
+    assert _result_frames(sent) == [], 'a successful delete must not emit a refusal ack'
+
+
+def test_bug0496_out_of_range_emits_ack(tmp_path):
+    """A non-matching delete (index past the pool) yields a loud ack, not a silent success."""
+    on_disk = [_user('system', _ts(0)), _user('a', _ts(1))]
+    pool = [on_disk[0], on_disk[1]]
+    log_file = tmp_path / 'ack496.jsonl'
+    handler, lg, fake_inst, sent = _capture_handler(tmp_path, log_file, on_disk, pool)
+
+    # index 5 is out of range (len(pool) == 2) → refused ack.
+    _run(handler.handle_delete_messages({'indices': [5], 'instance_name': 'Maine'}))
+    frames = _result_frames(sent)
+    assert frames and frames[-1]['refused'] >= 1, 'out-of-range delete must be a loud ack'
+
+
+def test_bug0496_mid_generation_refused(tmp_path):
+    """(3) Deleting while the instance is RUNNING is refused with an explicit reason and
+    causes NO pool/file mutation."""
+    from agent_cascade.agent_instance import AgentState
+    on_disk = [_user('system', _ts(0)), _assistant('gen', _ts(1))]
+    pool = [on_disk[0], on_disk[1]]
+    log_file = tmp_path / 'gen496.jsonl'
+    handler, lg, fake_inst, sent = _capture_handler(
+        tmp_path, log_file, on_disk, pool, state=AgentState.RUNNING)
+
+    before = _read_msgs(log_file)
+    _run(handler.handle_delete_messages({'indices': [1], 'instance_name': 'Maine'}))
+
+    frames = _result_frames(sent)
+    assert frames and 'cannot delete while generating' in frames[-1]['reason'], \
+        'mid-generation delete must be refused with an explicit reason'
+    assert fake_inst.rebuilt is None, 'mid-generation delete must NOT mutate the pool'
+    assert _read_msgs(log_file) == before, 'file must be untouched on refusal'
