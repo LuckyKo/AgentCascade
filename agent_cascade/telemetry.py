@@ -2202,16 +2202,22 @@ class TelemetryCollector:
                 # endpoint, so this row carries 0 llm_calls and must not appear as a
                 # ghost. The raw JSONL turn_end event still records the configured fp
                 # for reconciliation; only the comparison VIEW hides it.
-                if cs['llm_calls'] == 0:
+                # Legacy persisted rows may predate several of these fields; a bare
+                # subscript 500s the whole /telemetry endpoint on an old row. Use
+                # .get(...,0) for every field (same convention as the streaming /
+                # cache / waste counters below).
+                if cs.get('llm_calls', 0) == 0:
                     continue
-                total_tokens = cs['input_tokens_est'] + cs['output_tokens_est']
-                total_time_sec = cs['total_duration_ms'] / 1000 if cs['total_duration_ms'] > 0 else 0
+                _dur_ms = cs.get('total_duration_ms', 0)
+                _runs = cs.get('runs', 0)
+                total_tokens = cs.get('input_tokens_est', 0) + cs.get('output_tokens_est', 0)
+                total_time_sec = _dur_ms / 1000 if _dur_ms > 0 else 0
                 # Per-turn averages are NOT computable when runs==0 — true for a
                 # resolved-keyed row whose run was counted at turn start on the
                 # configured fingerprint. Emit None ("not computable")
                 # rather than 0, which would falsely read as "instant / no tokens".
-                avg_turn_time = cs['total_duration_ms'] / cs['runs'] if cs['runs'] > 0 else None
-                avg_tokens_per_turn = total_tokens / cs['runs'] if cs['runs'] > 0 else None
+                avg_turn_time = _dur_ms / _runs if _runs > 0 else None
+                avg_tokens_per_turn = total_tokens / _runs if _runs > 0 else None
 
                 # Streaming time and TPS for this config. .get(...,0) tolerates
                 # rows persisted before these fields existed (same convention as
@@ -2224,8 +2230,8 @@ class TelemetryCollector:
 
                 # Tool success rates for this config
                 tool_rates = {}
-                for name, count in cs['tool_calls_by_name'].items():
-                    failures = cs['tool_failures_by_name'].get(name, 0)
+                for name, count in cs.get('tool_calls_by_name', {}).items():
+                    failures = cs.get('tool_failures_by_name', {}).get(name, 0)
                     tool_rates[name] = {
                         'total': count,
                         'success_rate': round((count - failures) / count * 100, 1) if count > 0 else 100.0,
@@ -2261,9 +2267,9 @@ class TelemetryCollector:
 
                 result.append({
                     'config_fingerprint': fp,
-                    'config_description': dict(cs['config_description']),
-                    'runs': cs['runs'],
-                    'llm_calls': cs['llm_calls'],
+                    'config_description': dict(cs.get('config_description', {})),
+                    'runs': _runs,
+                    'llm_calls': cs.get('llm_calls', 0),
                     'cache_hits': _cache_hits,
                     'cache_misses': _cache_misses,
                     'cache_hit_ratio': (
@@ -2274,9 +2280,9 @@ class TelemetryCollector:
                     # rows persisted before the field existed.
                     'wasted_tokens': cs.get('wasted_tokens', 0),
                     'waste_count': cs.get('waste_count', 0),
-                    'tool_calls': cs['tool_calls'],
-                    'input_tokens_est': cs['input_tokens_est'],
-                    'output_tokens_est': cs['output_tokens_est'],
+                    'tool_calls': cs.get('tool_calls', 0),
+                    'input_tokens_est': cs.get('input_tokens_est', 0),
+                    'output_tokens_est': cs.get('output_tokens_est', 0),
                     'total_tokens': total_tokens,
                     'total_duration_sec': round(total_time_sec, 1),
                     'avg_turn_duration_ms': round(avg_turn_time, 1) if avg_turn_time is not None else None,
@@ -2285,12 +2291,12 @@ class TelemetryCollector:
                     # total_duration_sec is turn wall-clock (same measure as the
                     # agent-class total_time_sec); total_llm_latency_sec and
                     # total_ttft_sec are the LLM-side components.
-                    'total_llm_latency_sec': round(cs['total_llm_latency_ms'] / 1000, 1),
-                    'total_ttft_sec': round(cs['total_ttft_ms'] / 1000, 1),
+                    'total_llm_latency_sec': round(cs.get('total_llm_latency_ms', 0) / 1000, 1),
+                    'total_ttft_sec': round(cs.get('total_ttft_ms', 0) / 1000, 1),
                     'total_streaming_time_sec': round(config_streaming_sec, 1),
                     'avg_tps': round(config_tps, 1),
-                    'loops_detected': cs['loops_detected'],
-                    'retries': cs['retries'],
+                    'loops_detected': cs.get('loops_detected', 0),
+                    'retries': cs.get('retries', 0),
                     'tool_effectiveness': tool_rates,
                 })
 
@@ -2315,8 +2321,8 @@ class TelemetryCollector:
         with _telemetry_lock:
             result = []
             for cache_key, cs in self._cache_stats.items():
-                hits = cs['cache_hits']
-                misses = cs['cache_misses']
+                hits = cs.get('cache_hits', 0)
+                misses = cs.get('cache_misses', 0)
                 total = hits + misses
                 result.append({
                     'cache_key': cache_key,
@@ -2344,22 +2350,22 @@ class TelemetryCollector:
             for _dna_ver, ds in self._dna_stats.items():
                 if ds.get('llm_calls', 0) == 0:
                     continue
-                total_tokens = ds['input_tokens_est'] + ds['output_tokens_est']
+                total_tokens = ds.get('input_tokens_est', 0) + ds.get('output_tokens_est', 0)
                 result.append({
-                    'dna_version': ds['dna_version'],
-                    'prompt_hash': ds['prompt_hash'],
-                    'runs': ds['runs'],
-                    'llm_calls': ds['llm_calls'],
-                    'tool_calls': ds['tool_calls'],
-                    'input_tokens_est': ds['input_tokens_est'],
-                    'output_tokens_est': ds['output_tokens_est'],
+                    'dna_version': ds.get('dna_version'),
+                    'prompt_hash': ds.get('prompt_hash'),
+                    'runs': ds.get('runs', 0),
+                    'llm_calls': ds.get('llm_calls', 0),
+                    'tool_calls': ds.get('tool_calls', 0),
+                    'input_tokens_est': ds.get('input_tokens_est', 0),
+                    'output_tokens_est': ds.get('output_tokens_est', 0),
                     'total_tokens': total_tokens,
-                    'total_duration_sec': round(ds['total_duration_ms'] / 1000, 1),
-                    'total_llm_latency_sec': round(ds['total_llm_latency_ms'] / 1000, 1),
-                    'total_ttft_sec': round(ds['total_ttft_ms'] / 1000, 1),
-                    'loops_detected': ds['loops_detected'],
-                    'retries': ds['retries'],
-                    'compressions': ds['total_compressions'],
+                    'total_duration_sec': round(ds.get('total_duration_ms', 0) / 1000, 1),
+                    'total_llm_latency_sec': round(ds.get('total_llm_latency_ms', 0) / 1000, 1),
+                    'total_ttft_sec': round(ds.get('total_ttft_ms', 0) / 1000, 1),
+                    'loops_detected': ds.get('loops_detected', 0),
+                    'retries': ds.get('retries', 0),
+                    'compressions': ds.get('total_compressions', 0),
                 })
         return result
 
@@ -2384,22 +2390,22 @@ class TelemetryCollector:
             result = []
             for agent_class in sorted(self._agent_class_stats):
                 acs = self._agent_class_stats[agent_class]
-                tool_calls = acs['tool_calls']
+                tool_calls = acs.get('tool_calls', 0)
                 if tool_calls > 0:
-                    accuracy = round((tool_calls - acs['tool_failures']) / tool_calls * 100, 1)
+                    accuracy = round((tool_calls - acs.get('tool_failures', 0)) / tool_calls * 100, 1)
                 else:
                     accuracy = None
                 result.append({
                     'agent_class': agent_class,
-                    'llm_calls': acs['llm_calls'],
+                    'llm_calls': acs.get('llm_calls', 0),
                     'tool_usage_accuracy': accuracy,
-                    'total_time_sec': round(acs['total_time_ms'] / 1000, 1),
-                    'llm_time_sec': round(acs['total_llm_latency_ms'] / 1000, 1),
+                    'total_time_sec': round(acs.get('total_time_ms', 0) / 1000, 1),
+                    'llm_time_sec': round(acs.get('total_llm_latency_ms', 0) / 1000, 1),
                     'streaming_time_sec': round(acs.get('total_streaming_time_ms', 0) / 1000, 1),
-                    'tool_time_sec': round(acs['total_tool_latency_ms'] / 1000, 1),
-                    'call_agent_time_sec': round(acs['call_agent_latency_ms'] / 1000, 1),
-                    'tokens_generated': acs['tokens_generated'],
-                    'runs': acs['runs'],
+                    'tool_time_sec': round(acs.get('total_tool_latency_ms', 0) / 1000, 1),
+                    'call_agent_time_sec': round(acs.get('call_agent_latency_ms', 0) / 1000, 1),
+                    'tokens_generated': acs.get('tokens_generated', 0),
+                    'runs': acs.get('runs', 0),
                 })
         return result
 

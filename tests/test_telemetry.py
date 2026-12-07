@@ -437,6 +437,43 @@ class TestTpsDenominator:
         assert rows[0]['total_streaming_time_sec'] == 0
         assert rows[0]['avg_tps'] == 0
 
+    def test_legacy_rows_missing_numeric_fields_do_not_keyerror(self, collector):
+        """A row persisted before the numeric counter fields existed must not 500
+        the /telemetry endpoint. The read sites use ``.get(..., 0)``, so a bare row
+        (only identity + ``llm_calls`` present) yields 0 for every missing counter
+        in all three views instead of a ``KeyError`` (e.g. ``'input_tokens_est'``).
+        """
+        # get_config_comparison: only the filter + identity present.
+        collector._config_stats['bare_fp'] = {
+            'llm_calls': 1,
+            'config_description': {'model': 'bare'},
+        }
+        # get_dna_comparison: only the filter + identity present.
+        collector._dna_stats['bare_ver'] = {
+            'llm_calls': 1,
+            'dna_version': 'bare_ver',
+            'prompt_hash': 'ph',
+        }
+        # get_agent_class_summary: a bare class row.
+        collector._agent_class_stats['bare'] = {'llm_calls': 1}
+
+        cfg = collector.get_config_comparison()
+        assert len(cfg) == 1
+        assert cfg[0]['input_tokens_est'] == 0
+        assert cfg[0]['output_tokens_est'] == 0
+        assert cfg[0]['total_tokens'] == 0
+        assert cfg[0]['total_llm_latency_sec'] == 0
+
+        dna = collector.get_dna_comparison()
+        assert len(dna) == 1
+        assert dna[0]['input_tokens_est'] == 0
+        assert dna[0]['compressions'] == 0
+
+        acs = collector.get_agent_class_summary()
+        assert len(acs) == 1
+        assert acs[0]['tool_usage_accuracy'] is None
+        assert acs[0]['tokens_generated'] == 0
+
 
 class TestCacheClassificationFromUsage:
     """Authoritative prompt-cache hit/miss from server-reported ``cached_tokens``.
