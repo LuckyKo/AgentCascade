@@ -67,6 +67,7 @@ class MsgType(str, Enum):
     EDIT_MESSAGE = 'edit_message'
     DELETE_MESSAGES = 'delete_messages'
     DELETE_RESULT = 'delete_result'
+    EDIT_RESULT = 'edit_result'
     SELECT_AGENT = 'select_agent'
     SET_SESSION_NAME = 'set_session_name'
     LOAD_SESSION = 'load_session'
@@ -131,20 +132,6 @@ class WsEnvelope:
     # Optional typed shape (documentation; the ClassVars above are load-bearing):
     type: MsgType = MsgType.STATE
     session_name: Optional[str] = None
-
-
-def _msg_identity(msg) -> tuple:
-    """Stable identity key for a message (timestamp + content), used to map a displayed
-    (trimmed-pool) message to its counterpart in the FULL on-disk history.
-
-    Handles both dict and Message-object forms. Falls back to ('', '') when either field is
-    missing so identity comparison degrades gracefully rather than crashing."""
-    from agent_cascade.utils.utils import msg_field
-    ts = msg_field(msg, 'timestamp', '') or ''
-    content = msg_field(msg, 'content', '')
-    if content is None:
-        content = ''
-    return (str(ts), str(content))
 
 
 def _msg_slot_key(msg) -> tuple:
@@ -624,6 +611,25 @@ class WsMessageHandler:
         except Exception:  # noqa: BLE001 — ack is best-effort, never break the operation
             from agent_cascade.log import logger as _del_logger
             _del_logger.debug('[ws_delete] delete_result ack failed to deliver')
+
+    async def _send_edit_result(self, target_name: str, applied: bool, reason: str = '') -> None:
+        """Emit an ``edit_result`` frame so a failed (genuine no-match: drifted / in-flight) edit is
+        surfaced instead of silently reverting on the next resync.
+
+        Broadcast (not a per-client reply) so every connected tab sees the same outcome, matching
+        how ``delete_result`` and other ephemeral frames are delivered. Best-effort: an
+        undeliverable ack never fails the edit operation itself.
+        """
+        try:
+            await self.broadcast_fn({
+                WsEnvelope.TYPE: MsgType.EDIT_RESULT,
+                WsEnvelope.INSTANCE_NAME: target_name,
+                'applied': applied,
+                'reason': reason,
+            })
+        except Exception:  # noqa: BLE001 — ack is best-effort, never break the edit
+            from agent_cascade.log import logger as _ed_logger
+            _ed_logger.debug('[ws_edit] edit_result ack failed to deliver')
 
 
     # ── Shared command helpers (used by both WS handlers and REST endpoints) ──
@@ -2636,9 +2642,12 @@ class WsMessageHandler:
 
         if idx is not None and 0 <= idx < len(history):
             msg = history[idx]
-            # Identity of the message being edited (timestamp + ORIGINAL content) — used to
-            # locate its counterpart in the full on-disk history.
-            edit_key = _msg_identity(msg)
+            # Identity of the message being edited — the logger's PRIMARY key, the timestamp,
+            # falling back to content only when no timestamp is present (mirrors
+            # handle_delete_messages / _msg_slot_key). Keying on timestamp alone keeps the
+            # file match stable across content drift (compression rewrites content but keeps
+            # the slot).
+            edit_key = _msg_slot_key(msg)
             old_content = msg_field(msg, CONTENT, '')
             new_parsed_content = _parse_multimodal_content(content)
 
@@ -2676,7 +2685,7 @@ class WsMessageHandler:
                     edited_full = []
                     applied = False
                     for fmsg in full_history:
-                        if not applied and _msg_identity(fmsg) == edit_key:
+                        if not applied and _msg_slot_key(fmsg) == edit_key:
                             if isinstance(fmsg, dict):
                                 fmsg[CONTENT] = new_parsed_content
                                 fmsg.pop('_ui_cache', None)
@@ -2685,19 +2694,26 @@ class WsMessageHandler:
                             applied = True
                         edited_full.append(fmsg)
 
-                    # If the file is non-empty but the target identity was
-                    # NOT found (pool/file content drift), we must NOT write `edited_full` — it
-                    # would silently persist a full-history file LACKING an edit the UI already
-                    # shows as applied. Safer choice for data integrity: fall back to writing
-                    # `history` (the pool, which HAS the edit at lines above). That persists the
-                    # user's edit to the working set and keeps the on-disk file consistent with
-                    # what the UI claims; aborting instead would lose the edit entirely.
+                    # If the file is non-empty but the target's ts slot was NOT found
+                    # (genuine no-match: in-flight / never committed / drifted out of the log),
+                    # we must NOT write `edited_full` — it would silently persist a full-history
+                    # file LACKING an edit the UI already shows as applied. Fall back to writing
+                    # `history` (the pool, which HAS the edit above) so fresh/small sessions still
+                    # persist it. The shrink guard stays ARMED (never allow_shrink): on a large
+                    # session the guard aborts the pool write (returns False) and we surface that
+                    # in the loud ack below rather than let the edit silently revert on resync.
                     if full_history and not applied:
                         from agent_cascade.log import logger as _edit_logger
                         _edit_logger.error(f"[ws_edit] Edit target not found in full on-disk history for "
-                                           f"'{target_name}' (identity drift). Falling back to pool working set "
+                                           f"'{target_name}' (genuine no-match). Falling back to pool working set "
                                            f"so the edit is persisted rather than silently lost.")
-                        logger_inst.rewrite_log_with_history(history, caller='ws_edit')
+                        pool_fallback_ok = logger_inst.rewrite_log_with_history(history, caller='ws_edit')
+                        await self._send_edit_result(
+                            target_name, applied=False,
+                            reason=('target not found on disk (in-flight or drifted); '
+                                    'pool fallback write failed (shrink guard or IO)'
+                                    if pool_fallback_ok is False
+                                    else 'target not found on disk (in-flight or drifted)'))
                     else:
                         # File empty/unreadable → fall back to the (already-edited) pool;
                         # otherwise write the full history with the edit applied in place.

@@ -3315,6 +3315,16 @@ function handleServerMessage(data) {
       break;
     }
 
+    case 'edit_result': {
+      // BUG_0501: an edit that could not be persisted (in-flight / not found on disk) arrives
+      // here. Surface it so a bubble reverting is explained instead of reading as a silent
+      // no-op. A successful edit is already reflected by the state broadcast, so toast only on failure.
+      if (data.applied === false) {
+        showInSystemToastBar(`⚠️ Could not edit message: ${data.reason || 'not found on disk'}`);
+      }
+      break;
+    }
+
     case 'export_settings': {
       if (data.settings) {
         const blob = new Blob([JSON.stringify(data.settings, null, 2)], { type: 'application/json' });

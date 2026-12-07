@@ -311,10 +311,12 @@ def test_delete_on_fresh_session_no_file(tmp_path):
 # ──────────────────────────────────────────────
 
 
-def test_edit_drifted_identity_not_silently_lost(tmp_path):
-    """The displayed (pool) message's identity does not exist in the on-disk file. After edit,
-    the new content must be persisted somewhere visible (pool fallback), and the file must NOT
-    be left as a full-history copy that silently lacks the claimed edit."""
+def test_edit_target_absent_from_disk_falls_back_loudly(tmp_path):
+    """(e) #1 — GENUINE no-match (a timestamp ABSENT from the file, NOT content-drift-same-ts).
+    The displayed (pool) message carries _ts(99), which is NOT on disk, so the edit cannot reach
+    the authoritative file. The handler must persist it to the pool working set (fallback) AND
+    emit a loud edit_result(applied=False) ack instead of silently succeeding. (Under the ts
+    key it behaves identically to the old composite key — ts(99) misses either way.)"""
     log_file = tmp_path / 'drift.jsonl'
 
     # Full on-disk history: [SYS][U0] + L2 marker + tail. NOTE: no message with content "DRIFT".
@@ -325,40 +327,11 @@ def test_edit_drifted_identity_not_silently_lost(tmp_path):
     for i in range(5):
         full.append(_user(f"tail {i}", _ts(3 + i)))
 
-    lines = [json.dumps({'metadata': {'agent_class': 'orchestrator'}})]
-    for m in full:
-        lines.append(json.dumps(m))
-    log_file.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-
-    logger_inst = AgentInstanceLogger(
-        agent_class='orchestrator',
-        instance_name='Maine',
-        log_dir=str(tmp_path),
-        log_path=str(log_file),
-    )
-    logger_inst.load_history_from_file()
-
-    # Trimmed pool working set: [SYS][U0][L2] + a message "DRIFT" whose identity is NOT on disk.
+    # Trimmed pool working set: [SYS][U0][L2] + a message "DRIFT" whose _ts(99) is NOT on disk.
     drifted = {'role': 'user', 'content': 'DRIFT', 'timestamp': _ts(99)}  # ts 99 not in file
-    trimmed = [full[0], full[1], full[2], drifted]
+    pool = [full[0], full[1], full[2], drifted]
 
-    fake_inst = _FakeInstance(trimmed)
-    fake_pool = _FakePool(fake_inst, logger_inst)
-
-    async def _noop(*a, **k):
-        return None
-
-    handler = WsMessageHandler(
-        session={'session_name': 'Maine'},
-        agent_pool=fake_pool,
-        agents=[],
-        send_queue=None,
-        broadcast_fn=_noop,
-        build_state_fn=lambda *a, **k: {},
-        start_gen_fn=None,
-        session_lock=threading.Lock(),
-        app=None,
-    )
+    handler, lg, fake_inst, sent = _capture_handler(tmp_path, log_file, full, pool)
 
     # Edit the drifted message (index 3 in the displayed pool).
     _run(handler.handle_edit_message({'index': 3, 'content': 'DRIFT EDITED', 'instance_name': 'Maine'}))
@@ -384,6 +357,87 @@ def test_edit_drifted_identity_not_silently_lost(tmp_path):
     # Confirm we did NOT fall into the pre-fix failure mode: an un-edited full-history write.
     assert len(after) != len(full) or 'DRIFT EDITED' in after_contents, \
         'BUG #1: file kept full-history shape but lacks the claimed edit (un-edited clobber)'
+
+    # BUG_0501: a genuine no-match must surface a loud edit_result(applied=False) ack rather than
+    # let the bubble silently revert — the fallback write's bool is folded into the reason.
+    frames = _edit_result_frames(sent)
+    assert frames, 'genuine no-match edit must emit an edit_result ack, not a silent success'
+    assert frames[-1]['applied'] is False, 'no-match ack must report applied=False'
+    assert frames[-1]['reason'], 'no-match ack must carry an explicit reason'
+
+
+def test_edit_no_match_large_session_fallback_aborted_by_shrink_guard(tmp_path):
+    """(e) #2 — GENUINE no-match on a LARGE session: the ts-absent pool message triggers the
+    pool fallback, but the shrink guard ABORTS the pool write (a small pool over a large tracked
+    file) → ``pool_fallback_ok is False``. The loud ack must say the fallback write failed, and
+    the on-disk file must be left intact (guard-armed invariant). This is the exact shape of the
+    original bug report and exercises the branch a small-file no-match (guard passes) cannot."""
+    # Large on-disk file (43 records) so the shrink guard aborts a small pool fallback.
+    on_disk = [_user('system', _ts(0)), _user('initial', _ts(1))]
+    for i in range(40):
+        on_disk.append(_user(f"pre {i}", _ts(2 + i)))
+    on_disk.append(_assistant('RAW TAIL', _ts(50)))
+
+    # Small trimmed pool with a ts-absent message (genuine no-match, _ts(999) not on disk).
+    absent = {'role': 'assistant', 'content': 'ABSENT', 'timestamp': _ts(999)}
+    pool = [on_disk[0], on_disk[1], absent]
+
+    log_file = tmp_path / 'nomatch_big.jsonl'
+    handler, lg, fake_inst, sent = _capture_handler(tmp_path, log_file, on_disk, pool)
+
+    _run(handler.handle_edit_message({'index': 2, 'content': 'ABSENT EDITED', 'instance_name': 'Maine'}))
+
+    # Genuine no-match → loud ack with applied=False and the fallback-write-failed reason.
+    frames = _edit_result_frames(sent)
+    assert frames, 'genuine no-match edit must emit an edit_result ack'
+    assert frames[-1]['applied'] is False
+    assert 'pool fallback write failed' in frames[-1]['reason'], \
+        'large-session no-match: the guard aborts the pool fallback → reason must say the write failed'
+
+    # The shrink guard aborted the small-pool-over-large-file write → the full file stays intact.
+    after = _read_msgs(log_file)
+    assert len(after) == len(on_disk), \
+        'shrink guard must abort the pool fallback → the full on-disk file stays intact'
+    assert all(m['content'] != 'ABSENT EDITED' for m in after), \
+        'a guard-aborted fallback must not have clobbered the full file with the pool'
+
+
+def test_bug0501_edit_content_drift_same_timestamp(tmp_path):
+    """(BUG_0501 a) Pool content drifted from disk but SHARES the timestamp (compression
+    rewrites content, preserves the slot): the on-disk record at that timestamp must receive the
+    NEW content. Pre-fix the (ts, ORIGINAL content) composite missed the slot, the edit lived
+    only in the pool, and the file resurfaced un-edited. Mirrors delete's
+    test_bug0496_delete_content_drift_same_timestamp."""
+    on_disk = [_user('system', _ts(0)), _user('initial', _ts(1))]
+    for i in range(40):
+        on_disk.append(_user(f"pre {i}", _ts(2 + i)))
+    on_disk.append(_assistant('RAW TAIL', _ts(50)))  # disk copy of the drifted slot
+
+    # Pool shows the SAME slot (_ts(50)) but compressed content → composite key mismatch pre-fix.
+    pool = [on_disk[0], on_disk[1], {**on_disk[-1], 'content': 'COMPRESSED TAIL'}]
+
+    log_file = tmp_path / 'drift501.jsonl'
+    handler, lg, fake_inst, sent = _capture_handler(tmp_path, log_file, on_disk, pool)
+
+    before = _read_msgs(log_file)
+    _run(handler.handle_edit_message({'index': 2, 'content': 'EDITED TAIL', 'instance_name': 'Maine'}))
+    after = _read_msgs(log_file)
+
+    # The timestamp-keyed on-disk record now carries the NEW content (landed on disk, not just pool).
+    tail = [m for m in after if m.get('timestamp') == _ts(50)]
+    assert len(tail) == 1, 'BUG_0501: expected exactly one record at the drifted slot _ts(50)'
+    assert tail[0]['content'] == 'EDITED TAIL', \
+        'BUG_0501: content-drift slot edit did not land on disk by timestamp → would resurface un-edited'
+
+    # Message count unchanged (edit is in-place) and all pre-marker raw survive (BUG_0007 invariant).
+    assert len(after) == len(before), f"edit should not change message count: {len(before)} -> {len(after)}"
+    pre = set(_raw_contents([m for m in before if m.get('timestamp') != _ts(50)]))
+    assert pre, 'seed sanity: pre-marker raw present on disk'
+    assert pre <= set(_raw_contents(after)), 'BUG_0007: edit dropped pre-marker raw'
+
+    # Clean success: no edit_result ack.
+    assert _edit_result_frames(sent) == [], 'a successful edit must not emit an ack'
+
 
 # ──────────────────────────────────────────────
 # BUG_0496 — delete by the logger's PRIMARY key (timestamp), loud acks, mid-generation guard
@@ -426,6 +480,10 @@ def _capture_handler(tmp_path, log_file, full_on_disk, pool, *, state=None):
 
 def _result_frames(sent):
     return [f for f in sent if f.get('type') == 'delete_result']
+
+
+def _edit_result_frames(sent):
+    return [f for f in sent if f.get('type') == 'edit_result']
 
 
 def test_bug0496_delete_content_drift_same_timestamp(tmp_path):
