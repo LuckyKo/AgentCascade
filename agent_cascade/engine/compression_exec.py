@@ -176,6 +176,11 @@ class CompressionExecMixin:
                     f"compression can reduce it."
                 )
 
+            # Ensure the warning banner is present even when force fires in the same pass
+            # (a single tool result can jump context past both thresholds at once).
+            if usage_pct > self.pool.settings.compression_warning_threshold:
+                self._inject_compression_warning(instance, usage_pct, current_tokens, effective_limit)
+
             # Call _force_compression with the critical-override flag so the
             # cooldown gate in check_cooldown is bypassed (truncation risk > cost).
             return self._force_compression(instance, messages, llm_messages, usage_pct, response,
@@ -247,6 +252,12 @@ class CompressionExecMixin:
             max_tokens = self._get_max_tokens(instance)
             current_tokens, effective_limit, usage_pct = self._measure_usage(
                 instance, llm_messages, max_tokens)
+
+            # Inject the 90% warning banner early (after tool-result append), not just at the
+            # next pre-LLM check — so a large result that pushes past 90% gets a warning before
+            # the agent continues.
+            if usage_pct > self.pool.settings.compression_warning_threshold:
+                self._inject_compression_warning(instance, usage_pct, current_tokens, effective_limit)
 
             if usage_pct > proactive_threshold:
                 logger.info(
