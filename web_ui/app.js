@@ -2732,9 +2732,49 @@ function handleServerMessage(data) {
       break;
 
     case 'stream_update': {
-      // Only block stream updates when the ACTIVE agent itself is halted
       const activeName = getActiveAgentName();
-      if (state.subAgents[activeName]?.is_halted) break;
+      // Only block stream updates when the ACTIVE agent itself is halted.
+      // BUG_0482: a halted active agent must STILL be able to observe is_halted=false.
+      // Dropping the entire frame here latches the client on is_halted=true forever:
+      // the quick-job resume frame and the request_state force_full both arrive while
+      // still halted and are discarded, so only a full page refresh (fresh `state`
+      // frame, wholesale subAgents replace) recovers. Sync the cheap metadata-only
+      // fields (mirrors the stale-frame metadata sync at ~2835) so one frame can heal
+      // is_halted/active/agent_state; the expensive MESSAGE-ARRAY merge stays gated —
+      // we break right after the metadata sync, so the original reason for the break
+      // (do not splice/truncate while halted) is preserved.
+      if (state.subAgents[activeName]?.is_halted) {
+        // Scalar flags drive repaints: copy all of them and repaint ONLY when one
+        // actually flips (e.g. is_halted true->false). queued_messages is copied too but
+        // it is a FRESH array on every stream_update, so it must never set the repaint
+        // flag (otherwise we'd repaint on every halted frame, like the pre-fix behavior).
+        const haltedScalarFields = ['active', 'is_halted', 'agent_state', 'agent_class',
+                                    'has_queued_messages', 'is_waiting'];
+        let haltedFlagsChanged = false;
+        if (data.agent_instances) {
+          for (const [name, sa] of Object.entries(data.agent_instances)) {
+            const existing = state.subAgents[name];
+            if (!existing) continue;
+            for (const f of haltedScalarFields) {
+              if (sa[f] !== undefined && existing[f] !== sa[f]) {
+                existing[f] = sa[f];
+                haltedFlagsChanged = true;
+              }
+            }
+            // Keep the array current without triggering a repaint (identity always differs).
+            if (sa.queued_messages !== undefined) {
+              existing.queued_messages = sa.queued_messages;
+            }
+          }
+        }
+        // Repaint only when a flag actually flipped, so the halt banner/dot clears
+        // without waiting for the first non-halted frame to arrive.
+        if (haltedFlagsChanged) {
+          renderAndResetThrottle();
+          updateControls();
+        }
+        break;
+      }
 
       let completionDetected = false;
 

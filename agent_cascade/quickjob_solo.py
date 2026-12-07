@@ -35,6 +35,7 @@ the halted holder's KV is saved/restored by the engine; the solo agent is discar
 
 from __future__ import annotations
 
+import asyncio
 import threading
 
 from agent_cascade import settings
@@ -215,6 +216,12 @@ def run_solo_job(
                 resumed = pool.resume_instances_by_names(halted)
                 logger.debug('[QUICKJOB] resumed %d halted endpoint stream(s) for job %r',
                              resumed, job_id)
+                # BUG_0482: pool resume is pure bookkeeping — nothing reaches the UI, so a
+                # client whose active tab was cooperatively halted (it competed for this
+                # job's endpoint slot) keeps is_halted=true and its stream_update gate
+                # discards every later frame. Push one status frame so applyServerStatus
+                # (app.js) clears is_halted. Best-effort: failures are swallowed internally.
+                _broadcast_resume_status(pool, send_queue, loop)
             except Exception:
                 logger.critical('[QUICKJOB] HALTED-STREAM RESUME FAILED for job %r — '
                                 'manual recovery required', job_id, exc_info=True)
@@ -230,6 +237,50 @@ def run_solo_job(
             except Exception:
                 logger.exception('[QUICKJOB] on_complete callback failed for %r', job_id)
     return result
+
+
+def _broadcast_resume_status(pool, send_queue, loop) -> None:
+    """Push ONE lightweight ``status`` frame so clients clear stale ``is_halted``.
+
+    ``pool.resume_instances_by_names`` is pure bookkeeping — it never notifies the UI.
+    A client whose active tab this quick job cooperatively halted (the tab competed for
+    the job's endpoint slot) therefore keeps ``is_halted=true`` after the job ends, and
+    the frontend's ``stream_update`` gate then discards every later frame for it — only a
+    full page refresh recovers (BUG_0482). ``applyServerStatus`` (app.js) clears
+    ``is_halted`` straight from an ``instances[*].is_halted`` snapshot, so a single
+    ``status`` frame carrying the post-resume snapshot heals every client without paying
+    for a full ``state`` build (which serializes history).
+
+    Runs on the serial job-worker THREAD, so it hops onto the event loop via
+    ``run_coroutine_threadsafe`` (mirrors ``ws_handlers``' UI-push pattern) and never
+    touches the queue/loop directly. Best-effort: every failure is logged and swallowed —
+    a missed heal frame must never mask or fail the guaranteed resume.
+    """
+    if send_queue is None or loop is None:
+        return
+    try:
+        from agent_cascade.api_integration_pkg.state_builder import (
+            _pool_has_active_instance, build_instance_status_from_pool)
+        frame = {'type': 'status', 'generating': _pool_has_active_instance(pool)}
+        try:
+            snapshot = build_instance_status_from_pool(pool)
+            if snapshot is not None:
+                frame['instances'] = snapshot
+        except Exception:
+            # Omit `instances` entirely: the client never heals is_halted/generating on
+            # incomplete evidence, so a missing map just means "no heal this round".
+            logger.debug('[QUICKJOB] resume-status snapshot failed (non-critical)')
+        coro = send_queue.put(frame)
+        try:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        except Exception:
+            # run_coroutine_threadsafe raised (loop closed, etc.) — the coroutine was
+            # created but will never be driven, so close it rather than leak an
+            # un-awaited coroutine to GC (ResourceWarning).
+            coro.close()
+            raise
+    except Exception:
+        logger.debug('[QUICKJOB] resume-status broadcast failed (non-critical)', exc_info=True)
 
 
 def _start_resume_watchdog(pool, halted: set):

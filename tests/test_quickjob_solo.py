@@ -10,11 +10,16 @@ with fakes so the tests assert control flow deterministically; the engine-side
 invariants they rely on are cited in the assertions.
 """
 
+import asyncio
+import queue
+import threading
+import time
 import types
 
 import pytest
 
 from agent_cascade import quickjob_solo as qs
+from agent_cascade.agent_instance import AgentState
 
 
 SLOT = 'https://api.example.com/v1'
@@ -89,6 +94,13 @@ class _FakePool:
 
     def enqueue_message(self, name, text):
         self.instances.setdefault(name, types.SimpleNamespace(instance_name=name))
+
+    def is_instance_halted(self, name):
+        # Real pool semantics: per-instance cooperative halt only, NOT the global pause.
+        return name in self._compression_halted
+
+    def is_paused(self):
+        return False
 
 
 def _make_instance(name='job-quick_1'):
@@ -347,3 +359,90 @@ def test_grant_skips_compression_halted_head_to_fresh_acquirer():
     for cb in f_release:
         cb()
     tw_f.join(timeout=3)
+
+
+# ── BUG_0482: guaranteed resume must broadcast a status frame clearing is_halted ──
+def _run_solo_with_ws(monkeypatch, pool):
+    """Run ``run_solo_job`` off the event loop, against a real background loop.
+
+    Mirrors production: the driver runs on a worker thread (here the caller thread) and
+    pushes its heal frame via ``run_coroutine_threadsafe`` onto the loop-bound send_queue;
+    a drain task on that loop forwards frames into a thread-safe ``queue.Queue`` so the
+    assertion can observe them. Returns the received-frame queue.
+    """
+    received = queue.Queue()
+    boot = threading.Event()
+    box = {}
+
+    def _loop_thread():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        async def _drain(sq):
+            while True:
+                received.put(await sq.get())
+
+        async def _boot():
+            box['send_queue'] = asyncio.Queue()
+            box['loop'] = loop
+            asyncio.ensure_future(_drain(box['send_queue']))
+            boot.set()
+
+        loop.run_until_complete(_boot())
+        loop.run_forever()
+
+    threading.Thread(target=_loop_thread, daemon=True).start()
+    assert boot.wait(5), 'background event loop failed to boot'
+
+    # send_queue+loop are set, so the driver streams via run_agent_thread_unified; both
+    # seams are stubbed — this test targets the finally's resume broadcast, not the run.
+    monkeypatch.setattr('agent_cascade.run_agent_unified.run_agent_thread_unified',
+                        lambda **kw: None)
+    monkeypatch.setattr('agent_cascade.api_integration_pkg.runner.execute_agent_turn',
+                        lambda *a, **k: iter([]))
+
+    qs.run_solo_job(pool, _job_def(), {'text': 'hi'},
+                    send_queue=box['send_queue'], loop=box['loop'])
+    return received
+
+
+def test_resume_broadcasts_status_frame_clearing_is_halted(monkeypatch, patched_mint):
+    """A quick job that cooperatively halts a running competitor must, on resume, push
+    one lightweight status frame whose instance snapshot reports the competitor
+    un-halted — the only way a client whose tab was halted clears is_halted without a
+    full page refresh (BUG_0482)."""
+    pool = _FakePool(holders=[('holderA', 'main', 0, 'a1')])
+    # holderA must be pool-readable so build_instance_status_from_pool reports it.
+    pool.instances['holderA'] = types.SimpleNamespace(
+        state=AgentState.RUNNING, _state_lock=threading.Lock())
+    # run_solo_job's WS branch calls pool.enqueue_message for the solo instance; the
+    # shared _FakePool mints a stateless namespace there, which would make
+    # build_instance_status_from_pool return None (unreliable) and omit `instances`.
+    # Give minted instances a state/lock so the post-resume snapshot stays reliable.
+    pool.enqueue_message = lambda name, text: pool.instances.setdefault(
+        name, types.SimpleNamespace(instance_name=name, state=AgentState.IDLE,
+                                    _state_lock=threading.Lock()))
+
+    received = _run_solo_with_ws(monkeypatch, pool)
+
+    # Drain until the queue settles (only one frame is produced per job resume).
+    frames = []
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            frames.append(received.get(timeout=0.4))
+        except queue.Empty:
+            break
+
+    status = [f for f in frames if f.get('type') == 'status']
+    assert status, 'no status frame reached the send_queue after the guaranteed resume'
+    assert len(status) == 1, f'expected exactly ONE status frame per resume, got {len(status)}'
+
+    inst = status[0].get('instances') or {}
+    assert 'holderA' in inst, 'halted competitor must be present in the instance snapshot'
+    assert inst['holderA'].get('is_halted') is False, (
+        'post-resume snapshot must report the resumed stream is_halted=false so the '
+        'client (applyServerStatus) clears its stale halt flag')
+    # The stream resumed into RUNNING, so it must read active — proves this is a genuine
+    # un-halt, not a fake-idle that the client could mistake for completion.
+    assert inst['holderA'].get('active') is True

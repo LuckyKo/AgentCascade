@@ -1042,7 +1042,7 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
     return router
 
 
-def build_jobs_router(agent_pool) -> 'APIRouter':
+def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
     """Build the ``/api/jobs`` event-job route family.
 
     Mirrors :func:`build_stacks_router`: an ``APIRouter`` closing over only its
@@ -1126,8 +1126,18 @@ def build_jobs_router(agent_pool) -> 'APIRouter':
                 'message': f"'effort' must be one of {'|'.join(settings.EFFORT_LEVELS)}"})
         from agent_cascade.job_driver import JobNotFound, JobStackFull
         from agent_cascade.job_registry import BUILTIN_QUICK_JOB_ID
+        trigger_kwargs = {}
         if job_id == BUILTIN_QUICK_JOB_ID:
             from agent_cascade.quickjob_solo import trigger_solo_quick as _dispatch
+            # BUG_0482: wire the loop-bound send_queue + running loop into the SOLO-quick
+            # dispatch only, so run_solo_job's finally can push a post-resume status frame
+            # clearing stale is_halted on the halted endpoint competitors. The park-path
+            # (non-solo) job stays headless over REST — streaming it here would be an
+            # out-of-scope behavior change.
+            if send_queue_getter is not None:
+                loop = asyncio.get_running_loop()
+                trigger_kwargs['send_queue'] = send_queue_getter(loop)
+                trigger_kwargs['loop'] = loop
         else:
             if not settings.ENABLE_STACK_SWAP:
                 return _off()
@@ -1135,7 +1145,7 @@ def build_jobs_router(agent_pool) -> 'APIRouter':
         try:
             depth = await asyncio.to_thread(
                 _dispatch, agent_pool, job_id, body.get('payload'), body.get('ui_cfg'),
-                effort=effort)
+                effort=effort, **trigger_kwargs)
         except JobNotFound as e:
             return JSONResponse(status_code=404, content={'message': str(e)})
         except JobStackFull as e:
@@ -2541,7 +2551,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
     app.include_router(build_skills_router(agent_pool))
     app.include_router(build_stacks_router(agent_pool))
-    app.include_router(build_jobs_router(agent_pool))
+    app.include_router(build_jobs_router(agent_pool, _get_send_queue))
 
     @app.get('/api/state')
     async def api_get_state():
