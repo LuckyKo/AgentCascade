@@ -172,6 +172,24 @@ def _main_chain_gate(pool, root_id):
     return chain[-1], was_mid_turn
 
 
+def _envelope_reissue_names(envelope, pool) -> list:
+    """Restored REISSUE members present in the live pool (freeze-the-stack authority).
+
+    The captured envelope — not the pre-park live gate — is the authority for WHO the
+    re-drive driver must wake: every ``park_state == REISSUE`` member it holds. The legacy
+    gate above reads ``active_stack``, which only tracks SYSTEM agents (the root/main
+    agent is never appended), so a main agent parked mid-turn with no system agent
+    running yields ``was_mid_turn=False`` — relying on that gate alone left every REISSUE
+    member resting in its driver-owned SLEEPING forever (BUG_0494).
+    """
+    if not settings.park_exact_preservation_active():
+        return []
+    snaps = getattr(envelope, 'instances', None) or {}
+    return [name for name, snap in snaps.items()
+            if getattr(snap, 'park_state', None) == snapshot.ParkState.REISSUE.value
+            and name in pool.instances]
+
+
 def _redispatch_pending_tool(pool, inst, pending) -> bool:
     """Re-dispatch a park-suspended leaf's single recorded tool call once, so its
     interrupted turn completes against its REAL result instead of a killed-close.
@@ -804,10 +822,20 @@ def run_job(
         # activation (resume_on_activate); WS-wired (send_queue + loop): spawn it here
         # so the streaming kick stays ordered, and on_complete only does the UI resync.
         blocking_calls = list(getattr(getattr(main_env, 'pool_state', None), 'blocking_calls', []) or [])
-        will_resume = bool(_resume_mid_turn and not pool.stopped and _resume_leaf in pool.instances)
+        # The envelope's REISSUE set is the authority for whether (and whom) to drive.
+        # Fall back to the legacy live gate only for its leaf NAME when the envelope is
+        # opaque (test doubles) or the freeze gate is off.
+        reissue_names = _envelope_reissue_names(main_env, pool)
+        resume_leaf = (_resume_leaf if _resume_leaf in pool.instances
+                       else (reissue_names[0] if reissue_names else None))
+        will_resume = bool(
+            not pool.stopped
+            and resume_leaf is not None
+            and (reissue_names or _resume_mid_turn)
+        )
         if will_resume and send_queue is not None and loop is not None:
             result['will_resume'] = True
-            result['resume_leaf'] = _resume_leaf
+            result['resume_leaf'] = resume_leaf
             result['blocking_calls'] = blocking_calls
             if settings.park_exact_preservation_active():
                 # The driver owns the UI ``generating`` latch release —

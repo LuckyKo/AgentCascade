@@ -583,6 +583,20 @@ the root session file's `stack_state`; there is no retention rotation and no per
 (`rollback_to_snapshot` accepts only the embedded state). `SNAPSHOT_HISTORY_SIZE` survives solely as an
 accepted-but-unused env var (compatibility only).
 
+**Park/restore re-drive (QPL, BUG_0483 + BUG_0494):** every parked member carries a durable
+`park_state`. `REISSUE` members land **SLEEPING** on restore and are woken by the background
+re-drive driver (`park_resume`), the **sole** wake source; `IDLE_PARKED` members restore quiescent
+and are never driven. The authority for *whether/whom* to drive is the restored **envelope's**
+`REISSUE` set, not a pre-park live gate (`pool.active_stack` tracks system agents only, so a main
+agent parked mid-turn can read as "not mid-turn"). A **transient Security advisor**
+(`Security_guard` / `Security_skilladvisor`, `agent_class == 'Security'`) is never a resume member:
+its per-request verdict is cancelled at the park (the blocked `request_user_approval` observes
+`_pending_swap_event` and returns a cancellation), it is dropped from the captured stack / parent
+edges, and it parks `IDLE_PARKED` (warm, reuse-eligible). If the caller's tool call is still open it
+re-dispatches on restore through a **fresh** approval + check. As a final safety net,
+`park_resume.check_post_swap_health` settles any non-`REISSUE` instance left **SLEEPING** with no
+live owner to **IDLE** (and logs `[FLEET_HEALTH]`), so a stray transient can never wedge the fleet.
+
 
 **Surfaces (all gated on `ENABLE_STACK_SWAP`; return 501/warning when off):**
 

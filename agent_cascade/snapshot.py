@@ -786,6 +786,19 @@ def _capture_approval_op(instance) -> Optional[Dict[str, Any]]:
     return op
 
 
+def _is_transient_security_instance(instance) -> bool:
+    """True for a transient Security advisor (``Security_guard`` / ``Security_skilladvisor``).
+
+    A Security turn is a per-request verdict, not durable session work: after a park the
+    caller that needed it is re-driven from its ledger and (if the tool call is still
+    open) re-dispatches through a FRESH approval + check. Re-issuing the interrupted
+    advisor turn with a generic kick would answer a request that no longer exists and can
+    strand the warm instance, so a park lands it IDLE_PARKED/warm and the QPL driver
+    never drives it (BUG_0494).
+    """
+    return getattr(instance, 'agent_class', None) == 'Security'
+
+
 def _capture_instance(
     instance,
     *,
@@ -915,11 +928,23 @@ def _capture_instance(
             approval_op = _capture_approval_op(instance)
             if approval_op is not None:
                 pending_op_ledger.append(approval_op)
-        park_state = (ParkState.REISSUE.value
-                      if pending_op_ledger
-                      or _conversation_ends_dangling(instance)
-                      or getattr(instance, '_park_state_before', None) is not None
-                      else ParkState.IDLE_PARKED.value)
+        if _is_transient_security_instance(instance):
+            # BUG_0494: a transient Security advisor is never a resume member. Its
+            # in-flight verdict belongs to an approval that park already cancelled, and
+            # the caller re-mints a fresh check on re-dispatch. Drop the ledger and land
+            # the warm instance IDLE so it stays reuse-eligible (an IDLE entry on the
+            # captured stack would trip the system-agent reuse gate) and the driver never
+            # kicks it with a generic turn.
+            pending_op_ledger = []
+            park_state = ParkState.IDLE_PARKED.value
+            if not state.get('is_terminated'):
+                state['state'] = 'IDLE'
+        else:
+            park_state = (ParkState.REISSUE.value
+                          if pending_op_ledger
+                          or _conversation_ends_dangling(instance)
+                          or getattr(instance, '_park_state_before', None) is not None
+                          else ParkState.IDLE_PARKED.value)
 
     return InstanceSnapshot(
         identity=identity,
@@ -1112,6 +1137,14 @@ def _blocking_edges(instances: Dict[str, Any], active_stack: List[tuple]) -> Lis
         for name, child in instances.items():
             if name in on_stack:
                 continue
+            # BUG_0494: a transient Security advisor's parent link is NOT a call_agent
+            # waiting edge — the caller is blocked in request_user_approval, not on a
+            # child answer. A phantom edge would re-block the caller RUNNING and exempt
+            # it from normalization for a delegation that does not exist. Freeze-gated
+            # like the rest of the QPL park classification (flag-off byte-identity).
+            if (settings.park_exact_preservation_active()
+                    and _is_transient_security_instance(child)):
+                continue
             # isinstance(AgentState): production stamps an AgentState or leaves None, so a
             # MagicMock double (auto-attribute) does not mint a spurious edge.
             if not isinstance(_safe_get(child, '_park_state_before', None), AgentState):
@@ -1194,6 +1227,13 @@ def capture_fleet_snapshot(
         children = {k: list(v) for k, v in getattr(pool, 'children', {}).items()}
     # active_stack is already a thread-safe defensive copy via the pool property.
     active_stack = [(name, depth) for name, depth in getattr(pool, 'active_stack', [])]
+    if settings.park_exact_preservation_active():
+        # BUG_0494: a transient Security advisor turn is not part of the parked session
+        # state. Drop it from the captured stack so the restored warm instance is not
+        # recorded as "on the active stack" (the system-agent reuse eligibility gate),
+        # is not chosen as the KV loaded-leaf, and cannot become the captured stack_id.
+        active_stack = [(name, depth) for name, depth in active_stack
+                        if not _is_transient_security_instance(instances.get(name))]
     queue_lock = getattr(pool, '_queue_lock', threading.Lock())
     with queue_lock:
         message_queues = {k: list(v) for k, v in getattr(pool, 'message_queues', {}).items() if v}
@@ -2737,6 +2777,13 @@ def activate_stack(pool, envelope: SnapshotEnvelope, *, gate_checked: bool = Fal
                for snap in envelope.instances.values()):
             from agent_cascade import park_resume
             park_resume.spawn_resume_driver(pool, envelope)
+    # BUG_0494 post-swap health check (see park_resume.check_post_swap_health):
+    # a non-REISSUE member restored SLEEPING with no live owner (typically a transient
+    # Security advisor) would never be woken. Settle it IDLE and report. REISSUE
+    # members are the driver's to wake, so they are excluded.
+    if settings.park_exact_preservation_active():
+        from agent_cascade import park_resume as _park_resume
+        _park_resume.check_post_swap_health(pool, envelope)
 
 
 def _prevalidate_target(pool, target_stack_id: str,

@@ -158,6 +158,57 @@ def resume_parked_chain(pool, envelope, *, ui_cfg=None,
     # cross-time compare-and-write, so the currency check runs INSIDE it.
     _write_stack_state(pool, envelope, only_if_current=True)
 
+    # BUG_0494 post-swap health check: after the drive, no NON-REISSUE member may be
+    # left SLEEPING with no live owner. A transient Security advisor (or any stray) in
+    # that state is unresponsive forever (the dispatcher only wakes IDLE), so settle it
+    # IDLE and report. REISSUE members are excluded: this driver / their own settle
+    # block owns that wake.
+    check_post_swap_health(pool, envelope)
+
+
+def check_post_swap_health(pool, envelope=None) -> list:
+    """BUG_0494: settle + report SLEEPING instances that no thread will ever wake.
+
+    The dispatcher invariant is "SLEEPING implies a live draining thread"
+    (``relaunch_idle_agent`` gates on IDLE), so a restored member left SLEEPING with
+    no owner and no driver is permanently unresponsive. After a swap, a transient
+    Security advisor is the common such stray. This check is idempotent and
+    best-effort: it never raises into the restore/drive path, never touches a
+    REISSUE member the driver still owns, and returns the names it settled.
+    """
+    if not settings.park_exact_preservation_active():
+        return []
+    from agent_cascade.snapshot import ParkState
+
+    reissue = set()
+    snaps = getattr(envelope, 'instances', None) if envelope is not None else None
+    if snaps:
+        reissue = {n for n, s in snaps.items()
+                   if getattr(s, 'park_state', None) == ParkState.REISSUE.value}
+
+    threads = getattr(pool, '_instance_threads', None) or {}
+    stranded = []
+    for name, inst in list(getattr(pool, 'instances', {}).items()):
+        if name in reissue or getattr(inst, 'is_terminated', False):
+            continue
+        if getattr(inst, 'state', None) is not AgentState.SLEEPING:
+            continue
+        owner = threads.get(name)
+        if (owner is not None and owner.is_alive()
+                and owner is not threading.current_thread()):
+            continue
+        lock = getattr(inst, '_state_lock', None)
+        if lock is not None:
+            with lock:
+                if inst.state is AgentState.SLEEPING:
+                    inst.state = AgentState.IDLE
+        else:
+            inst.state = AgentState.IDLE
+        stranded.append(name)
+        logger.warning('[FLEET_HEALTH] %s landed SLEEPING with no driver/owner — '
+                       'settled IDLE (post-swap health check)', name)
+    return stranded
+
 
 def _drive_member(pool, name: str, snap, *, ui_cfg=None,
                   send_queue=None, loop=None) -> None:

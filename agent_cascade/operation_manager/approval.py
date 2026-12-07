@@ -271,6 +271,19 @@ class ApprovalMixin:
         timeout_val = self.approval_timeout_seconds if self.enable_timeout else 3600
         start_time = time.time()
         got_response = False
+        parked = False
+
+        # A park latches ``_pending_swap_event`` so every run loop stops at its next turn
+        # boundary. An approval wait is INSIDE a turn, so it must observe the same latch:
+        # otherwise the interrupted tool keeps the turn alive through the whole grace
+        # window and can run on into a FRESH LLM dispatch / security check while the fleet
+        # is being captured (BUG_0494). Returning "not approved" closes the tool call so
+        # the loop reaches the boundary and parks coherently. The latch is set for the
+        # WHOLE park (entry -> capture), so a 0.1s poll cannot miss it; the pop signal is
+        # deliberately NOT used here — mutating the waiter's conversation during capture
+        # would race the snapshot.
+        swap_event = (getattr(self.agent_pool, '_pending_swap_event', None)
+                      if self.agent_pool is not None else None)
 
         while time.time() - start_time < timeout_val:
             # FIX 5: Check _stopped_event to unblock threads waiting on approval
@@ -278,6 +291,13 @@ class ApprovalMixin:
             if self.agent_pool and self.agent_pool.stopped:
                 from agent_cascade.log import logger
                 logger.debug(f"[APPROVAL_STOPPED] Approval wait interrupted for {agent_name} due to pool stop")
+                break
+
+            # BUG_0494: park cancellation — the latch is latched at park entry and stays
+            # set through capture. End the wait without a verdict so the turn can reach
+            # its boundary.
+            if swap_event is not None and swap_event.is_set():
+                parked = True
                 break
 
             # MINOR-3 FIX: Reduce polling from 1s to 0.1s for more responsive stop detection
@@ -288,6 +308,11 @@ class ApprovalMixin:
         # Clean up
         with self._lock:
             self.pending.pop(request_id, None)
+
+        if parked:
+            # The caller's turn is being parked/swapped: the tool call is cancelled, not
+            # judged. A still-needed call is re-presented on restore as a fresh approval.
+            return False, 'Approval cancelled: session parked/swapped'
 
         if not got_response:
             # Check if we exited due to stop (FIX 5) or timeout
