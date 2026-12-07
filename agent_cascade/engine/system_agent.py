@@ -1001,7 +1001,7 @@ class SystemAgentMixin:
             #    RUNNING/SLEEPING/COMPLETING — engine.run() would raise at the L1 guard otherwise.
             with inst._state_lock:
                 if inst.state != AgentState.IDLE:
-                    logger.debug('[SECURITY_REUSE] %s ineligible (gate=state_not_idle, rid=%s): state=%s',
+                    logger.warning('[SECURITY_REUSE] %s ineligible (gate=state_not_idle, rid=%s): state=%s',
                                  instance_name, rid, inst.state)
                     return _reject(ReuseRejectReason.STATE_NOT_IDLE)
 
@@ -1030,7 +1030,7 @@ class SystemAgentMixin:
                     inst, instance_name,
                     context='reuse-gate4-stale-permit', action='drop-stale-reuse')
                 if not cleared and (inst._slot_release is not None or inst._slot_key is not None):
-                    logger.debug('[SECURITY_REUSE] %s ineligible (gate=slot_permit_leaked, rid=%s): slot_release=%r slot_key=%r',
+                    logger.warning('[SECURITY_REUSE] %s ineligible (gate=slot_permit_leaked, rid=%s): slot_release=%r slot_key=%r',
                                  instance_name, rid, inst._slot_release, inst._slot_key)
                     return _reject(ReuseRejectReason.SLOT_PERMIT_LEAKED)
                 logger.warning('[SECURITY_REUSE] %s recovered a leaked permit at reuse-gate4 '
@@ -1041,36 +1041,36 @@ class SystemAgentMixin:
             #    rejects a warm instance whose LLM reader is still in flight (BUG_0344 B1), which
             #    sends the retry to a fresh spawn rather than reusing the still-BUSY instance.
             if _inflight:
-                logger.debug('[SECURITY_REUSE] %s ineligible (gate=live_llm_stream, rid=%s): '
+                logger.warning('[SECURITY_REUSE] %s ineligible (gate=live_llm_stream, rid=%s): '
                              'reader/flag in flight (llm_call_active=%s)',
                              instance_name, rid, getattr(inst, '_llm_call_active', False))
                 return _reject(ReuseRejectReason.LIVE_LLM_STREAM)
             _last_llm = getattr(inst, '_last_llm_activity', 0.0) or 0.0
             if _last_llm and (time.monotonic() - _last_llm) < _REUSE_IDLE_EPSILON:
-                logger.debug('[SECURITY_REUSE] %s ineligible (gate=llm_recent_activity, rid=%s): age=%.3fs eps=%.2fs',
+                logger.warning('[SECURITY_REUSE] %s ineligible (gate=llm_recent_activity, rid=%s): age=%.3fs eps=%.2fs',
                              instance_name, rid, time.monotonic() - _last_llm, _REUSE_IDLE_EPSILON)
                 return _reject(ReuseRejectReason.LLM_RECENT_ACTIVITY)
 
             # 6. Not genuinely halted (compression-halt / manual stop).
             if getattr(pool, 'is_instance_halted', None) is not None and pool.is_instance_halted(instance_name):
-                logger.debug('[SECURITY_REUSE] %s ineligible (gate=halted, rid=%s): instance halted',
+                logger.warning('[SECURITY_REUSE] %s ineligible (gate=halted, rid=%s): instance halted',
                              instance_name, rid)
                 return _reject(ReuseRejectReason.HALTED)
 
             # 7. Not terminated (pool-level set or per-instance flag).
             if getattr(pool, 'is_instance_terminated', None) is not None and pool.is_instance_terminated(instance_name):
-                logger.debug('[SECURITY_REUSE] %s ineligible (gate=terminated_pool, rid=%s): pool-level termination set',
+                logger.warning('[SECURITY_REUSE] %s ineligible (gate=terminated_pool, rid=%s): pool-level termination set',
                              instance_name, rid)
                 return _reject(ReuseRejectReason.TERMINATED_POOL)
             if inst.is_terminated:
-                logger.debug('[SECURITY_REUSE] %s ineligible (gate=terminated_flag, rid=%s): instance flag is_terminated',
+                logger.warning('[SECURITY_REUSE] %s ineligible (gate=terminated_flag, rid=%s): instance flag is_terminated',
                              instance_name, rid)
                 return _reject(ReuseRejectReason.TERMINATED_FLAG)
 
             # 8. Conversation present and starting with a SYSTEM message (the prefix we keep).
             conv = inst.conversation
             if not _conversation_head_is_system(conv):
-                logger.debug('[SECURITY_REUSE] %s ineligible (gate=bad_conversation_head, rid=%s): len=%d head_role=%r',
+                logger.warning('[SECURITY_REUSE] %s ineligible (gate=bad_conversation_head, rid=%s): len=%d head_role=%r',
                              instance_name, rid, len(conv), getattr(conv[0], 'role', None) if conv else None)
                 return _reject(ReuseRejectReason.BAD_CONVERSATION_HEAD)
 
@@ -1078,21 +1078,21 @@ class SystemAgentMixin:
             #     _setup_turn M1 rewrite on its next turn and inject volatile run-identity lines,
             #     silently killing the byte-identical prefix — so it must fall back to a fresh spawn.
             if inst._system_prompt_frozen is not True:
-                logger.debug('[SECURITY_REUSE] %s ineligible (gate=prompt_not_frozen, rid=%s): system prompt not frozen',
+                logger.warning('[SECURITY_REUSE] %s ineligible (gate=prompt_not_frozen, rid=%s): system prompt not frozen',
                              instance_name, rid)
                 return _reject(ReuseRejectReason.PROMPT_NOT_FROZEN)
 
             # 9. No pending queued messages for this instance.
             mq = getattr(pool, 'message_queues', None)
             if mq and mq.get(instance_name):
-                logger.debug('[SECURITY_REUSE] %s ineligible (gate=queued_messages, rid=%s): count=%d',
+                logger.warning('[SECURITY_REUSE] %s ineligible (gate=queued_messages, rid=%s): count=%d',
                              instance_name, rid, len(mq.get(instance_name)))
                 return _reject(ReuseRejectReason.QUEUED_MESSAGES)
 
             # 10. Not currently on the active stack (a live run would be mid-conversation).
             with pool._execution._state_lock:
                 if any(n == instance_name for n, _d in pool._execution.active_stack):
-                    logger.debug('[SECURITY_REUSE] %s ineligible (gate=on_active_stack, rid=%s): instance on active stack',
+                    logger.warning('[SECURITY_REUSE] %s ineligible (gate=on_active_stack, rid=%s): instance on active stack',
                                  instance_name, rid)
                     return _reject(ReuseRejectReason.ON_ACTIVE_STACK)
 
@@ -1100,7 +1100,7 @@ class SystemAgentMixin:
             #     rollback holding it means the instance is not quiescent (plan R3). Non-blocking
             #     acquire guarantees we never stall here (test asserts < 0.5s wall time).
             if not inst._compression_lock.acquire(blocking=False):
-                logger.debug('[SECURITY_REUSE] %s ineligible (gate=compression_lock_busy, rid=%s): compression lock held',
+                logger.warning('[SECURITY_REUSE] %s ineligible (gate=compression_lock_busy, rid=%s): compression lock held',
                              instance_name, rid)
                 return _reject(ReuseRejectReason.COMPRESSION_LOCK_BUSY)
 
@@ -1112,7 +1112,7 @@ class SystemAgentMixin:
                 # non-blocking compression-lock acquire — conservatively reject (the original
                 # in-line code assumed a valid head here). The outer finally releases the claim.
                 if not self._reset_warm_instance_to_prefix(inst, caller):
-                    logger.debug('[SECURITY_REUSE] %s ineligible (gate=bad_conversation_head, rid=%s): '
+                    logger.warning('[SECURITY_REUSE] %s ineligible (gate=bad_conversation_head, rid=%s): '
                                  'head lost during reset', instance_name, rid)
                     return _reject(ReuseRejectReason.BAD_CONVERSATION_HEAD)
                 # acquire-specific (NOT in the shared helper): a reused Security instance must run

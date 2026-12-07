@@ -731,7 +731,13 @@ class SecurityAdvisorHandler:
                 # the fixed set above.
                 sec_instance._exclusive_disabled_tools = True
 
-                logger.info(f"[SECURITY] Created AgentInstance '{sec_state_key}' for request {rid}")
+                # BUG_0493: log Reused vs Created based on the actual outcome — the old
+                # unconditional "Created" line read as "every check spawns a new instance"
+                # even when the warm Security_guard was genuinely reused.
+                if sec_was_reused:
+                    logger.info(f"[SECURITY] Reused warm AgentInstance '{sec_state_key}' for request {rid}")
+                else:
+                    logger.info(f"[SECURITY] Created fresh AgentInstance '{sec_state_key}' for request {rid}")
 
                 sec_start_time = time.monotonic()
 
