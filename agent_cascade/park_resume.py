@@ -226,29 +226,31 @@ def _drive_member(pool, name: str, snap, *, ui_cfg=None,
                                                         function_id=op.get('function_id'))
                 if fn_msg is not None:
                     _mirror_function_record(pool, name, fn_msg)
-                    # BUG_0483 follow-up #2 (A): close the child's async registry
-                    # entry so pool.has_pending() goes False for THIS member —
-                    # otherwise the re-driven turn's _transition_to_sleeping_if_pending
-                    # (engine/sleep_wake.py) re-SLEEPs it inside its own re-run.
-                    # Reuses the existing completion API: abandon_child() marks the
-                    # child's live entry completed (+abandoned, which suppresses the
-                    # stale duplicate result — correct here, the answer was just
-                    # delivered above). No-op when the registry carries no entry for
-                    # the child. Gated on the freeze gate for byte-identity.
-                    if settings.park_exact_preservation_active():
-                        registry = getattr(pool, '_async_registry', None)
-                        if registry is not None:
-                            try:
-                                registry.abandon_child(child_name)
-                            except Exception:  # noqa: BLE001 — best-effort close
-                                logger.exception('[PARK_RESUME] registry close failed '
-                                                 'for delivered child %s', child_name)
+                    # The child's async registry entry is closed in the shared
+                    # settle block below (BUG_0471 follow-on) — it covers the
+                    # harvested-answer leg here too, so the close is not duplicated.
                     kicked = True
                 # fn_msg None: the edge is already answered/closed — the wake gate
                 # below decides; there is nothing left to deliver or defer to.
             # Child alive, no captured result: a true in-flight child — its own
             # bottom-up re-drive (deepest-first) delivers the real answer into
             # THIS op's edge; nothing to do here.
+            # BUG_0471 follow-on: a SLEEPING security child is never itself a driven
+            # member, so the member-local _settle_dispatchable (final act) never reaches
+            # it — it would wake later and run a wasted turn for an edge the parent has
+            # already closed. Settle the child (thread-guarded SLEEPING->IDLE) and cut
+            # its registry wake source in one place (covers both the harvested-answer
+            # and the in-flight legs; abandon_child is idempotent).
+            if (child is not None and not child.is_terminated
+                    and settings.park_exact_preservation_active()):
+                registry = getattr(pool, '_async_registry', None)
+                if registry is not None:
+                    try:
+                        registry.abandon_child(child_name)  # no-op if already closed
+                    except Exception:  # noqa: BLE001 — best-effort close
+                        logger.exception('[PARK_RESUME] registry close failed for child %s',
+                                         child_name)
+                _settle_dispatchable(pool, child, child_name)
         op['resolved_on_restore'] = True  # consume-once (A6)
 
     if not kicked and (snap.state or {}).get('state') not in _MID_TURN_STATES:
