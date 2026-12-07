@@ -1139,6 +1139,68 @@ class TestExecutionEngineIterativeCompression:
         # Compression was retried until success
         assert attempt >= 3, f"Expected at least 3 compression attempts (fail, fail, succeed), got {attempt}"
 
+    def test_compressor_window_reserves_output_budget(self):
+        """The compressor-ingest site reserves the compressor's output budget
+        (default_llm_cfg.max_output_tokens) so the cropped chunk + its output fits
+        the compressor window (BUG_0492). Drives the real branch in
+        LLMCallMixin._handle_fallback_compression_rounds and captures the
+        compressor_window kwarg passed to _find_compression_slice."""
+        from agent_cascade.compression.result import CompressResult
+        from agent_cascade.engine.compression_exec import FALLBACK_COMPRESSION_INITIAL_FRACTION
+
+        engine, pool, instance, history = self._make_pool_and_engine()
+
+        def run_once():
+            """Trigger one fallback-compression round; return the captured window."""
+            captured = {}
+
+            def tracking_find(*args, **kwargs):
+                captured['compressor_window'] = kwargs.get('compressor_window')
+                return (FALLBACK_COMPRESSION_INITIAL_FRACTION, 10, history[2:12])
+
+            engine._find_compression_slice = tracking_find
+
+            success_result = CompressResult(
+                success=True,
+                summary_text='compressed',
+                marker_message=None,
+                messages_discarded=10,
+                tail_count=5,
+                error=None,
+                mode='auto',
+                tokens_before=5000,
+                tokens_after=2000,
+            )
+
+            call_count = 0
+
+            def mock_execute(*args, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    raise FallbackCompressionRequired('test-agent', 'Coder', 'small-model')
+                yield [Message(role='assistant', content='done')]
+
+            with patch.object(engine, '_execute_llm_call', side_effect=mock_execute):
+                with patch('agent_cascade.compression.core.compress_context', return_value=success_result):
+                    template = MagicMock()
+                    template.llm_cfg = {'model': 'test'}
+                    template.function_map = {}
+                    template.llm = MagicMock()
+                    template.llm.generate_cfg = {}
+
+                    list(engine._execute_llm_call_with_retry(instance, [Message(role=USER, content='test')], template, []))
+
+            return captured.get('compressor_window')
+
+        # Case 1: 4k output reserve in default_llm_cfg -> window = 32768 - 4096.
+        pool.api_router.default_llm_cfg = {'max_output_tokens': 4096}
+        assert run_once() == 32768 - 4096
+
+        # Case 2: no max_output_tokens key -> reserve 0 -> raw chain limit.
+        pool.api_router.default_llm_cfg = {'model': 'default'}
+        assert run_once() == 32768
+
 
 # ──────────────────────────────────────────────
 # 5. Smart slice algorithm (_find_compression_slice) — REAL CODE PATHS
@@ -1352,15 +1414,6 @@ class TestFallbackCompressionIntegration:
             else:
                 os.environ.pop('AGENT_CASCADE_TEST_CONFIG_DIR', None)
             shutil.rmtree(test_config_dir, ignore_errors=True)
-
-    def test_compressor_window_output_reserve_applied(self):
-        """Compressor window reserves the output budget (default_llm_cfg.max_output_tokens, ~4k, UI-tunable)."""
-        max_tokens = 32768
-        reserve = 4096  # default_llm_cfg.max_output_tokens
-        expected_available = max_tokens - reserve
-
-        assert expected_available < max_tokens
-        assert expected_available == max_tokens - reserve
 
     def test_post_compression_endpoint_check_logic(self):
         """Post-compression check verifies payload fits next endpoint with safety margin."""
