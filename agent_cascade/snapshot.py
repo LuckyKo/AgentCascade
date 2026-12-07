@@ -11,10 +11,11 @@ never mutates instances or pool dicts. The only side effect is the KV save for
 the *actively-streaming* set (decision 1), which writes server-side KV state but
 leaves no in-memory fleet state behind (``set_label=False``).
 
-Scope here is capture + write only. Restore (S3) and park/activate swap (S4) are
-separate slices and are intentionally absent.
+This module now carries the whole stack-swap stack: capture + write (S1/S2),
+restore (S3), park/activate swap (S4), and stack operations (S5). See the
+``S3`` / ``S4`` / ``S5`` section banners below for each area's entry points.
 
-All behaviour is gated behind ``settings.ENABLE_STACK_SWAP`` (default off); with
+All behaviour is gated behind ``settings.ENABLE_STACK_SWAP`` (default on); with
 the flag off ``capture_fleet_snapshot`` is a no-op and returns None, so legacy
 single-session behavior is untouched.
 """
