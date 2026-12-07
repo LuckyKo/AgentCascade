@@ -262,6 +262,17 @@ class SlotPool:
         if instance_resolver is None and pool is not None and hasattr(pool, 'get_instance'):
             instance_resolver = pool.get_instance
 
+        # Grant-path halt skip (solo quick-job design guarantee): consult the owning
+        # AgentPool's compression-halt set so a freed permit is never handed to a
+        # cooperative-halted head waiter (which would spend one full LLM turn before
+        # the post-turn checkpoint re-releases it). Built from the `pool` kwarg that
+        # scheduler.acquire already threads through, so no new plumbing is needed;
+        # when no pool is passed the predicate is inert (plain FIFO, legacy callers).
+        _comp_halted = getattr(pool, '_compression_halted', None) if pool is not None else None
+
+        def _is_halted(name: str) -> bool:
+            return _comp_halted is not None and name in _comp_halted
+
         # ── D-5 Single-flight gate: one in-flight blocking acquire per (pool, instance).
         # Probe → mark → capacity check → waiter registration all happen under ONE
         # acquisition of _cond so no failure window exists between the inflight read
@@ -401,7 +412,7 @@ class SlotPool:
                         # inversion). Legal because _cond wraps an RLock and this loop body
                         # holds it at recursion depth exactly 1 (the `with` below plus the
                         # reacquisition inside wait_for). See plan §3.3.1.
-                        if _is_head(self, ticket.ticket_id):
+                        if _is_head(self, ticket.ticket_id, is_halted=_is_halted):
                             age = now_mono - ticket.created_at
                             due_warn = (not head_warned) and (age >= SLOT_HEAD_STALL_WARN_S)
                             due_alarm = ((age >= SLOT_HEAD_STALL_ALARM_S) and
@@ -484,9 +495,13 @@ class SlotPool:
 
                         remaining = min(_window_deadline, _hard_cap_deadline) - now_mono
 
-                        # Wait until predicate is true: capacity free + we are head.
+                        # Wait until predicate is true: capacity free + we are the
+                        # eligible (first non-halted) head. A compression-halted head
+                        # never satisfies this, so the freed permit goes to the next
+                        # non-halted waiter or stays free for a fresh acquirer.
                         granted = self._cond.wait_for(lambda:
-                                                      (_is_head(self, ticket.ticket_id) and len(self._running) < self.capacity),
+                                                      (_is_head(self, ticket.ticket_id, is_halted=_is_halted)
+                                                       and len(self._running) < self.capacity),
                                                       timeout=min(remaining, 1.0))
 
                         if not granted:
@@ -499,7 +514,7 @@ class SlotPool:
                             _remove_ticket(self, ticket)
                             raise SlotCancelled(ticket)
 
-                        if _is_head(self, ticket.ticket_id):
+                        if _is_head(self, ticket.ticket_id, is_halted=_is_halted):
                             self._waiters.pop(ticket.ticket_id)
                             holder = _grant(self, instance_name, agent_class, ticket=ticket)
                             ticket.granted.set()
@@ -1067,11 +1082,25 @@ def _remove_ticket(pool: SlotPool, ticket: QueueTicket) -> None:
     pool._waiters.pop(ticket.ticket_id, None)
 
 
-def _is_head(pool: SlotPool, ticket_id: int) -> bool:
-    """Check if the given ticket is at the head of the queue. O(1)."""
-    if not pool._waiters:
-        return False
-    return next(iter(pool._waiters)) == ticket_id
+def _is_head(pool: SlotPool, ticket_id: int, is_halted: Optional[Callable[[str], bool]] = None) -> bool:
+    """Check if the given ticket is the head of the *eligible* queue. O(1)-ish.
+
+    When ``is_halted`` is supplied, tickets whose instance is compression-halted are
+    skipped so a freed permit reaches the first NON-halted waiter instead of being
+    stolen by a halted head. Without the skip, a halted head acquires the freed slot
+    and runs a full LLM round-trip before the post-turn compression checkpoint
+    (``run_loop.py:702``) catches the halt, saves KV and re-releases — that single
+    in-flight generation queues the quick job behind a stream that was supposed to be
+    out of the way. If EVERY waiter is halted there is no eligible head, so this
+    returns False for all and the freed permit stays free for a fresh acquirer (the
+    quick job's fast-path ``acquire``). With ``is_halted is None`` the behaviour is
+    the original strict FIFO (first ticket wins), so existing callers are unaffected.
+    """
+    for tid, t in pool._waiters.items():
+        if is_halted is not None and is_halted(t.instance_name):
+            continue
+        return tid == ticket_id
+    return False
 
 
 def _ticket_cancelled(pool: SlotPool, instance_name: str) -> bool:

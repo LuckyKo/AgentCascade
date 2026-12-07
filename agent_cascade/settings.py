@@ -1202,6 +1202,21 @@ QUICK_JOB_AGENT_CLASS: str = (
     os.getenv('AGENT_CASCADE_QUICK_JOB_AGENT_CLASS', 'generalist') or 'generalist'
 ).strip() or 'generalist'
 
+# Ceiling (seconds) after which the solo quick-job resume watchdog force-resumes a stream
+# still cooperative-halted in ``_compression_halted``. The quick-job driver's ``finally``
+# is the primary, guaranteed wake source; this is a backstop for the rare case where the
+# driver thread is hard-killed before reaching it, so a halted holder is not stranded in
+# ``_wait_for_compression_to_clear`` forever. Set generously above any plausible quick-job
+# duration so it never interrupts a legitimate run. Env-backed via
+# AGENT_CASCADE_QUICK_JOB_WATCHDOG_SECONDS; 0 disables the watchdog (the finally alone is
+# then the only wake source). CONTRACT: the Timer fires UNCONDITIONALLY at this ceiling
+# regardless of whether the job is still running — a quick job that outruns it gets its
+# halted streams force-resumed MID-RUN, so the holder can contend for its endpoint slot
+# again while the job still holds it. This is performance-only (a throughput dip, never a
+# correctness issue: the finally's resume is then an idempotent no-op). Set the ceiling
+# generously above any plausible quick-job duration so the mid-run resume never triggers.
+QUICK_JOB_WATCHDOG_SECONDS: float = _env_float('AGENT_CASCADE_QUICK_JOB_WATCHDOG_SECONDS', 900.0)
+
 
 def _parse_stream_tail() -> int:
     """Defensively parse AGENT_CASCADE_STREAM_TAIL; fall back to 1 on bad values.

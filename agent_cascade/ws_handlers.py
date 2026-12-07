@@ -1077,23 +1077,23 @@ class WsMessageHandler:
         return _on_job_done
 
     def _ui_cmd_quick(self, args: str = '') -> str:
-        """Build the `/quick` reply — stack a quick-job trigger and report immediately.
+        """Build the `/quick` reply — queue a solo quick-job trigger and report immediately.
 
-        Fire-and-forget with no extra thread: ``trigger_job`` is itself non-blocking —
+        Fire-and-forget with no extra thread: ``trigger_solo_quick`` is non-blocking —
         it only validates the job and pushes onto the pool's serial worker deque, then
-        returns; the job runs later on that worker. So calling it inline is safe and,
-        crucially, lets the ``JobNotFound`` / ``JobStackFull`` rejections be caught
-        right here (they raise synchronously, not from the worker thread). The reply
-        never touches ``conversation``: the caller emits it as a ``ghost_message``.
+        returns; the job runs later on that worker via the parent-less solo driver
+        (``quickjob_solo.run_solo_job``), which halts only the streams competing for the
+        job's endpoint slot instead of parking the live stack. So calling it inline is
+        safe and lets the ``JobNotFound`` / ``JobStackFull`` rejections be caught right
+        here (they raise synchronously, not from the worker thread). The reply never
+        touches ``conversation``: the caller emits it as a ``ghost_message``.
 
         An optional leading effort notch (low/medium/high/ultra) overrides the job's
         configured effort for this run. Matching the Telegram ``/quick`` parser, the
         notch only applies when text follows it — a single-word message such as
-        ``/quick low`` is treated as the text, not the notch. Gated on
-        ``settings.ENABLE_STACK_SWAP`` (read live) because a job parks and restores the
-        live stack, so the feature is meaningless with swap off, exactly as the REST job
-        surfaces gate. (The Telegram bridge deliberately does NOT gate locally — it is a
-        separate process and trusts the AC server to answer 501.)
+        ``/quick low`` is treated as the text, not the notch. NOT gated on
+        ``ENABLE_STACK_SWAP``: the solo path does not park or swap the live stack, so it
+        works whether or not swap is on.
         """
         raw = args.strip()
         if not raw:
@@ -1106,13 +1106,12 @@ class WsMessageHandler:
             effort = None
             text = raw
 
-        if not settings.ENABLE_STACK_SWAP:
-            return '⚠️ Quick jobs need stack swap (set ENABLE_STACK_SWAP=true).'
         if self.agent_pool is None:
             return 'Error: no agent pool available'
 
-        from agent_cascade.job_driver import JobNotFound, JobStackFull, trigger_job
+        from agent_cascade.job_driver import JobNotFound, JobStackFull
         from agent_cascade.job_registry import BUILTIN_QUICK_JOB_ID
+        from agent_cascade.quickjob_solo import trigger_solo_quick
 
         # The job runs on a worker thread; its completion callback must hop back onto
         # this handler's event loop to touch the UI. Capture the loop now (we are running
@@ -1129,8 +1128,8 @@ class WsMessageHandler:
             on_complete._send_queue = self.send_queue
             on_complete._loop = loop
         try:
-            trigger_job(self.agent_pool, BUILTIN_QUICK_JOB_ID, {'text': text},
-                        effort=effort, on_complete=on_complete)
+            trigger_solo_quick(self.agent_pool, BUILTIN_QUICK_JOB_ID, {'text': text},
+                               effort=effort, on_complete=on_complete)
         except JobNotFound as e:
             logger.warning('/quick trigger rejected: %s', e)
             return f'⚠️ Quick job not available: {e}'

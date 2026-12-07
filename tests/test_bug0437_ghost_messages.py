@@ -273,7 +273,7 @@ def test_ui_command_reply_forwards_args_to_builder():
 def test_ui_cmd_quick_no_args_returns_usage():
     """Bare /quick (and whitespace-only args) returns usage, never triggers a job."""
     handler, *_ = _make_handler()
-    with patch('agent_cascade.job_driver.trigger_job') as mock_tj:
+    with patch('agent_cascade.quickjob_solo.trigger_solo_quick') as mock_tj:
         for raw in ['', '   ']:
             reply = handler._ui_cmd_quick(raw)
             assert 'Usage:' in reply, f"expected usage for {raw!r}, got {reply!r}"
@@ -281,11 +281,10 @@ def test_ui_cmd_quick_no_args_returns_usage():
 
 
 def test_ui_cmd_quick_text_triggers_job(monkeypatch):
-    """A plain text payload is stacked with effort=None (the job's own default)."""
+    """A plain text payload is queued on the solo path with effort=None (job default)."""
     from agent_cascade.job_registry import BUILTIN_QUICK_JOB_ID
-    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     handler, pool, *_ = _make_handler()
-    with patch('agent_cascade.job_driver.trigger_job', return_value=1) as mock_tj:
+    with patch('agent_cascade.quickjob_solo.trigger_solo_quick', return_value=1) as mock_tj:
         reply = handler._ui_cmd_quick('whats 9+10')
     mock_tj.assert_called_once()
     pos, kw = mock_tj.call_args
@@ -298,9 +297,8 @@ def test_ui_cmd_quick_text_triggers_job(monkeypatch):
 
 def test_ui_cmd_quick_effort_prefix_is_parsed(monkeypatch):
     """A leading low|medium|high|ultra notch is stripped from the text and forwarded."""
-    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     handler, pool, *_ = _make_handler()
-    with patch('agent_cascade.job_driver.trigger_job', return_value=1) as mock_tj:
+    with patch('agent_cascade.quickjob_solo.trigger_solo_quick', return_value=1) as mock_tj:
         reply = handler._ui_cmd_quick('HIGH write a haiku')
     pos, kw = mock_tj.call_args
     assert kw.get('effort') == 'high'
@@ -310,9 +308,8 @@ def test_ui_cmd_quick_effort_prefix_is_parsed(monkeypatch):
 
 def test_ui_cmd_quick_single_word_is_text_not_effort(monkeypatch):
     """Matching the Telegram parser: /quick low alone is the text, not a notch (no text follows)."""
-    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     handler, pool, *_ = _make_handler()
-    with patch('agent_cascade.job_driver.trigger_job', return_value=1) as mock_tj:
+    with patch('agent_cascade.quickjob_solo.trigger_solo_quick', return_value=1) as mock_tj:
         handler._ui_cmd_quick('low')
     pos, kw = mock_tj.call_args
     assert pos[2] == {'text': 'low'}
@@ -320,11 +317,10 @@ def test_ui_cmd_quick_single_word_is_text_not_effort(monkeypatch):
 
 
 def test_ui_cmd_quick_job_not_found(monkeypatch):
-    """trigger_job rejecting an unknown/disabled job surfaces a friendly error, not a crash."""
+    """trigger_solo_quick rejecting an unknown/disabled job surfaces a friendly error, not a crash."""
     from agent_cascade.job_driver import JobNotFound
-    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     handler, *_ = _make_handler()
-    with patch('agent_cascade.job_driver.trigger_job',
+    with patch('agent_cascade.quickjob_solo.trigger_solo_quick',
                side_effect=JobNotFound("job 'quick' not found or disabled")):
         reply = handler._ui_cmd_quick('hi')
     assert 'not available' in reply
@@ -333,22 +329,21 @@ def test_ui_cmd_quick_job_not_found(monkeypatch):
 def test_ui_cmd_quick_stack_full(monkeypatch):
     """A full trigger stack returns a back-off message instead of raising."""
     from agent_cascade.job_driver import JobStackFull
-    monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     handler, *_ = _make_handler()
-    with patch('agent_cascade.job_driver.trigger_job',
+    with patch('agent_cascade.quickjob_solo.trigger_solo_quick',
                side_effect=JobStackFull('job stack full (depth 8)')):
         reply = handler._ui_cmd_quick('hi')
     assert 'full' in reply
 
 
-def test_ui_cmd_quick_swap_disabled_skips_trigger(monkeypatch):
-    """With swap off the command must not reach trigger_job (the gate owns it, like REST)."""
+def test_ui_cmd_quick_runs_without_stack_swap(monkeypatch):
+    """The solo path does not park/swap, so it must trigger even with ENABLE_STACK_SWAP off."""
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
     handler, *_ = _make_handler()
-    with patch('agent_cascade.job_driver.trigger_job') as mock_tj:
+    with patch('agent_cascade.quickjob_solo.trigger_solo_quick', return_value=1) as mock_tj:
         reply = handler._ui_cmd_quick('hi')
-    assert not mock_tj.called, 'triggered a job with stack swap disabled'
-    assert 'stack swap' in reply.lower()
+    mock_tj.assert_called_once()
+    assert 'Quick job queued' in reply
 
 
 def test_ui_cmd_quick_no_pool(monkeypatch):
@@ -368,7 +363,7 @@ def test_quick_emits_ghost_and_never_persists(monkeypatch):
     """
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     handler, pool, instance, broadcasts, started = _make_handler()
-    with patch('agent_cascade.job_driver.trigger_job', return_value=1):
+    with patch('agent_cascade.quickjob_solo.trigger_solo_quick', return_value=1):
         _drive(handler.handle_message({'text': '/quick whats 9+10', 'target_agent': INSTANCE}))
 
     ghost = _last_ghost(broadcasts)
@@ -401,7 +396,7 @@ def test_ui_cmd_quick_attaches_on_complete_under_running_loop(monkeypatch):
         captured['effort'] = effort
         return 1
 
-    with patch('agent_cascade.job_driver.trigger_job', side_effect=_fake_trigger):
+    with patch('agent_cascade.quickjob_solo.trigger_solo_quick', side_effect=_fake_trigger):
         async def _run():
             return handler._ui_cmd_quick('low hi')
         asyncio.run(_run())
@@ -420,7 +415,7 @@ def test_ui_cmd_quick_omits_on_complete_without_running_loop(monkeypatch):
         captured['on_complete'] = on_complete
         return 1
 
-    with patch('agent_cascade.job_driver.trigger_job', side_effect=_fake_trigger):
+    with patch('agent_cascade.quickjob_solo.trigger_solo_quick', side_effect=_fake_trigger):
         reply = handler._ui_cmd_quick('hi')  # no running loop here
     assert captured['on_complete'] is None, 'attached a callback with no loop to push onto'
     assert 'Quick job queued' in reply

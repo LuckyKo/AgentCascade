@@ -922,21 +922,23 @@ class _JobWorker:
         self._thread.start()
 
     def push(self, job_id: str, payload, ui_cfg, effort=None, on_complete=None,
-             *, on_start=None, send_queue=None, loop=None) -> int:
+             *, on_start=None, send_queue=None, loop=None, solo=False) -> int:
         """Queue a trigger. Raises :class:`JobStackFull` if the stack is at capacity.
 
-        ``effort`` is an optional per-trigger notch override carried to ``run_job``;
+        ``effort`` is an optional per-trigger notch override carried to the runner;
         ``None`` means "use the job definition's own effort". ``on_complete`` is an
-        optional callback forwarded to ``run_job`` and invoked there on the worker
-        thread after the swap-back; ``None`` for REST/Telegram triggers that have no
-        UI to notify.
+        optional callback forwarded to the runner and invoked there on the worker
+        thread after the job settles; ``None`` for REST/Telegram triggers that have no
+        UI to notify. ``solo`` selects the parent-less solo quick-job runner
+        (:func:`agent_cascade.quickjob_solo.run_solo_job`) instead of the park/swap
+        :func:`run_job`; ``False`` (default) keeps the legacy park path byte-for-byte.
 
         Returns the resulting stack depth on success.
         """
         with self._cv:
             if len(self._stack) >= self._depth:
                 raise JobStackFull(f'job stack full (depth {self._depth})')
-            self._stack.append((job_id, payload, ui_cfg, effort, on_complete, on_start, send_queue, loop))
+            self._stack.append((job_id, payload, ui_cfg, effort, on_complete, on_start, send_queue, loop, solo))
             self._cv.notify()
             return len(self._stack)
 
@@ -947,19 +949,28 @@ class _JobWorker:
                     self._cv.wait()
                 if self._stop:
                     return  # clean shutdown: drop any pending queue
-                job_id, payload, ui_cfg, effort, on_complete, on_start, send_queue, loop = self._stack.pop()  # LIFO: most-recent first
+                (job_id, payload, ui_cfg, effort, on_complete, on_start,
+                 send_queue, loop, solo) = self._stack.pop()  # LIFO: most-recent first
             job_def = _ensure_job_registry(self._pool).get(job_id)
             if job_def is None or not job_def.get('enabled', True):
                 logger.debug('[JOB] queued job %r vanished/disabled; skipped', job_id)
                 continue
             try:
-                run_job(
-                    self._pool, job_def, payload, ui_cfg,
-                    effort=effort, on_start=on_start, on_complete=on_complete,
-                    send_queue=send_queue, loop=loop,
-                )
+                if solo:
+                    from agent_cascade.quickjob_solo import run_solo_job
+                    run_solo_job(
+                        self._pool, job_def, payload, ui_cfg,
+                        effort=effort, on_start=on_start, on_complete=on_complete,
+                        send_queue=send_queue, loop=loop,
+                    )
+                else:
+                    run_job(
+                        self._pool, job_def, payload, ui_cfg,
+                        effort=effort, on_start=on_start, on_complete=on_complete,
+                        send_queue=send_queue, loop=loop,
+                    )
             except Exception:
-                logger.exception('[JOB] worker run_job failed for %r', job_id)
+                logger.exception('[JOB] worker run failed for %r (solo=%s)', job_id, solo)
 
     def stop(self, timeout: float = 2.0) -> None:
         """Signal shutdown and join the worker thread (best-effort, bounded wait)."""

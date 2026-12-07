@@ -371,6 +371,34 @@ class EndpointScheduler:
 
         return result
 
+    def get_slot_waiters(self, slot_key: str = None) -> Dict[str, List[tuple]]:
+        """Get information about which instances are WAITING (queued) for slots.
+
+        Companion to ``get_slot_holders``: the holders enumeration reflects
+        ``SlotPool._running`` only; a queued FIFO waiter has not acquired yet but will
+        grab the next freed permit — so a quick job must see both holders and waiters to
+        halt everyone that would touch its endpoint. Same dict shape as
+        ``get_slot_holders`` (``{slot_key: [(instance_name, agent_class)]}``). Reads
+        ``_waiters`` under each pool's ``_cond`` so it never observes a torn snapshot.
+        """
+        result = {}
+
+        def _snapshot(pool):
+            with pool._cond:
+                return [(t.instance_name, t.agent_class) for t in pool._waiters.values()]
+
+        if slot_key:
+            pool = self._pools.get(slot_key)
+            if pool:
+                result[slot_key] = _snapshot(pool)
+        else:
+            for key, pool in self._pools.items():
+                waiters = _snapshot(pool)
+                if waiters:
+                    result[key] = waiters
+
+        return result
+
     def detect_stuck_slots(self, threshold_seconds: float = 60.0) -> List[dict]:
         """Detect slots that have been held for longer than the threshold.
 

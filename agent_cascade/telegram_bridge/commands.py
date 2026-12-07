@@ -414,14 +414,11 @@ def _quick_error_msg(exc: ACError) -> str:
 async def _cmd_quick(ctx: CommandContext) -> str:
     """Queue a quick event job: /quick [low|medium|high|ultra] <text> (BUG_0377).
 
-    Fire-and-forget. Triggering ``quick`` parks the live interactive session,
-    runs ``<text>`` once on a throwaway job stack, then restores the session with
-    its conversation intact. We only stack the trigger here — the run happens on
+    Fire-and-forget. The trigger runs on the AC server's parent-less SOLO quick-job
+    driver (no park/swap of the live session), so it is accepted regardless of the
+    server's ENABLE_STACK_SWAP. We only stack the trigger here — the run happens on
     the pool's serial worker thread — so the reply is immediate and never blocks
-    the bot. We do not short-circuit on ``settings.ENABLE_STACK_SWAP`` locally:
-    the AC server owns the swap flag, so a swap-off server answers 501 and we
-    surface that as a friendly reply rather than trusting a possibly-stale local
-    copy of the setting.
+    the bot.
 
     An optional leading effort notch forces the job's run to that notch, overriding
     the job's configured effort. Without it the trigger carries no override and the

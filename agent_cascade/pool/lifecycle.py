@@ -278,6 +278,52 @@ class LifecycleMixin:
             self.resume_instance(inst_name)
         self._compression_halted.clear()
 
+    def halt_instances_by_names(self, inst_names) -> set:
+        """Halt exactly the given instances (cooperative compression-halt semantics).
+
+        Mirrors the bookkeeping ``halt_all_instances`` does per-name: each newly
+        suspended name goes into ``_compression_halted`` so the run loop's
+        ``_is_suspended_by_compression`` cooperatively waits (saving KV and releasing
+        its endpoint slot) instead of terminating. Names already in
+        ``_compression_halted`` are left untouched, and a name that was ALREADY halted
+        before (manually or otherwise) is NOT added either — the ``was_already_halted``
+        guard keeps it out so a quick-job ``finally`` can never resume a halt it does
+        not own. Only the names this call newly tracks are returned, so the caller
+        resumes exactly what it halted and nothing that pre-existed.
+        """
+        halted_now = set()
+        for inst_name in inst_names:
+            if not inst_name or inst_name in self._compression_halted:
+                continue
+            was_already_halted = inst_name in self._halted_instances
+            self.halt_instance(inst_name)
+            if not was_already_halted:
+                self._compression_halted.add(inst_name)
+                halted_now.add(inst_name)
+        return halted_now
+
+    def resume_instances_by_names(self, inst_names) -> int:
+        """Resume exactly the given compression-halted instances (mirror of halt_...by_names).
+
+        Drops each name from both ``_compression_halted`` and ``_halted_instances``
+        (via ``resume_instance``), so the run loop stops waiting and re-acquires its
+        slot / restores KV in its own ``finally``. Idempotent: a name not present is a
+        no-op, so it is safe to call more than once (success, failure, and timeout
+        all fire the same unconditional resume). Never raises per-name so one fault
+        cannot strand the rest. Returns the number of names actually resumed.
+        """
+        resumed = 0
+        for inst_name in inst_names:
+            if not inst_name:
+                continue
+            try:
+                self.resume_instance(inst_name)
+                self._compression_halted.discard(inst_name)
+                resumed += 1
+            except Exception:
+                logger.exception('[HALT] resume_instances_by_names failed for %r', inst_name)
+        return resumed
+
     def terminate_instance(self, instance_name: str, set_global_stopped: bool = False):
         """Mark an instance for immediate termination.
 
