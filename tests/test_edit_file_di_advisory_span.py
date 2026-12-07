@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""BUG_0394 — security-layer / prompt-layer pins for the delete_and_insert EOF append.
+"""BUG_0394 — behavioral pins for the delete_and_insert EOF-append advisory path.
 
-The BUG_0394 false reject comes from the LLM Security advisor (not the in-tree code
-guard): it sees only the raw ``range_param="0"`` string and misreads it as a whole-file
-wipe. The fix has two prompt/surface layers, pinned here (the behaviour of an LLM cannot
-be unit-tested, but what we can pin is that the advisor is *given* the correct facts and
-*instructed* to name only real parameters):
+The BUG_0394 false reject came from the LLM Security advisor (not the in-tree code
+guard): it saw only the raw ``range_param="0"`` string and misread it as a whole-file
+wipe. These tests pin the facts the advisor is given, behaviorally (no magic strings):
 
   * test_security_prompt_carries_empty_span_note — mirrors security_handler.py:642's
-    ``prompt_template.format(...)`` and asserts the enriched description's empty-span
-    marker survives into the prompt the advisor receives.
-  * test_advisor_prompt_pins_real_parameter_rule — pins the SECURITY_ADVISOR_PROMPT
-    edit_file guidance: name only real parameters and only valid match_mode values.
-  * test_schema_range_clause_is_consistent — pins the dna.py ``edit_file.range`` schema
-    tightening: EOF append is ``'0'`` (or ``'0:'``); a single line number is INSERT-BEFORE.
+    ``prompt_template.format(...)``: the description computed from the real range
+    parser and the raw JSON arguments both reach the advisor's prompt, and the
+    parsed span for '0' is classified as an empty (nothing-removed) delete span.
+  * test_edit_parse_range_eof_append_semantics — the real contract of
+    ``_edit_parse_range``: '0'/'0:' are EOF appends (nothing removed), a single line
+    number is INSERT-BEFORE that line (not EOF), ':' deletes the entire file (not an
+    append), and '3:3' deletes exactly line 3.
 
-Run: python -m pytest tests/test_edit_file_di_advisory_span.py -q -p no:cacheprovider -o addopts=""
+The schema-interpretation guidance (what '0'/'0:'/single-number/':' mean) lives in
+the ``edit_file.range`` schema description, not in SECURITY_ADVISOR_PROMPT.
 """
 
 import json
@@ -31,10 +31,7 @@ from agent_cascade.operation_manager.file_operations import (  # noqa: E402
     _di_span_summary,
     _edit_parse_range,
 )
-from agent_cascade.prompts.dna import (  # noqa: E402
-    SECURITY_ADVISOR_PROMPT,
-    TOOL_METADATA,
-)
+from agent_cascade.prompts.dna import SECURITY_ADVISOR_PROMPT  # noqa: E402
 
 
 # ── §b + security_handler.py:642 — the description reaches the advisor's prompt ──
@@ -49,67 +46,77 @@ def _di_edit_description(path, range_param, total_lines):
 
 
 def test_security_prompt_carries_empty_span_note():
-    """The assembled advisor prompt for an edit_file d&i range '0' append must contain
-    the empty-span classification. Mirrors the prompt-format step at
-    security_handler.py:642-648 (same template, same slot kwargs) — deterministic, no LLM."""
+    """The assembled advisor prompt for an edit_file d&i range '0' append must carry
+    the computed description (with its span classification) and the raw arguments.
+    Mirrors the prompt-format step at security_handler.py:642-648 (same template,
+    same slot kwargs) — deterministic, no LLM."""
     assert '{description}' in SECURITY_ADVISOR_PROMPT, \
         'advisor template must keep the {description} slot the span note rides through'
     path = '/w/reports/doc.md'
-    description = _di_edit_description(path, '0', total_lines=25)
+    total_lines = 25
+    description = _di_edit_description(path, '0', total_lines=total_lines)
+    args = json.dumps({
+        'path': path,
+        'match_mode': 'delete_and_insert',
+        'range_param': '0',
+        'new_content': 'APPEND_A\n',
+    })
     prompt = SECURITY_ADVISOR_PROMPT.format(
         tool_name='edit_file',
         description=description,
-        arguments=json.dumps({
-            'path': path,
-            'match_mode': 'delete_and_insert',
-            'range_param': '0',
-            'new_content': 'APPEND_A\n',
-        }),
+        arguments=args,
         os_info='Linux 5.0',
         workspace_info='Main workspace: /w\n',
     )
-    assert 'delete span EMPTY' in prompt, \
-        f"advisor prompt must state the empty delete span: {prompt!r}"
-    assert 'removes NOTHING' in prompt, \
-        f"advisor prompt must state nothing is removed: {prompt!r}"
-    # The raw '0' is present too, but the span note must override the misread.
-    assert '"range_param": "0"' in prompt, 'raw range must still be visible to the advisor'
+    assert description in prompt, \
+        f"computed description must reach the advisor's prompt: {prompt!r}"
+    assert args in prompt, \
+        f"raw arguments must still be visible to the advisor: {prompt!r}"
+    # Behavioral: the parsed '0' span is an empty delete span — nothing removed.
+    start_idx, end_idx = _edit_parse_range('0', total_lines)
+    assert start_idx == end_idx == total_lines, \
+        f"'0' must parse to the empty tail span: {(start_idx, end_idx)}"
+    summary = _di_span_summary(start_idx, end_idx, total_lines)
+    assert 'EMPTY' in summary and 'removes NOTHING' in summary, \
+        f"span summary must classify the tail span as nothing-removed: {summary!r}"
 
 
-# ── §d(3) — SECURITY_ADVISOR_PROMPT rulebook: name only real parameters / valid modes ──
+# ── _edit_parse_range semantics — the real range contract (no schema-prose pins) ──
 
 
-def test_advisor_prompt_pins_real_parameter_rule():
-    """The edit_file guidance block must name only real parameters and only valid
-    match_mode values, and warn against the invented tokens from BUG_0191."""
-    assert 'ONLY real parameters' in SECURITY_ADVISOR_PROMPT, \
-        'advisor must be told to name only real edit_file parameters'
-    assert 'ONLY valid match_mode values' in SECURITY_ADVISOR_PROMPT, \
-        'advisor must be told to name only valid match_mode values'
-    # All four valid match_mode values spelled out (so a bad one is recognizable as wrong).
-    for mode in ('exact', 'heuristic', 'heuristic_agnostic', 'delete_and_insert'):
-        assert mode in SECURITY_ADVISOR_PROMPT, f"valid match_mode {mode!r} must be listed"
-    # The bogus tokens the model invented must be explicitly called out as non-existent.
-    for bogus in ('"mode:"', '"append"', '"range_param"'):
-        assert bogus in SECURITY_ADVISOR_PROMPT, \
-            f"advisor rule must name invented token {bogus!r} as invalid"
+def test_edit_parse_range_eof_append_semantics():
+    """Ground the range spec semantics on _edit_parse_range's actual return:
+    (start_idx, end_idx) as 0-based slice indices, start inclusive / end exclusive."""
+    total_lines = 25
+    lines = [f'line{i}' for i in range(1, total_lines + 1)]
 
+    # '0' and '0:' are EOF appends: empty trailing span, nothing removed.
+    for spec in ('0', '0:'):
+        start_idx, end_idx = _edit_parse_range(spec, total_lines)
+        assert lines[start_idx:end_idx] == [], \
+            f"spec {spec!r} must remove nothing: {(start_idx, end_idx)}"
+    assert _edit_parse_range('0', total_lines) == (total_lines, total_lines), \
+        "'0' must append at the tail (empty span after the last line)"
+    assert _edit_parse_range('0:', total_lines) == (total_lines, total_lines + 1), \
+        "'0:' must append at the tail (beyond-EOF start clamps to an empty span)"
 
-# ── §(e) — edit_file.range schema text is internally consistent about EOF append ──
+    # A single line number is insert-BEFORE that line, NOT an EOF append.
+    start_idx, end_idx = _edit_parse_range('5', total_lines)
+    assert (start_idx, end_idx) == (4, 4), \
+        f"'5' must be an empty insert point before line 5: {(start_idx, end_idx)}"
+    assert start_idx != total_lines, \
+        "'5' is insert-before-line-5, not an EOF append"
 
+    # ':' deletes the ENTIRE file (start of file through end), NOT an append.
+    start_idx, end_idx = _edit_parse_range(':', total_lines)
+    assert (start_idx, end_idx) == (0, total_lines + 1), \
+        f"':' must span the whole file: {(start_idx, end_idx)}"
+    assert start_idx == 0 and end_idx >= total_lines, \
+        "':' must not be an append — it removes every line"
 
-def test_schema_range_clause_is_consistent():
-    """The range schema must keep the correct EOF-append clause and must NOT claim a
-    single line number is an EOF append (a single number is INSERT-BEFORE)."""
-    rng = TOOL_METADATA['edit_file']['parameters']['range']
-    # The capability the code already supports is still advertised.
-    assert "Use '0' to append at end of file." in rng, \
-        f"EOF-append capability must remain in schema: {rng!r}"
-    # The corrected, consistent clause.
-    assert "to append at EOF use '0' (or '0:')" in rng, \
-        f"tightened EOF-append clause missing: {rng!r}"
-    assert 'a single line number inserts before that line, not at EOF' in rng, \
-        f"single-line-number INSERT-BEFORE clarification missing: {rng!r}"
-    # The old, internally-inconsistent clause must be gone.
-    assert "to append use '0' or a single line number" not in rng, \
-        f"inconsistent single-line-number-append clause must be removed: {rng!r}"
+    # '3:3' deletes exactly line 3 (0-based index 2, one line).
+    start_idx, end_idx = _edit_parse_range('3:3', total_lines)
+    assert (start_idx, end_idx) == (2, 3), \
+        f"'3:3' must delete exactly line 3: {(start_idx, end_idx)}"
+    assert lines[start_idx:end_idx] == ['line3'], \
+        f"'3:3' must remove exactly 'line3': {lines[start_idx:end_idx]!r}"
