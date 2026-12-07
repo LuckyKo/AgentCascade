@@ -359,7 +359,10 @@ def _validate_and_reconsolidate(
         attempts = 1
         stopped_break = False
 
-        for retry in range(effective_retries):
+        # BUG_0487: the UI setting is "nr of L2 compression review ROUNDS" (a total), and the
+        # initial review above already counts as round 1. Run N-1 retries so the TOTAL equals
+        # the configured N (N=1 -> exactly 1 round; N=0 -> off via the early return above).
+        for retry in range(effective_retries - 1):
             if getattr(agent_pool, 'stopped', False):
                 stopped_break = True
                 break

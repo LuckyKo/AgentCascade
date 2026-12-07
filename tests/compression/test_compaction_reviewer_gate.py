@@ -171,9 +171,10 @@ class TestGateDirect:
         pool = MagicMock(stopped=False)
         with caplog.at_level('ERROR'), patch.object(pool, 'stopped', False):
             result, mc, mr = _run_gate(_always([(False, ['x'])]), pool=pool, retries=2)
-        # Gate itself calls consolidation once per retry = retries times (Phase-2 call is outside).
-        assert mc.call_count == 2
-        assert mr.call_count == 3  # INITIAL + 2 retries
+        # Gate itself calls consolidation once per retry = retries-1 times (Phase-2 call is outside).
+        # BUG_0487: total review rounds == the configured N, so N=2 -> 1 retry (2 rounds total).
+        assert mc.call_count == 1
+        assert mr.call_count == 2  # INITIAL + 1 retry
         # Still returns a (best-so-far) summary, never raises.
         assert isinstance(result, str) and result
         assert any('exhaust' in r.message.lower() for r in caplog.records)
@@ -211,7 +212,7 @@ class TestGateDirect:
 
         seq = iter(['R1', 'R2'])  # two retries return distinct summaries
         pool = MagicMock(stopped=False)
-        pool.settings.compression_review_max_retries = 2
+        pool.settings.compression_review_max_retries = 3  # BUG_0487: N total rounds -> N-1 retries
         with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       side_effect=lambda **k: (next(seq), '')), \
@@ -227,7 +228,7 @@ class TestGateDirect:
 
         seq = iter(['R1', 'R2'])
         pool = MagicMock(stopped=False)
-        pool.settings.compression_review_max_retries = 2
+        pool.settings.compression_review_max_retries = 3  # BUG_0487: N total rounds -> N-1 retries
         with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       side_effect=lambda **k: (next(seq), '')), \
@@ -252,7 +253,7 @@ class TestGateDirect:
         assert not [r for r in caplog.records if r.levelname == 'ERROR']
 
     def test_exhaustion_records_telemetry(self):
-        retries = COMPRESSION_REVIEW_MAX_RETRIES  # attempts == retries + 1 (1 initial review + N re-consolidations)
+        retries = COMPRESSION_REVIEW_MAX_RETRIES  # BUG_0487: attempts == retries (total rounds == the configured N; 1 initial + N-1 re-consolidations)
         pool = MagicMock(stopped=False)
         pool.settings.compression_review_max_retries = retries
         tel = MagicMock()
@@ -269,7 +270,7 @@ class TestGateDirect:
         args, kwargs = tel.record_compaction_validation_loss.call_args
         # (instance_name, attempts, missing_items_count)
         assert args[0] == 'Target'
-        assert args[1] == retries + 1  # bounded: 1 initial review + COMPRESSION_REVIEW_MAX_RETRIES re-consolidations
+        assert args[1] == retries  # BUG_0487: total rounds == the configured N (1 initial + N-1 re-consolidations)
         assert args[2] == 1
 
 
@@ -323,14 +324,15 @@ class TestConsolidateMarkersIntegration:
         assert any('FINAL' in (m.content or '') if isinstance(m.content, str) else False
                    for m in new_history)  # the accepted summary was spliced
 
-    def test_exhaustion_calls_consolidation_n_plus_one(self, caplog):
+    def test_exhaustion_calls_consolidation_total_equals_setting(self, caplog):
         mock_inst, mc, mr = _integration_run(
             _always([(False, ['x'])]),
             lambda **k: ('BEST', ''),
             retries=2,
         )
-        assert mc.call_count == 3  # Phase-2 (1) + retries (2) = N+1, bounded
-        assert mr.call_count == 3  # reviewed each candidate once
+        # BUG_0487: total review rounds == the configured N, so N=2 -> Phase-2 (1) + 1 retry = 2.
+        assert mc.call_count == 2  # Phase-2 (1) + retries-1 (1) = N total, bounded
+        assert mr.call_count == 2  # reviewed each candidate once (initial + 1 retry)
         assert mock_inst.rebuild_conversation.called  # best-so-far still spliced
         assert any('exhaust' in r.message.lower() for r in caplog.records)
 
