@@ -205,6 +205,10 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # so the load path can write through it.
         self.auto_security = True
         self._loaded_auto_security = None  # persistence shadow (None = no persisted value on disk)
+        # --yolo launch flag (BUG_0488): auto-approve every user-bound approval when
+        # Auto-Ask Security is OFF. Default False; set by the launcher, read live by
+        # approval.request_user_approval. Not persisted — a per-launch opt-in.
+        self.yolo_mode = False
         # ── Live UI disabled_tools cache (real-time tool assignment) ─────────
         # Stores the current per-agent disabled_tools dict from the UI settings panel.
         # All agent instances read from this during each turn for real-time updates.

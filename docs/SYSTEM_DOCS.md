@@ -1217,6 +1217,8 @@ Sub-agent approvals **do** push: a sub-agent's approval is still a real user dec
 
 **Auto-Ask Security:** when enabled, the Security Advisor vets each pending approval and auto-applies a verdict, so no human prompt is surfaced and no Telegram push is sent. The `/api/auto_security` control endpoint toggles this.
 
+**`--yolo` (fully autonomous):** a deliberately dangerous, opt-in launch flag (`start_api_server.py --yolo` / `api_server.py --yolo`). It is gated on **both** yolo-on **and** Auto-Ask Security OFF: while the Security Advisor is active it is a no-op. When active, every user-bound approval is auto-approved immediately (unconditional YES, logged with tool/agent/request_id) — the AFK auto-reject and the Telegram push/blocking wait are bypassed. A one-time console warning is printed at startup.
+
 **Defense-in-depth hardening (beyond the approval flow):** the tool layer also enforces a
 trust-wrap default (untrusted tool output is wrapped and its tools restricted), an SSRF egress
 guard (`agent_cascade/utils/ssrf_guard.py`) that fail-closes and re-validates every redirect hop,

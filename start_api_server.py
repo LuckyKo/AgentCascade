@@ -15,6 +15,8 @@ CLI Flags:
                       "Auto-Ask Security" on in the UI). By default, security checks run
                       only when triggered by agent prompts.
     --instance-id     Instance ID for parallel AC instances (alphanumeric + underscore, max 64 chars).
+    --yolo            DANGEROUS: when Auto-Ask Security is OFF, auto-approve every user-bound
+                      approval (no Telegram push, no blocking wait, AFK auto-reject overridden).
 """
 
 import argparse
@@ -35,6 +37,13 @@ parser.add_argument(
     default=None,
     help='Instance ID for parallel AC instances (alphanumeric + underscore, max 64 chars). '
     'Use --instance-id= to explicitly clear instance mode and ignore AGENT_CASCADE_INSTANCE_ID env var.')
+parser.add_argument(
+    '--yolo',
+    action='store_true',
+    default=False,
+    help='DANGEROUS: when Auto-Ask Security is OFF, auto-approve every user-bound approval '
+    '(no Telegram push, no blocking wait, AFK auto-reject overridden). No-op while Auto-Ask '
+    'Security is ON.')
 
 args, remaining = parser.parse_known_args()
 
@@ -369,6 +378,11 @@ if __name__ == '__main__':
     from agent_cascade.log import init_logging, logger
     init_logging()
 
+    # --yolo launch warning (BUG_0488): printed exactly once at startup, before boot.
+    if getattr(args, 'yolo', False):
+        logger.warning('!! --yolo: DANGEROUS - all security approvals are auto-approved; '
+                       'running fully autonomous')
+
     # BUG_0353: arm the fatal-exception hooks so an unhandled main-thread exception is
     # logged to console.log at CRITICAL before the original hook runs. Inert on the
     # normal boot path (only fires on an unhandled exception).
@@ -446,6 +460,9 @@ if __name__ == '__main__':
     except Exception as e:
         logger.error('[FATAL] Agent initialization failed: %s', e)
         raise SystemExit(1)
+
+    # Thread --yolo into live runtime state (read by request_user_approval).
+    agent_pool.yolo_mode = bool(getattr(args, 'yolo', False))
 
     # Set up async terminal input (same as start_multi_agent.py)
     import threading

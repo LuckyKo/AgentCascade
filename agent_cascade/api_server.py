@@ -3823,7 +3823,16 @@ if __name__ == '__main__':
                              'Also settable via AGENT_CASCADE_IDLE_CHECK_INTERVAL env var.')
     parser.add_argument('--fresh', action='store_true',
                         help='Start with a fresh session — do not load conversation history from log files.')
+    parser.add_argument('--yolo', action='store_true', default=False,
+                        help='DANGEROUS: when Auto-Ask Security is OFF, auto-approve every '
+                             'user-bound approval (no Telegram push, no blocking wait, AFK '
+                             'auto-reject overridden). No-op while Auto-Ask Security is ON.')
     args = parser.parse_args()
+
+    # --yolo launch warning (BUG_0488): printed exactly once at startup.
+    if args.yolo:
+        logger.warning('!! --yolo: DANGEROUS - all security approvals are auto-approved; '
+                       'running fully autonomous')
 
     # Initialize the global agent_pool
     initial_llm_cfg = {
@@ -3907,6 +3916,9 @@ if __name__ == '__main__':
         raise SystemExit(1)
 
     operation_mgr.agent_pool = agent_pool
+
+    # Thread --yolo into live runtime state (read by request_user_approval).
+    agent_pool.yolo_mode = bool(args.yolo)
 
     # Live-apply the persisted skill-hint bandit weight into memory_hint.manager's
     # module namespace (same import-time-copy concern as compression_review_max_retries above).

@@ -221,6 +221,21 @@ class ApprovalMixin:
         _auto_security = True  # default: assume security active when pool unavailable
         if self.agent_pool is not None and hasattr(self.agent_pool, 'auto_security'):
             _auto_security = bool(self.agent_pool.auto_security)
+
+        # ── YOLO auto-approve (--yolo, BUG_0488) ──
+        # Gated on BOTH yolo-on AND security-OFF: when the Security Advisor is active its
+        # verdict path is unchanged (yolo is a no-op). When active, short-circuit before the
+        # AFK auto-reject and the Telegram push/blocking wait — every user-bound approval is
+        # treated as an unconditional YES and logged for audit.
+        _yolo = bool(getattr(self.agent_pool, 'yolo_mode', False)) if self.agent_pool else False
+        if _yolo and not _auto_security:
+            from agent_cascade.log import logger
+            logger.warning('[YOLO] auto-approved tool=%s agent=%s request_id=%s',
+                           tool_name, agent_name, request_id)
+            with self._lock:
+                self.pending.pop(request_id, None)
+            return True, ''
+
         if self.afk_enabled and not _auto_security:
             self.user_reject(request_id, self._afk_reject_reason())
             return False, self._afk_reject_reason()
