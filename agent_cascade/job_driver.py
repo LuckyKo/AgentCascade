@@ -717,14 +717,14 @@ def run_job(
             effort_toggled = True
 
         # 2. Mint the job instance (new-session pattern) and make it foreground.
-        # An empty (or absent) system prompt makes the engine build the default
-        # orchestrator system prompt from the agent class, so a job runs as a full
-        # agent rather than being pinned to a bespoke prompt.
+        # An empty (or absent) system prompt loads the assigned agent class's soul
+        # file at mint (BUG_0497), so a job runs as that class's full agent rather
+        # than being pinned to a bespoke prompt or a generic default.
         job_agent_class = (
             job_def.get('agent_class')
-            or getattr(settings, 'QUICK_JOB_AGENT_CLASS', 'orchestrator')
-            or 'orchestrator'
-        ).strip() or 'orchestrator'
+            or getattr(settings, 'QUICK_JOB_AGENT_CLASS', 'generalist')
+            or 'generalist'
+        ).strip() or 'generalist'
         mint_kwargs = {
             'pool': pool,
             'instance_name': _job_instance_name(job_id or 'job'),

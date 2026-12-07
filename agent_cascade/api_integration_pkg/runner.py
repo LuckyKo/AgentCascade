@@ -5,6 +5,7 @@ Phase 3b pure-move refactor. Top of the dependency DAG — imports state_builder
 
 import random
 import sys
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from agent_cascade.agent_identity import get_display_name
@@ -16,6 +17,31 @@ from agent_cascade.execution_engine import ExecutionEngine
 from agent_cascade.llm.schema import SYSTEM, USER, Message
 from agent_cascade.log import logger
 from agent_cascade.prompts.dna import LOOP_FEEDBACK_MESSAGES
+
+
+def _resolve_class_soul_prompt(pool, agent_class: str) -> str:
+    """Return the assigned agent class's soul-file system prompt, or '' if none.
+
+    BUG_0497: a quick/stacked job minted with a non-default agent class and no
+    explicit system prompt must run with that class's soul, not the default
+    orchestrator prompt. Returns '' when the class has no soul file so the
+    mint path is never broken by a missing/malformed soul (the existing
+    empty-prompt -> turn_setup default behavior is preserved).
+    """
+    if not agent_class:
+        return ''
+    agents_dir = getattr(pool, 'agents_dir', None)
+    if agents_dir is None:
+        return ''
+    try:
+        soul_path = Path(agents_dir) / f'{agent_class}_soul.md'
+        if not soul_path.exists():
+            return ''
+        from agent_cascade.soul_loader import load_soul, build_system_prompt
+        return build_system_prompt(load_soul(str(soul_path)))
+    except Exception as e:
+        logger.warning('[SOUL] failed to load soul for agent class %r: %s', agent_class, e)
+        return ''
 
 
 def create_main_agent_instance(
@@ -35,7 +61,9 @@ def create_main_agent_instance(
     Args:
         pool: The AgentPool managing all instances.
         instance_name: Unique name for the main agent (typically the session name).
-        system_message_content: The system prompt text.
+        system_message_content: The system prompt text. When empty/absent, the
+            assigned ``agent_class``'s soul file is resolved and used (BUG_0497),
+            so a non-default class runs with its own identity, not a generic prompt.
         conversation: Optional existing conversation history (for session restore).
             If provided, the system message is NOT prepended — it should already
             be present as the first message.
@@ -52,6 +80,14 @@ def create_main_agent_instance(
             conversation=[sys_msg],
         )
     """
+    if not system_message_content:
+        # BUG_0497: an empty-prompt mint with an assigned (non-default) agent class
+        # should run with that class's soul, not the default orchestrator prompt.
+        # The root/WS/boot callers pass an explicit soul, so this only fires for the
+        # empty-prompt job-mint path (and for an orchestrator session it loads the
+        # orchestrator soul — a strict improvement over the turn_setup default).
+        system_message_content = _resolve_class_soul_prompt(pool, agent_class)
+
     if not conversation:  # Changed from "is None" to catch empty list edge case too
         # Build the initial conversation. A non-empty system prompt is prepended as
         # the system message; an empty/absent one seeds a single EMPTY system message
