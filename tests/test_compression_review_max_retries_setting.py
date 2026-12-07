@@ -130,9 +130,10 @@ class TestLiveSourceReadSites:
         initial_summary='INITIAL',
     )
 
-    @pytest.mark.parametrize('setting,expected', [(1, 1), (3, 3)])
+    @pytest.mark.parametrize('setting,expected', [(1, 0), (3, 2)])
     def test_gate_runs_exactly_live_setting_retries(self, setting, expected):
-        """(a) Read sites honor the LIVE pool setting: setting=N => exactly N re-consolidations.
+        """(a) Read sites honor the LIVE pool setting: setting=N => exactly N-1 re-consolidations
+        (N total review rounds, per BUG_0487: total rounds == the configured value).
         Parametrized over [1,3] (both != the production default 2) so a hardcoded bound cannot pass."""
         from agent_cascade.compression.core import _validate_and_reconsolidate
 
@@ -144,8 +145,8 @@ class TestLiveSourceReadSites:
              patch('agent_cascade.compression.agent_invoker.invoke_compaction_reviewer',
                    return_value=(False, ['x'])) as mr:
             _validate_and_reconsolidate(agent_pool=pool, **self._KW)
-        assert mc.call_count == expected   # bounded by the LIVE setting, not the constant (2)
-        assert mr.call_count == expected + 1   # initial review + `setting` retries
+        assert mc.call_count == expected   # N-1 re-consolidations, bounded by the LIVE setting (not the constant 2)
+        assert mr.call_count == expected + 1   # (setting-1) retries + 1 initial = setting total rounds (BUG_0487)
 
     def test_old_consumer_global_is_absent(self):
         """(b) Mirror truly dead (delete-imports): core and agent_invoker no longer even carry a

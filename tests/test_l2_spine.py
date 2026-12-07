@@ -559,12 +559,12 @@ class TestSpineWriteOncePerConsolidation:
         # flag-OFF (_archive_subsumed_l2s) path; the ON path seals the chapter
         # instead (BUG_0472 P2–P6). Explicitly opt into the legacy path.
         monkeypatch.setattr('agent_cascade.settings.LOG_CHAPTERS_ENABLED', False)
-        retries = 3  # N>1: the gate runs one initial review + `retries` re-consolidations
+        retries = 3  # N>1: the gate runs `retries` total review rounds (1 initial + (retries-1) re-consolidations, per BUG_0487)
         spine_files, reviewer_calls = _run_consolidation_with_review_rounds(tmp_path, retries)
 
         # Precondition the guard is about: the retry loop genuinely ran N>1 rounds.
-        assert reviewer_calls == retries + 1, \
-            f'expected {retries + 1} reviewer passes (1 initial + {retries} retries), got {reviewer_calls}'
+        assert reviewer_calls == retries, \
+            f'expected {retries} reviewer passes ({retries} total rounds per BUG_0487), got {reviewer_calls}'
         # The invariant: N review rounds must not multiply the single spine write.
         assert len(spine_files) == 1, \
             f'review rounds multiplied spine writes: {spine_files}'

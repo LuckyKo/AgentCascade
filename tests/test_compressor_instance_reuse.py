@@ -685,7 +685,7 @@ class TestGateWarmSessionLoop:
         def review(**kwargs):
             counts = {'INITIAL': 3, 'ROUND1': 2, 'ROUND2': 2}
             return (False, ['i%d' % n for n in range(counts[kwargs['outgoing_summary']])])
-        result, mc, mr = self._run(warm_session=sess, review_fn=review)
+        result, mc, mr = self._run(warm_session=sess, review_fn=review, retries=3)  # 3 total rounds (BUG_0487) => 2 warm rounds
         assert result == 'ROUND2'                 # best-so-far semantics unchanged (ties → latest)
         assert sess.refines == 2                  # == COMPRESSION_REVIEW_MAX_RETRIES, not exceeded
         assert mc.call_count == 0                 # warm healthy → fresh-respawn never used
@@ -695,7 +695,7 @@ class TestGateWarmSessionLoop:
         sess = _CountingSession()
         result, mc, mr = self._run(warm_session=sess, review_fn=lambda **kw: (False, ['x']),
                                    retries=COMPRESSION_REVIEW_MAX_RETRIES)
-        assert sess.refines == COMPRESSION_REVIEW_MAX_RETRIES
+        assert sess.refines == COMPRESSION_REVIEW_MAX_RETRIES - 1  # N total rounds => N-1 warm refines (BUG_0487)
 
     def test_warm_degrade_falls_back_to_fresh_respawn(self):
         # First refine unusable → this AND remaining retries take the byte-identical fresh path.
@@ -710,7 +710,7 @@ class TestGateWarmSessionLoop:
             seen.append(kwargs.get('preserve_items'))
             return ('FRESH_ROUND', '')
         pool = MagicMock(stopped=False)
-        pool.settings.compression_review_max_retries = 2
+        pool.settings.compression_review_max_retries = 3  # 3 total rounds => 2 fresh retries (BUG_0487)
         with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       side_effect=cons) as mc, \
@@ -735,7 +735,7 @@ class TestGateWarmSessionLoop:
             seen.append(kwargs.get('preserve_items'))
             return ('FRESH', '')
         pool = MagicMock(stopped=False)
-        pool.settings.compression_review_max_retries = 1
+        pool.settings.compression_review_max_retries = 2  # 2 total rounds => 1 fresh retry (BUG_0487)
         with patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', True), \
                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent',
                       side_effect=cons) as mc, \
@@ -1043,7 +1043,7 @@ class TestConsolidateMarkersClaimRelease:
     def test_retry_exhaustion_releases(self):
         session, held, mc = self._drive(
             target='t_exhaust', review_fn=lambda **kw: (False, ['x']))
-        assert len(held) == 3  # initial + both retries (== MAX_RETRIES bound)
+        assert len(held) == 2  # 2 total review rounds (1 initial + 1 retry, per BUG_0487; _drive uses setting=2)
         assert all(h == 'f3_rid' for h in held)
         session.release()
         assert compressor_reuse.claim_holder(COMPRESSOR_WARM_NAME) is None
