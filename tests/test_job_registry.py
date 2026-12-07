@@ -18,6 +18,11 @@ from agent_cascade.job_registry import (
     _ensure_job_registry,
     build_builtin_quick_job,
 )
+from agent_cascade.settings import (
+    DEFAULT_MAX_TURNS,
+    EFFORT_TURN_CAPS,
+    effective_turn_cap,
+)
 
 
 @pytest.fixture
@@ -31,7 +36,7 @@ def test_upsert_load_round_trip(registry):
            'prompt_template': 'Player says: {payload}'}
     stored = registry.upsert(job)
     assert stored['job_id'] == 'npc'
-    assert stored['max_turns'] == 8  # default applied
+    assert stored['max_turns'] is None  # default defers the budget to the effort notch
     assert stored['enabled'] is True
     assert stored['delivery_mode'] == 'steer'
 
@@ -60,9 +65,9 @@ def test_upsert_rejects_missing_job_id(registry):
 
 
 def test_upsert_coerces_bad_max_turns(registry):
-    """A non-int / non-positive max_turns falls back to the default, never crashes."""
-    assert registry.upsert({'job_id': 'j', 'max_turns': 'abc'})['max_turns'] == 8
-    assert registry.upsert({'job_id': 'j2', 'max_turns': -1})['max_turns'] == 8
+    """A non-int / non-positive max_turns falls back to None (defer to notch), never crashes."""
+    assert registry.upsert({'job_id': 'j', 'max_turns': 'abc'})['max_turns'] is None
+    assert registry.upsert({'job_id': 'j2', 'max_turns': -1})['max_turns'] is None
 
 
 def test_effort_defaults_to_low(registry):
@@ -180,3 +185,63 @@ def test_ensure_job_registry_lazy_and_attaches(monkeypatch, tmp_path):
     assert pool._job_registry is reg
     assert reg.get(BUILTIN_QUICK_JOB_ID) is not None  # seeded on first attach
     assert _ensure_job_registry(pool) is reg          # reused, not rebuilt
+
+
+def test_bug0499_default_job_defers_to_effort_notch(registry):
+    """A default job def has ``max_turns is None`` so the effort notch governs.
+
+    Regression: ``DEFAULT_JOB_MAX_TURNS = 8`` used to be the ``base`` fed to
+    ``effective_turn_cap``, so ``min(8, notch)`` capped a /quick low job at 8 turns.
+    The default is now None (notch is authoritative); an explicit int still caps.
+    """
+    # The builtin quick job ships None, so the notch governs it.
+    assert build_builtin_quick_job()['max_turns'] is None
+    # A submitted job def with no max_turns normalizes to None.
+    assert registry.upsert({'job_id': 'q'})['max_turns'] is None
+    # ...and the notch (low=30) is the authoritative cap, not the old 8.
+    assert effective_turn_cap(None, 'low') == EFFORT_TURN_CAPS['low']
+    # An explicit per-job cap is still honored (and clamped to the notch).
+    assert registry.upsert({'job_id': 'capped', 'max_turns': 5})['max_turns'] == 5
+    assert effective_turn_cap(5, 'low') == 5
+    # ...but a cap ABOVE the notch is clamped DOWN to the notch (the notch is a ceiling).
+    assert effective_turn_cap(99, 'low') == EFFORT_TURN_CAPS['low']
+    # ultra has no notch cap: None defers to the global per-run default.
+    assert effective_turn_cap(None, 'ultra') == DEFAULT_MAX_TURNS
+
+
+def test_seed_builtins_migrates_legacy_quick_max_turns(tmp_path):
+    """A legacy persisted ``quick`` job with the old int default is reset to None.
+
+    Regression for the migration gap: ``load()`` never re-normalizes and the original
+    ``seed_builtins`` only wrote when the builtin was ABSENT, so an existing install kept
+    its persisted ``max_turns: 8`` forever (capping quick jobs below the notch).
+    """
+    path = tmp_path / 'jobs.json'
+    path.write_text(json.dumps({
+        BUILTIN_QUICK_JOB_ID: {'job_id': BUILTIN_QUICK_JOB_ID, 'system_prompt': 'mine',
+                                'max_turns': 8, 'effort': 'low'}
+    }), encoding='utf-8')
+
+    reg = JobRegistry(path)
+    reg.seed_builtins()
+    quick = reg.get(BUILTIN_QUICK_JOB_ID)
+    assert quick['max_turns'] is None           # legacy default migrated away
+    assert quick['system_prompt'] == 'mine'     # other user fields preserved
+
+    # Migration is persisted to disk and idempotent (None != 8 never re-fires).
+    assert json.loads(path.read_text(encoding='utf-8'))[BUILTIN_QUICK_JOB_ID]['max_turns'] is None
+    reg.seed_builtins()
+    assert reg.get(BUILTIN_QUICK_JOB_ID)['max_turns'] is None
+
+
+def test_seed_builtins_preserves_explicit_quick_max_turns(tmp_path):
+    """A genuine user cap on the quick job is NOT migrated — only the exact legacy 8."""
+    path = tmp_path / 'jobs.json'
+    path.write_text(json.dumps({
+        BUILTIN_QUICK_JOB_ID: {'job_id': BUILTIN_QUICK_JOB_ID, 'system_prompt': 'mine',
+                                'max_turns': 5, 'effort': 'low'}
+    }), encoding='utf-8')
+
+    reg = JobRegistry(path)
+    reg.seed_builtins()
+    assert reg.get(BUILTIN_QUICK_JOB_ID)['max_turns'] == 5   # explicit cap honored

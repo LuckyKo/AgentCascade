@@ -38,8 +38,16 @@ from agent_cascade.utils.atomic_json import atomic_write_json
 #: Identifier of the built-in quick-answer job (also its dict key).
 BUILTIN_QUICK_JOB_ID = 'quick'
 
-#: Default per-job turn bound. A job is a one-shot answer, so it stays small.
-DEFAULT_JOB_MAX_TURNS = 8
+#: Default per-job turn bound. ``None`` defers the turn budget to the active effort
+#: notch (``settings.effective_turn_cap``); a positive int on the job def overrides it
+#: and is clamped down to the notch. A non-positive or non-int value falls back to None.
+DEFAULT_JOB_MAX_TURNS = None
+
+#: Pre-BUG_0499 built-in quick-job default, kept only as a one-time migration marker:
+#: ``seed_builtins`` rewrites a persisted ``quick`` job whose ``max_turns`` equals this
+#: value to ``DEFAULT_JOB_MAX_TURNS`` so legacy installs stop being capped below the notch.
+#: Any other explicit value is left untouched, and the rewrite is idempotent.
+LEGACY_BUILTIN_QUICK_MAX_TURNS = 8
 
 #: Default effort notch a job forces for its run. One of ``settings.EFFORT_LEVELS``.
 #: 'low' keeps a quick job's turn budget, nesting depth and budgeting tight; the
@@ -144,10 +152,13 @@ class JobRegistry:
             return existed
 
     def seed_builtins(self) -> None:
-        """Ensure the built-in jobs exist (seeding on first use).
+        """Ensure the built-in jobs exist, migrating any stale persisted copy.
 
-        Only writes when a built-in is genuinely absent, so it is cheap to call
-        on every attach and idempotent.
+        Seeds the built-in only when genuinely absent, so it is cheap to call on
+        every attach. When the ``quick`` job already exists it is migrated: a
+        legacy default ``max_turns`` (``LEGACY_BUILTIN_QUICK_MAX_TURNS``) is reset
+        to the current default (None, defer to the effort notch). Both paths are
+        idempotent and other user-owned fields are left untouched.
         """
         with self._lock:
             self._jobs = _read_existing(self._path)  # refresh disk state
@@ -155,6 +166,16 @@ class JobRegistry:
             if BUILTIN_QUICK_JOB_ID not in self._jobs:
                 self._jobs[BUILTIN_QUICK_JOB_ID] = build_builtin_quick_job()
                 changed = True
+            else:
+                # One-time migration for legacy installs: the built-in quick job used to
+                # persist the old int default, which capped runs below the effort notch.
+                # Rewrite only that exact legacy value to the current default (None, defer
+                # to notch); any other explicit cap is a genuine user choice and stays.
+                # Idempotent — once None, the marker no longer matches and never re-fires.
+                quick = self._jobs[BUILTIN_QUICK_JOB_ID]
+                if quick.get('max_turns') == LEGACY_BUILTIN_QUICK_MAX_TURNS:
+                    quick['max_turns'] = DEFAULT_JOB_MAX_TURNS
+                    changed = True
             if changed:
                 self._persist_locked()
 
@@ -173,18 +194,20 @@ def _normalize_job_def(job_def: dict) -> Optional[dict]:
 
     Returns None when there is no usable ``job_id`` (the only hard requirement).
     Missing optional fields take safe defaults; unknown fields are dropped so the
-    stored record has one shape. ``max_turns`` is coerced to a positive int and
-    ``effort`` to a notch in ``settings.EFFORT_LEVELS`` (unknown -> default notch).
+    stored record has one shape. ``max_turns`` is coerced to a positive int, or None
+    when absent/invalid/non-positive (None defers the turn budget to the active effort
+    notch); ``effort`` to a notch in ``settings.EFFORT_LEVELS`` (unknown -> default notch).
     """
     if not isinstance(job_def, dict):
         return None
     job_id = job_def.get('job_id')
     if not isinstance(job_id, str) or not job_id.strip():
         return None
+    raw = job_def.get('max_turns')
     try:
-        max_turns = int(job_def.get('max_turns', DEFAULT_JOB_MAX_TURNS))
+        max_turns = int(raw) if raw is not None else None
     except (TypeError, ValueError):
-        max_turns = DEFAULT_JOB_MAX_TURNS
+        max_turns = None
     effort = str(job_def.get('effort', DEFAULT_JOB_EFFORT)).strip().lower()
     if effort not in EFFORT_LEVELS:
         effort = DEFAULT_JOB_EFFORT
@@ -192,7 +215,7 @@ def _normalize_job_def(job_def: dict) -> Optional[dict]:
         'job_id': job_id.strip(),
         'system_prompt': str(job_def.get('system_prompt', '')),
         'prompt_template': str(job_def.get('prompt_template', '{payload}')),
-        'max_turns': max_turns if max_turns > 0 else DEFAULT_JOB_MAX_TURNS,
+        'max_turns': max_turns if (max_turns is not None and max_turns > 0) else None,
         'effort': effort,
         'delivery_mode': str(job_def.get('delivery_mode', DEFAULT_JOB_DELIVERY_MODE)),
         'enabled': bool(job_def.get('enabled', True)),
