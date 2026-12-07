@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.1.0'
+DNA_VERSION: str = '1.2.0'
 
 # ── Available Tools Registry ────────────────────────────────────────────────
 # Master list of ALL tools that agents can use. Toggle True/False to enable/disable
