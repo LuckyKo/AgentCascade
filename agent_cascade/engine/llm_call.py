@@ -29,6 +29,7 @@ from agent_cascade.exact_loop_detect import detect_exact_loop as _detect_exact_l
 from agent_cascade.exceptions import (AgentTerminatedError, CharacterRunDetected, ContextWindowExceeded,
                                       FallbackCompressionRequired, MaxTokenExceeded, ServerBusyError)
 from agent_cascade.inner_loop_detect import InnerLoopDetector, save_loop_sample
+from agent_cascade.llm.base import effective_input_budget
 from agent_cascade.llm.schema import ASSISTANT, USER, Message
 from agent_cascade.log import logger
 from agent_cascade.prompts.dna import FUZZY_LOOP_FEEDBACK_MESSAGES
@@ -1282,6 +1283,13 @@ class LLMCallMixin:
         # (no limit anywhere — the infinite-loop escape hatch).
         next_limit = 0
 
+        # BUG_0490: default output reserve from the router's General Settings
+        # (default_llm_cfg.max_tokens — the cap that applies request-wide when an
+        # endpoint carries no explicit max_tokens). isinstance() guard keeps test
+        # doubles (MagicMock routers) out of the arithmetic; 0 means "no reserve".
+        _router_cfg = getattr(getattr(self.pool, 'api_router', None), 'default_llm_cfg', None)
+        default_out_cap = (_router_cfg.get('max_tokens') or 0) if isinstance(_router_cfg, dict) else 0
+
         for round_num in range(1, FALLBACK_COMPRESSION_MAX_ROUNDS + 1):
             logger.debug(f"[FALLBACK_COMPRESSION] === Round {round_num}/{FALLBACK_COMPRESSION_MAX_ROUNDS} "
                          f"for {inst_name} ===")
@@ -1335,7 +1343,13 @@ class LLMCallMixin:
                 comp_chain = self.pool.api_router.get_endpoint_chain('Compressor')
                 max_compressor_tokens = 0
                 for cfg in comp_chain:
-                    ep_limit = cfg.get('max_input_tokens', 0)
+                    # BUG_0490: reserve the output budget — the compressor obeys the
+                    # same server rule (`prompt + n_predict <= n_ctx`) as the gate.
+                    ep_limit = effective_input_budget(
+                        cfg.get('max_input_tokens', 0) or 0,
+                        cfg.get('max_tokens') or 0,
+                        default_out_cap,
+                    )
                     if ep_limit and ep_limit > max_compressor_tokens:
                         max_compressor_tokens = ep_limit
 
@@ -1343,13 +1357,20 @@ class LLMCallMixin:
                 if not max_compressor_tokens:
                     comp_agent = self.pool.get_agent('Compressor')
                     if comp_agent:
-                        max_tokens = None
+                        comp_cfg = None
                         if hasattr(comp_agent, 'llm') and hasattr(comp_agent.llm, 'generate_cfg'):
-                            max_tokens = comp_agent.llm.generate_cfg.get('max_input_tokens')
+                            comp_cfg = comp_agent.llm.generate_cfg
                         elif hasattr(comp_agent, 'llm') and hasattr(comp_agent.llm, 'cfg'):
-                            max_tokens = comp_agent.llm.cfg.get('max_input_tokens')
-                        if max_tokens:
-                            max_compressor_tokens = max_tokens
+                            comp_cfg = comp_agent.llm.cfg
+                        agent_limit = comp_cfg.get('max_input_tokens') if comp_cfg else None
+                        # Accept any numeric limit (float max_input_tokens must not be
+                        # silently dropped); MagicMock/str/dict doubles are excluded.
+                        if agent_limit and isinstance(agent_limit, (int, float)):
+                            max_compressor_tokens = effective_input_budget(
+                                agent_limit,
+                                comp_cfg.get('max_tokens', 0) if comp_cfg else 0,
+                                default_out_cap,
+                            )
 
                 if max_compressor_tokens:
                     available_for_messages = int(max_compressor_tokens * _COMPRESSOR_WINDOW_SAFETY_FACTOR)
@@ -1458,7 +1479,15 @@ class LLMCallMixin:
                     chain = self.pool.api_router.get_endpoint_chain(agent_type, instance_name=inst_name)
                     if chain:
                         # `or 0` tolerates a literal None (e.g. "max_input_tokens": null in config).
-                        next_limit = chain[0].get('max_input_tokens') or 0
+                        # BUG_0490: reserve the output budget so the 95% gate below mirrors the
+                        # server's `prompt + n_predict <= n_ctx` rule (same helper as the
+                        # llm/base.py pre-check). default_out_cap carries the router's
+                        # default_llm_cfg.max_tokens when the endpoint has no explicit cap.
+                        next_limit = effective_input_budget(
+                            chain[0].get('max_input_tokens') or 0,
+                            chain[0].get('max_tokens') or 0,
+                            default_out_cap,
+                        )
 
                         # FIX (trigger b): when the router chain reports no limit
                         # (max_input_tokens == 0, e.g. no endpoint assigned / default cfg),
@@ -1704,6 +1733,22 @@ class LLMCallMixin:
                     break
         else:
             merged.pop('log_api_post', None)
+
+        # BUG_0490: lift the effective output cap into the merged cfg so the client
+        # pre-check gate (llm/base.py) can reserve it. Production endpoints with
+        # custom sampling disabled carry no explicit max_tokens (and it is stripped
+        # from lower layers by SAMPLING_AND_LIMIT_KEYS), so without this lift the
+        # gate's reserve is 0: an over-sized prompt passes the gate, then 400s on
+        # the server because the engine keeps n_ctx - max_tokens room for output
+        # (the incident). Mirrors the engine fallback's default_out_cap: only fills
+        # when no explicit cap survived the merge, and only from a positive value in
+        # the persisted default_llm_cfg (router_cfg precedes pool_cfg in live_llm_cfgs).
+        if not merged.get('max_tokens'):
+            for source in live_llm_cfgs:
+                _default_out = source.get('max_tokens') or 0
+                if _default_out > 0:
+                    merged['max_tokens'] = _default_out
+                    break
 
         return merged
 

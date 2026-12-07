@@ -94,6 +94,37 @@ def register_llm(model_type):
     return decorator
 
 
+def effective_input_budget(max_input_tokens, max_tokens, default_max_tokens):
+    """BUG_0490: input budget after reserving the output cap (single source of truth).
+
+    The server enforces ``prompt + n_predict <= n_ctx``, so a prompt that only
+    fits the raw ``max_input_tokens`` limit can still be rejected (400) because
+    the engine keeps room for the output. Both the chat() overflow pre-check
+    here and the engine fallback fit-check (engine/llm_call.py) compute their
+    input limits through this helper, so that WHEN an effective output cap is
+    available to the caller the client gate mirrors that server rule. When no
+    cap is resolvable (both max_tokens and default_max_tokens are 0/None) the
+    reserve is 0 and the caller keeps the raw-limit behavior — it does NOT
+    mirror the server rule in that case.
+
+    Args:
+        max_input_tokens: endpoint input limit; falsy means "no limit".
+        max_tokens: endpoint's explicit output cap (0/None when unset).
+        default_max_tokens: configured default output cap used when the endpoint
+            carries none (pass 0 when the caller cannot resolve one — that makes
+            the reserve 0 and leaves the gate behavior unchanged).
+
+    Returns:
+        0 when there is no input limit (keeps every existing "no limit → assume
+        it fits" path byte-identical); otherwise
+        ``max(0, max_input_tokens - reserved_output)``.
+    """
+    if not max_input_tokens:
+        return 0
+    reserved_output = max_tokens if (max_tokens and max_tokens > 0) else (default_max_tokens or 0)
+    return max(0, max_input_tokens - reserved_output)
+
+
 class ModelServiceError(Exception):
 
     def __init__(self,
@@ -367,6 +398,20 @@ class BaseChatModel(ABC):
         if max_input_tokens > 0:
             agent_name = generate_cfg.pop('agent_name', 'Unknown')
 
+            # BUG_0490: reserve the output budget so this gate mirrors the server's
+            # `prompt + n_predict <= n_ctx` rule. The merged generate_cfg carries a
+            # `max_tokens` from either an explicit endpoint/UI cap OR the default
+            # output cap that engine/llm_call.py::_build_merged_cfg lifts from the
+            # router's default_llm_cfg — so the configured default is visible here,
+            # not only an explicit endpoint value. When neither is present the
+            # reserve stays 0 and the gate behaves exactly as before. The engine
+            # fallback (engine/llm_call.py) applies the same helper with the same floor.
+            effective_budget = effective_input_budget(
+                max_input_tokens,
+                generate_cfg.get('max_tokens') or 0,
+                0,
+            )
+
             # Overflow guard: if estimated tokens exceed limit, raise ContextWindowExceeded
             # immediately so upstream can compress. No silent truncation — compression preserves
             # meaning; truncation just drops content.
@@ -384,12 +429,12 @@ class BaseChatModel(ABC):
 
             if estimated_tokens is not None:
                 logger.debug(
-                    f'Agent [{agent_name}] - ALL tokens: {estimated_tokens}, Available tokens: {max_input_tokens}')
+                    f'Agent [{agent_name}] - ALL tokens: {estimated_tokens}, Available tokens: {effective_budget}')
 
-            if estimated_tokens is not None and estimated_tokens > max_input_tokens:
+            if estimated_tokens is not None and estimated_tokens > effective_budget:
                 # Raise immediately — no truncation. Upstream (execution engine) will compress.
                 raise ContextWindowExceeded(f"Context window exceeded [{agent_name}]: "
-                                            f"~{estimated_tokens} tokens vs {max_input_tokens} limit. "
+                                            f"~{estimated_tokens} tokens vs {effective_budget} limit. "
                                             f"Compression required before retry.")
 
         if functions:
