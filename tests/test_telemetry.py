@@ -410,6 +410,33 @@ class TestTpsDenominator:
         assert collector.get_session_summary()['avg_tps'] == 10.0
         assert collector.get_config_comparison()[0]['avg_tps'] == 10.0
 
+    def test_legacy_row_missing_streaming_fields_does_not_keyerror(self, collector):
+        """A per-config row persisted before the streaming-TPS fields existed lacks
+        ``total_streaming_time_ms`` / ``streamed_output_tokens``. The /telemetry
+        endpoint 500'd on a bare subscript; the read sites now use ``.get(..., 0)``
+        so an old row yields 0 streaming time / 0 TPS instead of a KeyError.
+        """
+        collector._config_stats['legacy_fp'] = {
+            'llm_calls': 1,
+            'input_tokens_est': 100,
+            'output_tokens_est': 50,
+            'total_duration_ms': 1000,
+            'runs': 1,
+            'tool_calls': 0,
+            'tool_calls_by_name': {},
+            'tool_failures_by_name': {},
+            'config_description': {'model': 'legacy'},
+            'total_llm_latency_ms': 500,
+            'total_ttft_ms': 100,
+            'loops_detected': 0,
+            'retries': 0,
+            # deliberately omitted: total_streaming_time_ms, streamed_output_tokens
+        }
+        rows = collector.get_config_comparison()
+        assert len(rows) == 1
+        assert rows[0]['total_streaming_time_sec'] == 0
+        assert rows[0]['avg_tps'] == 0
+
 
 class TestCacheClassificationFromUsage:
     """Authoritative prompt-cache hit/miss from server-reported ``cached_tokens``.

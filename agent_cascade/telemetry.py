@@ -2213,9 +2213,13 @@ class TelemetryCollector:
                 avg_turn_time = cs['total_duration_ms'] / cs['runs'] if cs['runs'] > 0 else None
                 avg_tokens_per_turn = total_tokens / cs['runs'] if cs['runs'] > 0 else None
 
-                # Streaming time and TPS for this config
-                config_streaming_sec = cs['total_streaming_time_ms'] / 1000 if cs['total_streaming_time_ms'] > 0 else 0
-                config_tps = (cs['streamed_output_tokens'] / config_streaming_sec
+                # Streaming time and TPS for this config. .get(...,0) tolerates
+                # rows persisted before these fields existed (same convention as
+                # the cache counters below) — a bare subscript 500s the whole
+                # /telemetry endpoint on an old persisted row.
+                _streaming_ms = cs.get('total_streaming_time_ms', 0)
+                config_streaming_sec = _streaming_ms / 1000 if _streaming_ms > 0 else 0
+                config_tps = (cs.get('streamed_output_tokens', 0) / config_streaming_sec
                               if config_streaming_sec > 0 else 0)
 
                 # Tool success rates for this config
@@ -2391,7 +2395,7 @@ class TelemetryCollector:
                     'tool_usage_accuracy': accuracy,
                     'total_time_sec': round(acs['total_time_ms'] / 1000, 1),
                     'llm_time_sec': round(acs['total_llm_latency_ms'] / 1000, 1),
-                    'streaming_time_sec': round(acs['total_streaming_time_ms'] / 1000, 1),
+                    'streaming_time_sec': round(acs.get('total_streaming_time_ms', 0) / 1000, 1),
                     'tool_time_sec': round(acs['total_tool_latency_ms'] / 1000, 1),
                     'call_agent_time_sec': round(acs['call_agent_latency_ms'] / 1000, 1),
                     'tokens_generated': acs['tokens_generated'],
