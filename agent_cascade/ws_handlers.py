@@ -2633,6 +2633,13 @@ class WsMessageHandler:
         content = data.get('content', '')
         target_name = data.get(WsEnvelope.INSTANCE_NAME) or self.session['session_name']
 
+        # Mid-generation guard (mirrors handle_delete_messages): the generation/compression loop
+        # mutates the pool, so an edit now races it. Refuse with a loud reason before any mutation.
+        if self._instance_is_generating(target_name):
+            await self._send_edit_result(
+                target_name, applied=False, reason='cannot edit while generating')
+            return
+
         # Get the conversation from pool instance
         history = self._pool_conversation(target_name)
 
@@ -2721,6 +2728,11 @@ class WsMessageHandler:
 
                     # Sync instance_state so build_state() sees the edit
                     self.agent_pool.instance_state[target_name]['messages'] = list(history)
+        else:
+            # Out-of-range / missing index → loud ack, not a silent no-op (mirrors the delete path).
+            await self._send_edit_result(
+                target_name, applied=False,
+                reason='no index provided' if idx is None else 'index out of range')
 
         _clear_caches_safely()
         await self._broadcast()

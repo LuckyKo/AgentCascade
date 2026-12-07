@@ -73,9 +73,12 @@ class _FakeInstance:
 
 class _FakePool:
 
-    def __init__(self, instance, logger_inst):
+    def __init__(self, instance, logger_inst, halted=False, paused=False):
         self._inst = instance
         self._logger = logger_inst
+        # Halted/paused state drives _instance_is_generating (mirrors the real pool API).
+        self._halted = halted
+        self._paused = paused
         # Pre-populate so handlers can write instance_state[name]['messages'] (mirrors real pool).
         self.instance_state = {'Maine': {'messages': []}}
 
@@ -84,6 +87,12 @@ class _FakePool:
 
     def get_logger(self, name, agent_class):
         return self._logger
+
+    def is_instance_halted(self, name):
+        return self._halted
+
+    def is_paused(self):
+        return self._paused
 
 
 def _make_handler(tmp_path: Path) -> tuple:
@@ -444,12 +453,13 @@ def test_bug0501_edit_content_drift_same_timestamp(tmp_path):
 # ──────────────────────────────────────────────
 
 
-def _capture_handler(tmp_path, log_file, full_on_disk, pool, *, state=None):
+def _capture_handler(tmp_path, log_file, full_on_disk, pool, *, state=None, halted=False, paused=False):
     """Wire a handler with a RECORDING broadcast_fn so delete_result acks can be asserted.
 
     Returns (handler, logger_inst, fake_inst, sent). The on-disk file holds FULL history;
     ``pool`` is the trimmed working set. If ``state`` is given it is set on the instance so
-    _instance_is_generating sees a RUNNING agent.
+    _instance_is_generating sees a RUNNING agent. ``halted``/``paused`` drive the pool's halt/
+    pause API (default False) so a RUNNING-but-parked instance is correctly treated as safe.
     """
     lines = [json.dumps({'metadata': {'agent_class': 'orchestrator'}})]
     for m in full_on_disk:
@@ -464,7 +474,7 @@ def _capture_handler(tmp_path, log_file, full_on_disk, pool, *, state=None):
     fake_inst = _FakeInstance(pool)
     if state is not None:
         fake_inst.state = state
-    fake_pool = _FakePool(fake_inst, logger_inst)
+    fake_pool = _FakePool(fake_inst, logger_inst, halted=halted, paused=paused)
 
     sent = []
 
@@ -590,3 +600,89 @@ def test_bug0496_mid_generation_refused(tmp_path):
         'mid-generation delete must be refused with an explicit reason'
     assert fake_inst.rebuilt is None, 'mid-generation delete must NOT mutate the pool'
     assert _read_msgs(log_file) == before, 'file must be untouched on refusal'
+
+
+# ──────────────────────────────────────────────
+# BUG_0502 — harden the EDIT path: mid-generation guard + loud out-of-range/None ack
+# ──────────────────────────────────────────────
+
+
+def test_bug0502_mid_generation_edit_refused(tmp_path):
+    """(1) Editing while the instance is RUNNING (not halted/paused) is refused with an
+    explicit reason and causes NO pool/file mutation (mirrors the delete-path guard)."""
+    from agent_cascade.agent_instance import AgentState
+    on_disk = [_user('system', _ts(0)), _assistant('gen', _ts(1))]
+    pool = [on_disk[0], on_disk[1]]
+    log_file = tmp_path / 'gen502.jsonl'
+    handler, lg, fake_inst, sent = _capture_handler(
+        tmp_path, log_file, on_disk, pool, state=AgentState.RUNNING, halted=False)
+
+    before_bytes = log_file.read_bytes()
+    # A valid index (1) — only the guard, not the bounds check, should stop it.
+    _run(handler.handle_edit_message({'index': 1, 'content': 'EDITED WHILE GEN', 'instance_name': 'Maine'}))
+
+    frames = _edit_result_frames(sent)
+    assert frames and frames[-1]['reason'] == 'cannot edit while generating', \
+        'mid-generation edit must be refused with an explicit reason'
+    assert frames[-1]['applied'] is False, 'refusal ack must report applied=False'
+    assert fake_inst.rebuilt is None, 'mid-generation edit must NOT mutate the pool'
+    assert log_file.read_bytes() == before_bytes, 'file must be byte-identical on refusal'
+
+
+def test_bug0502_halted_edit_allowed(tmp_path):
+    """(2) A RUNNING-but-parked (halted) instance sits at a clean boundary → NOT refused;
+    the edit applies normally and lands on disk."""
+    from agent_cascade.agent_instance import AgentState
+    on_disk = [_user('system', _ts(0))]
+    for i in range(40):
+        on_disk.append(_user(f"pre {i}", _ts(2 + i)))
+    on_disk.append(_assistant('TARGET', _ts(60)))
+    pool = [on_disk[0], on_disk[1], on_disk[-1]]  # last (settled) message at _ts(60)
+
+    log_file = tmp_path / 'halted502.jsonl'
+    handler, lg, fake_inst, sent = _capture_handler(
+        tmp_path, log_file, on_disk, pool, state=AgentState.RUNNING, halted=True)
+
+    _run(handler.handle_edit_message({'index': 2, 'content': 'EDITED TARGET', 'instance_name': 'Maine'}))
+
+    refusal = [f for f in _edit_result_frames(sent)
+               if 'cannot edit while generating' in (f.get('reason') or '')]
+    assert refusal == [], 'a halted (parked) edit must NOT be refused as mid-generation'
+    assert fake_inst.rebuilt is not None, 'a halted edit must apply (pool mutated)'
+    after = _read_msgs(log_file)
+    assert 'EDITED TARGET' in _raw_contents(after), 'halted edit must land on disk'
+
+
+def test_bug0502_out_of_range_edit_acks(tmp_path):
+    """(3) An out-of-range edit index yields a loud edit_result(applied=False, reason=
+    'index out of range') instead of the old silent no-op; the file is untouched."""
+    on_disk = [_user('system', _ts(0)), _user('a', _ts(1))]
+    pool = [on_disk[0], on_disk[1]]
+    log_file = tmp_path / 'oor502.jsonl'
+    handler, lg, fake_inst, sent = _capture_handler(tmp_path, log_file, on_disk, pool)
+
+    before = _read_msgs(log_file)
+    _run(handler.handle_edit_message({'index': 5, 'content': 'X', 'instance_name': 'Maine'}))
+
+    frames = _edit_result_frames(sent)
+    assert frames and frames[-1]['applied'] is False and frames[-1]['reason'] == 'index out of range', \
+        'out-of-range edit must yield a loud ack, not a silent no-op'
+    assert fake_inst.rebuilt is None, 'out-of-range edit must NOT mutate the pool'
+    assert _read_msgs(log_file) == before, 'file must be untouched on out-of-range ack'
+
+
+def test_bug0502_none_index_acks(tmp_path):
+    """(4) A None/omitted index yields a loud edit_result(applied=False, reason=
+    'no index provided') instead of the old silent no-op; the file is untouched."""
+    on_disk = [_user('system', _ts(0)), _user('a', _ts(1))]
+    pool = [on_disk[0], on_disk[1]]
+    log_file = tmp_path / 'none502.jsonl'
+    handler, lg, fake_inst, sent = _capture_handler(tmp_path, log_file, on_disk, pool)
+
+    before = _read_msgs(log_file)
+    _run(handler.handle_edit_message({'content': 'X', 'instance_name': 'Maine'}))  # no index
+
+    frames = _edit_result_frames(sent)
+    assert frames and frames[-1]['applied'] is False and frames[-1]['reason'] == 'no index provided', \
+        'None-index edit must yield a loud ack, not a silent no-op'
+    assert _read_msgs(log_file) == before, 'file must be untouched on None-index ack'
