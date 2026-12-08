@@ -1217,6 +1217,27 @@ QUICK_JOB_AGENT_CLASS: str = (
 # generously above any plausible quick-job duration so the mid-run resume never triggers.
 QUICK_JOB_WATCHDOG_SECONDS: float = _env_float('AGENT_CASCADE_QUICK_JOB_WATCHDOG_SECONDS', 900.0)
 
+# ── Scheduled quick jobs (BUG_0377) ────────────────────────────────────────
+# OPT-IN (default OFF). When enabled, the scheduler daemon thread ticks and fires
+# cron/interval/once schedules from ``<log_dir>/job_schedules.json`` via
+# ``trigger_solo_quick``. When OFF the scheduler thread is never created — ``jobs.json``,
+# ``/quick`` and the worker are byte-identical to pre-BUG_0377 (same posture as
+# ENABLE_STACK_SWAP). See agent_cascade.job_scheduler.
+ENABLE_JOB_SCHEDULER: bool = os.getenv(
+    'AGENT_CASCADE_ENABLE_JOB_SCHEDULER', 'false'
+).strip().lower() in ('true', '1', 'yes')
+
+# How often (seconds) the scheduler thread re-scans schedules. Smaller = tighter
+# fire timing, more wakeups. Read once at scheduler construction.
+JOB_SCHEDULER_TICK_SECONDS: float = _env_float('AGENT_CASCADE_JOB_SCHEDULER_TICK_SECONDS', 5.0)
+
+# Ceiling (seconds) a job's scheduler-side in-flight entry is trusted before it is
+# treated as stale and reclaimed, so a run that never calls ``on_complete`` (hard
+# crash mid-SOLO) cannot permanently block that job's future fires. Set generously
+# above any plausible quick-job duration (mirrors QUICK_JOB_WATCHDOG_SECONDS).
+JOB_SCHEDULER_INFLIGHT_CEILING_SECONDS: float = _env_float(
+    'AGENT_CASCADE_JOB_SCHEDULER_INFLIGHT_CEILING_SECONDS', 900.0)
+
 
 def _parse_stream_tail() -> int:
     """Defensively parse AGENT_CASCADE_STREAM_TAIL; fall back to 1 on bad values.

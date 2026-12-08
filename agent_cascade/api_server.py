@@ -1625,6 +1625,25 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     logger.error(f"Failed to create fallback main agent instance: {e}")
                     logger.warning('Server starting without main agent instance — first user message may fail')
 
+    # ── Scheduled quick jobs (BUG_0377) ──────────────────────────────────────
+    # Opt-in time-trigger layer over SOLO quick jobs. Placed AFTER the full
+    # boot-restore / fresh-session if-chain (NOT inside either branch) so it runs on
+    # EVERY boot. Gated on ENABLE_JOB_SCHEDULER (default False) — inert until opted
+    # in. reconcile first normalises overdue interval/cron next_fire_at (no
+    # back-fill of missed fires), then the daemon tick thread is started. atexit
+    # inside _ensure_job_scheduler requests a clean shutdown; the explicit join in
+    # stop() runs there too.
+    if agent_pool and getattr(settings, 'ENABLE_JOB_SCHEDULER', False):
+        try:
+            from agent_cascade.job_scheduler import (
+                _ensure_job_scheduler, reconcile_scheduler_boot)
+            reconcile_scheduler_boot(agent_pool)
+            _ensure_job_scheduler(agent_pool).start()
+            logger.info('[SCHED] job scheduler started')
+        except Exception as _sched_exc:
+            # A scheduler failure must never block server startup — log and continue.
+            logger.exception('[SCHED] failed to start job scheduler (non-fatal): %s', _sched_exc)
+
     # ── E2E Encryption State ─────────────────────────────────────────────
     server_private_key = x25519.X25519PrivateKey.generate()
     server_public_key = server_private_key.public_key()
