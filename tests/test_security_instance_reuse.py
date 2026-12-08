@@ -1226,6 +1226,11 @@ class TestAdvisorRunnerIntegration:
                  patch('agent_cascade.api_integration_pkg.streaming.build_stream_update_from_pool') as bsu:
                 self._run_advisor(pool, engine_instance)
         finally:
+            # Drain scheduled coroutines to avoid RuntimeWarning
+            try:
+                loop.run_until_complete(asyncio.sleep(0))
+            except Exception:
+                pass
             loop.close()
 
         assert bsu.called, 'build_stream_update_from_pool must be invoked at least once during the run'
@@ -1255,6 +1260,11 @@ class TestAdvisorRunnerIntegration:
                  patch('agent_cascade.api_integration_pkg.streaming.build_stream_update_from_pool') as bsu:
                 self._run_advisor(pool, engine_instance)
         finally:
+            # Drain scheduled coroutines to avoid RuntimeWarning
+            try:
+                loop.run_until_complete(asyncio.sleep(0))
+            except Exception:
+                pass
             loop.close()
 
         assert bsu.called
@@ -1439,6 +1449,11 @@ class TestAdvisorRunnerIntegration:
                  patch('agent_cascade.api_integration_pkg.streaming.build_stream_update_from_pool') as bsu:
                 run_check(self, handler, pool, engine_instance, 'rid_t6')
         finally:
+            # Drain scheduled coroutines to avoid RuntimeWarning
+            try:
+                loop.run_until_complete(asyncio.sleep(0))
+            except Exception:
+                pass
             loop.close()
 
         # The approval path must broadcast under the fixed reuse name (sec_state_key), never the fallback.
