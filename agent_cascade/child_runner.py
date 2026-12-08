@@ -150,14 +150,16 @@ def _format_result(
     elapsed_s: float = None,
     generated_tokens: int = None,
     total_cost: float = None,
+    incl_subagents: bool = False,
 ) -> str:
     """Format child agent result string with explicit prefix.
 
     When both ``elapsed_s`` and ``generated_tokens`` are supplied (the Completed branch of
     ``run_child_core``), the completion tag is enriched to
     ``[Agent 'X' Completed in 3m 12s, generated: 4,210 tok, cost: $0.0042]:`` — generated is
-    the child's completion-only token total INCLUDING all its sub-agents; cost is the
-    summed per-instance cost (omitted when nothing in the subtree was priced). Omitting
+    the child's completion-only token total (model-side output: visible reply + reasoning +
+    tool-call JSON), INCLUDING all its sub-agents when ``incl_subagents`` is true; cost is
+    the summed per-instance cost (omitted when nothing in the subtree was priced). Omitting
     them keeps the legacy bare ``Completed]:`` shape for any other caller.
     """
     if was_stopped:
@@ -168,6 +170,8 @@ def _format_result(
         suffix = ''
         if elapsed_s is not None and generated_tokens is not None:
             suffix = f" in {_format_elapsed(elapsed_s)}, generated: {generated_tokens:,} tok"
+            if incl_subagents:
+                suffix += ' (incl. sub-agents)'
             if total_cost and total_cost > 0:
                 cost_str = f"${total_cost:,.4f}".rstrip('0').rstrip('.')
                 # A sub-display-precision cost (e.g. $0.00004) would render "$0" —
@@ -531,4 +535,5 @@ def run_child_core(
         elapsed_s=elapsed_s,
         generated_tokens=generated_tokens,
         total_cost=total_cost,
+        incl_subagents=bool(getattr(inst, '_child_instances', None)),
     )

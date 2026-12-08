@@ -144,6 +144,31 @@ def test_format_result_legacy_shape_without_metrics():
     assert out == "[Agent 'code_worker' Completed]:\ndone"
 
 
+# ── BUG_0521: sub-agent labeling on the completion tag ───────────────────
+
+
+def test_format_result_incl_subagents_suffix():
+    """When the child spawned sub-agents, the tag must say (incl. sub-agents)
+    so the caller knows the generated count is a subtree total, not just the
+    child's own visible reply (BUG_0521)."""
+    out = _format_result('orchestrator', 'done', elapsed_s=192.3,
+                         generated_tokens=42190, total_cost=0.0123,
+                         incl_subagents=True)
+    assert '(incl. sub-agents)' in out, 'subtree total must be labeled'
+    assert out == ("[Agent 'orchestrator' Completed in 3m 12s, "
+                   'generated: 42,190 tok (incl. sub-agents), cost: $0.0123]:\ndone')
+
+
+def test_format_result_leaf_no_subagents_suffix():
+    """A leaf child (no sub-agents) must NOT show the (incl. sub-agents)
+    qualifier — the count is its own output only."""
+    out = _format_result('leaf_worker', 'done', elapsed_s=60.0,
+                         generated_tokens=1500,
+                         incl_subagents=False)
+    assert '(incl. sub-agents)' not in out
+    assert out == "[Agent 'leaf_worker' Completed in 1m 0s, generated: 1,500 tok]:\ndone"
+
+
 # ── Slice 3 — sub-tree token summation (incl. descendants) ──────────────────
 
 
@@ -229,7 +254,8 @@ def test_run_child_core_includes_subagent_tokens(monkeypatch):
 
     assert out.startswith("[Agent 'code_worker' Completed in ")
     # 1000 + 2190 + 0 (sub2) = 3190 generated, thousands-separated.
-    assert re.search(r'Completed in (\d+s|\d+m \d+s), generated: 3,190 tok\]:\ndone$', out), out
+    # BUG_0521: subtree total now labeled (incl. sub-agents).
+    assert re.search(r'Completed in (\d+s|\d+m \d+s), generated: 3,190 tok \(incl\. sub-agents\)\]:\ndone$', out), out
 
 
 def test_call_agent_generated_is_per_call_delta(monkeypatch):
