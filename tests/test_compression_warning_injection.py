@@ -210,7 +210,8 @@ class TestWarningDedupPerTurn:
 
     def test_warning_reinjected_on_new_turn(self):
         """Control: the gate is turn-scoped, not a permanent off-switch. After the turn advances,
-        a still-over-threshold context injects again."""
+        a still-over-threshold context injects again, replacing the prior warning so only the
+        latest survives in the queue."""
         engine, pool, instance, patcher = _make_engine()
 
         with patch.multiple(engine, **patcher), \
@@ -223,6 +224,7 @@ class TestWarningDedupPerTurn:
             engine._check_and_trigger_compression(
                 instance, _msgs_at(95), _msgs_at(95), None)
 
-        assert _warning_count(instance) == 2, (
-            'A new turn must be allowed to inject the warning again; the gate is per-turn, not '
-            'per-session')
+        # Only the latest warning survives: the prior one is replaced, not accumulated.
+        assert _warning_count(instance) == 1, (
+            'A new turn re-injects the warning, replacing the prior one so only the '
+            'latest survives in the queue (no cross-turn pile-up)')

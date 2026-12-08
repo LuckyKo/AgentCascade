@@ -300,6 +300,13 @@ class CompressionExecMixin:
             if getattr(instance, '_last_compression_warning_turn', -1) == turn:
                 return
             instance._last_compression_warning_turn = turn
+            # Replace any prior compression warning so they don't pile up across turns:
+            # each turn's warning has a different percentage (91.0%, 92.0%, …) so the
+            # exact-string dedup in _queue_tool_warning does not collapse them.
+            prefix = '[SYSTEM WARNING: Context window at'
+            instance._tool_warnings = [
+                w for w in instance._tool_warnings if not w.startswith(prefix)
+            ]
 
         warning = (
             f"[SYSTEM WARNING: Context window at {usage_pct:.1f}% capacity "
