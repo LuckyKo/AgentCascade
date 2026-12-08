@@ -114,6 +114,10 @@ SDCPP_TIMEOUT_MAX_S = 1800
 WS_IDLE_STATUS_TICK_SECS = 5.0     # how often the loop wakes up
 WS_IDLE_STATUS_QUIET_SECS = 20.0   # required gap since the last broadcast
 
+# Standard 500 body when the agent pool is unavailable to a REST handler.
+# Single source of truth (stacks + jobs routers + api_trigger_job share it).
+NO_AGENT_POOL_MSG = 'No agent pool'
+
 
 def should_push_idle_status(*, now: float, last_broadcast: float, connection_count: int) -> bool:
     """Decide whether the idle-status heartbeat should push a frame now.
@@ -925,12 +929,19 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
         return JSONResponse(status_code=501,
                             content={'message': 'stack swap disabled (set ENABLE_STACK_SWAP=true)'})
 
-    @router.get('/api/stacks')
-    async def api_list_stacks():
+    def _guard() -> 'JSONResponse | None':
+        """Not-implemented when swap is off; 500 when no pool; None when both pass."""
         if not settings.ENABLE_STACK_SWAP:
             return _off()
         if agent_pool is None:
-            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+            return JSONResponse(status_code=500, content={'message': NO_AGENT_POOL_MSG})
+        return None
+
+    @router.get('/api/stacks')
+    async def api_list_stacks():
+        fail = _guard()
+        if fail is not None:
+            return fail
         from agent_cascade import snapshot
         return await asyncio.to_thread(snapshot.list_stacks, agent_pool)
 
@@ -943,10 +954,9 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
         ``ValueError`` (no such snapshot) -> 400; ``SnapshotIntegrityError`` (bad
         target log / stack mismatch) -> 422.
         """
-        if not settings.ENABLE_STACK_SWAP:
-            return _off()
-        if agent_pool is None:
-            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+        fail = _guard()
+        if fail is not None:
+            return fail
         target = (data or {}).get('target_stack_id')
         target_snapshot_id = (data or {}).get('target_snapshot_id')
         if not target or not isinstance(target, str):
@@ -968,10 +978,9 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
 
     @router.post('/api/stacks/{stack_id}/snapshot')
     async def api_snapshot_stack(stack_id: str):
-        if not settings.ENABLE_STACK_SWAP:
-            return _off()
-        if agent_pool is None:
-            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+        fail = _guard()
+        if fail is not None:
+            return fail
         from agent_cascade import snapshot
         res = await asyncio.to_thread(snapshot.snapshot_stack, agent_pool, stack_id)
         if res is None:
@@ -981,10 +990,9 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
     @router.delete('/api/stacks/{stack_id}')
     async def api_delete_stack(stack_id: str):
         """Delete a parked stack and its snapshot files. KV is left untouched (409 for the active stack)."""
-        if not settings.ENABLE_STACK_SWAP:
-            return _off()
-        if agent_pool is None:
-            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+        fail = _guard()
+        if fail is not None:
+            return fail
         from agent_cascade.snapshot import ActiveStackDeletionError, delete_stack
         try:
             return await asyncio.to_thread(delete_stack, agent_pool, stack_id)
@@ -997,10 +1005,9 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
     @router.delete('/api/stacks/{stack_id}/snapshots/{snapshot_id}')
     async def api_delete_snapshot(stack_id: str, snapshot_id: str):
         """Delete one saved session snapshot."""
-        if not settings.ENABLE_STACK_SWAP:
-            return _off()
-        if agent_pool is None:
-            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+        fail = _guard()
+        if fail is not None:
+            return fail
         from agent_cascade.snapshot import delete_snapshot
         try:
             return await asyncio.to_thread(delete_snapshot, agent_pool, stack_id, snapshot_id)
@@ -1020,10 +1027,9 @@ def build_stacks_router(agent_pool) -> 'APIRouter':
         (unknown stack / out-of-range index) -> 400; ``SnapshotIntegrityError`` (target
         not safely restorable, e.g. collides with live instances of the active stack) -> 422.
         """
-        if not settings.ENABLE_STACK_SWAP:
-            return _off()
-        if agent_pool is None:
-            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+        fail = _guard()
+        if fail is not None:
+            return fail
         index = (data or {}).get('index', -1)
         if not isinstance(index, int):
             return JSONResponse(status_code=400,
@@ -1067,13 +1073,20 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
         return JSONResponse(status_code=501,
                             content={'message': 'event jobs disabled (set ENABLE_STACK_SWAP=true)'})
 
-    @router.post('/api/jobs')
-    async def api_upsert_job(data: dict):
-        """Register or replace a job definition. Body is the job_def dict (``job_id`` required)."""
+    def _guard() -> 'JSONResponse | None':
+        """Not-implemented when swap is off; 500 when no pool; None when both pass."""
         if not settings.ENABLE_STACK_SWAP:
             return _off()
         if agent_pool is None:
-            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+            return JSONResponse(status_code=500, content={'message': NO_AGENT_POOL_MSG})
+        return None
+
+    @router.post('/api/jobs')
+    async def api_upsert_job(data: dict):
+        """Register or replace a job definition. Body is the job_def dict (``job_id`` required)."""
+        fail = _guard()
+        if fail is not None:
+            return fail
         from agent_cascade.job_registry import _ensure_job_registry
         try:
             stored = await asyncio.to_thread(
@@ -1088,10 +1101,9 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
     @router.get('/api/jobs')
     async def api_list_jobs():
         """List all registered job definitions."""
-        if not settings.ENABLE_STACK_SWAP:
-            return _off()
-        if agent_pool is None:
-            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+        fail = _guard()
+        if fail is not None:
+            return fail
         from agent_cascade.job_registry import _ensure_job_registry
         try:
             return await asyncio.to_thread(lambda: _ensure_job_registry(agent_pool).all())
@@ -1114,7 +1126,7 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
         still requires swap on and answers 501 when it is off.
         """
         if agent_pool is None:
-            return JSONResponse(status_code=500, content={'message': 'No agent pool'})
+            return JSONResponse(status_code=500, content={'message': NO_AGENT_POOL_MSG})
         body = data or {}
         job_id = body.get('job_id')
         if not job_id or not isinstance(job_id, str):
