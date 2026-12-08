@@ -118,6 +118,7 @@ class _HarnessPool(LifecycleMixin, SlotsMixin):
         self.message_queues = {}
         self._halted_instances = set()
         self._compression_halted = set()
+        self._compression_wake_events = {}
         self._pool_lock = threading.RLock()
         self._children_lock = threading.RLock()
         self._queue_lock = threading.RLock()
@@ -492,3 +493,123 @@ def test_freed_slot_not_stolen_by_halted_waiter():
     assert not waiter.is_alive(), 'waiter thread did not exit after ticket cancel'
     if waiter_box.get('rel') is not None:
         waiter_box['rel']()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# (f) Wake signal — resume unblocks the parked turn loop within one poll tick
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_resume_wakes_parked_turn_loop_within_one_poll_tick():
+    """BUG_0521 regression: the quick job's cooperative halt parks the slot holder's run
+    loop in ``_wait_for_compression_to_clear``; the ``finally``'s resume must WAKE it
+    immediately via the per-instance wake Event — not wait for it to notice a cleared halt
+    flag on the next 1s poll tick.
+
+    Drives the EXACT halt/resume primitives ``run_solo_job`` invokes (quickjob_solo.py:172 /
+    :216 — ``halt_instances_by_names`` / ``resume_instances_by_names``) over the real
+    ``_HarnessPool`` primitives, and a background thread mirrors the FIXED ``run_loop`` wait
+    body: on halt save-KV + release the slot, then park on the wake Event; on wake re-acquire
+    the slot and restore KV. The driver half (mint-run-resume-terminate, crash-resume,
+    watchdog) is covered by the sibling tests above; this test's unique subject is the wake
+    LATENCY, which only the primitives can measure without a live LLM thread to time against.
+
+    Discriminators:
+      * primary — wake latency from the resume call to the turn loop leaving its wait must be
+        ≪ the 1s poll tick (event-driven ⇒ ~ms). This is what fails if ``.set()`` is dropped
+        from ``resume_instances_by_names``: the parked ``wait(WAKE_BACKSTOP)`` only returns
+        when the backstop expires (~WAKE_BACKSTOP ≫ threshold), not on resume.
+      * guard — the loop had NOT yet left its wait when resume fired (it was genuinely
+        parked, not busy-looping), and a wake Event actually existed for the halted name.
+    """
+    # Backstop far above both the production 1s poll tick and the 0.5s success threshold:
+    # in correct behavior resume signals well before it is ever reached, so its size never
+    # affects the timing — it only widens the gap when the wake signal is missing (mutation),
+    # and keeps the failure attributed to the latency assertion rather than a thread hang.
+    WAKE_BACKSTOP = 3.0
+    WAKE_LATENCY_CEILING = 0.5   # ≪ the 1s poll tick a regressed loop would wait out
+
+    pool = _HarnessPool()
+    holder = _FakeInstance(pool, 'Coder_root', state=AgentState.RUNNING)
+    pool.register(holder)
+    pool.grant_permit(holder)
+    assert holder.instance_name in pool.slot_pool._running, \
+        '[TEST DEGRADED] holder never took the shared slot'
+
+    parked = threading.Event()
+    done = threading.Event()
+    outcome: dict = {}
+
+    def _sim_turn_loop():
+        # Mirrors engine/run_loop.py::_wait_for_compression_to_clear (fixed): once
+        # _is_suspended_by_compression is true, save KV + release the endpoint slot so the
+        # solo job can take it, then park on the wake Event instead of sleeping a poll tick.
+        # On wake, re-acquire the slot and restore KV (the run loop's ``finally``).
+        while holder.instance_name not in pool._compression_halted:
+            time.sleep(0.005)
+        # Capture the wake Event reference BEFORE signaling we are parked, so a resume that
+        # races in after parked.set() cannot pop the Event before we hold it.
+        wake = pool._compression_wake_events.get(holder.instance_name)
+        pool.release_permit(holder)          # save KV + yield the slot (run loop does both)
+        outcome['parked_at'] = time.monotonic()
+        parked.set()
+        if wake is not None:
+            wake.wait(WAKE_BACKSTOP)         # fast path: resume.set() wakes us at once
+        else:
+            time.sleep(WAKE_BACKSTOP)        # no Event -> poll backstop (legacy behavior)
+        outcome['left_wait_at'] = time.monotonic()
+        rel = pool.slot_pool.acquire(instance_name=holder.instance_name, agent_class='t',
+                                     timeout=5, pool=pool)
+        outcome['rel'] = rel
+        outcome['kv_restored'] = rel is not None   # modelled restore gate (see docstring)
+        done.set()
+
+    sim = threading.Thread(target=_sim_turn_loop, daemon=True)
+    sim.start()
+
+    # The quick job cooperatively halts the holder (real primitive): tracks it and creates
+    # a fresh unset wake Event.
+    halted = pool.halt_instances_by_names({'Coder_root'})
+    assert 'Coder_root' in halted and 'Coder_root' in pool._compression_halted, \
+        '[TEST DEGRADED] halt did not track the holder — the resume is vacuous'
+    assert holder.instance_name in pool._compression_wake_events, \
+        '[TEST DEGRADED] halt did not create a wake Event for the holder'
+
+    # The holder cooperatively parked: released its slot and is now sitting in its wait.
+    assert parked.wait(5.0), \
+        '[TEST DEGRADED] turn loop never reached its wait — halt detection did not fire'
+    assert holder.instance_name not in pool.slot_pool._running, \
+        '[TEST DEGRADED] parked loop never released its slot permit'
+    assert 'left_wait_at' not in outcome, \
+        '[POLL NOT PARKED] turn loop left its wait BEFORE resume — it was polling, not ' \
+        'parked on the wake Event, so the latency measurement below is meaningless.'
+
+    # Complete the quick job: the real resume primitive drops the halt flag and signals.
+    resume_at = time.monotonic()
+    resumed = pool.resume_instances_by_names({'Coder_root'})
+    assert resumed == 1, 'resume did not account for the halted holder'
+
+    assert done.wait(WAKE_BACKSTOP + 2), \
+        '[BUG_0521] parked turn loop never woke after resume — the wake Event was not ' \
+        'signalled; it only unblocks by waiting out the poll backstop (live repro).'
+    wake_latency = outcome['left_wait_at'] - resume_at
+    assert wake_latency < WAKE_LATENCY_CEILING, (
+        f'[BUG_0521] turn loop took {wake_latency:.3f}s to wake after resume — that is a '
+        f'poll tick, not an event wake. The resume must set the wake Event so the parked '
+        f'loop leaves within milliseconds, not {WAKE_LATENCY_CEILING}s or more.'
+    )
+
+    # Post-wake continuation: the loop re-acquired its slot and reached its KV-restore step.
+    assert outcome['kv_restored'] is True, \
+        '[BUG_0521] parked loop did not restore KV / re-acquire after wake'
+    assert holder.instance_name in pool.slot_pool._running, \
+        '[BUG_0521] slot not re-acquired by the resumed turn loop'
+    assert 'Coder_root' not in pool._compression_halted and \
+        'Coder_root' not in pool._compression_wake_events, \
+        '[TEST DEGRADED] resume left halt bookkeeping or the wake Event behind'
+
+    # Cleanup: release the re-acquired permit and join the sim thread (no slot/thread leak).
+    if outcome.get('rel') is not None:
+        outcome['rel']()
+    sim.join(timeout=5)
+    assert not sim.is_alive(), 'sim turn-loop thread did not exit (no thread leak)'

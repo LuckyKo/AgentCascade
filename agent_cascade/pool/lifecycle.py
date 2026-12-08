@@ -299,6 +299,7 @@ class LifecycleMixin:
             self.halt_instance(inst_name)
             if not was_already_halted:
                 self._compression_halted.add(inst_name)
+                self._compression_wake_events[inst_name] = threading.Event()
                 halted_now.add(inst_name)
         return halted_now
 
@@ -319,6 +320,11 @@ class LifecycleMixin:
             try:
                 self.resume_instance(inst_name)
                 self._compression_halted.discard(inst_name)
+                # Signal the parked turn loop only AFTER dropping the halt flag, so its
+                # post-wake re-check of _compression_halted sees it cleared and exits at once.
+                wake = self._compression_wake_events.pop(inst_name, None)
+                if wake is not None:
+                    wake.set()
                 resumed += 1
             except Exception:
                 logger.exception('[HALT] resume_instances_by_names failed for %r', inst_name)

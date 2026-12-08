@@ -249,6 +249,11 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self.server_info = None  # set by launcher: (host, port) tuple of the AC API server
         self._halted_instances: set = set()  # per-instance manual-halt state (paired with _compression_halted)
         self._compression_halted: set = set()  # halted by forced compression (not manual)
+        # Per-name wake signals paired with _compression_halted membership. Created unset
+        # on a compression-halt and set on resume, so a turn loop parked in
+        # _wait_for_compression_to_clear leaves at once instead of waiting out a poll tick.
+        # Absent for names halted without it (halt_all_instances) — those poll as before.
+        self._compression_wake_events: Dict[str, threading.Event] = {}
         self.terminated_instances: set = set()  # marked for immediate termination
 
         # ── terminate-tools (abort the in-flight tool batch, keep the run) ──────────
@@ -968,6 +973,7 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self.instance_summaries.clear()
         self._halted_instances.clear()
         self._compression_halted.clear()
+        self._compression_wake_events.clear()
         if hasattr(self, '_instance_conversations'):
             self._instance_conversations.clear()
 

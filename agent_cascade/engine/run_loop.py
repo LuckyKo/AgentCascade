@@ -1336,16 +1336,24 @@ class RunLoopMixin:
             self._release_slot(instance, inst_name, 'compression_halt', action='drop-handoff')
 
         try:
-            # ── BUG-6 FIX: plain sleep tick ─────────────────────────────────
-            # The old `pool.wait_if_paused()` waits on the GLOBAL _paused event,
-            # but compression-halt is per-instance (_halted_instances) — while
-            # globally resumed every Event.wait(1.0) returned instantly, making
-            # this a 100%-CPU hot loop for the entire suspension. A per-instance
-            # halt has no event to wait on; sleep the same 1s tick instead.
+            # Wake on the per-instance resume Event instead of blind-polling. resume_
+            # instances_by_names sets this Event the instant it drops the name from
+            # _compression_halted, so a parked turn loop leaves at once rather than waiting
+            # out a poll tick — a slow poll risks a generation-mismatch terminal stop and can
+            # strand the stream (live repro). _COMPRESSION_WAIT_TIMEOUT stays as a bounded
+            # backstop: a stream whose Event is never signalled still re-checks the halt flag
+            # instead of blocking forever. Names halted WITHOUT an Event (halt_all_instances)
+            # get None here and fall through to the sleep tick — unchanged behavior. (The old
+            # pool.wait_if_paused() waited on the GLOBAL _paused event, which returns instantly
+            # under a per-instance halt → a 100%-CPU hot loop; hence the per-instance signal.)
             while self._is_suspended_by_compression(inst_name):
                 if self._is_terminal_stop(inst_name):
                     return False  # Terminal stop — cannot resume; slot stays released (exit finally re-releases idempotently)
-                time.sleep(_COMPRESSION_WAIT_TIMEOUT)
+                wake = getattr(self.pool, '_compression_wake_events', {}).get(inst_name)
+                if wake is not None:
+                    wake.wait(_COMPRESSION_WAIT_TIMEOUT)
+                else:
+                    time.sleep(_COMPRESSION_WAIT_TIMEOUT)
         finally:
             if not self._is_terminal_stop(inst_name):
                 # Same re-acquire idiom as the tool_dispatcher sync-child path:
