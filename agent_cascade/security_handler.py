@@ -790,7 +790,6 @@ class SecurityAdvisorHandler:
         """
         from agent_cascade.api_integration import broadcast_stream_update
         from agent_cascade.log import logger
-        from agent_cascade.slot_queue import SlotCancelled
 
         sec_state_key = None
         sec_instance = None
@@ -1221,8 +1220,8 @@ class SecurityAdvisorHandler:
             it must never propagate (D-6: it made a successful APPROVED check report "Security check failed").
         """
         from agent_cascade.log import logger
-        # Local import (mirrors _execute_check's :312): SlotCancelled lives in slot_queue and is
-        # not imported at module scope here, so the except clause would otherwise NameError.
+        # Local import: SlotCancelled lives in slot_queue and is not imported at module scope
+        # here, so the except clause below would otherwise NameError.
         from agent_cascade.slot_queue import SlotCancelled
 
         if settings.DEBUG_SLOTS:
@@ -1438,6 +1437,22 @@ class SecurityAdvisorHandler:
         else:
             self._handle_ambiguous(rid, auto_apply, parsing_response, loop)
 
+    def _broadcast_approvals(self, loop) -> None:
+        """Broadcast the refreshed pending-approvals list to the UI (dedup helper).
+
+        Byte-identical to the inline block it replaces in ``_handle_timeout`` and
+        ``_handle_verdict``. Performs NO security decision: it only re-renders the
+        read-only ``list_pending_approvals()`` payload. ``loop`` is the running WS
+        event loop the caller already resolved and guarded with ``if loop:``.
+        """
+        asyncio.run_coroutine_threadsafe(
+            self.send_queue.put({
+                'type': 'approvals',
+                'approvals': self.agent_pool.operation_manager.list_pending_approvals(),
+            }),
+            loop,
+        )
+
     def _handle_timeout(self, rid: str, auto_apply: bool, elapsed: float, timeout_seconds: float,
                         sec_instance_name: Optional[str] = None, reason: str = '') -> None:
         """Handle security check timeout — reject and notify UI.
@@ -1487,13 +1502,7 @@ class SecurityAdvisorHandler:
             )
 
             # Broadcast updated approval list so stale card is removed from frontend
-            asyncio.run_coroutine_threadsafe(
-                self.send_queue.put({
-                    'type': 'approvals',
-                    'approvals': self.agent_pool.operation_manager.list_pending_approvals(),
-                }),
-                loop,
-            )
+            self._broadcast_approvals(loop)
 
     def _handle_verdict(
         self,
@@ -1522,13 +1531,7 @@ class SecurityAdvisorHandler:
 
             # Broadcast updated approvals list to UI after auto-apply
             if loop:
-                asyncio.run_coroutine_threadsafe(
-                    self.send_queue.put({
-                        'type': 'approvals',
-                        'approvals': self.agent_pool.operation_manager.list_pending_approvals(),
-                    }),
-                    loop,
-                )
+                self._broadcast_approvals(loop)
         else:
             # Auto-Ask toggled off — send to UI for manual confirmation
             if loop:
