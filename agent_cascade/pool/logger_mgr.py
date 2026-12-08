@@ -48,6 +48,12 @@ class LoggerManager:
             key = (instance_name, normalized_agent_class)
             if key not in self._loggers:
                 from agent_cascade.logger.agent_instance_logger import AgentInstanceLogger
+                # BUG_0478: always seed parent_instance so the subagent guard in
+                # _mint_session_file can distinguish root from subagent. A None
+                # base_metadata (no caller-supplied metadata) defaults to a root
+                # agent (parent_instance=None → falsy → mint is allowed).
+                if base_metadata is None:
+                    base_metadata = {'supervisor': 'User', 'parent_instance': None}
                 self._loggers[key] = AgentInstanceLogger(
                     agent_class=agent_class,
                     instance_name=instance_name,
@@ -56,6 +62,13 @@ class LoggerManager:
                     operation_manager=getattr(self.pool, 'operation_manager', None),
                     api_router=getattr(self.pool, 'api_router', None),
                 )
+            elif base_metadata:
+                # Existing logger: merge parent_instance into its metadata so the
+                # subagent guard in _mint_session_file sees the correct value even
+                # when the logger was created earlier without it (BUG_0478).
+                existing = self._loggers[key]
+                if 'parent_instance' in base_metadata:
+                    existing.data['metadata']['parent_instance'] = base_metadata['parent_instance']
             return self._loggers[key]
 
     def create_new_session(self, instance_name: str, agent_class: str) -> None:
