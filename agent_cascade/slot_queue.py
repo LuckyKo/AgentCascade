@@ -330,7 +330,8 @@ class SlotPool:
                             return _make_release_cb(self, holder)
                     # Pool still busy: loop back and queue normally (we no longer
                     # hold the in-flight slot, so a new primary may claim it).
-                    first = True
+                    # (The `first` flag is recomputed from `_inflight` at the top of the
+                    #  loop, so an explicit re-set here is never read — removed as dead.)
                     with self._cond:
                         if instance_name not in self._inflight:
                             my_event = threading.Event()
