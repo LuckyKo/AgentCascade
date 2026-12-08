@@ -984,22 +984,13 @@ def _kv_config_snapshot(instance) -> Dict[str, Any]:
     the lock guarantees the recorded block is internally coherent. Deep-copied so no
     live object is aliased.
     """
+    from contextlib import nullcontext
     lock = getattr(instance, '_state_lock', None)
-    with lock if lock else _NullContext():
+    with lock if lock else nullcontext():
         cfg = _copy_jsonable(_safe_get(instance, '_last_endpoint_config'), label='kv.endpoint_cfg') or {}
     return {
         'endpoint_cfg': cfg,
     }
-
-
-class _NullContext:
-    """Stand-in when an instance exposes no ``_state_lock`` (e.g. a test double)."""
-
-    def __enter__(self):
-        return None
-
-    def __exit__(self, *exc):
-        return False
 
 
 def _is_streaming(pool, instance, endpoint_cfg: Dict[str, Any], *,
@@ -3122,6 +3113,27 @@ def delete_snapshot(pool, stack_id: str, snapshot_id: str) -> Dict[str, Any]:
     return locked_session_rmw(_sessions_dir(pool), _rmw)
 
 
+def _autosave_guard(pool, instance_name: str) -> Optional[threading.Lock]:
+    """Common gate for the two autosave entrypoints: root-only, not-swap-parked, lock acquired.
+
+    Returns the ACQUIRED lock on success, or ``None`` if the caller should early-return.
+    The lazy lock creation and acquire ordering are identical to the inlined code they replace.
+    """
+    inst = getattr(pool, 'get_instance', lambda _: None)(instance_name)
+    if inst is None or getattr(inst, 'parent_instance', None) is not None:
+        return None
+    latch = getattr(pool, '_pending_swap_event', None)
+    if latch is not None and latch.is_set():
+        return None                       # a park/swap owns the fleet right now
+    lock = getattr(pool, '_stack_autosave_lock', None)
+    if lock is None:
+        lock = threading.Lock()
+        pool._stack_autosave_lock = lock
+    if not lock.acquire(blocking=False):
+        return None                       # a save is already in flight
+    return lock
+
+
 def maybe_autosave_on_task_end(pool, instance_name: str) -> None:
     """Root run end -> a session save. Never raises; no-op when not applicable.
 
@@ -3137,18 +3149,9 @@ def maybe_autosave_on_task_end(pool, instance_name: str) -> None:
     """
     if not (settings.ENABLE_STACK_SWAP and settings.SNAPSHOT_AUTOSAVE_ENABLED):
         return
-    inst = getattr(pool, 'get_instance', lambda _: None)(instance_name)
-    if inst is None or getattr(inst, 'parent_instance', None) is not None:
-        return
-    latch = getattr(pool, '_pending_swap_event', None)
-    if latch is not None and latch.is_set():
-        return                       # a park/swap owns the fleet right now
-    lock = getattr(pool, '_stack_autosave_lock', None)
+    lock = _autosave_guard(pool, instance_name)
     if lock is None:
-        lock = threading.Lock()
-        pool._stack_autosave_lock = lock
-    if not lock.acquire(blocking=False):
-        return                       # a save is already in flight
+        return
     try:
         started = time.perf_counter()
         snapshot_stack(pool, trigger='task_end', retain_cell={instance_name},
@@ -3187,18 +3190,9 @@ def maybe_autosave_on_cadence(pool, instance_name: str, turn_count: int) -> None
     if not (settings.ENABLE_STACK_SWAP and settings.SNAPSHOT_AUTOSAVE_ENABLED
             and cadence > 0) or turn_count <= 0 or turn_count % cadence != 0:
         return
-    inst = getattr(pool, 'get_instance', lambda _: None)(instance_name)
-    if inst is None or getattr(inst, 'parent_instance', None) is not None:
-        return
-    latch = getattr(pool, '_pending_swap_event', None)
-    if latch is not None and latch.is_set():
-        return                       # a park/swap owns the fleet right now
-    lock = getattr(pool, '_stack_autosave_lock', None)
+    lock = _autosave_guard(pool, instance_name)
     if lock is None:
-        lock = threading.Lock()
-        pool._stack_autosave_lock = lock
-    if not lock.acquire(blocking=False):
-        return                       # a save is already in flight
+        return
     try:
         snapshot_stack(pool, trigger='cadence', kv_saver=_no_kv_saver)
     except Exception:
