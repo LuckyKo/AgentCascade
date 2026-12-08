@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from agent_cascade.execution_engine import ExecutionEngine
     from agent_cascade.agent_instance import AgentInstance
 
-from agent_cascade.agent_instance import ACTIVE_STATES
+from agent_cascade.agent_instance import ACTIVE_STATES, is_quick_job_instance
 from agent_cascade.exceptions import AgentTerminatedError, ToolArgumentValidationError
 from agent_cascade.log import logger
 from agent_cascade.slot_yield_utils import yield_caller_slot
@@ -875,7 +875,7 @@ class ToolDispatcher:
                 # BUG_0505: quick-job instances (job-quick_*) are also parentless
                 # (solo) but SHOULD be dismissible, so exclude that prefix here too
                 # (keeps this in sync with idle_manager._is_idle).
-                if inst_obj.parent_instance is None and not inst_name.startswith('job-quick_'):
+                if inst_obj.parent_instance is None and not is_quick_job_instance(inst_name):
                     continue
                 # Skip agents already in SLEEPING state (not idle, just resting)
                 if inst_obj.state == AgentState.SLEEPING:
@@ -918,7 +918,11 @@ class ToolDispatcher:
         target_inst = self.pool.get_instance(target_name)
         if target_inst:
             is_own_child = (target_inst.parent_instance == instance.instance_name)
-            is_root_dismissing = (instance.parent_instance is None)
+            # Quick-job solo instances are parentless like the session root, but must
+            # NOT inherit its dismiss-anything authority — they can only dismiss their
+            # own children (BUG_0505 follow-up). The real root orchestrator keeps the privilege.
+            is_root_dismissing = (instance.parent_instance is None
+                                  and not is_quick_job_instance(instance.instance_name))
 
             if not is_own_child and not is_root_dismissing:
                 return f"[status=error] Cannot dismiss '{target_name}' — you can only dismiss your own children. " \

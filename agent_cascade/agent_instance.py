@@ -61,6 +61,18 @@ class AgentState(Enum):
 ACTIVE_STATES: set[AgentState] = {AgentState.RUNNING, AgentState.SLEEPING, AgentState.COMPLETING}
 
 
+# Prefix identifying quick-job "solo" instances (ephemeral job personas minted
+# parentless). They share the session root's parent_instance is None shape but must
+# NOT inherit root privileges (idle-dismiss protection, dismiss-anything authority).
+# Centralized so the guards in idle_manager, tool_dispatcher and ws_handlers stay in sync.
+QUICK_JOB_INSTANCE_PREFIX = 'job-quick_'
+
+
+def is_quick_job_instance(name: str) -> bool:
+    """True if ``name`` is a quick-job solo instance (parentless like the session root)."""
+    return name.startswith(QUICK_JOB_INSTANCE_PREFIX)
+
+
 class InvalidStateTransition(Exception):
     """Raised when an invalid state transition is attempted."""
 

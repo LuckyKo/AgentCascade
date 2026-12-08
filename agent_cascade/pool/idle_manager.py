@@ -17,7 +17,7 @@ from agent_cascade.settings import (
 )
 from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
 
-from ..agent_instance import AgentState
+from ..agent_instance import AgentState, is_quick_job_instance
 from ..slot_queue import _holder_activity_context
 
 # ── Holder-side dead-man's-switch: bounded-blocking-tool bounds (plan t220 §3.4, generalized t292) ──
@@ -252,7 +252,7 @@ class IdleManager:
         # instances (job-quick_*) to be idle-dismissed (BUG_0505). Quick jobs are
         # minted parentless (solo), so a bare parent_instance is None check wrongly
         # protected them from idle reaping.
-        if inst.parent_instance is None and not instance_name.startswith('job-quick_'):
+        if inst.parent_instance is None and not is_quick_job_instance(instance_name):
             return False
 
         # Read state, last_activity, and agent_class under same lock for consistency (prevents TOCTOU race)

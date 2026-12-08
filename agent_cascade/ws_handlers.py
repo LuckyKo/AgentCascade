@@ -1815,7 +1815,9 @@ class WsMessageHandler:
             # from termination. Relies on the invariant session['session_name'] ==
             # root instance name, which holds under ENABLE_STACK_SWAP (default ON).
             # Legacy swap-OFF rename does not track this — see memory
-            # bug0505-quick-job-solo-parentless-breaks-root-guards.
+            # bug0505-quick-job-solo-parentless-breaks-root-guards. CAVEAT: if swap-OFF
+            # ever becomes a supported production mode, session_name may not track the
+            # live root instance and this name-equality guard would need a stronger check.
             is_root = (inst is not None and instance_name == self.session.get('session_name'))
 
             if is_root:
