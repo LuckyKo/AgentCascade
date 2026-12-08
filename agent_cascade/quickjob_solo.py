@@ -153,7 +153,8 @@ def run_solo_job(
             'system_message_content': (job_def.get('system_prompt') or ''),
             'max_turns': job_def.get('max_turns'),
         }
-        mint_kwargs['agent_class'] = job_agent_class
+        if job_agent_class != 'orchestrator':
+            mint_kwargs['agent_class'] = job_agent_class
         created = create_main_agent_instance(**mint_kwargs)
         if created is None:
             logger.error('[QUICKJOB] failed to mint solo instance for job %r', job_id)
