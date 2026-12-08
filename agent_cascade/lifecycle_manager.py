@@ -980,10 +980,9 @@ class AgentLifecycleManager:
                     # propagate to children.
                     # Keys in NON_LLM_KEYS are excluded so each agent uses its
                     # own model config (includes max_input_tokens, max_turns, etc.).
-                    if llm_cfg:
-                        for k, v in llm_cfg.items():
-                            if k not in NON_LLM_KEYS and v is not None:
-                                cfg[k] = v
+                    for k, v in llm_cfg.items():
+                        if k not in NON_LLM_KEYS and v is not None:
+                            cfg[k] = v
 
                     instance._generate_cfg_override = cfg
 
