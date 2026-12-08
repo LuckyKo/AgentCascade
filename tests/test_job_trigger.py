@@ -351,7 +351,10 @@ def test_rest_trigger_unknown_returns_404(monkeypatch, tmp_path):
 
 
 def test_rest_trigger_full_returns_503(monkeypatch, tmp_path):
-    reg = _registry(tmp_path, ('quick',))
+    # 'quick' now dispatches via the SOLO path (quickjob_solo.trigger_solo_quick),
+    # bypassing job_driver.trigger_job; use a park-path job id so the patched
+    # trigger_job and its JobStackFull are what the router actually calls.
+    reg = _registry(tmp_path, ('parked',))
     pool = _pool_with_registry(monkeypatch, reg)
 
     def boom(pool, jid, payload, ui_cfg=None, effort=None):
@@ -360,7 +363,7 @@ def test_rest_trigger_full_returns_503(monkeypatch, tmp_path):
     monkeypatch.setattr(job_driver, 'trigger_job', boom)
     client = _make_app(pool)
 
-    r = client.post('/api/jobs/trigger', json={'job_id': 'quick', 'payload': 'hi'})
+    r = client.post('/api/jobs/trigger', json={'job_id': 'parked', 'payload': 'hi'})
     assert r.status_code == 503, r.text
 
 
@@ -373,8 +376,12 @@ def test_rest_trigger_requires_job_id(monkeypatch, tmp_path):
 
 
 def test_rest_trigger_threads_effort(monkeypatch, tmp_path):
-    """An effort field in the trigger body is forwarded to trigger_job as an override."""
-    reg = _registry(tmp_path, ('quick',))
+    """An effort field in the trigger body is forwarded to trigger_job as an override.
+
+    Uses a park-path job id: 'quick' dispatches via the SOLO path, which would
+    bypass the patched ``job_driver.trigger_job`` this test observes.
+    """
+    reg = _registry(tmp_path, ('parked',))
     pool = _pool_with_registry(monkeypatch, reg)
     seen = {}
 
@@ -384,9 +391,9 @@ def test_rest_trigger_threads_effort(monkeypatch, tmp_path):
 
     monkeypatch.setattr(job_driver, 'trigger_job', rec)
     client = _make_app(pool)
-    r = client.post('/api/jobs/trigger', json={'job_id': 'quick', 'payload': 'hi', 'effort': 'high'})
+    r = client.post('/api/jobs/trigger', json={'job_id': 'parked', 'payload': 'hi', 'effort': 'high'})
     assert r.status_code == 202, r.text
-    assert seen == {'jid': 'quick', 'effort': 'high'}
+    assert seen == {'jid': 'parked', 'effort': 'high'}
 
 
 def test_rest_trigger_rejects_bad_effort(monkeypatch, tmp_path):
@@ -401,9 +408,13 @@ def test_rest_trigger_rejects_bad_effort(monkeypatch, tmp_path):
 
 
 def test_rest_jobs_gated_off_returns_501(monkeypatch, tmp_path):
-    """With swap disabled every /api/jobs surface is 501 (feature unsafe without swap)."""
+    """With swap disabled the park-path /api/jobs surfaces are 501 (unsafe without swap).
+
+    Note: the built-in 'quick' job runs on the parent-less SOLO driver and is accepted
+    regardless of ENABLE_STACK_SWAP, so the swap-gate is asserted with a park-path job id.
+    """
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
     client = _make_app(SimpleNamespace())
     assert client.get('/api/jobs').status_code == 501
     assert client.post('/api/jobs', json={'job_id': 'x'}).status_code == 501
-    assert client.post('/api/jobs/trigger', json={'job_id': 'quick'}).status_code == 501
+    assert client.post('/api/jobs/trigger', json={'job_id': 'parked'}).status_code == 501

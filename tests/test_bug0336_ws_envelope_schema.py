@@ -32,6 +32,8 @@ EXPECTED_MSG_TYPES = {
     'CLI_AGENT_OAUTH_MANUAL_CMD': 'cli_agent_oauth_manual_cmd',
     'CLI_AGENT_OAUTH_RECHECK': 'cli_agent_oauth_recheck', 'SET_AFK': 'set_afk',
     'EDIT_MESSAGE': 'edit_message', 'DELETE_MESSAGES': 'delete_messages',
+    # BUG_0496/0501/0502: solo quick-job edit/delete result response frames.
+    'DELETE_RESULT': 'delete_result', 'EDIT_RESULT': 'edit_result',
     'SELECT_AGENT': 'select_agent', 'SET_SESSION_NAME': 'set_session_name',
     'LOAD_SESSION': 'load_session', 'INJECT': 'inject', 'DISMISS_QUEUE': 'dismiss_queue',
     'EXPORT_SETTINGS': 'export_settings', 'IMPORT_SETTINGS': 'import_settings',

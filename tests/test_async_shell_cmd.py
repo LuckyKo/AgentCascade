@@ -1240,8 +1240,9 @@ class TestRealExecution:
                 f"Output '{expected}' not found in: {early_output}"
         else:
             # Poll for completion (a fixed sleep is too short under xdist load, and
-            # the tracking thread can reap the task from _tasks on cleanup).
-            deadline = time.time() + 30.0
+            # the tracking thread can reap the task from _tasks on cleanup). A real
+            # subprocess launch can stall >30s on a loaded box, so use a generous 60s.
+            deadline = time.time() + 60.0
             task = None
             rc = None
             all_output = []
@@ -1254,7 +1255,7 @@ class TestRealExecution:
                         all_output = list(task.stdout_lines) + (list(task.stderr_lines) if hasattr(task, 'stderr_lines') else [])
                     if completed:
                         break
-                assert time.time() < deadline, 'Task did not complete within 30s'
+                assert time.time() < deadline, 'Task did not complete within 60s'
                 time.sleep(0.1)
 
             assert rc == 0, f"Expected exit code 0, got {rc}"
