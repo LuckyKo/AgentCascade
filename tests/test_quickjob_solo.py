@@ -446,3 +446,68 @@ def test_resume_broadcasts_status_frame_clearing_is_halted(monkeypatch, patched_
     # The stream resumed into RUNNING, so it must read active — proves this is a genuine
     # un-halt, not a fake-idle that the client could mistake for completion.
     assert inst['holderA'].get('active') is True
+
+
+# ── BUG_0525: quick-job must NOT bump pool._run_generation ────────────
+
+
+def test_quickjob_ws_path_passes_bump_generation_false(monkeypatch, patched_mint):
+    """The WS quick-job path must pass bump_generation=False so a concurrent
+    agent's turn is not killed by a pool-global generation mismatch."""
+    captured = {}
+
+    def _capture(**kw):
+        captured.update(kw)
+
+    monkeypatch.setattr('agent_cascade.run_agent_unified.run_agent_thread_unified', _capture)
+    monkeypatch.setattr('agent_cascade.api_integration_pkg.runner.execute_agent_turn',
+                        lambda *a, **k: iter([]))
+    pool = _FakePool(holders=[])
+    pool.enqueue_message = lambda name, text: None
+
+    # Drive the WS path (send_queue + loop set → WS branch).
+    import queue as _q
+    send_q = _q.Queue()
+    loop = asyncio.new_event_loop()
+    try:
+        qs.run_solo_job(pool, _job_def(), {'text': 'hi'},
+                       send_queue=send_q, loop=loop)
+    finally:
+        loop.close()
+
+    assert 'bump_generation' in captured, 'WS quick-job must explicitly pass bump_generation'
+    assert captured['bump_generation'] is False, (
+        'WS quick-job must NOT bump the pool-global generation (BUG_0525)')
+
+
+def test_run_agent_thread_unified_gates_generation_bump():
+    """run_agent_thread_unified must only increment pool._run_generation
+    when bump_generation=True (default).  Fresh-instance callers (quick-job
+    solo, job driver WS) pass False to avoid killing concurrent turns."""
+    import types
+    from agent_cascade import run_agent_unified as rau
+
+    exec_ns = types.SimpleNamespace(_state_lock=threading.Lock(), active_stack=[])
+    pool = types.SimpleNamespace(
+        _run_generation=42,
+        stopped=False,
+        _execution=exec_ns,
+        _ws_send_queue=None,
+        _ws_loop=None,
+        _instance_threads={},
+        _instance_threads_lock=threading.Lock(),
+        instances={},
+    )
+
+    # Default (True) → bumps
+    rau.run_agent_thread_unified(
+        pool, 'x', None, {}, None, None,
+    )
+    assert pool._run_generation == 43, 'default bump_generation=True must bump'
+
+    # Explicit False → does NOT bump
+    rau.run_agent_thread_unified(
+        pool, 'x', None, {}, None, None,
+        bump_generation=False,
+    )
+    assert pool._run_generation == 43, 'bump_generation=False must NOT bump'

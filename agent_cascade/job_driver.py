@@ -774,6 +774,7 @@ def run_job(
                     loop=loop,
                     preserve_active_stack=True,
                     emit_done=False,
+                    bump_generation=False,
                 )
             else:
                 list(execute_agent_turn(pool, job_name, prompt, ui_cfg))

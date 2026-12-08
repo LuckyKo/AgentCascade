@@ -82,6 +82,7 @@ def run_agent_thread_unified(
     *,
     preserve_active_stack: bool = False,
     emit_done: bool = True,
+    bump_generation: bool = True,
 ) -> None:
     """Run the main agent through the unified ExecutionEngine.
 
@@ -125,7 +126,10 @@ def run_agent_thread_unified(
 
         # Increment run generation to signal old threads they've been superseded.
         # Old execution threads check this value and exit when it changes.
-        pool._run_generation += 1
+        # Fresh-instance callers (quick-job solo, job driver WS) pass
+        # bump_generation=False to avoid killing concurrent agents mid-turn.
+        if bump_generation:
+            pool._run_generation += 1
         current_generation = pool._run_generation
 
         # ── Store send_queue and loop on pool for sub-agent streaming ────

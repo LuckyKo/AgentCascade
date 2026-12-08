@@ -205,6 +205,7 @@ def run_solo_job(
                 loop=loop,
                 preserve_active_stack=True,
                 emit_done=False,
+                bump_generation=False,
             )
         else:
             from agent_cascade.api_integration_pkg.runner import execute_agent_turn
