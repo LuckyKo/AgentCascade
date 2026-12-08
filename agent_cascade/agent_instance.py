@@ -562,6 +562,13 @@ class AgentInstance:
     # like path resolution to queue warnings that are drained into tool results.
     _tool_warnings: List[str] = field(default_factory=list)  # Generic warning queue for tool responses
 
+    # Turn number at which the context-window capacity warning was last injected.
+    # The warning is emitted at most once per turn: the proactive post-tool/async check and
+    # the pre-LLM guard can each cross the warning threshold in the same turn, measuring a
+    # slightly different token count (e.g. 95.0% vs 95.1%), so the exact-string queue dedup
+    # cannot collapse them. -1 sentinel = none injected yet, so the first turn always fires.
+    _last_compression_warning_turn: int = field(default=-1)
+
     # ── Memory-Hint State (feature: memory_hint) ──────────────────────────────
     # Vault-relative paths of lessons already read via read_file; never re-hint a
     # memory in this set. All six fields below are mutated under _compression_lock; all
@@ -865,6 +872,7 @@ class AgentInstance:
             self._current_turn = 0
             self._pending_notifications = []
             self._tool_warnings = []
+            self._last_compression_warning_turn = -1
             self._cache_notifications = []
             # Memory-hint state resets with the session (feature: memory_hint).
             self._memories_read = set()

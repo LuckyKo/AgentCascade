@@ -287,7 +287,20 @@ class CompressionExecMixin:
         The warning is therefore delivered to the model AND persisted with the tool result
         (so it survives a JSONL reload) instead of mutating the last LLM message in place,
         which was invisible to the conversation log/UI and could be lost on a rebuild.
+
+        Injected at most once per turn: the proactive post-tool/async check and the pre-LLM
+        guard (``_check_and_trigger_compression``) can each cross the warning threshold within
+        one turn, each measuring a slightly different token count (e.g. 95.0% vs 95.1%), so the
+        exact-string dedup in ``_queue_tool_warning`` does not collapse them. The turn counter
+        (``_current_turn``, set once per run-loop iteration) is the cycle marker — if a warning
+        was already injected this turn, skip.
         """
+        turn = getattr(instance, '_current_turn', 0)
+        with instance._compression_lock:
+            if getattr(instance, '_last_compression_warning_turn', -1) == turn:
+                return
+            instance._last_compression_warning_turn = turn
+
         warning = (
             f"[SYSTEM WARNING: Context window at {usage_pct:.1f}% capacity "
             f"({current_tokens}/{max_tokens} tokens). "

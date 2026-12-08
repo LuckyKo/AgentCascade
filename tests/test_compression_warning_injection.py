@@ -54,6 +54,9 @@ def _make_engine():
         agent_class='Coder',
         _compression_lock=threading.RLock(),
         _tool_warnings=[],
+        # Turn state: run_loop sets _current_turn once per turn; the warning dedup gate reads it.
+        _current_turn=0,
+        _last_compression_warning_turn=-1,
         # First-turn cache state → the guard takes the full-recount path (_measure_usage).
         _last_actual_token_count=0,
         _allocated_max_input_tokens=0,
@@ -166,3 +169,60 @@ class TestForcePathInjectsWarningBeforeCompression:
         assert any(WARNING_PREFIX in w for w in warnings_at_force_call[-1]), (
             'The warning banner must be queued BEFORE force compression fires when a single '
             'result jumps context past both the 90% and 96% thresholds')
+
+
+def _warning_count(instance):
+    """Number of SYSTEM WARNING context-window banners currently in the tool-warning queue."""
+    return sum(1 for w in instance._tool_warnings if WARNING_PREFIX in w)
+
+
+class TestWarningDedupPerTurn:
+    """BUG_0522: at most one context-window warning per turn.
+
+    The proactive (post-tool) check and the pre-LLM guard each inject a banner, each measuring
+    a slightly different token count, so the exact-string dedup in ``_queue_tool_warning`` does
+    not collapse them — the live double-insert was ``95.0%`` followed by ``95.1%``. These tests
+    reproduce that with two near-identical-but-unequal banner values in one turn.
+    """
+
+    def test_two_checks_same_turn_inject_only_one_warning(self):
+        """Proactive check at 94% then the pre-LLM guard at 95% (same turn): the second must be
+        suppressed. The two banner strings differ (94.0% vs 95.0%), so the queue's exact-string
+        dedup alone would let both through — this is the reported bug."""
+        engine, pool, instance, patcher = _make_engine()
+
+        with patch.multiple(engine, **patcher), \
+             patch.object(engine, '_force_compression') as force:
+            engine._proactive_compression_check(
+                instance, _msgs_at(94), _msgs_at(94), None, check_label='post-tool')
+            # Both checks are below force (96) and proactive (95) triggers except 95 == proactive;
+            # keep it at 95 for the guard so it only does the warning injection path (line 190).
+            engine._check_and_trigger_compression(
+                instance, _msgs_at(95), _msgs_at(95), None)
+
+        assert _warning_count(instance) == 1, (
+            f'Exactly one context-window warning must be queued per turn, got '
+            f'{instance._tool_warnings!r}')
+        # The first-injected banner wins (the proactive one at 94%); the guard's 95% is suppressed.
+        assert _has_warning(instance, 94), (
+            'The first warning of the turn must be retained; the duplicate is dropped, not '
+            'the original')
+
+    def test_warning_reinjected_on_new_turn(self):
+        """Control: the gate is turn-scoped, not a permanent off-switch. After the turn advances,
+        a still-over-threshold context injects again."""
+        engine, pool, instance, patcher = _make_engine()
+
+        with patch.multiple(engine, **patcher), \
+             patch.object(engine, '_force_compression') as force:
+            engine._proactive_compression_check(
+                instance, _msgs_at(94), _msgs_at(94), None, check_label='post-tool')
+            assert _warning_count(instance) == 1
+
+            instance._current_turn += 1  # simulate the run loop advancing to the next turn
+            engine._check_and_trigger_compression(
+                instance, _msgs_at(95), _msgs_at(95), None)
+
+        assert _warning_count(instance) == 2, (
+            'A new turn must be allowed to inject the warning again; the gate is per-turn, not '
+            'per-session')
