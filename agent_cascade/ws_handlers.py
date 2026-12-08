@@ -1808,8 +1808,15 @@ class WsMessageHandler:
             from agent_cascade.agent_instance import ACTIVE_STATES, AgentState
             from agent_cascade.log import logger
 
-            # SAFEGUARD: Never allow terminating the root orchestrator
-            is_root = (inst is not None and inst.parent_instance is None)
+            # SAFEGUARD: Never allow terminating the session's root orchestrator.
+            # BUG_0505: identify the root by name (session_name), NOT by
+            # parent_instance is None — quick-job instances (job-quick_*) are also
+            # minted parentless (solo), so the parent check wrongly protected them
+            # from termination. Relies on the invariant session['session_name'] ==
+            # root instance name, which holds under ENABLE_STACK_SWAP (default ON).
+            # Legacy swap-OFF rename does not track this — see memory
+            # bug0505-quick-job-solo-parentless-breaks-root-guards.
+            is_root = (inst is not None and instance_name == self.session.get('session_name'))
 
             if is_root:
                 logger.warning(

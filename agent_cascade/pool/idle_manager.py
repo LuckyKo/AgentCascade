@@ -150,7 +150,9 @@ class IdleManager:
     their conversations cleared and dismissal callbacks fired for real-time UI tab removal.
 
     Safety rules:
-    - Never dismisses the main orchestrator (parent_instance is None)
+    - Never dismisses the main orchestrator (parent_instance is None), except
+      quick-job instances (job-quick_*) which are also parentless but must be
+      idle-reaped (BUG_0505)
     - Never dismisses active agents (in active_stack)
     - Never dismisses halted agents (intentionally paused)
     """
@@ -246,8 +248,11 @@ class IdleManager:
         if not inst:
             return False
 
-        # Never dismiss the main orchestrator (no parent)
-        if inst.parent_instance is None:
+        # Never dismiss the session's root orchestrator, but DO allow quick-job
+        # instances (job-quick_*) to be idle-dismissed (BUG_0505). Quick jobs are
+        # minted parentless (solo), so a bare parent_instance is None check wrongly
+        # protected them from idle reaping.
+        if inst.parent_instance is None and not instance_name.startswith('job-quick_'):
             return False
 
         # Read state, last_activity, and agent_class under same lock for consistency (prevents TOCTOU race)

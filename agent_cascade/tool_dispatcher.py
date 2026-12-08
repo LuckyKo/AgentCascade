@@ -871,8 +871,11 @@ class ToolDispatcher:
                 inst_obj = self.pool.instances.get(inst_name)
                 if inst_obj is None:
                     continue
-                # Skip root orchestrator(s) — no parent means top-level
-                if inst_obj.parent_instance is None:
+                # Skip the session root orchestrator(s) — no parent means top-level.
+                # BUG_0505: quick-job instances (job-quick_*) are also parentless
+                # (solo) but SHOULD be dismissible, so exclude that prefix here too
+                # (keeps this in sync with idle_manager._is_idle).
+                if inst_obj.parent_instance is None and not inst_name.startswith('job-quick_'):
                     continue
                 # Skip agents already in SLEEPING state (not idle, just resting)
                 if inst_obj.state == AgentState.SLEEPING:
