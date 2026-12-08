@@ -1324,7 +1324,97 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     from fastapi.responses import FileResponse, JSONResponse
 
     config = config or {}
-    app = FastAPI(title='AgentCascade API')
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _lifespan(_app):
+        # ── Startup (was @app.on_event('startup')) ──────────────────────
+        # Take over uvicorn's loggers now that uvicorn has applied its
+        # LOGGING_CONFIG (its dictConfig wipes handlers, so this cannot run earlier).
+        try:
+            install_uvicorn_log_bridge()
+        except Exception as e:  # noqa: BLE001 - logging setup must never block startup
+            logger.warning(f"uvicorn log bridge install failed (non-critical): {e}")
+
+        # Create the send queue against THIS loop before spawning the sender task so it is
+        # bound to the correct (current) event loop, not a stale one from create_app() time.
+        _get_send_queue()
+        asyncio.create_task(_sender_loop())
+        asyncio.create_task(_approval_loop())
+        # Quiet-period status heartbeat so a lost `done` frame cannot leave
+        # the UI stuck on "Generating..." until a page refresh.
+        asyncio.create_task(_idle_status_loop())
+        # Idle AFK re-nudge catch-up — re-checks the cooldown every tick so an
+        # idle agent is re-nudged on the 5-min cadence, not just once (restores pre-v0.2.81
+        # browser behavior). Reuses the same locked _afk_maybe_nudge, so no double-fire.
+        asyncio.create_task(_afk_nudge_loop())
+        # Periodic DNA-cohort accumulation pass — settings-gated,
+        # default OFF (idles), long-interval, runs the scan off-loop via to_thread and
+        # only PREPARES human-approve cut artifacts. Never commits/reloads/edits dna.py.
+        asyncio.create_task(_dna_cohort_loop())
+
+        # Start-on-boot: if the Telegram bridge toggle was persisted ON, start the
+        # in-process daemon thread now (uvicorn is serving, so the client can reach AC).
+        tg_sup = getattr(agent_pool, 'telegram_supervisor', None) if agent_pool else None
+        _bridge_on = tg_sup and getattr(getattr(agent_pool, 'settings', None), 'telegram_bridge_enabled', False)
+        if _bridge_on:
+            try:
+                tg_sup.start()
+            except Exception as e:
+                logger.warning(f"Telegram bridge start-on-boot failed (non-critical): {e}")
+
+        # Restart-complete notice (best-effort). The sentinel is set by
+        # restart_server_process() right before os.execl and inherited by this
+        # process. Pop it FIRST so a crash mid-notice can't poison a later boot; env
+        # vars don't survive a dead process, so there's no cross-boot leak (unlike a
+        # sentinel file).
+        if os.environ.pop('_AC_RESTART_IN_PROGRESS', None) is not None:
+            if _bridge_on:
+                try:
+                    tg_sup.notify_restart_complete('✅ Restart complete — the server is back up.')
+                except Exception as e:  # a failed notice must never break boot
+                    logger.debug(f"Telegram restart-complete notice failed (non-critical): {e}")
+
+        # Register dismissal callback for real-time UI tab removal when LLM calls dismiss_agent
+        if agent_pool and hasattr(agent_pool, 'on_dismissed'):
+            def _on_dismiss_callback(instance_name, log_path):
+                """Fire a state broadcast when an agent is dismissed (runs from tool thread).
+
+                Uses agent_pool._ws_loop to access the event loop set by run_agent_thread.
+                Handles all dismissals: both LLM-initiated (during active generation cycle)
+                and UI-initiated (via terminate_agent_instance handler).
+                """
+                ws_loop = getattr(agent_pool, '_ws_loop', None)
+                # Pass ws_loop explicitly: this callback runs from a worker thread with no
+                # running loop, so omitting the arg would fall back to "most recently created"
+                # queue, which may be bound to a DIFFERENT loop than ws_loop — reproducing the
+                # "Queue is bound to a different event loop" error this fix prevents.
+                _sq = _get_send_queue(ws_loop) if ws_loop else None
+                if ws_loop and not ws_loop.is_closed() and _sq:
+                    try:
+                        msg = {'type': 'dismissal', 'instance_name': instance_name}
+                        asyncio.run_coroutine_threadsafe(_sq.put(msg), ws_loop)
+                    except Exception as e:
+                        logger.debug(f"Dismissal callback failed (non-critical): {e}")
+                else:
+                    logger.warning(f"Dismissal broadcast skipped for {instance_name}: ws_loop={ws_loop}, closed={ws_loop.is_closed() if ws_loop else 'N/A'}, queue={'yes' if _sq else 'no'}")
+
+            agent_pool.on_dismissed(_on_dismiss_callback)
+
+        yield
+
+        # ── Shutdown (was @app.on_event('shutdown')) ────────────────────
+        if settings.ENABLE_STACK_SWAP and settings.SNAPSHOT_AUTOSAVE_ENABLED and agent_pool:
+            if not getattr(agent_pool, '_stack_saved_on_exit', False):
+                agent_pool._stack_saved_on_exit = True
+                try:
+                    from agent_cascade import snapshot
+                    await asyncio.to_thread(snapshot.snapshot_stack, agent_pool, trigger='shutdown')
+                except Exception as e:
+                    logger.warning('[STACK_SWAP] shutdown event autosave failed (non-fatal): %s', e)
+
+    app = FastAPI(title='AgentCascade API', lifespan=_lifespan)
 
     # Resolve the session's extra work folders (RO + RW) at REQUEST time so /api/file
     # can serve images that live in extra paths. It ALSO
@@ -2243,93 +2333,6 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
 
     # ── Background tasks ──────────────────────────────────────────────────
-
-    @app.on_event('startup')
-    async def startup():
-        # Take over uvicorn's loggers now that uvicorn has applied its
-        # LOGGING_CONFIG (its dictConfig wipes handlers, so this cannot run earlier).
-        # Removes uvicorn's stderr/stdout StreamHandlers (whose output AC captures as
-        # nameless WARNINGs) and routes its records through the app logger exactly once.
-        try:
-            install_uvicorn_log_bridge()
-        except Exception as e:  # noqa: BLE001 - logging setup must never block startup
-            logger.warning(f"uvicorn log bridge install failed (non-critical): {e}")
-
-        # Create the send queue against THIS loop before spawning the sender task so it is
-        # bound to the correct (current) event loop, not a stale one from create_app() time.
-        _get_send_queue()
-        asyncio.create_task(_sender_loop())
-        asyncio.create_task(_approval_loop())
-        # Quiet-period status heartbeat so a lost `done` frame cannot leave
-        # the UI stuck on "Generating..." until a page refresh.
-        asyncio.create_task(_idle_status_loop())
-        # Idle AFK re-nudge catch-up — re-checks the cooldown every tick so an
-        # idle agent is re-nudged on the 5-min cadence, not just once (restores pre-v0.2.81
-        # browser behavior). Reuses the same locked _afk_maybe_nudge, so no double-fire.
-        asyncio.create_task(_afk_nudge_loop())
-        # Periodic DNA-cohort accumulation pass — settings-gated,
-        # default OFF (idles), long-interval, runs the scan off-loop via to_thread and
-        # only PREPARES human-approve cut artifacts. Never commits/reloads/edits dna.py.
-        asyncio.create_task(_dna_cohort_loop())
-
-        # Start-on-boot: if the Telegram bridge toggle was persisted ON, start the
-        # in-process daemon thread now (uvicorn is serving, so the client can reach AC).
-        tg_sup = getattr(agent_pool, 'telegram_supervisor', None) if agent_pool else None
-        _bridge_on = tg_sup and getattr(getattr(agent_pool, 'settings', None), 'telegram_bridge_enabled', False)
-        if _bridge_on:
-            try:
-                tg_sup.start()
-            except Exception as e:
-                logger.warning(f"Telegram bridge start-on-boot failed (non-critical): {e}")
-
-        # Restart-complete notice (best-effort). The sentinel is set by
-        # restart_server_process() right before os.execl and inherited by this
-        # process. Pop it FIRST so a crash mid-notice can't poison a later boot; env
-        # vars don't survive a dead process, so there's no cross-boot leak (unlike a
-        # sentinel file).
-        if os.environ.pop('_AC_RESTART_IN_PROGRESS', None) is not None:
-            if _bridge_on:
-                try:
-                    tg_sup.notify_restart_complete('✅ Restart complete — the server is back up.')
-                except Exception as e:  # a failed notice must never break boot
-                    logger.debug(f"Telegram restart-complete notice failed (non-critical): {e}")
-
-        # Register dismissal callback for real-time UI tab removal when LLM calls dismiss_agent
-        if agent_pool and hasattr(agent_pool, 'on_dismissed'):
-            def _on_dismiss_callback(instance_name, log_path):
-                """Fire a state broadcast when an agent is dismissed (runs from tool thread).
-
-                Uses agent_pool._ws_loop to access the event loop set by run_agent_thread.
-                Handles all dismissals: both LLM-initiated (during active generation cycle)
-                and UI-initiated (via terminate_agent_instance handler).
-                """
-                ws_loop = getattr(agent_pool, '_ws_loop', None)
-                # Pass ws_loop explicitly: this callback runs from a worker thread with no
-                # running loop, so omitting the arg would fall back to "most recently created"
-                # queue, which may be bound to a DIFFERENT loop than ws_loop — reproducing the
-                # "Queue is bound to a different event loop" error this fix prevents.
-                _sq = _get_send_queue(ws_loop) if ws_loop else None
-                if ws_loop and not ws_loop.is_closed() and _sq:
-                    try:
-                        msg = {'type': 'dismissal', 'instance_name': instance_name}
-                        asyncio.run_coroutine_threadsafe(_sq.put(msg), ws_loop)
-                    except Exception as e:
-                        logger.debug(f"Dismissal callback failed (non-critical): {e}")
-                else:
-                    logger.warning(f"Dismissal broadcast skipped for {instance_name}: ws_loop={ws_loop}, closed={ws_loop.is_closed() if ws_loop else 'N/A'}, queue={'yes' if _sq else 'no'}")
-
-            agent_pool.on_dismissed(_on_dismiss_callback)
-
-    @app.on_event('shutdown')
-    async def shutdown():
-        if settings.ENABLE_STACK_SWAP and settings.SNAPSHOT_AUTOSAVE_ENABLED and agent_pool:
-            if not getattr(agent_pool, '_stack_saved_on_exit', False):
-                agent_pool._stack_saved_on_exit = True
-                try:
-                    from agent_cascade import snapshot
-                    await asyncio.to_thread(snapshot.snapshot_stack, agent_pool, trigger='shutdown')
-                except Exception as e:
-                    logger.warning('[STACK_SWAP] shutdown event autosave failed (non-fatal): %s', e)
 
     async def _sender_loop():
         """Global loop: reads from send_queue → broadcasts to all clients."""
