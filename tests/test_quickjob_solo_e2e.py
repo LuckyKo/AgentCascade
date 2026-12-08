@@ -184,10 +184,21 @@ def stubbed_leaves(monkeypatch):
                         (mirrors the run loop releasing their endpoints so the solo job
                         can take the freed slot) — this is what exposes defect (b).
     """
-    knobs = types.SimpleNamespace(run_mode='ok', park_halted=False, harvest='the answer')
+    knobs = types.SimpleNamespace(
+        run_mode='ok', park_halted=False, harvest='the answer',
+        # Backward-compatible extra knobs (defaults preserve the original behavior).
+        mint_fails=False,          # True -> create_main_agent_instance returns None
+        job_acquires_slot=False,   # True -> the stub mirrors execute_agent_turn taking the
+                                   # freed slot for the job and wiring sticky-slot fields so
+                                   # terminate_instance releases it (real job-occupies-slot path).
+        job_acquire_timeout=1.0,   # bounded slot_pool.acquire timeout for the job (s)
+        hang_event=None,           # threading.Event the job blocks on AFTER yielding (watchdog)
+    )
     minted = {'instances': []}
 
     def _create(pool=None, instance_name=None, system_message_content='', max_turns=None, **kw):
+        if knobs.mint_fails:
+            return None
         inst = _FakeInstance(pool, instance_name)
         pool.register(inst)
         minted['instances'].append(inst)
@@ -201,9 +212,25 @@ def stubbed_leaves(monkeypatch):
                 held = pool.instances.get(name)
                 if held is not None:
                     pool.release_permit(held)
+        if knobs.job_acquires_slot:
+            # Mirror execute_agent_turn's real endpoint acquisition: the job takes the freed
+            # slot and records sticky-slot fields, so the driver's finally->terminate_instance
+            # releases it (the real "job occupies the slot during its run" path).
+            job_inst = pool.instances.get(job_name)
+            if job_inst is not None:
+                rel = pool.slot_pool.acquire(
+                    instance_name=job_name, agent_class='t',
+                    timeout=knobs.job_acquire_timeout, pool=pool)   # plain TimeoutError on wedge
+                job_inst._slot_release = rel
+                job_inst._slot_key = SHARED_KEY
         if knobs.run_mode == 'raise':
             raise RuntimeError('simulated solo-turn crash')
         yield {'role': 'assistant', 'content': knobs.harvest}
+        if knobs.hang_event is not None:
+            # Watchdog scenario: the turn's executor blocks AFTER the first message, so the
+            # synchronous list(execute_agent_turn(...)) wedges and the driver's finally never
+            # runs; the resume-watchdog must clear the stranded halt set on its own thread.
+            knobs.hang_event.wait(10)
 
     monkeypatch.setattr('agent_cascade.api_integration.create_main_agent_instance', _create)
     monkeypatch.setattr('agent_cascade.api_integration_pkg.runner.execute_agent_turn', _run)
