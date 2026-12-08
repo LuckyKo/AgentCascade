@@ -391,7 +391,8 @@ def test_ui_cmd_quick_attaches_on_complete_under_running_loop(monkeypatch):
     handler, pool, *_ = _make_handler()
     captured = {}
 
-    def _fake_trigger(pool_, job_id, payload, ui_cfg=None, effort=None, on_complete=None):
+    def _fake_trigger(pool_, job_id, payload, ui_cfg=None, effort=None, on_complete=None,
+                      send_queue=None, loop=None):
         captured['on_complete'] = on_complete
         captured['effort'] = effort
         return 1
@@ -411,7 +412,8 @@ def test_ui_cmd_quick_omits_on_complete_without_running_loop(monkeypatch):
     handler, pool, *_ = _make_handler()
     captured = {}
 
-    def _fake_trigger(pool_, job_id, payload, ui_cfg=None, effort=None, on_complete=None):
+    def _fake_trigger(pool_, job_id, payload, ui_cfg=None, effort=None, on_complete=None,
+                      send_queue=None, loop=None):
         captured['on_complete'] = on_complete
         return 1
 

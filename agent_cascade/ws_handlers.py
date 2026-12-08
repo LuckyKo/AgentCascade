@@ -1645,7 +1645,7 @@ class WsMessageHandler:
 
         from agent_cascade import snapshot
         from agent_cascade.agent_identity import strip_birth_stamp
-        from agent_cascade.session_state_store import DEFAULT_SESSION_NAME, save_session_name
+        from agent_cascade.session_state_store import save_session_name
 
         display = _validate_session_display_name(data.get('name'))
         parked = None
