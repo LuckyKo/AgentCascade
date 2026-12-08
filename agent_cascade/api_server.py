@@ -1536,6 +1536,21 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             # first run and strands queued messages. (Boot-restore exception to the
             # "never blanket" rule, which is correct for runtime swaps.)
             snapshot.normalize_boot_restore_states(agent_pool)
+            # Post-restore halt sweep: the boot-time reconcile in shared_init ran
+            # BEFORE restore_fleet_snapshot repopulated _compression_halted from
+            # the envelope, so any previous-process strays are still set.  Re-run
+            # the sweep now that the sets are populated (BUG_0495 Part 2).
+            # Boot-only: force=True is unsafe during a runtime swap.
+            try:
+                from agent_cascade.pool.lifecycle import reconcile_stranded_halts
+                _reclaimed = reconcile_stranded_halts(agent_pool)
+                if _reclaimed:
+                    logger.info(
+                        '[INIT] Post-restore halt sweep reclaimed %d stranded compression halt(s)',
+                        _reclaimed)
+            except Exception as _halt_exc:
+                logger.warning(
+                    '[INIT] Post-restore halt sweep failed (non-fatal): %s', _halt_exc)
             # Only re-point when the seeded session name is gone. A still-valid
             # restored session (e.g. a non-root user session inside a paused stack) must
             # not be downgraded to the stack root. The common

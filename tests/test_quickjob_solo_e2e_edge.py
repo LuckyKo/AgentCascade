@@ -686,3 +686,47 @@ class TestQuickJobAdversarial:
             '[OVERLAP BUG] job1\'s finally un-halted a holder that job2 still needs suspended — '
             'the no-slot-stealing gate no longer protects job2\'s occupancy.'
         )
+
+
+# ── BUG_0495 Part 2: post-restore halt sweep ───────────────────────────
+
+
+def test_post_restore_sweep_reclaims_envelope_halts():
+    """After a crash-restart, restore_fleet_snapshot repopulates
+    _compression_halted from the envelope.  The boot-time reconcile in
+    shared_init runs BEFORE that restore, so those strays are never
+    reclaimed.  The post-restore sweep in create_app (BUG_0495 Part 2)
+    must clean them up.
+
+    This test simulates the post-restore state: a pool whose
+    _compression_halted was repopulated by envelope restore, then
+    runs reconcile_stranded_halts and asserts the strays are cleared.
+    """
+    pool = _HarnessPool(capacity=2)
+    holder = _FakeInstance(pool, 'CrashedHolder', state=AgentState.RUNNING)
+    pool.register(holder)
+
+    # Simulate: a previous process left this instance compression-halted.
+    # The envelope restore (snapshot.py:1710) would have repopulated it.
+    pool._compression_halted.add('CrashedHolder')
+    import threading as _t
+    pool._compression_wake_events['CrashedHolder'] = _t.Event()
+    pool._compression_halt_refcount['CrashedHolder'] = 1
+
+    # The post-restore sweep (api_server.py, after normalize_boot_restore_states).
+    reclaimed = reconcile_stranded_halts(pool)
+
+    assert reclaimed == 1, f'expected 1 reclamation, got {reclaimed}'
+    assert 'CrashedHolder' not in pool._compression_halted, (
+        'BUG_0495: post-restore sweep must clear the envelope-repopulated halt flag')
+    assert pool._compression_wake_events.get('CrashedHolder') is None, (
+        'BUG_0495: orphaned wake Event must be removed')
+    assert pool._compression_halt_refcount.get('CrashedHolder') is None, (
+        'BUG_0495: stale refcount must be cleaned up')
+
+
+def test_post_restore_sweep_is_noop_when_clean():
+    """A pool with no stranded halts (clean boot) must be a no-op."""
+    pool = _HarnessPool(capacity=2)
+    reclaimed = reconcile_stranded_halts(pool)
+    assert reclaimed == 0, 'clean pool must yield zero reclamations'
