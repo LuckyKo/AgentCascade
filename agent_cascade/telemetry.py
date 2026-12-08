@@ -7,6 +7,7 @@ loop detections, compressions) and persists them as JSONL for offline analysis.
 Each event is tagged with a config fingerprint so different framework configurations
 (prompts, sampling params, model selection) can be compared.
 """
+import atexit
 
 import collections
 import copy
@@ -323,6 +324,12 @@ class TelemetryCollector:
                 'timestamp': now_str,
             })
 
+        # Best-effort checkpoint on any interpreter exit (SIGTERM, normal exit,
+        # unhandled exception). Covers the hard-kill gap where record_session_end
+        # never runs. SIGKILL cannot be intercepted — the loss bound there is the
+        # periodic TELEMETRY_CHECKPOINT_EVENT_INTERVAL.
+        atexit.register(self._atexit_checkpoint)
+
     # ── Per-Session Continuity ───────────────────────────────────────────
 
     def _compute_session_identity(self, now_dt) -> tuple:
@@ -336,6 +343,12 @@ class TelemetryCollector:
         naming — the safety fallback that can never mint a traversal-capable
         path. Reading the persisted id is a pure config read with no pool
         dependency, so it is safe at construction time.
+
+        When no persisted id is available, probes for the most-recently-modified
+        keyed ``telemetry_<key>.jsonl`` file and continues it, so a restart that
+        lost the active-stack id does not silently start a zeroed fresh file.
+        The probe is safe under the per-session lock: if another process holds
+        the lock, ``_open_log_file`` degrades to a private timestamp file.
         """
         timestamp_id = now_dt.strftime('%Y%m%d_%H%M%S%f')
         stack_key = None
@@ -349,8 +362,42 @@ class TelemetryCollector:
         except Exception as e:
             _logger.warning('Telemetry could not resolve an active-stack key (%s); '
                             'falling back to timestamp naming', e)
+        if stack_key is None:
+            # Boot probe: no persisted id — find the most recent keyed file.
+            stack_key = self._probe_latest_keyed_file()
         session_id = stack_key if stack_key else timestamp_id
         return stack_key, session_id, self.log_dir / f'telemetry_{session_id}.jsonl'
+
+    def _probe_latest_keyed_file(self) -> str | None:
+        """Return the stack key of the most-recently-modified keyed telemetry file.
+
+        Scans ``self.log_dir`` for ``telemetry_<key>.jsonl`` files where *key*
+        matches :data:`_SESSION_KEY_RE` (i.e. not a timestamp-named file) and
+        returns the key with the newest mtime. Returns ``None`` when no keyed
+        file exists. Safe under concurrent access: the caller's
+        ``_open_log_file`` will degrade to a private file if the lock is held.
+        """
+        # Timestamp-named files use the format %Y%m%d_%H%M%S%f (e.g. 20240101_000000000000).
+        # Exclude them — they are legacy/fallback files, not keyed sessions.
+        _ts_re = re.compile(r'\d{8}_\d{12}')
+        best_key = None
+        best_mtime = 0.0
+        try:
+            for p in self.log_dir.glob('telemetry_*.jsonl'):
+                stem = p.name[len('telemetry_'):-len('.jsonl')]
+                if not _SESSION_KEY_RE.fullmatch(stem):
+                    continue  # skip non-alphanumeric stems
+                if _ts_re.fullmatch(stem):
+                    continue  # skip timestamp-named (legacy/fallback) files
+                mtime = p.stat().st_mtime
+                if mtime > best_mtime:
+                    best_mtime = mtime
+                    best_key = stem
+        except Exception as e:
+            _logger.warning('Telemetry boot probe failed: %s', e)
+        if best_key:
+            _logger.info('Telemetry boot probe: continuing keyed file %s', best_key)
+        return best_key
 
     def _open_log_file(self) -> bool:
         """Open ``self.log_path`` for appending under the cross-process lock.
@@ -2659,6 +2706,24 @@ class TelemetryCollector:
     def _write_event(self, event: Dict):
         """Append an event to the JSONL log; failures are logged, not raised (best-effort)."""
         self._write_to_file(event, raise_on_error=False)
+
+    def _atexit_checkpoint(self):
+        """Best-effort checkpoint written by the ``atexit`` hook on interpreter exit.
+
+        Covers the gap where ``record_session_end`` was never called (e.g. the
+        process received SIGTERM and the shutdown path did not run the full
+        session-end sequence). Idempotent: a no-op when the session already
+        ended or the file handle is closed.
+        """
+        try:
+            if getattr(self, '_session_ended', False):
+                return
+            if getattr(self, '_log_file', None) is None or self._log_file.closed:
+                return
+            self.write_checkpoint()
+            self._log_file.flush()
+        except Exception as e:
+            _logger.warning('atexit telemetry checkpoint failed: %s', e)
 
     def close(self):
         """Flush and close the log file handle and release the session lock."""
