@@ -613,3 +613,133 @@ def test_resume_wakes_parked_turn_loop_within_one_poll_tick():
         outcome['rel']()
     sim.join(timeout=5)
     assert not sim.is_alive(), 'sim turn-loop thread did not exit (no thread leak)'
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# (g) Resume → continuation — the resumed agent completes one more turn (the
+#     missing half of BUG_0521: wake latency + slot re-acquire are proven by the
+#     sibling test; this proves it actually RESPONDS after rejoining)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_resumed_turn_loop_completes_one_more_turn_after_resume(stubbed_leaves):
+    """BUG_0521 regression, continuation half. ``test_resume_wakes_parked_turn_loop_within_one_poll_tick``
+    proves the parked loop WAKES fast and RE-ACQUIRES its slot, but its sim loop stops at
+    re-acquire — it never turns the rejoin into a completed turn. That leaves the user-facing
+    contract (a quick job cooperatively halted a live stream; after the job the stream must
+    CONTINUE, not just sit resumed) unverified. This test drives the same REAL halt/resume
+    primitives (``halt_instances_by_names`` / ``resume_instances_by_names``) and the same
+    cooperative-park sim, but after re-acquiring the slot the sim runs ONE more turn through
+    the stubbed ``execute_agent_turn`` (no live LLM) and must produce assistant output.
+
+    It FAILS if the loop never wakes (wake Event dropped → backstop), never re-acquires the
+    slot, or re-acquires but cannot drive a turn to completion after resume — i.e. exactly the
+    "resumed but silent" symptom the fix must eliminate.
+    """
+    knobs, _ = stubbed_leaves
+    knobs.run_mode = 'ok'
+    knobs.harvest = 'post-resume reply'
+    POST_RESUME_TURN = 'follow-up after the quick job'
+
+    WAKE_BACKSTOP = 3.0   # far above the 1s poll tick + 0.5s threshold (see sibling test)
+
+    pool = _HarnessPool()
+    holder = _FakeInstance(pool, 'Coder_root', state=AgentState.RUNNING)
+    pool.register(holder)
+    pool.grant_permit(holder)
+    assert holder.instance_name in pool.slot_pool._running, \
+        '[TEST DEGRADED] holder never took the shared slot'
+
+    parked = threading.Event()
+    done = threading.Event()
+    outcome: dict = {}
+
+    def _sim_turn_loop():
+        # Mirrors engine/run_loop.py::_wait_for_compression_to_clear (fixed): on halt save KV
+        # + release the endpoint slot, park on the wake Event; after wake re-acquire the slot
+        # and restore KV, THEN continue the stream with one more turn. That continuation — not
+        # just rejoining the slot — is what this test uniquely asserts.
+        while holder.instance_name not in pool._compression_halted:
+            time.sleep(0.005)
+        wake = pool._compression_wake_events.get(holder.instance_name)
+        pool.release_permit(holder)          # save KV + yield the slot (run loop does both)
+        parked.set()
+        if wake is not None:
+            wake.wait(WAKE_BACKSTOP)         # fast path: resume.set() wakes us at once
+        else:
+            time.sleep(WAKE_BACKSTOP)        # no Event -> poll backstop (legacy behavior)
+        rel = pool.slot_pool.acquire(instance_name=holder.instance_name, agent_class='t',
+                                     timeout=5, pool=pool)
+        outcome['rel'] = rel
+        if rel is None:
+            done.set()                       # no slot -> cannot turn; assertion below fails
+            return
+        # Post-resume: the stream continues. Record the resume state (must be clear) and run
+        # one turn through the stubbed executor, harvesting the assistant reply.
+        outcome['still_halted_at_turn'] = holder.instance_name in pool._compression_halted
+        from agent_cascade.api_integration_pkg import runner
+        reply = None
+        try:
+            for msg in runner.execute_agent_turn(
+                    pool, holder.instance_name, POST_RESUME_TURN, None):
+                if isinstance(msg, dict) and msg.get('role') == 'assistant':
+                    reply = msg.get('content')
+            outcome['turn_completed'] = reply is not None
+            outcome['turn_output'] = reply
+        except BaseException as e:
+            outcome['turn_error'] = repr(e)
+        finally:
+            done.set()
+
+    sim = threading.Thread(target=_sim_turn_loop, daemon=True)
+    sim.start()
+
+    # The quick job cooperatively halts the holder (real primitive): tracks it, creates a wake Event.
+    halted = pool.halt_instances_by_names({'Coder_root'})
+    assert 'Coder_root' in halted and 'Coder_root' in pool._compression_halted, \
+        '[TEST DEGRADED] halt did not track the holder — the resume is vacuous'
+    assert holder.instance_name in pool._compression_wake_events, \
+        '[TEST DEGRADED] halt did not create a wake Event for the holder'
+
+    # Holder cooperatively parked: released its slot, sitting in its wait (not busy-looping).
+    assert parked.wait(5.0), \
+        '[TEST DEGRADED] turn loop never reached its wait — halt detection did not fire'
+    assert holder.instance_name not in pool.slot_pool._running, \
+        '[TEST DEGRADED] parked loop never released its slot permit'
+
+    # Complete the quick job: the real resume primitive drops the halt flag and signals the Event.
+    resumed = pool.resume_instances_by_names({'Coder_root'})
+    assert resumed == 1, 'resume did not account for the halted holder'
+
+    assert done.wait(WAKE_BACKSTOP + 2), (
+        '[BUG_0521] parked turn loop never completed its post-resume turn — either it never '
+        'woke (wake Event dropped) or it woke but could not rejoin/turn.'
+    )
+
+    # Requirement 4: the agent re-acquired the slot (it is a live holder again).
+    assert holder.instance_name in pool.slot_pool._running, (
+        f"[BUG_0521] resumed turn loop did not re-acquire its slot "
+        f"(in_running={holder.instance_name in pool.slot_pool._running})"
+    )
+    # The turn ran AFTER resume bookkeeping was clear — not while still halted.
+    assert outcome.get('still_halted_at_turn') is False, \
+        '[BUG_0521] post-resume turn executed while still compression-halted'
+    # Requirement 5 (KEY): the resumed agent produced assistant output for at least one turn.
+    assert 'turn_error' not in outcome, \
+        f"[BUG_0521] post-resume turn raised: {outcome.get('turn_error')}"
+    assert outcome.get('turn_completed') is True, \
+        '[BUG_0521] resumed turn loop re-acquired the slot but never completed a turn — ' \
+        'the "resumed but silent" symptom; the stream must respond after the quick job.'
+    assert outcome.get('turn_output') == knobs.harvest, \
+        f"[BUG_0521] post-resume turn produced wrong/empty output: {outcome.get('turn_output')!r}"
+
+    # Resume fully cleaned its halt bookkeeping and the wake Event.
+    assert 'Coder_root' not in pool._compression_halted and \
+        'Coder_root' not in pool._compression_wake_events, \
+        '[TEST DEGRADED] resume left halt bookkeeping or the wake Event behind'
+
+    # Cleanup: release the re-acquired permit and join the sim thread (no slot/thread leak).
+    if outcome.get('rel') is not None:
+        outcome['rel']()
+    sim.join(timeout=5)
+    assert not sim.is_alive(), 'sim turn-loop thread did not exit (no thread leak)'
