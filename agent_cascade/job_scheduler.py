@@ -102,10 +102,18 @@ def _parse_cron_field(raw: str, low: int, high: int) -> frozenset:
             # expand it to A..high stepping, else keep just the one value.
             end = high if '/' in part else start
         # Wrap day-of-week: cron accepts 7 == Sunday (0). Only for a 0-based field.
+        if low == 0 and end == 7:
+            # Range extends to 7 (Sunday alias): add start..high with step,
+            # plus 0 if 7 is in the stepped sequence.
+            v = start
+            while v <= high:
+                values.add(v)
+                v += step
+            if (7 - start) % step == 0:
+                values.add(0)
+            continue
         if low == 0 and start == 7:
             start = 0
-        if low == 0 and end == 7:
-            end = 0
         start = max(low, min(start, high))
         end = max(low, min(end, high))
         v = start

@@ -132,6 +132,30 @@ def test_parse_cron_dom_dow_or_semantics():
     assert seen_dom1 and seen_sunday
 
 
+def test_parse_cron_dow_range_with_7():
+    """Dow ranges containing 7 (Sunday alias) must expand correctly.
+
+    Vixie-cron: 7 == 0 == Sunday.  A range like 5-7 means Fri(5), Sat(6),
+    Sun(7→0) → {5, 6, 0}.  The old code mapped end=7→0 and produced an
+    empty or partial set.
+    """
+    from agent_cascade.job_scheduler import _parse_cron_field
+    # 5-7 → Fri, Sat, Sun → {5, 6, 0}
+    assert _parse_cron_field('5-7', 0, 6) == frozenset({5, 6, 0})
+    # 0-7 → all 7 days → {0, 1, 2, 3, 4, 5, 6}
+    assert _parse_cron_field('0-7', 0, 6) == frozenset({0, 1, 2, 3, 4, 5, 6})
+    # 6-7 → Sat, Sun → {6, 0}
+    assert _parse_cron_field('6-7', 0, 6) == frozenset({6, 0})
+    # Single 7 → Sunday → {0}
+    assert _parse_cron_field('7', 0, 6) == frozenset({0})
+    # 5-7/2 → Fri, Sun (step 2) → {5, 0}
+    assert _parse_cron_field('5-7/2', 0, 6) == frozenset({5, 0})
+    # 3-7/2 → Wed(3), Fri(5), Sun(7→0) → {3, 5, 0}
+    assert _parse_cron_field('3-7/2', 0, 6) == frozenset({3, 5, 0})
+    # 1-7/3 → Mon(1), Thu(4), Sun(7→0) → {1, 4, 0}
+    assert _parse_cron_field('1-7/3', 0, 6) == frozenset({1, 4, 0})
+
+
 # ---------------------------------------------------------------------------
 # JobScheduleStore
 # ---------------------------------------------------------------------------
