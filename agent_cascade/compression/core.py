@@ -12,7 +12,8 @@ from agent_cascade.compression.helpers import (_effective_review_retries,
                                                _refine_tool_call_boundary,
                                                build_consolidation_marker_message, build_marker_message,
                                                compute_discard_count, extract_l2_caption_from_marker,
-                                               extract_last_supervisor_task, extract_summary_from_marker,
+                                               extract_last_supervisor_task, extract_security_notes,
+                                               extract_summary_from_marker,
                                                get_marker_time_range,
                                                get_message_role, select_markers_for_consolidation)
 from agent_cascade.compression.result import CompressResult
@@ -1480,6 +1481,15 @@ def compress_context(
         # first message inside the marker — exactly what todo.md:143 warns against. When U0 is the
         # only task, this yields None and no section is emitted, which is correct.
         last_task = extract_last_supervisor_task(active_set[:target_discard_count])
+
+        # BUG_0525: deterministic carry-forward of security-relevant signals.
+        # The L1 summarizer prompt (COMPRESSION_PROMPT rule 5) asks the LLM to
+        # preserve them, but that is best-effort. This extracts the matching
+        # lines verbatim from the discarded window and appends them to the
+        # summary so they survive compression unconditionally.
+        _sec_notes = extract_security_notes(active_set[:target_discard_count])
+        if _sec_notes:
+            generated_summary = generated_summary + '\n\n' + _sec_notes
 
         marker_message = build_marker_message(
             generated_summary,

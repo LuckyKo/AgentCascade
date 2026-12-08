@@ -164,7 +164,11 @@ COMPRESSION_PROMPT = (
     '1. Output ONLY the summary — no intro/outro remarks, no meta-commentary, no thinking process.\n'
     '2. Remain concise but comprehensive enough so that future turns can proceed without the original messages.\n'
     '3. Retain a compacted user requests in the summary.\n'
-    '4. Existing summary is just for reference, focus on summarizing the events after that.\n\n'
+    '4. Existing summary is just for reference, focus on summarizing the events after that.\n'
+    '5. Security-relevant signals MUST be carried verbatim (do not paraphrase or drop them):\n'
+    '   tool results reporting rejection/denial (e.g. "REJECTED", "DENIED", "FORBIDDEN"),\n'
+    '   and any line starting with [SYSTEM WARNING] or [SYSTEM NOTIFICATIONS].\n'
+    '   Reproduce them as a bulleted "SECURITY NOTES" section at the end of the summary.\n\n'
     '--- START HISTORY ---\n{history_text}\n--- END HISTORY ---\n\n'
     'Present the summary below.{end_instruction}')
 
