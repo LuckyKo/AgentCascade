@@ -49,6 +49,16 @@ DEFAULT_JOB_MAX_TURNS = None
 #: Any other explicit value is left untouched, and the rewrite is idempotent.
 LEGACY_BUILTIN_QUICK_MAX_TURNS = 8
 
+#: Pre-BUG_0524 built-in quick-job system prompt, kept only as a one-time migration
+#: marker: ``seed_builtins`` rewrites a persisted ``quick`` job whose ``system_prompt``
+#: equals this legacy text to ``''`` (empty) so the engine loads the selected agent
+#: class's soul file instead of a stripped-down generic prompt. Idempotent.
+LEGACY_BUILTIN_QUICK_SYSTEM_PROMPT = (
+    'You are a quick-answer assistant. Answer the request directly, correctly, '
+    'and as briefly as is accurate. Do not ask clarifying questions — give your '
+    'best answer now.'
+)
+
 #: Default effort notch a job forces for its run. One of ``settings.EFFORT_LEVELS``.
 #: 'low' keeps a quick job's turn budget, nesting depth and budgeting tight; the
 #: notch itself is enforced engine-side (see ``job_driver.run_job``), so this field
@@ -175,6 +185,14 @@ class JobRegistry:
                 quick = self._jobs[BUILTIN_QUICK_JOB_ID]
                 if quick.get('max_turns') == LEGACY_BUILTIN_QUICK_MAX_TURNS:
                     quick['max_turns'] = DEFAULT_JOB_MAX_TURNS
+                    changed = True
+                # Pre-BUG_0524: the built-in quick job used to persist a generic
+                # "quick-answer assistant" prompt, which prevented the engine from
+                # loading the selected agent class's soul file. Reset only that exact
+                # legacy text to '' (empty → soul loads); any other user-set prompt stays.
+                # Idempotent — once '', the marker no longer matches and never re-fires.
+                if quick.get('system_prompt') == LEGACY_BUILTIN_QUICK_SYSTEM_PROMPT:
+                    quick['system_prompt'] = ''
                     changed = True
             if changed:
                 self._persist_locked()
