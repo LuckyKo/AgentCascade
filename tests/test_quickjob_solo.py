@@ -511,3 +511,45 @@ def test_run_agent_thread_unified_gates_generation_bump():
         bump_generation=False,
     )
     assert pool._run_generation == 43, 'bump_generation=False must NOT bump'
+
+
+# ── BUG_0526: WS /quick must forward send_queue + loop ─────────────────
+
+
+def test_ws_quick_forwards_send_queue_and_loop(monkeypatch):
+    """The WS /quick handler must forward send_queue and loop into
+    trigger_solo_quick so run_solo_job can send the BUG_0482 resume
+    heal-frame to the connected WebSocket client."""
+    import queue as _q
+    captured = {}
+
+    def _fake_trigger(pool, job_id, payload, ui_cfg=None, effort=None,
+                      *, on_complete=None, on_start=None,
+                      send_queue=None, loop=None):
+        captured['send_queue'] = send_queue
+        captured['loop'] = loop
+        return 1
+
+    monkeypatch.setattr('agent_cascade.quickjob_solo.trigger_solo_quick',
+                       _fake_trigger)
+
+    # Build a minimal WS handler with the attributes the /quick path touches.
+    from agent_cascade.ws_handlers import WsMessageHandler
+    handler = WsMessageHandler.__new__(WsMessageHandler)
+    handler.agent_pool = object()
+    handler.send_queue = _q.Queue()
+    handler._make_quick_on_complete = lambda loop: None
+    handler._make_quick_on_start = lambda loop: None
+
+    # Run inside an event loop so asyncio.get_running_loop() returns a real loop.
+    import asyncio
+
+    async def _drive():
+        handler._ui_cmd_quick('hello')
+
+    asyncio.run(_drive())
+
+    assert captured['send_queue'] is handler.send_queue, (
+        'WS /quick must forward send_queue to trigger_solo_quick (BUG_0526)')
+    assert captured['loop'] is not None, (
+        'WS /quick must forward a live event loop to trigger_solo_quick (BUG_0526)')

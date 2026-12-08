@@ -1210,7 +1210,8 @@ class WsMessageHandler:
             on_complete._loop = loop
         try:
             trigger_solo_quick(self.agent_pool, BUILTIN_QUICK_JOB_ID, {'text': text},
-                               effort=effort, on_complete=on_complete)
+                               effort=effort, on_complete=on_complete,
+                               send_queue=self.send_queue, loop=loop)
         except JobNotFound as e:
             logger.warning('/quick trigger rejected: %s', e)
             return f'⚠️ Quick job not available: {e}'
