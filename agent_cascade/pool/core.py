@@ -254,6 +254,15 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # _wait_for_compression_to_clear leaves at once instead of waiting out a poll tick.
         # Absent for names halted without it (halt_all_instances) — those poll as before.
         self._compression_wake_events: Dict[str, threading.Event] = {}
+        # Per-name reference counts behind the halt flags. A name stays suspended while
+        # its count is > 0; entry drops from _compression_halted / _halted_instances only
+        # when the count reaches 0. _compression_halt_refcount fixes overlapping jobs (two
+        # quick jobs sharing a holder: the second joins the halt, the first's release does
+        # not un-suspend it). _manual_halt_refcount fixes the ownership leak (a user/manual
+        # halt taken inside a job window survives the driver's finally, which now releases
+        # only its own ref). Both are maintained exclusively by the halt/resume primitives.
+        self._compression_halt_refcount: Dict[str, int] = {}
+        self._manual_halt_refcount: Dict[str, int] = {}
         self.terminated_instances: set = set()  # marked for immediate termination
 
         # ── terminate-tools (abort the in-flight tool batch, keep the run) ──────────
@@ -974,6 +983,8 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self._halted_instances.clear()
         self._compression_halted.clear()
         self._compression_wake_events.clear()
+        self._compression_halt_refcount.clear()
+        self._manual_halt_refcount.clear()
         if hasattr(self, '_instance_conversations'):
             self._instance_conversations.clear()
 

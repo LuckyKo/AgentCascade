@@ -30,6 +30,7 @@ import pytest
 
 from agent_cascade import settings
 from agent_cascade.agent_instance import AgentState
+from agent_cascade.pool.lifecycle import reconcile_stranded_halts
 from agent_cascade.quickjob_solo import STATUS_ERROR, STATUS_OK
 
 # Reuse the base suite's harness + knobs verbatim (single source of truth).
@@ -222,14 +223,6 @@ class TestQuickJobLifecycle:
 
 
 class TestQuickJobExternalTermination:
-    @pytest.mark.xfail(
-        reason='BUG_0523: external termination (generation mismatch) of the quick-job '
-               'worker skips run_solo_job\'s finally → the cooperative halt set is '
-               'stranded in _compression_halted with an orphaned wake Event and no '
-               'recovery. Expected to stay red until a recovery fires at a fixed point '
-               '(abandonment hook / boot reconcile / default-on watchdog).',
-        strict=True,
-    )
     def test_gen_mismatch_terminal_stop_must_not_strand_halt_set(self):
         """BUG_0523 contract pin — a stranded compression-halt must be recoverable.
 
@@ -263,8 +256,11 @@ class TestQuickJobExternalTermination:
             '[TEST DEGRADED] halt did not create a wake Event'
         pool.release_permit(holder)              # holder cooperatively parked (yielded slot)
 
-        # The worker is now generation-superseded and dies before its finally (watchdog off
-        # → no other resume source). This is the observable BUG_0523 post-mortem:
+        # Recovery at a fixed point outside the worker: the boot-reconcile hook sweeps
+        # stranded compression halts that a finally which never ran could not clear.
+        reconcile_stranded_halts(pool)
+
+        # The recovery reclaims the stranded halt BUG_0523 used to leave behind.
         assert 'Coder_root' not in pool._compression_halted, (
             'BUG_0523: holder stranded in _compression_halted after the quick-job worker was '
             'generation-superseded — the finally-resume never ran and nothing else recovered it.'
@@ -636,15 +632,6 @@ class TestQuickJobAdversarial:
     hardened — exactly what a regression pin should do.
     """
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason='Ownership leak: run_solo_job\'s finally resumes its halt SNAPSHOT even when '
-               'a member was re-halted mid-run by an unrelated actor (user Stop on that tab). '
-               'resume_instance unconditionally discards _halted_instances, so a halt the '
-               'driver does not own is silently dropped. Only halts that pre-date '
-               'halt_instances_by_names are protected (was_already_halted); halts taken '
-               'INSIDE the job window are not.',
-    )
     def test_manual_rehalt_during_window_not_clobbered_by_finally(self):
         """The driver's finally must resume ONLY what it owns. A member it halted, then
         which is independently re-halted mid-run, must stay halted after the finally."""
@@ -671,16 +658,6 @@ class TestQuickJobAdversarial:
             'user\'s intent.'
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason='Overlapping-job soundness gap: two quick jobs that halt the SAME holder '
-               'share one halt (halt_instances_by_names returns it excluded for the second, '
-               'so job2 does not own it). job1\'s finally un-halts the holder while job2 '
-               'still occupies the slot; the now-resumed holder is no longer compression-'
-               'halted, so the no-slot-stealing _is_head gate does not stop it from racing '
-               'job2. Correctness rests entirely on the serial job-worker serializing '
-               'dispatches — the primitive-level contract is unsound.',
-    )
     def test_overlapping_jobs_shared_holder_stays_halted_for_later_job(self):
         """job1 halts the holder; job2 (overlapping) needs it held while it runs; job1's
         finally must not un-halt a member another live job still depends on being suspended."""

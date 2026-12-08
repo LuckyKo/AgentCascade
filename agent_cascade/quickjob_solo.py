@@ -51,14 +51,18 @@ from agent_cascade.job_driver import (
 logger = _AppLoggerProxy()
 
 
+_WATCHDOG_DEFAULT_SECONDS = 120.0
+
+
 def _watchdog_ceiling() -> float:
     """Live ceiling from ``settings.QUICK_JOB_WATCHDOG_SECONDS`` (read per call so a
-    test or runtime knob change takes effect without re-import). Negative/missing -> 0
-    (watchdog disabled; the driver's ``finally`` remains the only wake source)."""
+    test or runtime knob change takes effect without re-import). A missing/unset value
+    falls back to ``_WATCHDOG_DEFAULT_SECONDS`` so the backstop is ALWAYS armed; an
+    explicit non-positive setting (0) still disables it (user opt-out)."""
     try:
-        value = float(getattr(settings, 'QUICK_JOB_WATCHDOG_SECONDS', 0.0) or 0.0)
+        value = float(getattr(settings, 'QUICK_JOB_WATCHDOG_SECONDS', _WATCHDOG_DEFAULT_SECONDS))
     except (TypeError, ValueError):
-        return 0.0
+        return _WATCHDOG_DEFAULT_SECONDS
     return value if value > 0 else 0.0
 
 
@@ -167,12 +171,17 @@ def run_solo_job(
                 logger.exception('[QUICKJOB] effort override failed for %r', job_name)
 
         # Compute and cooperative-halt the endpoint competitors (holders + waiters).
+        # Keep halted as the FULL claim set so the finally releases every name this job
+        # claimed (incl. holders another job joined); the refcounted primitive clears each
+        # halt flag only at its own reference count reaching 0, and a name this job never
+        # gained a compression ref on (pre-existing manual halt) is skipped.
         halted = resolve_halt_set(pool, job_name, job_agent_class)
         if halted:
             newly = pool.halt_instances_by_names(halted)
-            halted = newly  # resume exactly what we halted (preserve pre-existing manual halts)
-            if halted:
-                watchdog = _start_resume_watchdog(pool, halted)
+            if newly:
+                # Watchdog backstop keyed on this job's fresh halts; it releases exactly
+                # these names through the refcount-aware primitive (its own reference only).
+                watchdog = _start_resume_watchdog(pool, newly)
 
         if on_start is not None:
             try:

@@ -266,17 +266,29 @@ class LifecycleMixin:
 
         for inst_name in self.instances:
             if inst_name not in skip:
+                if inst_name in self._compression_halted:
+                    # Already compression-halted — join by incrementing the shared ref
+                    # so the matching release in resume_all_instances stays balanced.
+                    self._compression_halt_refcount[inst_name] = self._compression_halt_refcount.get(inst_name, 0) + 1
+                    continue
                 was_already_halted = inst_name in self._halted_instances  # check per-instance only, not global pause
                 self.halt_instance(inst_name)
                 # Only track instances that weren't already halted — preserves manual halts
                 if not was_already_halted:
                     self._compression_halted.add(inst_name)
+                    self._compression_halt_refcount[inst_name] = 1
 
     def resume_all_instances(self):
-        """Resume only the instances that were halted by forced compression (not manual halts)."""
+        """Resume only the instances that were halted by forced compression (not manual halts).
+
+        Names that pre-existed as manual halts were never added to ``_compression_halted``
+        (the ``was_already_halted`` guard), so they are never touched here. ``resume_instance``
+        releases one reference; the halt flag is cleared only when the last holder lets go.
+        """
         for inst_name in list(self._compression_halted):
             self.resume_instance(inst_name)
         self._compression_halted.clear()
+        self._compression_halt_refcount.clear()
 
     def halt_instances_by_names(self, inst_names) -> set:
         """Halt exactly the given instances (cooperative compression-halt semantics).
@@ -293,33 +305,59 @@ class LifecycleMixin:
         """
         halted_now = set()
         for inst_name in inst_names:
-            if not inst_name or inst_name in self._compression_halted:
+            if not inst_name:
+                continue
+            if inst_name in self._compression_halted:
+                # Already compression-halted (by another quick job or this one): JOIN the
+                # shared halt by taking another reference, so this caller's later release
+                # does not un-suspend a holder another live job still depends on (Bug 3).
+                # Not reported in the return set — only the first job newly halts it.
+                self._compression_halt_refcount[inst_name] = self._compression_halt_refcount.get(inst_name, 0) + 1
                 continue
             was_already_halted = inst_name in self._halted_instances
             self.halt_instance(inst_name)
             if not was_already_halted:
                 self._compression_halted.add(inst_name)
+                self._compression_halt_refcount[inst_name] = 1
                 self._compression_wake_events[inst_name] = threading.Event()
                 halted_now.add(inst_name)
         return halted_now
 
     def resume_instances_by_names(self, inst_names) -> int:
-        """Resume exactly the given compression-halted instances (mirror of halt_...by_names).
+        """Release exactly the given compression-halted instances (mirror of halt_...by_names).
 
-        Drops each name from both ``_compression_halted`` and ``_halted_instances``
-        (via ``resume_instance``), so the run loop stops waiting and re-acquires its
-        slot / restores KV in its own ``finally``. Idempotent: a name not present is a
-        no-op, so it is safe to call more than once (success, failure, and timeout
-        all fire the same unconditional resume). Never raises per-name so one fault
-        cannot strand the rest. Returns the number of names actually resumed.
+        Reference-counted: each name carries one reference per caller that halted it (a
+        second job halting an already-halted holder joins it). We drop ONE reference per
+        name here; the halt flags (``_compression_halted`` + ``_halted_instances``) and the
+        wake Event are cleared only when the last reference goes (Bug 3: job1's finally
+        must not un-suspend a holder job2 still relies on). The manual-halt flag is cleared
+        via ``resume_instance`` (itself refcounted), so a user halt taken inside the job
+        window survives this release (Bug 2). A name with no remaining compression
+        reference is skipped (already resumed by a blanket clear) so a redundant release
+        can never clobber an unrelated halt. Idempotent and never raises per-name. Returns
+        the number of names this call actually acted on.
         """
         resumed = 0
         for inst_name in inst_names:
             if not inst_name:
                 continue
             try:
-                self.resume_instance(inst_name)
+                if self._compression_halt_refcount.get(inst_name, 0) <= 0:
+                    # No compression ownership left to release (already resumed by a
+                    # blanket clear, or never halted) — skip, do not touch halt flags.
+                    continue
+                remaining = self._compression_halt_refcount[inst_name] - 1
+                if remaining > 0:
+                    # Another live job still needs this holder suspended — drop only our
+                    # reference and leave every halt flag and the wake Event intact.
+                    self._compression_halt_refcount[inst_name] = remaining
+                    resumed += 1
+                    continue
+                # Last holder: release compression ownership, then our manual ref (cleared
+                # only at manual refcount 0), then wake any parked run loop.
+                self._compression_halt_refcount.pop(inst_name, None)
                 self._compression_halted.discard(inst_name)
+                self.resume_instance(inst_name)
                 # Signal the parked turn loop only AFTER dropping the halt flag, so its
                 # post-wake re-check of _compression_halted sees it cleared and exits at once.
                 wake = self._compression_wake_events.pop(inst_name, None)
@@ -748,6 +786,8 @@ class LifecycleMixin:
             self.children.clear()
         self._halted_instances.clear()
         self._compression_halted.clear()
+        self._compression_halt_refcount.clear()
+        self._manual_halt_refcount.clear()
         # Keep unified's active_stack_clear() — temp removed it but unified still needs it
         if hasattr(self, 'active_stack_clear'):
             self.active_stack_clear()
@@ -845,3 +885,39 @@ class LifecycleMixin:
         finally:
             # Restore dismissal callbacks
             self._on_dismissed_callbacks = _callbacks
+
+
+def reconcile_stranded_halts(pool) -> int:
+    """Boot-recovery sweep for stranded compression halts (BUG_0523 backstop).
+
+    ``run_solo_job`` cooperative-halts endpoint competitors via
+    ``pool.halt_instances_by_names`` and releases them in a ``finally``. If the worker dies
+    at the interpreter/C level (a generation-superseded thread kill — BUG_0523) that
+    ``finally`` never runs, leaving holders stranded in ``_compression_halted`` with orphaned
+    wake Events and no live owner; the idle gate then mis-reads the fleet as wedged and no
+    remaining job will ever resume them. Refcounting cannot help a ``finally`` that never
+    executes, so recovery must fire at a fixed point outside the worker: invoke this once at
+    pool startup / daemon boot (see shared_init.configure_and_start_pool). It force-clears
+    every remaining compression halt — the halt flag, the backing manual-halt flag, the
+    refcount, and the wake Event — so the fleet starts clean. Returns the number of names
+    reclaimed; best-effort and never raises per-name.
+    """
+    # Union of every name that could be stranded: the halt set plus any orphaned wake
+    # Event key (a crashed owner may leave the Event without its flag).
+    stranded = set(getattr(pool, '_compression_halted', set()))
+    stranded |= set(getattr(pool, '_compression_wake_events', {}))
+    reclaimed = 0
+    for name in stranded:
+        try:
+            # force=True: this is a boot fixed-point, not a per-holder release, so clear
+            # the manual-halt flag unconditionally and let the reclaimed holder rejoin.
+            pool.resume_instance(name, force=True)
+            pool._compression_halted.discard(name)
+            pool._compression_halt_refcount.pop(name, None)
+            wake = pool._compression_wake_events.pop(name, None)
+            if wake is not None:
+                wake.set()
+            reclaimed += 1
+        except Exception:
+            logger.exception('[HALT] reconcile_stranded_halts failed for %r', name)
+    return reclaimed

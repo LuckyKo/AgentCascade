@@ -119,6 +119,8 @@ class _HarnessPool(LifecycleMixin, SlotsMixin):
         self._halted_instances = set()
         self._compression_halted = set()
         self._compression_wake_events = {}
+        self._compression_halt_refcount = {}
+        self._manual_halt_refcount = {}
         self._pool_lock = threading.RLock()
         self._children_lock = threading.RLock()
         self._queue_lock = threading.RLock()

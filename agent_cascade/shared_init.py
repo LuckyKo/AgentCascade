@@ -292,6 +292,17 @@ def configure_and_start_pool(agent_pool, idle_timeout: Optional[float],
         if startup_cfg and hasattr(agent_pool, '_save_pool_settings'):
             agent_pool._save_pool_settings()  # Persist the explicitly-overridden values
 
+    # Boot-recovery sweep: clear any compression halts stranded by a previous process or a
+    # quick-job worker that died before its finally (BUG_0523), before background services
+    # observe fleet state. Best-effort; a failure here must not abort boot.
+    try:
+        from agent_cascade.pool.lifecycle import reconcile_stranded_halts
+        reclaimed = reconcile_stranded_halts(agent_pool)
+        if reclaimed:
+            logger.info('[INIT] Reconciled %d stranded compression halt(s) at boot', reclaimed)
+    except Exception as e:
+        logger.warning('[INIT] Boot halt reconcile failed (non-fatal): %s', e)
+
     try:
         agent_pool.start()
         logger.debug('[INIT] AgentPool background services started')

@@ -333,12 +333,36 @@ class SlotsMixin:
     # (internal helpers used by compression handler and REST endpoints)
 
     def halt_instance(self, instance_name: str):
-        """Halt a specific instance (per-instance tracking)."""
+        """Halt a specific instance (per-instance tracking, reference-counted).
+
+        Each halt is a claim on ``instance_name``; it stays halted until every holder
+        releases (``resume_instance``). A name halted by a quick-job driver AND re-halted
+        by a user mid-window has two holders, so the driver's release leaves it halted.
+        """
+        self._manual_halt_refcount[instance_name] = self._manual_halt_refcount.get(instance_name, 0) + 1
         self._halted_instances.add(instance_name)
 
-    def resume_instance(self, instance_name: str):
-        """Resume a halted instance."""
-        self._halted_instances.discard(instance_name)
+    def resume_instance(self, instance_name: str, *, force: bool = False):
+        """Release one halt holder (per-instance tracking).
+
+        With ``force=False`` (default) this releases a single reference: the halt flag
+        (``_halted_instances``) is cleared ONLY when the last holder lets go, so a halt
+        this caller does not own — e.g. a user Stop applied inside a quick-job window —
+        survives. ``force=True`` ignores the refcount and clears the halt unconditionally
+        (used by explicit stop/reset endpoints that must always un-halt). A name with no
+        recorded refcount is treated as a single holder, so plain halt→resume pairs and
+        boot-style clears still clear cleanly.
+        """
+        if force:
+            self._manual_halt_refcount.pop(instance_name, None)
+            self._halted_instances.discard(instance_name)
+            return
+        count = max(self._manual_halt_refcount.get(instance_name, 1) - 1, 0)
+        if count <= 0:
+            self._manual_halt_refcount.pop(instance_name, None)
+            self._halted_instances.discard(instance_name)
+        else:
+            self._manual_halt_refcount[instance_name] = count
 
     # ── terminate-tools (abort the in-flight tool batch, keep the run) ──────────────
     #
