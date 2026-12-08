@@ -731,8 +731,10 @@ def run_job(
             'system_message_content': (job_def.get('system_prompt') or ''),
             'max_turns': job_def.get('max_turns'),
         }
-        if job_agent_class != 'orchestrator':
-            mint_kwargs['agent_class'] = job_agent_class
+        # Always forward the resolved class (see quickjob_solo.run_solo_job / BUG_0524).
+        # The prior guard skipped 'orchestrator' and relied on create_main_agent_instance's
+        # own default, a constant independent of the user's selection that can drift.
+        mint_kwargs['agent_class'] = job_agent_class
         created = create_main_agent_instance(**mint_kwargs)
         if created is None:
             logger.error('[JOB] failed to mint instance for job %r', job_id)

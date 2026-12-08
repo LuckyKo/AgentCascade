@@ -18,6 +18,9 @@ file proves the wiring end-to-end.
 import threading
 import types
 
+import pytest
+from unittest.mock import MagicMock
+
 from agent_cascade.agent_instance import AgentState
 from agent_cascade.api_integration import create_main_agent_instance
 
@@ -121,3 +124,60 @@ def test_explicit_prompt_wins_over_soul(tmp_path):
     assert MARKER not in content, (
         f'explicit prompt path must not load the class soul; found marker in {content!r}'
     )
+
+
+# ── BUG_0524: the quick job must mint the SELECTED agent class, not a silent default ──
+#
+# run_solo_job resolves job_agent_class (job_def, else settings.QUICK_JOB_AGENT_CLASS,
+# else 'generalist') and mints via create_main_agent_instance. A guard used to SKIP
+# passing agent_class when the resolved class was 'orchestrator', so the minted class
+# depended on create_main_agent_instance's separate default instead of the selection —
+# and the endpoint halt set could therefore resolve against a different class than the
+# instance actually runs as (BUG_0524: wrong endpoint halted). The resolved class must
+# reach BOTH the mint and resolve_halt_set, for every selection.
+
+
+@pytest.mark.parametrize('selected', ['coder', 'orchestrator', 'generalist'])
+def test_solo_quick_job_mints_selected_class_and_halts_its_endpoint(monkeypatch, selected):
+    """The resolved class is forwarded to BOTH create_main_agent_instance and
+    resolve_halt_set — including 'orchestrator', the value the old guard dropped.
+    """
+    import agent_cascade.quickjob_solo as qs
+
+    monkeypatch.setattr(qs.settings, 'QUICK_JOB_AGENT_CLASS', selected)
+
+    minted = {}
+
+    def _fake_create(**kwargs):
+        minted.update(kwargs)
+        return types.SimpleNamespace(instance_name=kwargs['instance_name'])
+    monkeypatch.setattr(
+        'agent_cascade.api_integration.create_main_agent_instance', _fake_create)
+
+    halt_calls = []
+
+    def _fake_resolve(pool, job_name, job_agent_class):
+        halt_calls.append(job_agent_class)
+        return set()  # no endpoint contention -> halt/resume blocks are skipped
+    monkeypatch.setattr(qs, 'resolve_halt_set', _fake_resolve)
+
+    # Neutralize the LLM turn + harvest so only the class-threading contract runs.
+    monkeypatch.setattr(
+        'agent_cascade.api_integration_pkg.runner.execute_agent_turn',
+        lambda *a, **k: [])
+    monkeypatch.setattr(qs, '_harvest_last_assistant', lambda pool, name: 'done')
+
+    pool = MagicMock()
+    result = qs.run_solo_job(
+        pool, {'job_id': 'job-quick_524', 'system_prompt': ''}, payload='do the thing')
+
+    assert result['status'] == qs.STATUS_OK
+    # Mint received the selected class explicitly — never omitted, never defaulted.
+    assert minted.get('agent_class') == selected, (
+        f'quick job minted with {minted.get('agent_class')!r} instead of the selected '
+        f'{selected!r}: the resolved class was not forwarded to create_main_agent_instance')
+    # Endpoint contention is resolved for the SAME class the instance runs as.
+    assert halt_calls == [selected], (
+        f'resolve_halt_set called with {halt_calls!r}; expected it to halt the '
+        f'{selected!r} endpoint slot')
+    pool.terminate_instance.assert_called_once()
