@@ -205,30 +205,28 @@ def _handle_enable_async_shell_console_window(ui_cfg: dict, agent_pool: Optional
             _logger.warning(f"Failed to set async shell console window toggle: {e}")
 
 
-@register_config_handler('max_parallel_agents')
-def _handle_max_parallel_agents(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Update max parallel agents and resize the thread pool executor."""
+def _apply_max_workers(agent_pool: Any, raw) -> None:
+    """Shared body for max_parallel_agents / max_workers (identical except source key)."""
     from agent_cascade.log import logger as _logger
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg['max_parallel_agents'])
+        val = int(raw)
         agent_pool.settings.max_workers = max(1, val)
         if hasattr(agent_pool, '_async_registry'):
             agent_pool._async_registry.resize_executor(agent_pool.settings.max_workers)
         else:
             _logger.debug('[THREAD_POOL] resize skipped — no _async_registry on pool')
+
+
+@register_config_handler('max_parallel_agents')
+def _handle_max_parallel_agents(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Update max parallel agents and resize the thread pool executor."""
+    _apply_max_workers(agent_pool, ui_cfg['max_parallel_agents'])
 
 
 @register_config_handler('max_workers')
 def _handle_max_workers(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Alias for max_parallel_agents — update max workers directly (for import compatibility)."""
-    from agent_cascade.log import logger as _logger
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg['max_workers'])
-        agent_pool.settings.max_workers = max(1, val)
-        if hasattr(agent_pool, '_async_registry'):
-            agent_pool._async_registry.resize_executor(agent_pool.settings.max_workers)
-        else:
-            _logger.debug('[THREAD_POOL] resize skipped — no _async_registry on pool')
+    _apply_max_workers(agent_pool, ui_cfg['max_workers'])
 
 
 @register_config_handler('auto_continue')
