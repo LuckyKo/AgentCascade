@@ -15,7 +15,7 @@ import time
 from collections import deque  # Rolling buffer for cache pool
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, List, Optional, Set, Tuple
 
 from agent_cascade.llm.schema import SYSTEM, Message
 from agent_cascade.settings import (
