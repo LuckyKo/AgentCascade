@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.3.1'
+DNA_VERSION: str = '1.3.2'
 
 # ── Available Tools Registry ────────────────────────────────────────────────
 # Master list of ALL tools that agents can use. Toggle True/False to enable/disable
@@ -461,7 +461,11 @@ AUTO_SKILL_REFLECTION_PROMPT = (
     '### 3. Propose new skills (only if warranted)\n'
     'If you discover a non-obvious, particularly useful and reusable pattern or procedure that the loaded skills did not cover, propose '
     'a new skill by calling `propose_skill`.\n'
-    '### 4. Optionally leave a project memory for any non-obvious failure or gotcha worth avoiding next time (see Self-Augmentation)\n'
+    '### 4. Distill lessons from failures and corrections\n'
+    'For each non-obvious failure, error, or correction in this run, write a concise one-paragraph '
+    'lesson: (a) what went wrong, (b) root cause, (c) what to do differently next time. '
+    'Save it to the project `.agent_lessons/` vault using the `project-memory-writing` frontmatter '
+    '(name, description, tags). One file per distinct lesson; skip if nothing genuinely new emerged.\n'
     '### 5. If you noticed any bugs/issues/unnecessary friction with the AgentCascade tooling/helper systems, log them using the established bug tracking methods.\n\n'
     '### Skill creation guide\n\n{skill_creator_body}\n')
 

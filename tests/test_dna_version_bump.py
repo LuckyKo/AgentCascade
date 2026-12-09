@@ -36,6 +36,9 @@ _KNOWN_DNA_PAIRS = {
     # 1.3.1: compression prompt noise-exclusion rule (drop SYSTEM NOTIFICATIONS,
     # MEMORY HINT, context warnings). PATCH bump; hash changed.
     ('1.3.1', '858f57dbd2f80a9c'): 'compression prompt: drop transient system noise',
+    # 1.3.2: BUG_0509 Option A — strengthen reflection step 4 into explicit
+    # lesson-distillation instruction (what went wrong / root cause / do differently).
+    ('1.3.2', '5e625aabd26bf54b'): 'BUG_0509 reflection: explicit lesson-distillation step',
 }
 
 
