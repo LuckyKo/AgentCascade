@@ -544,3 +544,107 @@ def test_reconstruct_matches_prepare_cut_layout(tmp_path):
     assert rebuilt.status == 'PENDING'
     # the reconstructed check command must actually be runnable against the staged patch
     assert os.path.exists(rebuilt.patch_path)
+
+
+# ── BUG_0512 — P2 model-mix parity gate + primary-stratum reporting ─────────
+
+def test_p2_threshold_keys_present():
+    """The two new gate keys exist with the framework values (single source)."""
+    assert dc.GATE_THRESHOLDS['P2_min_stratum_N'] == 10.0
+    assert dc.GATE_THRESHOLDS['P2_mix_l1_cap'] == 0.50
+
+
+def test_p2_mix_no_like_model_stratum():
+    """R1: no shared model clears P2_min_stratum_N in BOTH arms -> that failure."""
+    cand = _row(model_mix={'m1': 5, 'm2': 5})      # m1 shared but only 5 calls
+    base = _row(model_mix={'m1': 100})
+    assert dc._evaluate_p2_mix(cand, base, dc.GATE_THRESHOLDS) == ['P2:no-like-model-stratum']
+
+
+def test_p2_mix_like_model_stratum_ok():
+    """R1: a shared model with enough N in both arms passes R1 (and identical
+    mixes give L1=0, so the whole check returns clean). Boundary: exactly
+    P2_min_stratum_N (10) in both arms clears it (>=, not >)."""
+    base = _row(model_mix={'m1': 100, 'm2': 100})
+    cand = _row(model_mix={'m1': 100, 'm2': 100})
+    assert dc._evaluate_p2_mix(cand, base, dc.GATE_THRESHOLDS) == []
+    edge = _row(model_mix={'m1': 10})
+    assert dc._evaluate_p2_mix(edge, _row(model_mix={'m1': 10}), dc.GATE_THRESHOLDS) == []
+
+
+def test_p2_mix_divergence_over_cap():
+    """R2: shares a like-model stratum (R1 passes) but arm mixes diverge past
+    the cap (L1=0.80) -> mix-divergence failure."""
+    cand = _row(model_mix={'m1': 10, 'm2': 90})
+    base = _row(model_mix={'m1': 90, 'm2': 10})
+    fails = dc._evaluate_p2_mix(cand, base, dc.GATE_THRESHOLDS)
+    assert len(fails) == 1 and fails[0].startswith('P2:mix-divergence>cap')
+
+
+def test_p2_mix_divergence_under_cap():
+    """R2 control: a distinct-but-close mix (L1=0.10) stays under the cap."""
+    cand = _row(model_mix={'m1': 60, 'm2': 40})
+    base = _row(model_mix={'m1': 70, 'm2': 30})
+    assert dc._evaluate_p2_mix(cand, base, dc.GATE_THRESHOLDS) == []
+
+
+def test_run_gate_p2_mix_confounded_holds():
+    """A confounded cohort HOLDs on the P2-mix rule alone (hard gates pass) and
+    can never reach READY/CUT even when the PHASE-2 flags are asserted."""
+    cand = _row(model_mix={'m1': 10, 'm2': 90})  # diverges from BASELINE (L1=0.80)
+    base = _row(model_mix={'m1': 90, 'm2': 10})
+    dec = dc.run_gate(cand, base, dc.GATE_THRESHOLDS,
+                      candidate_diff_ready=True, single_variable=True)
+    assert dec.status == dc.HOLD
+    assert any(f.startswith('P2:mix-divergence>cap') for f in dec.failing)
+
+
+def test_run_gate_p2_mix_clean_proceeds_to_hard_gates():
+    """Combined R1+R2 pass -> cohort proceeds past P2 into the hard gates (READY)."""
+    cand = _row(model_mix={'m1': 60, 'm2': 40})  # L1=0.10 vs BASELINE
+    assert dc.run_gate(cand, BASELINE, dc.GATE_THRESHOLDS).status == dc.READY
+
+
+def test_primary_stratum_picks_biggest_shared_model():
+    """Stratum selects the shared model with the highest combined count."""
+    cand = _row(model_mix={'m1': 10, 'm2': 80})
+    base = _row(model_mix={'m1': 50, 'm2': 30})   # m2 combined 110 > m1 combined 60
+    s = dc._primary_stratum_delta(cand, base)
+    assert s is not None
+    assert s['model'] == 'm2'
+    assert s['n_cand'] == 80 and s['n_base'] == 30
+
+
+def test_primary_stratum_below_floor_returns_none():
+    """No shared model reaches the floor -> None (same floor R1 enforces)."""
+    assert dc._primary_stratum_delta(_row(model_mix={'m1': 5}),
+                                     _row(model_mix={'m1': 5})) is None
+    assert dc._primary_stratum_delta(_row(model_mix={'x': 100}),
+                                     _row(model_mix={'y': 100})) is None  # no shared model
+
+
+def test_report_line_shows_full_model_mix():
+    """The cohort line prints the full mix, not just the model count."""
+    line = dc._render_cohort_line(_row(model_mix={'m1': 60, 'm2': 40}))
+    assert 'models={m1:60, m2:40}' in line
+    assert 'models=2' not in line
+
+
+def test_report_includes_primary_stratum_line():
+    """build_report surfaces a per-cohort primary-model stratum line."""
+    rows, decisions, gaps = _report_inputs()   # all cohorts share model_mix={'m1': 100}
+    report = dc.build_report(rows, decisions, gaps, 'BASE',
+                             generated_at='2026-11-27 00:00:00Z')
+    assert 'primary model stratum `m1` (cand n=100, base n=100; per-call deltas are cohort-level' in report
+
+
+def test_p2_mix_empty_model_mix_fails_closed():
+    """Empty / one-arm-empty model_mix fails R1 (no like-model stratum) and
+    HOLDs without touching the zero-sum path in R2."""
+    assert dc._evaluate_p2_mix(_row(model_mix={}),
+                               _row(model_mix={'m1': 100}), dc.GATE_THRESHOLDS) == ['P2:no-like-model-stratum']
+    assert dc._evaluate_p2_mix(_row(model_mix={'m1': 100}),
+                               _row(model_mix={}), dc.GATE_THRESHOLDS) == ['P2:no-like-model-stratum']
+    dec = dc.run_gate(_row(model_mix={}), BASELINE, dc.GATE_THRESHOLDS)
+    assert dec.status == dc.HOLD
+    assert 'P2:no-like-model-stratum' in dec.failing

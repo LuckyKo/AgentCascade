@@ -52,6 +52,8 @@ GATE_THRESHOLDS: dict[str, float] = {
     'GC1_efficiency_release_pct': 20.0,  # ...OR efficiency up >=20% (count metrics must fall >=20%)
     'GC2_latency_cap_pct': 10.0,        # p50 duration/task (ADVISORY only, never changes status)
     'GH1_regres_pct': 20.0,             # loops/retries/task "materially up" = >+20% (framework noise floor)
+    'P2_min_stratum_N': 10.0,           # min llm_calls in a shared-model stratum for BOTH arms
+    'P2_mix_l1_cap': 0.50,              # max L1 distance between arm model mixes before confounded
 }
 
 # The four gate statuses (exact set — no dead enum value).
@@ -361,6 +363,85 @@ def pool_ab(candidates: dict[str, CohortRow], baseline_hash: str
     return sorted(pairs, key=lambda t: t[0].prompt_hash)
 
 
+def _evaluate_p2_mix(candidate: CohortRow, baseline: CohortRow,
+                     thresholds: dict) -> list[str]:
+    """P2 model-mix parity gate (framework §3; BUG_0512).
+
+    The cohort already carries ``model_mix`` (model -> llm_call count); this is
+    the ONLY place it gates, so a candidate measured on a different model mix
+    than the baseline can no longer masquerade as a like-for-like ``READY``.
+    Pure math on the two rows; no I/O. Two rules, evaluated in order:
+
+      R1 like-model stratum: there must be at least one model shared by both
+         arms that clears ``P2_min_stratum_N`` llm_calls in BOTH arms. Without
+         it no pooled delta is on comparable work -> ``P2:no-like-model-stratum``.
+      R2 mix divergence: the L1 distance between the two arms' normalized
+         model-mix distributions must not exceed ``P2_mix_l1_cap`` -> ``P2:mix-divergence>cap``.
+
+    Returns the list of failure strings (empty when both rules pass).
+    """
+    cand, base = candidate.model_mix, baseline.model_mix
+    floor = thresholds['P2_min_stratum_N']
+
+    # R1: a comparable stratum exists only if some shared model has enough
+    # calls in BOTH arms (existential over shared models, not just the biggest).
+    shared = set(cand) & set(base)
+    if not any(cand[m] >= floor and base[m] >= floor for m in shared):
+        return ['P2:no-like-model-stratum']
+
+    # R2: normalize each arm's mix to a probability distribution over the
+    # union of models and take half the L1 distance. R1 passing already implies
+    # both totals >= floor > 0, but the guard keeps a (post-R1-impossible)
+    # zero-sum mix from dividing by zero.
+    cand_tot = sum(cand.values())
+    base_tot = sum(base.values())
+    if cand_tot and base_tot:
+        l1 = 0.5 * sum(abs(cand.get(m, 0) / cand_tot - base.get(m, 0) / base_tot)
+                       for m in (set(cand) | set(base)))
+        if l1 > thresholds['P2_mix_l1_cap']:
+            return [f'P2:mix-divergence>cap ({l1:.2f})']
+    return []
+
+
+def _primary_stratum_delta(candidate: CohortRow, baseline: CohortRow) -> dict | None:
+    """Reporting-only primary-model stratum (NOT a gate; BUG_0512).
+
+    Surfaces the biggest shared model ``M*`` (argmax combined llm_calls across
+    the arms) so a reviewer can see which model most of the comparison rides on.
+    Returns ``None`` when the chosen ``M*`` itself has fewer than ``P2_min_stratum_N``
+    calls in either arm. R1 is *existential* over all shared models, so a cohort may
+    gate clean yet show no stratum line when its biggest shared model is lopsided —
+    reporting nothing is preferable to a thin, non-representative stratum.
+
+    ``CohortRow`` aggregates per-task, not per-model, so the per-call metrics in
+    ``deltas`` are cohort-level context (cost per call, cache ratios, p50
+    latency), NOT disaggregated to ``M*``; only the ``model``/``n_*`` fields are
+    model-specific. Ties on combined count break lexicographically so output is
+    byte-deterministic.
+    """
+    cand, base = candidate.model_mix, baseline.model_mix
+    shared = set(cand) & set(base)
+    if not shared:
+        return None
+    m_star = max(shared, key=lambda m: (cand[m] + base[m], m))
+    n_c, n_b = cand[m_star], base[m_star]
+    floor = GATE_THRESHOLDS['P2_min_stratum_N']
+    if n_c < floor or n_b < floor:
+        return None
+    return {
+        'model': m_star,
+        'n_cand': n_c,
+        'n_base': n_b,
+        'deltas': {
+            'cost_per_call': (_safe_div(candidate.cost_per_task, candidate.llm_calls_per_task),
+                              _safe_div(baseline.cost_per_task, baseline.llm_calls_per_task)),
+            'cache_hit_ratio': (candidate.cache_hit_ratio, baseline.cache_hit_ratio),
+            'cache_waste_ratio': (candidate.cache_waste_ratio, baseline.cache_waste_ratio),
+            'latency_p50_ms': (candidate.latency_p50_ms, baseline.latency_p50_ms),
+        },
+    }
+
+
 def _evaluate_gates(candidate: CohortRow, baseline: CohortRow,
                     thresholds: dict) -> tuple[list[str], bool, str, str, float]:
     """Gate math G-H1/G-H2/G-C1/G-C2 over an already-poolable baseline (§3).
@@ -460,14 +541,20 @@ def run_gate(candidate: CohortRow, baseline: CohortRow | None, thresholds: dict,
             deltas=deltas,
         )
 
+    # P2 (model-mix parity): a cohort measured on a different model mix than the
+    # baseline is confounded, so it must HOLD before any hard-gate comparison.
+    # Added to `failing` alongside the hard gates -> never reaches READY/CUT.
+    p2_mix_failures = _evaluate_p2_mix(candidate, baseline, thresholds)
+
     failing, gc1_fail, gc1_note, advisory, cost_pct = _evaluate_gates(
         candidate, baseline, thresholds)
+    failing = p2_mix_failures + failing
 
-    # Hard gates fail -> HOLD (composite-fail is logged separately below).
+    # Any gate (P2-mix or hard gate) fails -> HOLD (composite-fail is logged separately below).
     if failing:
         return GateDecision(
             status=HOLD, failing=tuple(failing),
-            reasoning='hard gate(s) failed: ' + '; '.join(failing) + f' | {gc1_note}.',
+            reasoning='gate(s) failed: ' + '; '.join(failing) + f' | {gc1_note}.',
             deltas=deltas,
         )
     # Hard gates pass but the composite (cost/efficiency) fails -> HOLD.
@@ -578,6 +665,16 @@ def build_report(rows: dict[str, CohortRow], decisions: dict[str, GateDecision],
         out.append(f'- verdict: **{decision.status}**'
                    + (f'  failing: {', '.join(decision.failing)}' if decision.failing else ''))
         out.append('- deltas vs baseline (candidate -> baseline): ' + _render_deltas(decision.deltas))
+        if baseline is not None:
+            stratum = _primary_stratum_delta(row, baseline)
+            if stratum is not None:
+                sd = stratum['deltas']
+                out.append(f"- primary model stratum `{stratum['model']}` "
+                           f"(cand n={stratum['n_cand']}, base n={stratum['n_base']}; "
+                           f"per-call deltas are cohort-level, not model-split): "
+                           + '; '.join(f'{k} {sd[k][0]:.2f}->{sd[k][1]:.2f}'
+                                       for k in ('cost_per_call', 'cache_hit_ratio',
+                                                 'cache_waste_ratio', 'latency_p50_ms')))
         worked, not_worked = _narrate(row, baseline, decision)
         if worked:
             out.append('- what worked: ' + '; '.join(worked))
@@ -597,7 +694,8 @@ def _render_cohort_line(row: CohortRow) -> str:
             f'cache_hit={row.cache_hit_ratio:.2f}  cache_waste={row.cache_waste_ratio:.2f}  '
             f'waste/session={row.waste_per_session:.0f}  '
             f'loops/task={_fmt(row.loops_per_task)}  retries/task={_fmt(row.retries_per_task)}  '
-            f'p50={row.latency_p50_ms:.0f}ms  models={len(row.model_mix)}')
+            f'p50={row.latency_p50_ms:.0f}ms  '
+            f'models={{{', '.join(f'{m}:{v}' for m, v in sorted(row.model_mix.items()))}}}')
 
 
 def _render_deltas(deltas: dict[str, tuple[float, float]]) -> str:
