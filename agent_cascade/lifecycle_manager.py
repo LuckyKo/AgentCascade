@@ -779,7 +779,8 @@ class AgentLifecycleManager:
             # trimmed working set: the forward-only search in update_history can miss matches
             # against the full history, causing buffer insertions → duplicates.
             try:
-                log_inst = self.pool.get_logger(instance_name, agent_class)
+                log_inst = self.pool.get_logger(instance_name, agent_class,
+                                                base_metadata={'parent_instance': instance.parent_instance or ''})
                 log_inst.log_message(task_msg)
 
                 # ── Tail sync check after task logging ──
@@ -815,7 +816,8 @@ class AgentLifecycleManager:
             # runs single-threaded and messages are already in conversation
             # before logging.
             try:
-                log_inst = self.pool.get_logger(instance_name, agent_class)
+                log_inst = self.pool.get_logger(instance_name, agent_class,
+                                                base_metadata={'parent_instance': instance.parent_instance or ''})
                 if is_restored_session:
                     log_inst.log_message(task_msg)
                 else:
