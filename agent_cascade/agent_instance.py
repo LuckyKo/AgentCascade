@@ -333,6 +333,12 @@ class AgentInstance:
         default=False
     )  # True once a run() consumes its first turn; reset at each run() start so the first consumption counts as one user turn in telemetry
     parent_instance: Optional[str] = None  # Who called this agent (None for root/main)
+    # Cross-run delegation-tree id (BUG_0508): one hex token shared by every instance in a
+    # single delegation tree, so the whole run is joinable with one key instead of walking
+    # parent_instance chains. Minted ONCE at root creation and inherited VERBATIM by every
+    # child on spawn; NOT re-minted on logger reuse/recall (the instance keeps its identity).
+    # '' means "not set" (back-compat for instances loaded from a pre-BUG_0508 checkpoint).
+    trace_id: str = ''
     display_name: Optional[str] = None  # UI-facing name (clean display label; defaults to instance_name)
     system_started_at: Optional[str] = None  # Wall-clock start (YYYY-MM-DD HH:MM); set once at creation (frozen with the prompt); rendered in Session Metadata
     # Per-session KV save key birth timestamp (YYYYMMDD_HHMMSS), captured ONCE at genuine

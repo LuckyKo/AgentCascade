@@ -9,6 +9,7 @@ import copy
 import datetime
 import re
 import time
+import uuid
 from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 
 from agent_cascade.agent_instance import AgentInstance, AgentState, SystemPromptFrozenError
@@ -415,6 +416,16 @@ class AgentLifecycleManager:
                 latest_marker_index=-1,
                 _nest_depth=nest_depth,
             )
+            # BUG_0508 G1: cross-tree trace_id (see pool/lifecycle.create_instance for the
+            # semantics). The actual call_agent child-spawn path is here, not create_instance,
+            # so a child inherits its caller's trace_id verbatim. This block runs ONLY on
+            # genuine creation (the reuse branch above sets is_reuse=True and skips it), so a
+            # reused/recalled instance keeps its original trace_id — instance keeps identity.
+            # Falls back to a fresh mint when the caller has no trace_id (e.g. caller is a
+            # root created before G1, or an ad-hoc/legacy spawn).
+            parent_inst = self.pool.instances.get(caller) if caller else None
+            parent_trace = getattr(parent_inst, 'trace_id', '') if parent_inst is not None else ''
+            inst.trace_id = parent_trace or uuid.uuid4().hex[:12]
             # Carry the prior session's birth TS on a restart (do NOT re-mint) so the KV save
             # key stays stable across the restart. Only present when a same-named prior instance
             # existed and this is not a force_fresh run; a brand-new session keeps the stamp that

@@ -502,6 +502,30 @@ def run_child_core(
     generated_tokens = max(0, _after_generated - baseline_generated)
     total_cost = max(0.0, _after_cost - baseline_cost)
     elapsed_s = time.monotonic() - _child_start
+
+    # BUG_0508 G3: persist the structured delegation record at the single natural choke point
+    # (subtree delta + elapsed already in scope). Placed before the extract_task early-return
+    # so both the AFK-Admin and normal completion paths are recorded. Best-effort: telemetry
+    # must never break result formatting (same contract as _sum_subtree_tokens_and_cost), so
+    # a missing/half-built telemetry object is skipped silently. This is the clean-success
+    # branch; Rejected/Failed/terminated/interrupted runs return or raise earlier and are not
+    # emitted here.
+    telem = getattr(pool, 'telemetry', None) if pool is not None else None
+    if telem is not None and hasattr(telem, 'record_call_agent_completion'):
+        try:
+            telem.record_call_agent_completion(
+                trace_id=getattr(inst, 'trace_id', '') or '',
+                instance_name=instance_name,
+                agent_class=agent_class,
+                parent_instance=caller_name or '',
+                duration_ms=elapsed_s * 1000.0,
+                generated_tokens=generated_tokens,
+                cost=total_cost,
+                status='completed',
+            )
+        except Exception as e:  # noqa: BLE001 - observability must not fail the run
+            logger.warning(f"{prefix} telemetry completion record failed for {instance_name}: {e}")
+
     if extract_task:
         # AFK Admin path: the Admin's final message is normally the block-bearing one
         # (the prompt contract requires the [TASK]…[END] block to be the last element).

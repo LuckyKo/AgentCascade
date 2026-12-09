@@ -1750,6 +1750,28 @@ class TelemetryCollector:
         with _telemetry_lock:
             self._instance_usage.pop(self._resolve_instance_key(instance), None)
 
+    def get_fleet_rollup(self) -> List[Dict]:
+        """Per-instance usage roll-up (BUG_0508 G5 read-side getter, stub).
+
+        Returns a snapshot list of dicts over every instance seen this session, one row per
+        key of ``_instance_usage``: ``{instance, total_tokens, generated_tokens, cost,
+        priced}``. Snapshot (not live dicts) so callers can iterate without the lock. NOT yet
+        wired into ``/api/telemetry`` — surfacing is a separate ticket; this only provides the
+        read-side entry point. ``priced`` mirrors ``get_instance_cost`` semantics (False rows
+        carry 0.0 and must not be rendered as a real ``$0``).
+        """
+        with _telemetry_lock:
+            return [
+                {
+                    'instance': name,
+                    'total_tokens': int(rec.get('total_tokens', 0)),
+                    'generated_tokens': int(rec.get('generated_tokens', 0)),
+                    'cost': float(rec.get('cost', 0.0)),
+                    'priced': bool(rec.get('priced', False)),
+                }
+                for name, rec in self._instance_usage.items()
+            ]
+
     def record_tool_call_start(self, instance_name: str, tool_name: str):
         """Mark the start of a tool execution."""
         with _telemetry_lock:
@@ -1880,6 +1902,46 @@ class TelemetryCollector:
                 'timestamp': _now_iso(),
             }
             self._session_stats['agent_instance_calls'] += 1
+
+        self._write_event(event)
+
+    def record_call_agent_completion(
+        self,
+        trace_id: str,
+        instance_name: str,
+        agent_class: str,
+        parent_instance: str,
+        duration_ms: float,
+        generated_tokens: int,
+        cost: float,
+        status: str,
+    ):
+        """Record a structured ``call_agent`` completion (BUG_0508 G2/G3/G4).
+
+        The persisted counterpart of the ephemeral ``[Agent 'X' Completed …]`` message: a
+        single queryable record of one delegation subtree, so cost can be attributed to a
+        run even after mid-run dismissal or session restore (the ephemeral message cannot).
+        This is the "manifest" node that G4 needs — being written via ``_write_event`` it is
+        persisted to the JSONL exactly like every other ``record_*`` event.
+
+        ``generated_tokens``/``cost`` are the subtree-inclusive PER-CALL deltas produced by
+        ``child_runner._sum_subtree_tokens_and_cost`` (root + all descendants, measured as
+        after-minus-before), matching the cost basis shown in the completion message so the
+        two never diverge. ``trace_id`` is the cross-tree join key minted at the tree root.
+        """
+        with _telemetry_lock:
+            event = {
+                'type': 'call_agent_completion',
+                'trace_id': trace_id or '',
+                'instance': instance_name,
+                'agent_class': agent_class,
+                'parent_instance': parent_instance or '',
+                'duration_ms': round(float(duration_ms), 1),
+                'generated_tokens': int(generated_tokens or 0),
+                'cost': float(cost or 0.0),
+                'status': status,
+                'timestamp': _now_iso(),
+            }
 
         self._write_event(event)
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from typing import List, Optional
 
 from agent_cascade import settings
@@ -125,6 +126,18 @@ class LifecycleMixin:
             compression_summary=None,
             latest_marker_index=-1,
         )
+        # BUG_0508 G1: cross-tree trace_id. Root (parent_instance None) mints a fresh token;
+        # a child inherits the parent's verbatim so the whole delegation tree shares one id.
+        # Minted only on genuine creation here (NOT in __post_init__), so reuse/recall paths
+        # that keep an existing instance never re-mint, and checkpoint-restored instances
+        # carry whatever value was persisted. If a parent is absent or has no trace_id yet,
+        # fall back to a fresh mint so the child is never left without a join key.
+        if parent_instance is None:
+            instance.trace_id = uuid.uuid4().hex[:12]
+        else:
+            parent = self.instances.get(parent_instance)
+            parent_trace = getattr(parent, 'trace_id', '') if parent is not None else ''
+            instance.trace_id = parent_trace or uuid.uuid4().hex[:12]
         # Phase 3: Give instance a reference back to the pool for queue cleanup on terminate().
         instance._pool_ref = self
 
