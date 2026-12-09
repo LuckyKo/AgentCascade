@@ -39,6 +39,10 @@ _KNOWN_DNA_PAIRS = {
     # 1.3.2: BUG_0509 Option A — strengthen reflection step 4 into explicit
     # lesson-distillation instruction (what went wrong / root cause / do differently).
     ('1.3.2', '5e625aabd26bf54b'): 'BUG_0509 reflection: explicit lesson-distillation step',
+    # 1.3.3: removed [SYSTEM NOTIFICATIONS] from compression prompt rule 5
+    # (the extract_security_notes carry-forward was the actual source of the
+    # noise, not the LLM). Also removed the marker from helpers.py.
+    ('1.3.3', '0d1dc5638dc6322d'): 'compression prompt: drop [SYSTEM NOTIFICATIONS] rule (redundant with helpers fix)',
 }
 
 
