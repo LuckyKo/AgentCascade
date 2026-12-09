@@ -966,7 +966,11 @@ class ToolDispatcher:
         Returns:
             Result string from child agent
         """
-        from agent_cascade.child_runner import ChildAgentInterruptedBySwap, run_child_core
+        from agent_cascade.child_runner import (
+            ChildAgentFailedError,
+            ChildAgentInterruptedBySwap,
+            run_child_core,
+        )
 
         sync_path_start = time.monotonic()
 
@@ -1059,6 +1063,8 @@ class ToolDispatcher:
                                 _asdict(parsed), ensure_ascii=False, default=str)
                         else:
                             result += f"\n\n[CONTRACT VIOLATION] {_err}"
+                except (ChildAgentInterruptedBySwap, ChildAgentFailedError):
+                    raise
                 except Exception as _ce:
                     logger.debug('call_agent contract validation skipped for %s: %s', instance_name, _ce)
 

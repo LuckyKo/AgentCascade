@@ -158,5 +158,5 @@ def schema_fields_text(schema: Type) -> str:
 
 def build_reprompt(schema: Type) -> str:
     """The bounded re-prompt injected when a contract validation fails on the first attempt."""
-    return ('Your last response was missing required fields. Please re-emit your result as a '
-            f"JSON block matching: {schema_fields_text(schema)}")
+    return ('Your last response did not match the expected output schema. Please re-emit your '
+            f'result as a JSON block with the required fields: {schema_fields_text(schema)}')
