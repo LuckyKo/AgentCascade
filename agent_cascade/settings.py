@@ -776,13 +776,13 @@ LOG_RETENTION_ARCHIVE: bool = os.getenv('AGENT_CASCADE_LOG_RETENTION_ARCHIVE', '
 # current log as an immutable chapter (top-level, `sealed: true` line-1 flag) and
 # rotates to a fresh working-set log.
 LOG_CHAPTERS_ENABLED: bool = os.getenv('AGENT_CASCADE_LOG_CHAPTERS', '1').strip().lower() in ('1', 'true', 'yes', 'on')
-# ── 7z log + L2-spine archive (housekeeping; runs alongside the gzip path above, not instead of it) ──
-# Additively packs <workspace>/logs/*.jsonl, <workspace>/logs/**/spine/*.jsonl (L2 spines) and
+# ── 7z log archive (housekeeping; runs alongside the gzip path above, not instead of it) ──
+# Additively packs <workspace>/logs/*.jsonl (session logs + sealed chapters) and
 # <workspace>/telemetry/*.jsonl older than the cutoff into one 7z, then removes the sources.
 # Inert when py7zr is not installed (logs a warning and no-ops). Env-only knobs (no UI).
 # False = the 7z sweep is fully disabled.
 LOGS_ARCHIVE_7Z: bool = os.getenv('AGENT_CASCADE_LOGS_ARCHIVE_7Z', '1').strip().lower() not in ('0', 'false', 'off', 'no')
-# Logs/spines modified more than this many days ago are eligible to pack. 0 = off (no sweep).
+# Logs modified more than this many days ago are eligible to pack. 0 = off (no sweep).
 LOGS_ARCHIVE_RETENTION_DAYS: int = int(os.getenv('AGENT_CASCADE_LOGS_ARCHIVE_RETENTION_DAYS', 7))
 # True (default): run a one-shot sweep on a daemon thread at server startup (non-blocking).
 LOGS_ARCHIVE_ON_STARTUP: bool = os.getenv('AGENT_CASCADE_LOGS_ARCHIVE_ON_STARTUP', '1').strip().lower() not in ('0', 'false', 'off', 'no')

@@ -252,7 +252,7 @@ def start_log_retention_scheduler(
         raise RuntimeError(f"Failed to start log retention scheduler: {e}") from e
 
 
-# ── 7z additive log + L2-spine archive (runs alongside the gzip path above) ──────────
+# ── 7z additive log archive (runs alongside the gzip path above) ──────────────────
 # The gzip path keeps a per-file <root>/archive/<name>.jsonl.gz; this path instead packs
 # everything into ONE rolling <workspace>/logs/logs_archive.7z and removes the sources.
 # 7z has no safe in-place append, so a pack = copy the live archive to a temp file, append
@@ -280,8 +280,6 @@ def _7z_arcname(f: Path, root: Path) -> str:
 
     Deterministic across runs (root.name is fixed for a given deployment), and distinct across the
     separate sweep roots, so the by-arcname dedup guard in :func:`archive_old_logs_7z` is sound.
-    Spine files keep their ``.../spine/`` structure, preserving the drill-in link between a
-    packed L2 spine and the session log it belongs to.
     A reused log basename could collide and be (conservatively) left un-archived rather than
     double-packed — log basenames carry instance + timestamp and are effectively unique in practice.
     """
@@ -291,12 +289,10 @@ def _7z_arcname(f: Path, root: Path) -> str:
 def _collect_root_candidates_7z(root: Path, cutoff: float, min_keep: int, result: dict) -> list:
     """Collect this root's files that are safe AND old enough to pack, applying the min-keep floor.
 
-    Scans the top level ``*.jsonl`` plus every ``*/spine/*.jsonl`` under the root (recursive, so
-    L2 spines at any depth are covered while ``archive/``/``backups/``/etc. — which contain no
-    ``spine/`` dir — are never matched). A file is skipped when its mtime is at/after ``cutoff``
-    (likely still being written), a sibling ``<name>.jsonl.lock`` exists (an active writer may
-    still hold it), or it is a live session's ``active_log_path`` (BUG_0473 P5, unconditional
-    since BUG_0476 — a referenced active log is never packed). Per-file
+    Scans the top-level ``*.jsonl`` files under the root. A file is skipped when its mtime is
+    at/after ``cutoff`` (likely still being written), a sibling ``<name>.jsonl.lock`` exists (an
+    active writer may still hold it), or it is a live session's ``active_log_path`` (BUG_0473 P5,
+    unconditional since BUG_0476 — a referenced active log is never packed). Per-file
     ``OSError``s are collected into ``result['errors']`` and never abort.
 
     After the guards, the survivors (candidates) are the only files age-eligible to pack. The
@@ -309,9 +305,8 @@ def _collect_root_candidates_7z(root: Path, cutoff: float, min_keep: int, result
         ``min_keep``; the returned tail is the oldest survivors, which is the batch to pack).
     """
     candidates = []  # (path, st_mtime, st_size)
-    # Chapters reuse the existing */spine/*.jsonl pattern (no new dir); a chapter is never a live
-    # active log — see _is_live_active_log.
-    for f in list(root.glob('*.jsonl')) + list(root.rglob('spine/*.jsonl')):
+    # Top-level *.jsonl only — sealed chapters stay in place as top-level files.
+    for f in list(root.glob('*.jsonl')):
         try:
             if not f.is_file():
                 continue
@@ -344,10 +339,10 @@ def archive_old_logs_7z(
     archive_path: Path | str | None = None,
     roots: list[Path | str] | None = None,
 ) -> dict:
-    """Additively pack old, inactive ``*.jsonl`` logs + L2 spines into one 7z, then remove sources.
+    """Additively pack old, inactive ``*.jsonl`` logs into one 7z, then remove sources.
 
     Sweeps each root (default: workspace logs + telemetry, see :func:`_default_sweep_roots`) for
-    top-level ``*.jsonl`` plus every ``*/spine/*.jsonl``, applying the same active-file guards as
+    top-level ``*.jsonl``, applying the same active-file guards as
     the gzip path (mtime cutoff + ``.lock`` sibling) and the ``LOGS_MIN_KEEP`` hard floor per root,
     then appends the survivors into ``archive_path`` and unlinks them. The archive grows
     monotonically; files already present (by arcname) are never re-added, so re-running with
@@ -367,7 +362,7 @@ def archive_old_logs_7z(
         archive_path: Target ``.7z``. Defaults to ``settings.LOGS_ARCHIVE_PATH`` if set, else
             :func:`_default_archive_7z_path`.
         roots: Directories to sweep. Defaults to :func:`_default_sweep_roots`. A single root can
-            be passed for tests/ad-hoc callers (its top level + its ``spine/`` subtree are swept).
+            be passed for tests/ad-hoc callers (its top-level ``*.jsonl`` files are swept).
 
     Returns:
         Dict with ``'packed'`` (files newly added + removed this call, int), ``'bytes_freed'``

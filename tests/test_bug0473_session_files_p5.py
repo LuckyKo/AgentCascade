@@ -6,8 +6,9 @@ any ``*.jsonl`` a live session manifest still points at as its ``active_log_path
 log is old — while still packing a sealed chapter and honouring the ``min_keep`` floor.
 
 Since BUG_0476 the reaper is manifest-only: the single ``resolve_session_file`` reference check
-protects the active log; a sealed chapter under ``spine/`` (not any manifest's active log) is
-still packed.
+protects the active log; any other old top-level ``*.jsonl`` (not any manifest's active log) is
+still packed. Since BUG_0529 the sweep is top-level-only — ``spine/`` subdirs are no longer
+scanned, so only top-level files are candidates.
 
 Everything runs under ``tmp_path`` with backdated mtimes; the background schedulers are never
 started and no real archive is written outside the temp root.
@@ -140,28 +141,29 @@ class TestActiveLogIsProtected:
         assert not stale.exists()
 
 
-# ── Sealed chapters (spine/) still get packed ───────────────────────────────────────────
+# ── Unreferenced old top-level logs still get packed ──────────────────────────────────
 
-class TestSealedChapterPacked:
+class TestUnreferencedOldFilePacked:
     @pytest.mark.usefixtures('_feature_enabled')
-    def test_sealed_chapter_in_spine_is_packed_active_not(self, tmp_path):
-        """A sealed chapter under spine/ (not any active log) IS packed; the active log is not.
+    def test_unreferenced_old_top_level_is_packed_active_not(self, tmp_path):
+        """An unreferenced old top-level log IS packed; the referenced active log is not.
 
-        Confirms the chapter-dir decision (chapters live under ``spine/``, matched by the existing
-        Z2 ``*/spine/*.jsonl`` rglob): chapter gets aged, the referenced active log does not.
+        Confirms the session-aware decision after BUG_0529's top-level-only sweep: an old
+        top-level ``*.jsonl`` named by no manifest is aged, while the manifest-referenced active
+        log of the same age survives.
         """
         root = tmp_path
         archive = root / 'logs_archive.7z'
         active = _write_log(root / 'sid1.jsonl', age_days=40)          # referenced → protected
-        chapter = _write_log(root / 'inst1' / 'spine' / 'c1.jsonl', age_days=40)  # sealed → packed
+        extra = _write_log(root / 'c1.jsonl', age_days=40)             # unreferenced → packed
         _reference_manifest(root, session_id='sid1', active_log=active)
 
         result = log_retention.archive_old_logs_7z(
             retention_days=30, min_keep=0, archive_path=archive, roots=[root])
 
-        assert result['packed'] == 1                                   # only the chapter
-        assert not chapter.exists()
-        assert f'{root.name}/inst1/spine/c1.jsonl' in _names(archive)
+        assert result['packed'] == 1                                   # only the unreferenced file
+        assert not extra.exists()
+        assert f'{root.name}/c1.jsonl' in _names(archive)
         assert active.exists() and active.read_bytes() == PAYLOAD      # active untouched
 
 
@@ -181,9 +183,9 @@ class TestMinKeepFloorHolds:
         archive = root / 'logs_archive.7z'
         # Ages: active=50 (oldest, referenced) ; s3=10, s2=12, s1=14 (newest=10).
         active = _write_log(root / 'active.jsonl', age_days=50)
-        s1 = _write_log(root / 'spine' / 's1.jsonl', age_days=14)
-        s2 = _write_log(root / 'spine' / 's2.jsonl', age_days=12)
-        s3 = _write_log(root / 'spine' / 's3.jsonl', age_days=10)
+        s1 = _write_log(root / 's1.jsonl', age_days=14)
+        s2 = _write_log(root / 's2.jsonl', age_days=12)
+        s3 = _write_log(root / 's3.jsonl', age_days=10)
         _reference_manifest(root, session_id='active', active_log=active)
 
         result = log_retention.archive_old_logs_7z(

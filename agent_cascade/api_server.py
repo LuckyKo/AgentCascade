@@ -243,19 +243,25 @@ def _scan_sessions_sync(log_dir: Path) -> list[dict]:
 
 
 def _resolve_active_log(sf, log_dir: Path):
-    """Resolve a manifest's active log to an existing ``*.jsonl`` on disk, or ``None`` (BUG_0473 P3).
+    """Resolve a manifest's active log to an existing ``*.jsonl`` on disk, or ``None``.
 
-    Base semantics are delegated to :func:`agent_cascade.session_file.resolve_active_log_path` (the
-    single source of truth: absolute / ``log_dir``-relative / co-location). The P2 listing only
-    needs the existence filter, so that stays here — a manifest whose pointer resolves to nothing
-    on disk yields ``None`` exactly as before, so the stale/rotated-log paths are unaffected.
+    When the active log has been rotated away (stale pointer), falls back to the
+    most recent sealed chapter log in ``chapter_log_paths`` so the session stays
+    listed as loadable (BUG_0529).
     """
     from agent_cascade.session_file import resolve_active_log_path
     resolved = resolve_active_log_path(sf, log_dir)
-    if not resolved:
-        return None
-    p = Path(resolved)
-    return p if p.is_file() else None
+    if resolved:
+        p = Path(resolved)
+        if p.is_file():
+            return p
+    # Fallback: the active log is gone (rotated / aged), but sealed chapter logs
+    # may still exist on disk. Return the most recent one.
+    for chap in reversed(sf.chapter_log_paths):
+        cp = Path(chap) if Path(chap).is_absolute() else Path(log_dir) / chap
+        if cp.is_file():
+            return cp
+    return None
 
 
 def _session_from_manifest(sf, log_dir: Path, manifest_path: Path) -> dict:
@@ -4182,7 +4188,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         except Exception as e:
             logger.warning(f"Log retention scheduler failed to start (non-critical): {e}")
 
-    # Start the 7z log/spine archive sweep (non-critical; one-shot daemon thread, runs in parallel with boot)
+    # Start the 7z log archive sweep (non-critical; one-shot daemon thread, runs in parallel with boot)
     from agent_cascade.settings import LOGS_ARCHIVE_ON_STARTUP
     from agent_cascade.utils.log_retention import start_logs_archive_7z_thread
     if LOGS_ARCHIVE_ON_STARTUP:

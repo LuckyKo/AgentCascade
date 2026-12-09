@@ -50,13 +50,12 @@ def _names(archive: Path) -> list[str]:
 
 
 class TestBasicSweep:
-    """Only old, unlocked top-level + spine files are packed; fresh/locked are untouched."""
+    """Only old, unlocked top-level files are packed; fresh/locked are untouched."""
 
     def test_packs_only_old_unlocked(self, tmp_path):
         root = tmp_path
         archive = root / 'logs_archive.7z'
         old_top = _write_log(root / 'old_top.jsonl', age_days=10)
-        old_spine = _write_log(root / 'spine' / 'old_spine.jsonl', age_days=10)
         fresh = _write_log(root / 'fresh.jsonl', age_days=0)
         locked = _write_log(root / 'locked.jsonl', age_days=10)
         (Path(str(locked) + '.lock')).write_bytes(b'12345')
@@ -65,38 +64,36 @@ class TestBasicSweep:
         result = log_retention.archive_old_logs_7z(
             retention_days=7, min_keep=0, archive_path=archive, roots=[root])
 
-        assert result['packed'] == 2
-        assert result['bytes_freed'] == 2 * len(PAYLOAD)
+        assert result['packed'] == 1
+        assert result['bytes_freed'] == len(PAYLOAD)
         assert result['errors'] == []
         assert result['skipped_min_keep'] == 0
-        # Packed files removed from the live tree.
+        # Packed file removed from the live tree.
         assert not old_top.exists()
-        assert not old_spine.exists()
         # Fresh and locked files survive untouched.
         assert fresh.exists() and fresh.read_bytes() == PAYLOAD
         assert locked.exists() and locked.read_bytes() == PAYLOAD
-        # Both packed with their structure preserved (root name + relative path, forward slashes).
+        # Packed with structure preserved (root name + relative path, forward slashes).
         rootname = root.name
-        assert _names(archive) == sorted([
-            f'{rootname}/old_top.jsonl',
-            f'{rootname}/spine/old_spine.jsonl',
-        ])
+        assert _names(archive) == [f'{rootname}/old_top.jsonl']
 
-    def test_spine_file_included_and_non_spine_subdir_not(self, tmp_path):
-        """Regression guard for the old top-level-only gap: spine/ is swept, other subdirs are not."""
+    def test_only_top_level_swept_subdirs_not(self, tmp_path):
+        """Regression guard for the top-level-only sweep: subdirs (spine/ or any other) are NOT swept."""
         root = tmp_path
         archive = root / 'logs_archive.7z'
-        spine = _write_log(root / 'inst1' / 'spine' / 'deep_spine.jsonl', age_days=10)
-        other = _write_log(root / 'inst1' / 'debug' / 'not_archived.jsonl', age_days=10)
+        top = _write_log(root / 'archived.jsonl', age_days=10)
+        in_spine = _write_log(root / 'inst1' / 'spine' / 'not_archived.jsonl', age_days=10)
+        in_debug = _write_log(root / 'inst1' / 'debug' / 'not_archived2.jsonl', age_days=10)
 
         result = log_retention.archive_old_logs_7z(
             retention_days=7, min_keep=0, archive_path=archive, roots=[root])
 
-        assert result['packed'] == 1  # exactly the spine file was packed
+        assert result['packed'] == 1  # only the top-level file was packed
         assert result['errors'] == []
-        assert not spine.exists()
-        assert f'{root.name}/inst1/spine/deep_spine.jsonl' in _names(archive)
-        assert other.exists()  # only top-level + spine patterns match, not debug/
+        assert not top.exists()
+        assert f'{root.name}/archived.jsonl' in _names(archive)
+        assert in_spine.exists()      # subdir files are never swept, regardless of name
+        assert in_debug.exists()
 
 
 class TestIdempotency:
