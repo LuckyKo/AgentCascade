@@ -20,10 +20,11 @@ from agent_cascade.engine.helpers import SleepAction
 from agent_cascade.engine.telegram_stream import _tg_push_final
 from agent_cascade.exceptions import (AgentTerminatedError, CharacterRunDetected, ContextWindowExceeded,
                                       MaxTokenExceeded)
-from agent_cascade.llm.schema import ASSISTANT, Message
+from agent_cascade.llm.schema import ASSISTANT, FUNCTION, Message
 from agent_cascade.log import logger
 from agent_cascade.budget_words import budget_allocation_notice, budget_limit_notice, budget_message
 from agent_cascade import settings as _ac_settings
+from agent_cascade.tool_loop_detect import _fc_info as _tool_call_info
 from agent_cascade.settings import (DEFAULT_TOKEN_BUDGET, EFFORT_LEVEL_DEFAULT, SOFT_TURN_LIMIT,
                                     SOFT_TURN_LIMIT_WARNING_INTERVAL,
                                     effective_effort_level, effective_turn_cap,
@@ -1595,6 +1596,60 @@ class RunLoopMixin:
             if inst is not None:
                 self._stamp_llm_activity(inst, event_type)
 
+    def _update_progress_signal(self, instance: AgentInstance, response: List[Message]) -> None:
+        """BUG_0510 Phase 0: consecutive low-novelty (stuck-proxy) turn counter.
+
+        Pure read-only aggregation of data the loop already produces — no LLM
+        call, no control-flow change. A turn is *low-novelty* when it repeats
+        the previous tool turn's fingerprint verbatim, or (no tool call) is
+        reasoning-only (thinking, no real content). The streak resets on any
+        high-novelty turn; one telemetry event is emitted per increment.
+
+        Gated entirely by ``PROGRESS_SIGNAL_ENABLED`` (default 0 = OFF): when
+        off this returns before touching any state — zero hot-path cost.
+        """
+        if not getattr(_ac_settings, 'PROGRESS_SIGNAL_ENABLED', 0):
+            return  # OFF: zero overhead on the global run() hot path
+
+        # Fingerprint this turn's tool calls, reusing tool_loop_detect._fc_info
+        # (the same extractor the fuzzy loop matcher fingerprints with).
+        fps = []
+        for m in response:
+            info = _tool_call_info(m)
+            if info is not None:
+                name, args = info
+                fps.append((str(name).strip().lower(), str(args).strip()))
+        tool_fp = tuple(sorted(fps)) if fps else None
+
+        if tool_fp is not None:
+            low = tool_fp == getattr(instance, '_progress_last_tool_fp', None)
+        else:
+            # No tool call: low only when reasoning-only (no substantive content).
+            # extract_text_from_message folds reasoning in as "[THOUGHT: …]", so
+            # substantive output must be read from the raw content field.
+            last_msgs = [m for m in response[-3:] if msg_field(m, 'role', '') != FUNCTION]
+            has_real_content = any(
+                str(msg_field(m, 'content', '') or '').strip()
+                for m in last_msgs if msg_field(m, 'role', '') == ASSISTANT)
+            has_thinking = any(msg_field(m, 'thought') or msg_field(m, 'reasoning_content')
+                               for m in response[-3:])
+            low = (not has_real_content) and has_thinking
+
+        if low:
+            streak = getattr(instance, '_low_novelty_streak', 0) + 1
+            instance._low_novelty_streak = streak
+            if (tel := self._telemetry()) is not None:
+                try:
+                    tel.record_progress_signal(
+                        instance.instance_name, streak, getattr(instance, '_current_turn', 0))
+                except Exception:
+                    pass
+        else:
+            instance._low_novelty_streak = 0
+
+        if tool_fp is not None:
+            instance._progress_last_tool_fp = tool_fp
+
     def _post_turn_checks(self, instance: AgentInstance, messages: List[Message], llm_messages: List[Message],
                           response: List[Message]) -> bool:
         """Phase 5: Check for final answer, wait for parallel agents, drain post-generation queue.
@@ -1624,6 +1679,10 @@ class RunLoopMixin:
             if not self._wait_for_compression_to_clear(inst_name):
                 return False  # Terminal stop during wait
             # Resumed — fall through to process the response normally
+
+        # 0. Progress proxy (BUG_0510 Phase 0): gated, read-only, no control-flow
+        #    change. Skipped entirely when PROGRESS_SIGNAL_ENABLED == 0.
+        self._update_progress_signal(instance, response)
 
         # 1. Check for unexecuted tool calls
         if self._check_for_tool_calls_in_output(instance, response):

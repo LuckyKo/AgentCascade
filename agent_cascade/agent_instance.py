@@ -531,6 +531,13 @@ class AgentInstance:
     _fuzzy_escalation_armed: bool = field(
         default=False)  # Escalation countdown active (True between a warning and re-arm / escalated rollback)
 
+    # ── BUG_0510 Phase 0: non-LLM progress-proxy (stuck) signal ───────────────
+    # Consecutive reasoning-only / repeated-tool-call turns, reset on any
+    # high-novelty turn. Only maintained while PROGRESS_SIGNAL_ENABLED > 0.
+    _low_novelty_streak: int = field(default=0)  # Streak of consecutive low-novelty turns (0 = making progress)
+    _progress_last_tool_fp: Optional[tuple] = field(
+        default=None)  # Tool-call fingerprint of the most recent tool turn (for repeat detection)
+
     # ── Continue Button Message Merge (Fix Duplication Bug Option B) ───────────
     # When Continue is clicked, the last assistant message is popped from conversation
     # and stored here temporarily. After LLM generates its response, this content is

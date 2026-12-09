@@ -228,6 +228,14 @@ def effective_effort_level(pool_level, instance=None) -> str:
 # reused — no new toggle. The ``$`` shown alongside is only rendered when the
 # serving endpoint is priced (Slice 1 ``cost.py``).
 DEFAULT_TOKEN_BUDGET: int = int(os.getenv('AGENT_CASCADE_DEFAULT_TOKEN_BUDGET', 0))
+# BUG_0510 Phase 0 — non-LLM progress-proxy (stuck) signal. 0 = OFF (default):
+# the turn-boundary novelty computation is skipped entirely (zero hot-path cost).
+# When > 0, a consecutive low-novelty turn counter is maintained on the
+# AgentInstance and one ``progress_signal`` telemetry event is emitted per
+# low-novelty turn. Read-only aggregation of data the loop already produces —
+# no LLM call, no control-flow change. Phase 1 will wire this counter to the
+# existing warn→escalate ladder; nothing consumes it yet.
+PROGRESS_SIGNAL_ENABLED: int = int(os.getenv('AGENT_CASCADE_PROGRESS_SIGNAL_ENABLED', 0))
 SECURITY_AGENT_MAX_TURNS: int = int(os.getenv('AGENT_CASCADE_SECURITY_AGENT_MAX_TURNS',
                                               10))  # Turn limit for system-launched Security advisor
 # Skill Advisor: single semantic-match decision (read skill list + emit JSON verdict) — tight budget.

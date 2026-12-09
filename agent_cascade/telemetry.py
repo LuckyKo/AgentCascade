@@ -215,6 +215,7 @@ class TelemetryCollector:
             'loops_outer': 0,
             'loops_inner': 0,
             'total_auto_continues': 0,
+            'total_progress_signals': 0,  # BUG_0510 Phase 0: low-novelty (stuck-proxy) turns recorded
             'total_retries': 0,
             'total_compressions': 0,
             'total_compaction_validation_losses': 0,  # post-L2 compaction reviewer flagged loss on exhaustion
@@ -1999,6 +2000,30 @@ class TelemetryCollector:
                 'timestamp': _now_iso(),
             }
             self._session_stats['total_auto_continues'] += 1
+
+        self._write_event(event)
+
+    def record_progress_signal(self, instance_name: str, low_novelty_streak: int, turn: int):
+        """Record one consecutive low-novelty turn (BUG_0510 Phase 0).
+
+        Emitted at the turn boundary only when the run's consecutive
+        low-novelty streak increments — a turn that was reasoning-only or
+        repeated the previous tool-call fingerprint. ``low_novelty_streak`` is
+        the resulting consecutive count (1 = first low turn). High-novelty
+        turns reset the counter silently, so the absence of events is itself
+        the "making progress" signal. Pure read-only proxy: no action is taken
+        on it in Phase 0. Follows the standard ``record_*`` JSONL pattern (no
+        new event schema, just a new ``type``).
+        """
+        with _telemetry_lock:
+            event = {
+                'type': 'progress_signal',
+                'instance': instance_name,
+                'low_novelty_streak': int(low_novelty_streak),
+                'turn': int(turn),
+                'timestamp': _now_iso(),
+            }
+            self._session_stats['total_progress_signals'] += 1
 
         self._write_event(event)
 
