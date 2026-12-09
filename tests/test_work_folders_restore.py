@@ -122,3 +122,30 @@ def test_build_session_metadata_falls_back_to_live_om_when_no_saved_folders():
 
     assert '/live/ro' in result, f"Expected live RO for fresh instance:\n{result}"
     assert '/live/rw' in result, f"Expected live RW for fresh instance:\n{result}"
+
+
+def test_saved_folders_win_over_logger_fallback_when_om_is_none():
+    """BUG_0530: with no operation_manager the logger fallback re-assigns the folder lists.
+
+    The saved snapshot must be applied AFTER that fallback, otherwise a soul-refreshed
+    (or restored) session silently reverts to the logged/live folders and loses the path
+    list the user configured.
+    """
+    pool = MagicMock()
+    pool.operation_manager = None  # force the logger fallback branch
+    log_inst = MagicMock()
+    log_inst.data = {'metadata': {
+        'working_dir': '/logged/base',
+        'extra_work_folders_ro': ['/logged/ro'],
+        'extra_work_folders_rw': ['/logged/rw'],
+    }}
+    log_inst.log_path = '/fake/log.jsonl'
+    pool.get_logger.return_value = log_inst
+    inst = _make_instance({'ro': ['/saved/ro'], 'rw': ['/saved/rw']})
+
+    result = _build_session_metadata(pool, inst)
+
+    assert '/saved/ro' in result, f"Saved RO clobbered by logger fallback:\n{result}"
+    assert '/saved/rw' in result, f"Saved RW clobbered by logger fallback:\n{result}"
+    assert '/logged/ro' not in result, f"Logger RO leaked:\n{result}"
+    assert '/logged/rw' not in result, f"Logger RW leaked:\n{result}"

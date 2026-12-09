@@ -17,6 +17,7 @@
 5. [Key Mechanisms](#5-key-mechanisms)
 6. [Parallel Instance Separation](#6-parallel-instance-separation)
 7. [Agent Templates & DNA](#7-agent-templates--dna)
+    - [Canonical System Prompt Assembly](#canonical-system-prompt-assembly)
 8. [WebUI Architecture](#8-webui-architecture)
 9. [Memory-Hint System](#9-memory-hint-system)
 10. [Skill System](#10-skill-system)
@@ -1474,6 +1475,44 @@ When a new agent instance is created (either as the root session or via `call_ag
 2. **Task Message:** Built by `_build_task_message(args, caller)` — contains the actual work assignment passed via `call_agent` arguments
 
 These two messages form the foundation of every agent's conversation history.
+
+#### Canonical System Prompt Assembly
+
+`conversation[0]` is assembled from one soul base plus a fixed set of injected
+markdown sections. `agent_cascade/engine/system_prompt.py` is the single source of
+truth for the section vocabulary, the locate/insert/replace primitives and the
+composition order — every creation and refresh path routes through it:
+
+```
+You are <instance>.            ← identity line (soul base)
+<soul body ...>                ← template soul text
+## Session Metadata            ← supervisor / system / working dir / extra paths
+## AVAILABLE AGENTS            ← agent-class registry + advanced-feature notes
+## Active Skills               ← full skill bodies (e.g. self-augmentation)
+## Trust Boundary              ← present only when the untrusted-output wrapper is ON
+```
+
+- **Section boundaries are top-level `## ` headings.** A `###` sub-heading inside a
+  section body (the registry's `### Advanced Feature`, or any heading inside a skill
+  body) is part of the section — it does not terminate it.
+- **`upsert_section` inserts or replaces.** The historical replace-only primitive
+  could never restore a section that had been wiped (the Session Metadata loss in
+  BUG_0530). Upsert is byte-identical when the logical content is unchanged, preserving
+  the KV-cache prefix.
+- **Session Metadata is anchored after the identity line** (via
+  `insert_after_identity`); the other sections follow the soul body in the order above.
+- **The `_saved_work_folders` snapshot pins a session's extra paths.** Restored sessions
+  restore it from the log; a soul refresh re-stashes it from the prompt's own metadata
+  so the next per-turn rebuild reproduces the same path list instead of narrowing to the
+  live `OperationManager`.
+
+**Soul refresh.** `_apply_soul_refresh_to_existing_instances` (called on every
+`refresh_agents()`) re-composes `conversation[0]` from the fresh soul base **plus a
+verbatim copy of the sections it already carried** (Session Metadata, AVAILABLE AGENTS,
+Active Skills, trust boundary). It never writes a raw soul body, so a refresh cannot wipe
+the skill bodies (the per-turn refresh never re-injects `## Active Skills`) or shrink the
+metadata path list. The rewrite still unfreezes the prompt and triggers a config bump so
+the volatile sections refresh with live data on the next turn.
 
 ---
 

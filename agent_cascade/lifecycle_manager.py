@@ -21,6 +21,8 @@ from agent_cascade.settings import (DEFAULT_MAX_TURNS, DEFAULT_TOKEN_BUDGET,
                                     EFFORT_LEVEL_DEFAULT, effective_effort_level,
                                     effort_budgeting_forced_off)
 from agent_cascade.budget_words import budget_allocation_notice
+from agent_cascade.engine.system_prompt import (SECTION_SESSION_METADATA, insert_after_identity,
+                                                soul_base_content, upsert_section)
 from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
 
 if TYPE_CHECKING:
@@ -132,12 +134,14 @@ def _lint_stable_prefix(prefix_block: str, *, tool_names: Optional[Sequence[str]
 
 
 def _inject_metadata_into_message(sys_msg: Message, pool: 'AgentPool', instance: AgentInstance) -> None:
-    """Inject Session Metadata block into system message if not already present.
+    """Inject the Session Metadata block into a system message if not already present.
 
     This is the PERSISTING pre-log writer: it runs before logging so the
-    metadata block reaches the JSONL on disk for every instance class. The refresh in
-    execution_engine._setup_turn() only updates an already-present block and never
-    first-injects — do NOT remove this call assuming _setup_turn covers persistence.
+    metadata block reaches the JSONL on disk for every instance class. The per-turn
+    refresh in engine/turn_setup._refresh_system_prompt() only updates an
+    already-present block on a frozen prompt; on a fresh prompt it uses the shared
+    upsert primitive so a block lost by a legacy path heals. Do NOT remove this call
+    assuming the refresh covers persistence.
 
     Args:
         sys_msg: System Message object to modify in-place
@@ -163,13 +167,9 @@ def _inject_metadata_into_message(sys_msg: Message, pool: 'AgentPool', instance:
         if '## Session Metadata' not in sys_msg.content:
             meta_block = _build_session_metadata(pool, instance)
             if meta_block:
-                content_lines = sys_msg.content.split('\n')
-                # Insert after identity line; skip extra blank/comment lines
-                # (matches execution_engine.py line 943)
-                insert_pos = 2 if len(content_lines) > 1 and not content_lines[1].startswith('#') else 1
-                for i, ml in enumerate(meta_block.split('\n')):
-                    content_lines.insert(insert_pos + i, ml)
-                sys_msg.content = '\n'.join(content_lines)
+                sys_msg.content = upsert_section(
+                    sys_msg.content, SECTION_SESSION_METADATA, meta_block,
+                    insert=insert_after_identity)
 
 
 def _stamp_identity_to_instance_name(sys_msg, instance_name: str) -> None:
@@ -548,14 +548,8 @@ class AgentLifecycleManager:
             logger.error('NO TEMPLATE for %s/%s', agent_class, instance_name)
             raise ValueError(f"No template for agent class {agent_class}")
 
-        sys_content = getattr(template, 'base_system_message', getattr(template, 'system_message', ''))
-        lines = sys_content.strip().split('\n') if sys_content else []
-
-        # Replace identity line
-        if lines and f" {instance_name}" not in lines[0]:
-            lines[0] = f"You are {instance_name}."
-
-        return Message(role=SYSTEM, content='\n'.join(lines))
+        sys_content = soul_base_content(template, instance_name)
+        return Message(role=SYSTEM, content=sys_content)
 
     def build_task_message(self, args: dict, caller: str) -> Message:
         """Build a plain-text task message from the explicit task and context arguments.

@@ -14,6 +14,7 @@ sub-modules:
 - :mod:`agent_cascade.engine.run_loop`          — main turn loop and phase helpers (RunLoopMixin)
 - :mod:`agent_cascade.engine.slot_lifecycle`    — slot acquire/release/reacquire (SlotLifecycleMixin)
 - :mod:`agent_cascade.engine.sleep_wake`        — SLEEPING transitions/wakeups (SleepWakeMixin)
+- :mod:`agent_cascade.engine.system_prompt`     — single system-prompt section assembler
 - :mod:`agent_cascade.engine.system_agent`      — system-agent lifecycle/launch (SystemAgentMixin)
 - :mod:`agent_cascade.engine.turn_setup`        — turn-state restore/prompt/cache setup (TurnSetupMixin)
 - :mod:`agent_cascade.engine.telegram_stream`  — stream-time Telegram pushes

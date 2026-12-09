@@ -15,6 +15,9 @@ from enum import Enum, auto
 from typing import Any, List, Optional
 
 from agent_cascade import __version__ as AC_VERSION
+from agent_cascade.engine.system_prompt import (SECTION_ACTIVE_SKILLS, SECTION_AVAILABLE_AGENTS,
+                                                SESSION_METADATA_TRAILER, replace_section,
+                                                upsert_section)
 from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER, Message
 from agent_cascade.log import logger
 from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
@@ -753,22 +756,11 @@ def _inject_skills_to_system_message(pool, instance_or_sysmsg, skills_to_inject=
 
     skills_block = _build_skills_block(skills_to_inject)
 
-    # Ensure consistent order: AVAILABLE AGENTS → Active Skills.
-    # If AVAILABLE AGENTS block exists, insert skills after it; otherwise append at end.
-    if '## AVAILABLE AGENTS' in sys_msg.content:
-        # Extract the existing section and append skills_block to it via
-        # _replace_section, which owns the section-boundary regex (single
-        # source of truth) and provides the byte-identity KV-cache guard.
-        _pat = re.escape('## AVAILABLE AGENTS') + r'.*?(?=\n\n(?:#{1,6}|---)|\Z)'
-        _m = re.search(_pat, sys_msg.content, flags=re.DOTALL)
-        if _m:
-            sys_msg.content = _replace_section(
-                sys_msg.content, '## AVAILABLE AGENTS', _m.group(0) + skills_block)
-        else:
-            # Fallback: append at end if regex fails
-            sys_msg.content += skills_block
-    else:
-        sys_msg.content += skills_block
+    # Single insert-or-replace primitive (engine.system_prompt). Appending keeps the
+    # canonical order — AVAILABLE AGENTS → Active Skills — because resources are
+    # inserted before this section; the idempotency guard above handles a block that
+    # is already present.
+    sys_msg.content = upsert_section(sys_msg.content, SECTION_ACTIVE_SKILLS, skills_block)
 
     # Log with appropriate identifier
     if isinstance(instance_or_sysmsg, AgentInstance):
@@ -981,13 +973,11 @@ def _build_session_metadata(pool, instance) -> str:
 
     # BUG_0455: a restored session must show the folders IT was saved with, not the current
     # global operation_manager folders (the global can diverge from this session's saved set).
-    # Phase 2 of the fix stashes the log's folder snapshot on the instance; prefer it here.
-    # isinstance(dict) guard: fresh instances have _saved_work_folders=None and MagicMock
-    # test doubles have an auto-attr that is not a dict, so both fall through to the live OM.
+    # The stashed folder snapshot is applied AFTER the logger fallback below so it always wins
+    # (the fallback can clobber the live-OM values when om is None). isinstance(dict) guard:
+    # fresh instances have _saved_work_folders=None and MagicMock test doubles have an auto-attr
+    # that is not a dict, so both fall through to the live OM.
     saved_folders = getattr(instance, '_saved_work_folders', None)
-    if isinstance(saved_folders, dict):
-        extra_ro = sorted(str(p) for p in saved_folders.get('ro', []))
-        extra_rw = sorted(str(p) for p in saved_folders.get('rw', []))
 
     if not stable:
         # Root agent only knows its supervisor is the user; sub-agents get their caller as supervisor.
@@ -1021,6 +1011,15 @@ def _build_session_metadata(pool, instance) -> str:
         # The per-run identity line must stay out of conversation[0] for stable classes.
         meta_lines.append(f"- Your log Path: {log_path}")
 
+    # BUG_0455 / BUG_0530: the stashed folder snapshot is the authoritative set for THIS
+    # session. Applied AFTER the logger fallback so it always wins — the fallback can
+    # clobber the live-OM values when om is None, and the live OM can narrow after the
+    # instance was created. This also carries a session's paths forward through a soul
+    # refresh (the refresh stashes them from the existing prompt).
+    if isinstance(saved_folders, dict):
+        extra_ro = sorted(str(p) for p in saved_folders.get('ro', []))
+        extra_rw = sorted(str(p) for p in saved_folders.get('rw', []))
+
     # Shared emit (all classes): Working Dir + Extra Paths.
     meta_lines.append(f"- Working Dir: {working_dir}")
     if extra_ro:
@@ -1028,15 +1027,19 @@ def _build_session_metadata(pool, instance) -> str:
     if extra_rw:
         meta_lines.append(f"- Extra Paths (Read-Write): {', '.join(extra_rw)}")
 
-    meta_lines.append('Use your logs to recall details from turns that were compressed.')
+    meta_lines.append(SESSION_METADATA_TRAILER)
 
     return '\n'.join(meta_lines)
 
 
 def _replace_section(m0_content: str, heading_prefix: str, new_section: str) -> str:
-    """Replace a section in m0 content starting with a given heading up to the next heading or end.
+    """Replace an existing section in ``m0_content``.
 
-    Generic version of _replace_resources_block that works for any ## heading or --- horizontal rule.
+    Thin backward-compatible wrapper over
+    :func:`agent_cascade.engine.system_prompt.replace_section`, which owns the
+    section-boundary logic (single source of truth). Replace-only: a missing
+    section is left untouched. Returns ``m0_content`` byte-identically when the
+    section is absent or logically unchanged (KV-cache prefix preservation).
 
     Args:
         m0_content: The current system message content.
@@ -1047,36 +1050,17 @@ def _replace_section(m0_content: str, heading_prefix: str, new_section: str) -> 
     Returns:
         The updated m0_content with the section replaced.
     """
-    if not new_section:
-        return m0_content  # Guard: don't delete the section if replacement is empty
-
-    # NOTE: Use string concatenation for regex to avoid f-string {1,6}
-    # quantifier being evaluated as Python expression
-    escaped = re.escape(heading_prefix)
-    pattern = escaped + r'.*?(?=\n\n(?:#{1,6}|---)|\Z)'
-
-    # Find existing section to compare — if logically identical, skip
-    # replacement entirely to preserve byte-identical output for KV cache
-    # prefix identity across retries.
-    existing_match = re.search(pattern, m0_content, flags=re.DOTALL)
-    if existing_match:
-        existing_content = existing_match.group(0).strip()
-        new_content = new_section.strip()
-        if existing_content == new_content:
-            return m0_content  # No logical change — preserve exact bytes
-
-    # Use lambda for replacement to prevent re.sub from interpreting
-    # backslashes in the text as regex escapes (critical on Windows where
-    # paths contain \w etc.)
-    return re.sub(pattern, lambda m: new_section, m0_content, count=1, flags=re.DOTALL)
+    return replace_section(m0_content, heading_prefix, new_section)
 
 
 def _replace_resources_block(m0_content: str, new_block: str) -> str:
     """Replace the existing '## AVAILABLE AGENTS' block in m0 content.
 
-    Uses a regex to find and replace the entire block (from the header line
-    through to just before the next heading or --- rule or end of string).
-    Delegates to _replace_section() for the actual replacement logic.
+    Delegates to :func:`_replace_section` (single source of truth for section
+    boundaries). The boundary is the next KNOWN top-level section, so the
+    resources block's own ``### Advanced Feature`` sub-heading is no longer
+    mistaken for the end of the block (which used to duplicate that tail on
+    every refresh).
 
     Args:
         m0_content: The current system message content.
@@ -1085,4 +1069,4 @@ def _replace_resources_block(m0_content: str, new_block: str) -> str:
     Returns:
         The updated m0_content with the resources block replaced.
     """
-    return _replace_section(m0_content, '## AVAILABLE AGENTS', new_block)
+    return _replace_section(m0_content, SECTION_AVAILABLE_AGENTS, new_block)

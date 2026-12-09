@@ -11,6 +11,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent_cascade.agents import Assistant
+from agent_cascade.engine.system_prompt import (SECTION_ACTIVE_SKILLS,
+                                                SECTION_AVAILABLE_AGENTS,
+                                                SECTION_SESSION_METADATA,
+                                                SECTION_TRUST_BOUNDARY, apply_identity,
+                                                compose_system_prompt, extract_section,
+                                                parse_work_folders)
 from agent_cascade.log import logger
 from agent_cascade.settings_registry import LLM_CFG_PERSIST_KEYS
 from agent_cascade.utils.atomic_json import atomic_write_json
@@ -915,26 +921,31 @@ class ConfigPersistMixin:
                 logger.debug('[REFRESH] No changes detected in agent templates, skipping notification')
 
     def _apply_soul_refresh_to_existing_instances(self) -> bool:
-        """Rewrite the soul body (template.system_message) in the conv[0] of every EXISTING
-        instance whose soul body is actually stale. Idempotent.
+        """Re-compose the conv[0] system prompt of every EXISTING instance whose soul
+        body is stale. Idempotent.
 
         Called on EVERY refresh_agents() call (decoupled from the template-change gate).
         Staleness is decided by each instance's `_soul_body_hash` marker — NOT by comparing
         conv[0].content to template.system_message, because conv[0].content is the soul body
-        PLUS the injected volatile sections and is never equal to the raw body. When the marker
+        PLUS the injected sections and is never equal to the raw body. When the marker
         already equals the current `_compute_template_hash(agent_class)` the instance is
         up-to-date and is left byte-identical (a no-op refresh touches nothing); when it
         differs (None for restored instances, or an older hash) conv[0] is rewritten.
 
-        Writing the raw soul body into conv[0] overwrites the VOLATILE sections (identity,
-        AVAILABLE AGENTS, Session Metadata, trust boundary) that _refresh_system_prompt had
-        injected on top of the old body. That is safe because the caller pairs every rewrite with
-        a config bump (see refresh_agents), forcing a cache-miss rebuild on the next turn: the
-        rebuild regenerates _cached_messages / _cached_llm_messages from the corrected conv[0]
-        (so the cached message lists self-heal, including any rebuilt as separate objects), and
-        _refresh_system_prompt re-injects the volatile sections on top of the new soul body. The
-        one-time KV-cache prefix invalidation (one re-prefill per rewritten instance) is the
-        accepted cost of a real (not no-op) soul refresh.
+        The rewrite goes through the single system-prompt assembler
+        (:func:`agent_cascade.engine.system_prompt.compose_system_prompt`): the fresh soul
+        base is re-composed WITH the sections that only exist in conv[0] — Session Metadata,
+        AVAILABLE AGENTS, Active Skills and the trust boundary — copied across verbatim.
+        Writing a raw soul body instead wiped them, and the per-turn refresh could not
+        reproduce the skill bodies (it never re-injects `## Active Skills`) or re-insert a
+        missing Session Metadata block (the old replace-only primitive). The session's work
+        folders are also re-stashed on the instance so the next refresh rebuilds Session
+        Metadata from THIS session's paths, not the (possibly narrowed) live OperationManager.
+
+        The caller pairs every rewrite with a config bump (see refresh_agents), forcing a
+        cache-miss rebuild on the next turn; the volatile sections are then refreshed with
+        live data. The one-time KV-cache prefix invalidation (one re-prefill per rewritten
+        instance) is the accepted cost of a real (not no-op) soul refresh.
 
         Returns:
             True if at least one instance's conv[0] was rewritten, False if every instance was
@@ -962,12 +973,31 @@ class ConfigPersistMixin:
                 if not instance.conversation:
                     continue
                 m0 = instance.conversation[0]
+                old_content = (m0.get('content', '') if isinstance(m0, dict)
+                               else (m0.content or ''))
+                # Sections that live only in conv[0]; the fresh soul base cannot supply them.
+                metadata = extract_section(old_content, SECTION_SESSION_METADATA)
+                resources = extract_section(old_content, SECTION_AVAILABLE_AGENTS)
+                skills = extract_section(old_content, SECTION_ACTIVE_SKILLS)
+                trust = extract_section(old_content, SECTION_TRUST_BOUNDARY)
+                # Carry THIS session's work folders forward: the next per-turn refresh
+                # rebuilds Session Metadata, and must not narrow to the live OperationManager.
+                folders = parse_work_folders(metadata)
+                if folders:
+                    instance._saved_work_folders = folders
+                new_content = compose_system_prompt(
+                    apply_identity(new_soul, inst_name),
+                    metadata=metadata,
+                    resources=resources,
+                    skills=skills,
+                    trust=trust,
+                )
                 if isinstance(m0, dict):
-                    m0['content'] = new_soul
+                    m0['content'] = new_content
                 else:
-                    m0.content = new_soul
-                # Unfreeze so _refresh_system_prompt re-injects the volatile sections on
-                # the next turn's forced rebuild (the volatile sections were just wiped).
+                    m0.content = new_content
+                # Unfreeze so _refresh_system_prompt refreshes the volatile sections on
+                # the next turn's forced rebuild.
                 instance._system_prompt_frozen = False
                 # Stamp the marker ONLY on a successful rewrite so it always reflects the
                 # soul body actually embedded in conv[0] (the empty-conversation `continue`
@@ -975,7 +1005,7 @@ class ConfigPersistMixin:
                 instance._soul_body_hash = current_hash
             rewrote_any = True
             logger.debug(
-                f"[SOUL_REFRESH] Updated soul body for {inst_name} ({agent_class})"
+                f"[SOUL_REFRESH] Recomposed system prompt for {inst_name} ({agent_class})"
             )
         return rewrote_any
 
