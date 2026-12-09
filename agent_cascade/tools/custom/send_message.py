@@ -31,6 +31,10 @@ class SendMessage(BaseTool):
             'message': {
                 'type': 'string',
                 'description': TOOL_METADATA['send_message']['parameters']['message']
+            },
+            'payload': {
+                'type': 'object',
+                'description': TOOL_METADATA['send_message']['parameters']['payload']
             }
         },
         required=['destination', 'message'],
@@ -47,6 +51,14 @@ class SendMessage(BaseTool):
         parsed = self._verify_json_format_args(params)
         destination = str(parsed.get('destination', '')).strip()
         message = str(parsed.get('message', '')).strip()
+
+        # Additive: an optional structured payload is serialized into the delivered
+        # text (the message queue carries plain strings). When omitted, `message` is
+        # untouched and behavior is byte-identical to before.
+        payload = parsed.get('payload')
+        if payload is not None:
+            import json
+            message = message + '\n\n[PAYLOAD]: ' + json.dumps(payload, ensure_ascii=False, default=str)
 
         if not destination:
             return 'ERROR: Destination cannot be empty.'

@@ -973,6 +973,12 @@ TOOL_METADATA = {
                 'description':
                     'Controls which specialized skills are loaded for this agent call. Must be a real JSON array of skill names (e.g. ["skill-a", "skill-b"]), or one of the strings "AUTO" / "NONE", or omitted. Do NOT pass a string representation of an array like "[\\"skill-a\\"]". Use scan_skills to discover available skills.'
             },
+            'expect': {
+                'type':
+                    'string',
+                'description':
+                    'Optional agent class name (e.g. "coder") whose output contract to validate against. When provided, the sub-agent\'s final response is validated against that class\'s output schema; on failure, one bounded re-prompt is issued. Omit for normal free-text behavior (no change).'
+            },
         },
         'required': ['instance_name', 'task'],
     },
@@ -1095,7 +1101,9 @@ TOOL_METADATA = {
                  'SUPERVISOR (the parent/orchestrator agent that delegated this task to you; its name appears in '
                  "the \"Context: This is a message from {caller}.\" prefix of your task), pass that agent's exact instance "
                  "name. To message a peer/sibling agent, pass its exact instance name (e.g., 'worker1')."),
-            'message': 'The message content to send.'
+            'message': 'The message content to send.',
+            'payload': 'Optional structured payload (JSON object) to attach alongside the text message. '
+                       'The receiving agent sees both the text and the payload. Omit for text-only delivery.'
         }
     },
     'compress_context': {

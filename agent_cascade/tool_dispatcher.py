@@ -1026,6 +1026,42 @@ class ToolDispatcher:
                 prefix='Agent',
             )
 
+            # Additive output-contract validation: only runs when the caller passed
+            # `expect`; otherwise behavior is byte-identical. Validates the child's
+            # final text against that agent class's schema, re-prompting ONCE on
+            # failure. Fully try/except'd so a contract bug never breaks delegation.
+            expect = args.get('expect') if isinstance(args, dict) else None
+            if expect:
+                try:
+                    import json as _json
+                    from dataclasses import asdict as _asdict
+                    from agent_cascade.tools import contracts
+
+                    schema = contracts.CONTRACTS.get(expect)
+                    if schema is not None and schema.output_schema is not None:
+                        valid, _err, parsed = contracts.validate_response(result, schema.output_schema)
+                        if not valid:
+                            reprompt_args = dict(args)
+                            reprompt_args['task'] = contracts.build_reprompt(schema.output_schema)
+                            result = run_child_core(
+                                engine=self.engine,
+                                pool=self.pool,
+                                agent_class=agent_class,
+                                instance_name=instance_name,
+                                args=reprompt_args,
+                                caller_name=caller_name,
+                                child_depth=child_depth,
+                                prefix='Agent',
+                            )
+                            valid, _err, parsed = contracts.validate_response(result, schema.output_schema)
+                        if valid:
+                            result += '\n\n[CONTRACT OK] structured_output: ' + _json.dumps(
+                                _asdict(parsed), ensure_ascii=False, default=str)
+                        else:
+                            result += f"\n\n[CONTRACT VIOLATION] {_err}"
+                except Exception as _ce:
+                    logger.debug('call_agent contract validation skipped for %s: %s', instance_name, _ce)
+
             # Save child's state before restoring parent (state save/restore flow step 4).
             try:
                 from agent_cascade.state_ops import save_instance_state
