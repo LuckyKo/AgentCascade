@@ -72,3 +72,40 @@ def test_prompt_hash_is_16char_lowercase_hex():
     assert len(PROMPT_HASH) == 16, f"PROMPT_HASH {PROMPT_HASH!r} is not 16 chars"
     assert PROMPT_HASH == PROMPT_HASH.lower(), f"PROMPT_HASH {PROMPT_HASH!r} is not lowercase"
     int(PROMPT_HASH, 16)  # raises ValueError if any char is not valid hex
+
+
+# The literal the _compute_prompt_hash docstring was frozen on (BUG_0513). It is a
+# historical value only — never a live target. Kept here so the guards below fail if
+# content drifts back onto it or if the docstring's hardcoded value is reintroduced.
+_STALE_PROMPT_HASH = 'a5b97507cbce60e0'
+
+
+def test_prompt_hash_is_not_the_stale_docstring_value():
+    """PROMPT_HASH must not equal the value the _compute_prompt_hash docstring was
+    frozen on before BUG_0513 stripped the hardcoded literal. Guards against the
+    live DNA content drifting back onto a value a docstring once claimed as canonical."""
+    assert PROMPT_HASH != _STALE_PROMPT_HASH, (
+        f"PROMPT_HASH reverted to the stale value {_STALE_PROMPT_HASH!r} — "
+        f"check for a DNA content rollback in agent_cascade/prompts/dna.py"
+    )
+
+
+def test_compute_prompt_hash_docstring_has_no_hardcoded_hash():
+    """The _compute_prompt_hash docstring must not hardcode a PROMPT_HASH literal:
+    it changes with every DNA content edit and rots silently (collection never checks
+    docstrings, so a green suite alone is no proof of consistency). This is the real
+    catch-test for the BUG_0513 stale-docstring fix — it fails if the literal returns.
+    """
+    import inspect
+
+    from agent_cascade.prompts import dna as _dna
+
+    src = inspect.getsource(_dna._compute_prompt_hash)
+    assert _STALE_PROMPT_HASH not in src, (
+        f"hardcoded hash literal {_STALE_PROMPT_HASH!r} reintroduced into "
+        f"_compute_prompt_hash docstring — it must be computed, not documented"
+    )
+    # The docstring must instead point readers at the dynamic verification command.
+    assert 'print(dna.PROMPT_HASH)' in src, (
+        '_compute_prompt_hash docstring lost the dynamic verify-via-command note'
+    )

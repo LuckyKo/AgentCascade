@@ -45,6 +45,40 @@ MAX_ERROR_MESSAGE_LENGTH = 200
 #: ``tool_call`` events so downstream consumers can route/self-correct by cause.
 TOOL_FAILURE_CLASSES = ('timeout', 'bad-args', 'not-found', 'permission', 'transient-5xx', 'other')
 
+# BUG_0513: one-shot, process-scoped DNA label-drift guard state. DNA_VERSION
+# and PROMPT_HASH are module constants that do not change at runtime, so the
+# "pair changed mid-process" branch only fires under a hot-reload that swaps DNA
+# content without a matching DNA_VERSION bump (Mode 1 "forgotten bump"). Off the
+# hot path: at most one log line per process.
+_prev_dna_pair: tuple[str, str] | None = None
+
+
+def _stamp_dna_fields(event: Dict) -> None:
+    """Stamp ``dna_version`` + ``prompt_hash`` onto ``event`` (set-if-absent) with a
+    one-shot per-process label-drift guard (BUG_0513).
+
+    ``setdefault`` keeps an explicit caller-supplied value authoritative. The guard
+    compares the current ``(DNA_VERSION, PROMPT_HASH)`` pair to the last pair stamped
+    in this process: the first stamp logs at DEBUG for observability; any later change
+    (e.g. a hot-reload swapping content while keeping the stale version label) logs a
+    WARNING tagged ``dna_label_drift``. Cheap and off the hot path — at most one line
+    per process, which is all that is needed to document the invariant and catch
+    reload drift.
+    """
+    global _prev_dna_pair
+    event.setdefault('dna_version', dna.DNA_VERSION)
+    event.setdefault('prompt_hash', dna.PROMPT_HASH)
+    pair = (dna.DNA_VERSION, dna.PROMPT_HASH)
+    if _prev_dna_pair is None:
+        _prev_dna_pair = pair
+        _logger.debug(f"[DNA] stamp pair: {pair}")
+    elif pair != _prev_dna_pair:
+        _logger.warning(
+            f"[DNA] dna_label_drift: stamp pair changed from {_prev_dna_pair} to "
+            f"{pair} within process — check DNA_VERSION bump"
+        )
+        _prev_dna_pair = pair
+
 
 def _classify_tool_failure(error: str) -> str:
     """Map a tool-call error string to a closed ``failure_class`` (BUG_0424).
@@ -2638,9 +2672,7 @@ class TelemetryCollector:
             raise_on_error: If True, raises on I/O failure (for critical events like session_end).
                            If False, logs warning and increments write_failures counter.
         """
-        # Stamp DNA version + prompt hash (set-if-absent so explicit caller values win).
-        event.setdefault('dna_version', dna.DNA_VERSION)
-        event.setdefault('prompt_hash', dna.PROMPT_HASH)
+        _stamp_dna_fields(event)  # set-if-absent + one-shot dna_label_drift guard (BUG_0513)
 
         line = json.dumps(event, ensure_ascii=False, default=str) + '\n'
         pending_checkpoint = False

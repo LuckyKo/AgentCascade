@@ -1296,9 +1296,10 @@ def _compute_prompt_hash() -> str:
     changes it, while bumping DNA_VERSION alone does not (drift detector for a
     forgotten version bump).
 
-    Validation (current DNA content, v0.x): 19 uppercase string constants +
-    28 AVAILABLE_TOOLS entries -> PROMPT_HASH == "a5b97507cbce60e0" (stable and
-    reproducible across runs).
+    PROMPT_HASH is computed at import time by this function and cached as the
+    module constant ``dna.PROMPT_HASH``. Do NOT hardcode its value here — it
+    changes with every DNA content edit. Verify the live value via:
+        python -c "from agent_cascade.prompts import dna; print(dna.PROMPT_HASH)"
     """
     parts = [
         f'{name}={globals()[name]}'
