@@ -1543,7 +1543,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     # ── Unified architecture imports ───────────────────────────
     from agent_cascade.api_integration import (_build_agents_list, _get_approvals, _resolve_max_tokens,
                                                build_state_from_pool,
-                                               create_main_agent_instance, serialize_message)
+                                               create_main_agent_instance)
     from agent_cascade.api_integration_pkg.state_builder import build_instance_status_from_pool
     from agent_cascade.run_agent_unified import run_agent_thread_unified
     from agent_cascade.ws_handlers import WsMessageHandler
@@ -1936,7 +1936,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         Dead/slow connections are reaped *after* the gather (iterating results),
         never during, so no live send is disturbed.
         """
-        nonlocal ws_connections, _last_broadcast_mono
+        nonlocal _last_broadcast_mono
         _last_broadcast_mono = time.monotonic()
         # Normalize set/frozenset/tuple values (e.g. a set-valued llm_cfg key) before
         # serializing: default=str alone would degrade them to the literal string
