@@ -36,6 +36,26 @@ class LoggerManager:
         self._loggers: Dict[Tuple[str, str], Any] = {}  # (instance_name, agent_class.lower()) → logger instance
         self._lock = threading.Lock()  # Protects _loggers dict access
 
+    def _resolve_parent_instance(self, instance_name: str) -> str:
+        """Resolve a logger's parent_instance from the live instance registry (BUG_0478 chokepoint).
+
+        A bare get_logger / create_new_session call carries no caller-supplied base_metadata, so the
+        only authoritative source for whether this instance is a child is the pool's ``instances``
+        registry. Reading ``instance.parent_instance`` there means subagents are correctly identified
+        even when the caller omits metadata — closing every bare ``get_logger`` call site at once,
+        because they all flow through this method. Returns '' for roots (falsy → mint allowed) and the
+        caller's name for children (truthy → the _mint_session_file root-only guard skips minting).
+
+        ``isinstance(instances, dict)`` guards the auto-attribute trap: a bare MagicMock pool returns a
+        truthy mock for ``.instances``, which would otherwise mark every instance as a child and wrongly
+        suppress root mints. A real AgentPool's registry is always a dict, so this never changes
+        production behaviour — it only degrades mock pools to the legacy root ('') default.
+        """
+        instances = getattr(self.pool, 'instances', None)
+        inst = instances.get(instance_name) if isinstance(instances, dict) else None
+        parent = getattr(inst, 'parent_instance', None) if inst is not None else None
+        return parent or ''
+
     def get_logger(self, instance_name: str, agent_class: str, base_metadata: Optional[Dict] = None):
         """Get or create a real AgentInstanceLogger for an instance.
 
@@ -48,12 +68,14 @@ class LoggerManager:
             key = (instance_name, normalized_agent_class)
             if key not in self._loggers:
                 from agent_cascade.logger.agent_instance_logger import AgentInstanceLogger
-                # BUG_0478: always seed parent_instance so the subagent guard in
-                # _mint_session_file can distinguish root from subagent. A None
-                # base_metadata (no caller-supplied metadata) defaults to a root
-                # agent (parent_instance=None → falsy → mint is allowed).
+                # BUG_0478 (chokepoint): a bare get_logger must resolve parent_instance from the live
+                # registry, not hardcode None. A hardcoded None marks every child as root, so
+                # _mint_session_file mints a subagent manifest. Resolving from the registry closes all
+                # bare call sites at once (they all reach this create-branch). Mirrors the idiom at
+                # agent_cascade/lifecycle_manager.py:687 (instance.parent_instance or '').
                 if base_metadata is None:
-                    base_metadata = {'supervisor': 'User', 'parent_instance': None}
+                    base_metadata = {'supervisor': 'User',
+                                     'parent_instance': self._resolve_parent_instance(instance_name)}
                 self._loggers[key] = AgentInstanceLogger(
                     agent_class=agent_class,
                     instance_name=instance_name,
@@ -92,12 +114,16 @@ class LoggerManager:
             from agent_cascade.logger.agent_instance_logger import AgentInstanceLogger
 
             # New session gets fresh metadata — no inheritance from previous session's state.
-            # FIX (todo.md:117): Root agents always have "User" as supervisor.
+            # BUG_0478: resolve parent_instance from the live registry instead of hardcoding None,
+            # so a New-Session on a child does not mint a root manifest (callers are root-targeted
+            # today — pool/lifecycle.py:777 gates on parent_instance is None — but the method itself
+            # must not mark a child as root). Mirrors the get_logger chokepoint fix above.
             self._loggers[key] = AgentInstanceLogger(
                 agent_class=agent_class,
                 instance_name=instance_name,
                 log_dir=str(self.log_dir),
-                base_metadata={'supervisor': 'User', 'parent_instance': None},
+                base_metadata={'supervisor': 'User',
+                               'parent_instance': self._resolve_parent_instance(instance_name)},
                 operation_manager=getattr(self.pool, 'operation_manager', None),
                 api_router=getattr(self.pool, 'api_router', None),
             )
