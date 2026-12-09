@@ -48,7 +48,7 @@ import os
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -524,7 +524,7 @@ def _conversation_snapshot(instance) -> Optional[list]:
     Returns ``None`` when the conversation is absent/unreadable or the read is torn —
     capture must never abort on a bad read.
     """
-    from contextlib import nullcontext
+
 
     conversation = getattr(instance, 'conversation', None)
     if conversation is None or not hasattr(conversation, '__iter__'):
@@ -652,7 +652,7 @@ def _trim_never_created_call(instance, call: dict) -> None:
     valid); the trimmed tail is inert after restore — no ledger op references it
     and the engine's turn-start orphan handling closes a dangling edge.
     """
-    from contextlib import nullcontext
+
 
     conversation = getattr(instance, 'conversation', None)
     fid = call.get('function_id')
@@ -984,7 +984,7 @@ def _kv_config_snapshot(instance) -> Dict[str, Any]:
     the lock guarantees the recorded block is internally coherent. Deep-copied so no
     live object is aliased.
     """
-    from contextlib import nullcontext
+
     lock = getattr(instance, '_state_lock', None)
     with lock if lock else nullcontext():
         cfg = _copy_jsonable(_safe_get(instance, '_last_endpoint_config'), label='kv.endpoint_cfg') or {}
@@ -2210,7 +2210,7 @@ def _inject_killed_tool_result(pool, inst, name: str, *, skip_call_agent: bool =
     Best-effort throughout: a double without a list ``conversation`` is skipped silently.
     """
     from agent_cascade.llm.schema import FUNCTION, Message
-    from contextlib import nullcontext
+
 
     text = KILLED_TOOL_RESULT_TEXT.format(inst_name=name)
     conversation = getattr(inst, 'conversation', None)
@@ -2355,6 +2355,29 @@ def _freeze_resume_names(pool) -> Optional[set]:
             if getattr(i, '_park_state', None) == ParkState.REISSUE.value} or None
 
 
+def _transition_instance_to_idle(inst, name: str, what: str) -> None:
+    """Best-effort transition of ``inst`` to IDLE; log a warning on failure.
+
+    Shared by ``_force_halt_turn`` (wedged turn) and ``_suspend_turn`` (suspended
+    leaf).  The state transition must never block the park — a last-resort direct
+    set is attempted inside the outer ``except``.
+    """
+    try:
+        from agent_cascade.agent_instance import AgentState
+        transition = getattr(inst, '_transition', None)
+        if callable(transition):
+            transition(AgentState.IDLE)
+        else:
+            inst.state = AgentState.IDLE
+    except Exception as e:  # noqa: BLE001 — state transition must not block the park
+        logger.warning('[STACK_SWAP] could not transition %s %s to IDLE: %s', what, name, e)
+        try:
+            from agent_cascade.agent_instance import AgentState
+            inst.state = AgentState.IDLE
+        except Exception:  # noqa: BLE001 — last-resort direct set, park must proceed
+            pass
+
+
 def _force_halt_turn(pool, inst, name: str, *, skip_call_agent: bool = False) -> Optional[str]:
     """Force-halt + discard one wedged in-flight turn at its last coherent point.
 
@@ -2377,20 +2400,7 @@ def _force_halt_turn(pool, inst, name: str, *, skip_call_agent: bool = False) ->
     was_already_halted = halted is not None and name in halted  # check BEFORE the add
     if halted is not None and hasattr(halted, 'add'):
         halted.add(name)
-    try:
-        from agent_cascade.agent_instance import AgentState
-        transition = getattr(inst, '_transition', None)
-        if callable(transition):
-            transition(AgentState.IDLE)
-        else:
-            inst.state = AgentState.IDLE
-    except Exception as e:  # noqa: BLE001 — state transition must not block the park
-        logger.warning('[STACK_SWAP] could not transition wedged turn %s to IDLE: %s', name, e)
-        try:
-            from agent_cascade.agent_instance import AgentState
-            inst.state = AgentState.IDLE
-        except Exception:  # noqa: BLE001 — last-resort direct set, park must proceed
-            pass
+    _transition_instance_to_idle(inst, name, 'wedged turn')
     _inject_killed_tool_result(pool, inst, name, skip_call_agent=skip_call_agent)
     return None if was_already_halted else name
 
@@ -2421,20 +2431,7 @@ def _suspend_turn(pool, inst, name: str) -> None:
     # Do NOT add: a suspend is transient. If it was already halted, that genuine durable
     # halt stays untouched. If it was not, it is not halted — nothing to do.
     was_already_halted = halted is not None and name in halted
-    try:
-        from agent_cascade.agent_instance import AgentState
-        transition = getattr(inst, '_transition', None)
-        if callable(transition):
-            transition(AgentState.IDLE)
-        else:
-            inst.state = AgentState.IDLE
-    except Exception as e:  # noqa: BLE001 — state transition must not block the park
-        logger.warning('[STACK_SWAP] could not transition suspended leaf %s to IDLE: %s', name, e)
-        try:
-            from agent_cascade.agent_instance import AgentState
-            inst.state = AgentState.IDLE
-        except Exception:  # noqa: BLE001 — last-resort direct set, park must proceed
-            pass
+    _transition_instance_to_idle(inst, name, 'suspended leaf')
     if was_already_halted:
         logger.debug('[STACK_SWAP] leaf %s suspended but already halted (durable halt preserved)', name)
     return None
