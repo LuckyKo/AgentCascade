@@ -509,11 +509,12 @@ def run_gate(candidate: CohortRow, baseline: CohortRow | None, thresholds: dict,
     it is an input defaulting False; a diff-ready-but-unasserted cohort -> HOLD, a
     not-yet-ready cohort -> READY. G-C2 latency is advisory and never changes status.
     """
-    # ``candidate_diff_ready`` / ``single_variable`` are PHASE-2 cut-staging inputs.
-    # PHASE 1's ``_decide_all`` never passes them, so a fully-passing PHASE-1
-    # cohort can only reach READY; ``CUT_CANDIDATE`` below is a PHASE-2-only
-    # outcome. The pure function stays complete for the framework's full state
-    # machine, so these flags are kept (the gate-math test exercises them).
+    # ``candidate_diff_ready`` / ``single_variable`` are P3 cut-staging inputs the
+    # pipeline cannot infer, so they default False: a caller that supplies neither
+    # (or defaults) sees only READY; supplying both makes CUT_CANDIDATE reachable.
+    # ``run_and_report`` -> ``_decide_all`` threads both flags through to here; the
+    # pure function stays complete for the framework's full state machine, so the
+    # gate-math test exercises them directly too.
     # P0: baseline must be poolable (non-ghost, has tasks), else HOLD with a
     # clear reason and no delta math (never divide by a zero/absent baseline).
     if baseline is None or baseline.ghost or baseline.tasks == 0:
@@ -567,7 +568,8 @@ def run_gate(candidate: CohortRow, baseline: CohortRow | None, thresholds: dict,
         )
 
     # All gates pass: decide between READY and CUT_CANDIDATE on the diff state.
-    # Beyond READY only when the PHASE-2 caller supplies both flags (PHASE 1 stops at READY).
+    # Beyond READY only when the caller supplies both flags (the pipeline defaults
+    # to READY-only; run_and_report -> _decide_all threads them when requested).
     if not candidate_diff_ready:
         return GateDecision(
             status=READY, failing=(),
@@ -949,7 +951,9 @@ def run_and_report(telemetry_dir: str, *, workspace_root: str,
                    stage_cut: bool = False,  # PHASE-2 cut-staging flag (renamed from ``prepare_cut`` to stop shadowing the module-level prepare_cut)
                    candidate_content: str | None = None,  # human-supplied proposed new dna.py text, required to stage a cut
                    repo_dir: str | None = None,  # git repo for the HEAD-based diff (defaults to the package root)
-                   dry_run: bool = False) -> str:
+                   dry_run: bool = False,
+                   candidate_diff_ready: bool = False,  # P3 cut-staging input, threaded to run_gate
+                   single_variable: bool = False) -> str:  # P3 cut-staging input, threaded to run_gate
     """Top-level sync orchestrator (single-flight guarded).
 
     ``dry_run=True`` -> report only, no note/cut writes (the manual-pipeline path;
@@ -958,7 +962,10 @@ def run_and_report(telemetry_dir: str, *, workspace_root: str,
     cut artifact for it via ``prepare_cut`` — which needs ``candidate_content`` (the
     proposed new ``dna.py`` text); when that is None the report notes the cut could
     not be staged. Staging NEVER commits/edits dna.py; ``apply_approved_cut`` is the
-    separate, human-triggered apply. Returns the rendered report string.
+    separate, human-triggered apply. ``candidate_diff_ready`` / ``single_variable``
+    are P3 inputs passed through to ``run_gate``: a fully-passing cohort stays
+    ``READY`` unless both are True, at which point it becomes ``CUT_CANDIDATE`` and
+    can be staged. Returns the rendered report string.
     """
     if not _RUN_LOCK.acquire(blocking=False):
         return _IN_PROGRESS
@@ -967,7 +974,9 @@ def run_and_report(telemetry_dir: str, *, workspace_root: str,
         raw, total_seen = scan_telemetry_with_totals(telemetry_dir)
         rows = count_cohorts(raw)
         gaps = detect_labeling_gap(rows)
-        decisions = _decide_all(rows, baseline_hash)
+        decisions = _decide_all(rows, baseline_hash,
+                                candidate_diff_ready=candidate_diff_ready,
+                                single_variable=single_variable)
         coverage = {'labeled': len(raw), 'total': total_seen, 'files': _count_files(telemetry_dir)}
         report = build_report(rows, decisions, gaps, baseline_hash,
                               generated_at=generated_at, coverage=coverage)
@@ -1017,12 +1026,19 @@ def _stage_cuts(rows: dict[str, CohortRow], decisions: dict[str, GateDecision],
 
 
 
-def _decide_all(rows: dict[str, CohortRow], baseline_hash: str) -> dict[str, GateDecision]:
+def _decide_all(rows: dict[str, CohortRow], baseline_hash: str, *,
+                candidate_diff_ready: bool = False,
+                single_variable: bool = False) -> dict[str, GateDecision]:
     """Run the gate for every poolable candidate vs the baseline. The baseline
-    itself and ghost cohorts are skipped (ghosts are surfaced in the report)."""
+    itself and ghost cohorts are skipped (ghosts are surfaced in the report).
+    The P3 cut flags default False (READY-only); a caller passes them True to make
+    ``CUT_CANDIDATE`` reachable."""
     decisions: dict[str, GateDecision] = {}
     for cand, base in pool_ab(rows, baseline_hash):
-        decisions[cand.prompt_hash] = run_gate(cand, base, GATE_THRESHOLDS)
+        decisions[cand.prompt_hash] = run_gate(
+            cand, base, GATE_THRESHOLDS,
+            candidate_diff_ready=candidate_diff_ready,
+            single_variable=single_variable)
     return decisions
 
 

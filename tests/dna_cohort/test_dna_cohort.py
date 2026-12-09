@@ -467,7 +467,7 @@ def test_stage_cut_requires_candidate(tmp_path, monkeypatch):
     d = _corpus(tmp_path, {
         'telemetry_c.jsonl': [_session_start('CAND', 'S1'), _turn_end('CAND'), _turn_end('CAND')]})
     monkeypatch.setattr(dc, '_decide_all',
-                        lambda rows, bh: {'CAND': _CAND_DECISION})
+                        lambda rows, bh, **kw: {'CAND': _CAND_DECISION})
     ws = str(tmp_path / 'ws')
     os.makedirs(ws, exist_ok=True)
     report = dc.run_and_report(d, workspace_root=ws, baseline_hash='CAND',
@@ -481,7 +481,7 @@ def test_stage_cut_stages_artifact(tmp_path, monkeypatch):
     d = _corpus(tmp_path, {
         'telemetry_c.jsonl': [_session_start('CAND', 'S1'), _turn_end('CAND'), _turn_end('CAND')]})
     monkeypatch.setattr(dc, '_decide_all',
-                        lambda rows, bh: {'CAND': _CAND_DECISION})
+                        lambda rows, bh, **kw: {'CAND': _CAND_DECISION})
     repo, _ = _make_repo(tmp_path, _BASE_DNA)
     ws = str(tmp_path / 'ws')
     os.makedirs(ws, exist_ok=True)
@@ -489,6 +489,70 @@ def test_stage_cut_stages_artifact(tmp_path, monkeypatch):
                                stage_cut=True, candidate_content=_CAND_DNA, repo_dir=repo)
     assert 'cut staged' in report
     assert os.path.exists(os.path.join(ws, 'dna_cut_prep', 'CAND', 'cut.patch'))
+
+
+def _cut_flag_recorder(monkeypatch, status):
+    """Stub run_gate (drives the REAL _decide_all) and record the flags it receives."""
+    seen: list[dict] = []
+    def rec(cand, base, thresholds, **flags):
+        seen.append(flags)
+        return dc.GateDecision(status=status, failing=(), reasoning='', deltas={})
+    monkeypatch.setattr(dc, 'run_gate', rec)
+    return seen
+
+
+def test_run_and_report_threads_cut_flags_to_run_gate(tmp_path, monkeypatch):
+    """Phase 0 regression: run_and_report -> _decide_all MUST pass candidate_diff_ready
+    / single_variable down to run_gate (the bug: the only production caller passed
+    neither, so CUT_CANDIDATE was unreachable). Control = default False."""
+    d = _corpus(tmp_path, {
+        'telemetry_base.jsonl': [_session_start('BASE', 'SB'), _turn_end('BASE')],
+        'telemetry_c.jsonl': [_session_start('CAND', 'SC'), _turn_end('CAND')],
+    })
+    ws = str(tmp_path / 'ws'); os.makedirs(ws, exist_ok=True)
+    seen = _cut_flag_recorder(monkeypatch, dc.READY)
+
+    dc.run_and_report(d, workspace_root=ws, baseline_hash='BASE', dry_run=True)
+    assert seen == [{'candidate_diff_ready': False, 'single_variable': False}]  # default
+
+    seen.clear()
+    dc.run_and_report(d, workspace_root=ws, baseline_hash='BASE', dry_run=True,
+                      candidate_diff_ready=True, single_variable=True)
+    assert seen == [{'candidate_diff_ready': True, 'single_variable': True}]
+
+
+def test_decide_all_real_gate_status_reaches_cut_candidate(tmp_path):
+    """Real gate math (not a stubbed decision): an all-passing candidate stays READY
+    without the flags and becomes CUT_CANDIDATE when both are supplied."""
+    rows = {'BASE': _row(prompt_hash='BASE'), 'CAND': _row(prompt_hash='CAND')}
+    assert dc._decide_all(rows, 'BASE')['CAND'].status == dc.READY
+    with_flags = dc._decide_all(rows, 'BASE',
+                                candidate_diff_ready=True, single_variable=True)
+    assert with_flags['CAND'].status == dc.CUT_CANDIDATE
+
+
+def test_run_and_report_stages_cut_end_to_end(tmp_path, monkeypatch):
+    """prepare_cut is reached and succeeds through the run_and_report path once a
+    cohort gates to CUT_CANDIDATE: real _decide_all threads flags to run_gate, which
+    yields CUT_CANDIDATE, then stage_cut + candidate_content writes the artifact."""
+    d = _corpus(tmp_path, {
+        'telemetry_base.jsonl': [_session_start('BASE', 'SB'), _turn_end('BASE')],
+        'telemetry_c.jsonl': [_session_start('CAND', 'SC'), _turn_end('CAND')],
+    })
+    def cut(cand, base, thresholds, **flags):
+        assert flags['candidate_diff_ready'] and flags['single_variable']
+        return _CAND_DECISION
+    monkeypatch.setattr(dc, 'run_gate', cut)
+    repo, _ = _make_repo(tmp_path, _BASE_DNA)
+    ws = str(tmp_path / 'ws'); os.makedirs(ws, exist_ok=True)
+    report = dc.run_and_report(d, workspace_root=ws, baseline_hash='BASE',
+                               stage_cut=True, candidate_content=_CAND_DNA, repo_dir=repo,
+                               candidate_diff_ready=True, single_variable=True)
+    assert 'cut staged' in report
+    patch = os.path.join(ws, 'dna_cut_prep', 'CAND', 'cut.patch')
+    assert os.path.exists(patch)
+    with open(patch, encoding='utf-8') as fh:
+        assert 'NEW INSTRUCTION' in fh.read()
 
 
 def test_prepare_cut_rejects_non_candidate(tmp_path):

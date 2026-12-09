@@ -3748,7 +3748,10 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         READ-ONLY (dry_run=True, no writes — the manual-pipeline path). A POST body
         with ``stage_cut: true`` AND ``candidate_content`` (the proposed new dna.py
         text) additionally stages a human-approve-only cut artifact for any
-        CUT_CANDIDATE cohort. Staging NEVER commits/edits dna.py; applying is a
+        CUT_CANDIDATE cohort. A fully-passing cohort only reaches CUT_CANDIDATE
+        (and thus stages) when the body ALSO supplies ``candidate_diff_ready: true``
+        and ``single_variable: true``; without them it stays READY and nothing is
+        staged. Staging NEVER commits/edits dna.py; applying is a
         separate human action via ``POST /api/dna_cohort/approve``. The blocking
         scan runs off the event loop via asyncio.to_thread. No token by design: CORS
         is permissive; GET is read-only and POST only stages a human-approve-only
@@ -3760,12 +3763,18 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         is_get = request.method == 'GET'
         stage = (not is_get) and bool((data or {}).get('stage_cut'))
         candidate_content = (data or {}).get('candidate_content')
+        # P3 cut flags: default False (READY-only). Supply both on a POST to make a
+        # passing cohort reach CUT_CANDIDATE so stage_cut can then prepare the cut.
+        candidate_diff_ready = bool((data or {}).get('candidate_diff_ready'))
+        single_variable = bool((data or {}).get('single_variable'))
         dry_run = not stage
         try:
             report = await asyncio.to_thread(
                 dna_cohort.run_and_report, telemetry_dir,
                 workspace_root=workspace_root, dry_run=dry_run,
                 stage_cut=stage, candidate_content=candidate_content,
+                candidate_diff_ready=candidate_diff_ready,
+                single_variable=single_variable,
             )
             return {'report': report, 'dry_run': dry_run, 'staged_cut': stage}
         except Exception as e:  # noqa: BLE001 — never let analysis break the API
