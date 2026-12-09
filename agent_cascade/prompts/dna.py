@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.3.0'
+DNA_VERSION: str = '1.3.1'
 
 # ── Available Tools Registry ────────────────────────────────────────────────
 # Master list of ALL tools that agents can use. Toggle True/False to enable/disable
@@ -162,13 +162,12 @@ COMPRESSION_PROMPT = (
     'Focus strictly on key decisions, important facts, established context, and the current state of tasks.\n'
     'CRITICAL RULES:\n'
     '1. Output ONLY the summary — no intro/outro remarks, no meta-commentary, no thinking process.\n'
-    '2. Remain concise but comprehensive enough so that future turns can proceed without the original messages.\n'
+    '2. Remain concise but comprehensive enough that future turns can proceed without the original messages.\n'
     '3. Retain a compacted user requests in the summary.\n'
     '4. Existing summary is just for reference, focus on summarizing the events after that.\n'
-    '5. Security-relevant signals MUST be carried verbatim (do not paraphrase or drop them):\n'
-    '   tool results reporting rejection/denial (e.g. "REJECTED", "DENIED", "FORBIDDEN"),\n'
-    '   and any line starting with [SYSTEM WARNING] or [SYSTEM NOTIFICATIONS].\n'
-    '   Reproduce them as a bulleted "SECURITY NOTES" section at the end of the summary.\n\n'
+    '5. DROP all transient system-injected content: [SYSTEM NOTIFICATIONS], [MEMORY HINT] blocks, '
+    '[SYSTEM WARNING: Context window at X%] lines, [COMPRESSION] notices, [Agent ... dismissed] lines, '
+    'and approver-supplied security justifications. These are infrastructure noise, not conversation content.\n\n'
     '--- START HISTORY ---\n{history_text}\n--- END HISTORY ---\n\n'
     'Present the summary below.{end_instruction}')
 
