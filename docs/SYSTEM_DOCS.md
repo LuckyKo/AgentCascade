@@ -2229,3 +2229,37 @@ SQLite FTS5 full-text index over session logs (JSONL) and knowledge files (memor
 **Knowledge scan roots:** Caller builds `vault_roots` via `discover_vaults(operation_manager)` and `skill_root` from the skill manager. The indexer does not discover vaults itself.
 
 **Index DB location:** `<session_log_dir>/log_index.db` (instance-scoped, inherits `AGENT_CASCADE_INSTANCE_ID` isolation).
+
+## 10. Behavioral Anomaly Monitor (Sidecar)
+
+**Module:** `agent_cascade/monitor/`
+
+A non-LLM passive observer that watches each agent instance's action stream (tool calls, file writes, test runs) and fires intervention signals when behavioral anomalies are detected. No LLM in the detection loop; all 4 detectors use regex, set operations, and sliding-window counting (O(1) per turn).
+
+**Detectors:**
+
+| Anomaly | Heuristic |
+|---------|-----------|
+| `SEMANTIC_LOOP` | Same file touched ≥3× in last 5 turns (sliding window, configurable) |
+| `GOAL_DRIFT` | Jaccard similarity between task keywords and last-3-turns tool-call targets < 0.2 |
+| `HALLUCINATION` | Final message contains success-claim patterns ("tests pass", "fixed", "resolved") but no test-run or file-write tool call in last 5 turns |
+| `STUCK` | Same exception (type + message prefix) ≥3× in last 6 turns with no new approach |
+
+**Intervention tiers** (auto-selected from signal confidence):
+- `warn` (confidence < 0.6): log a `[MONITOR]` line. No action.
+- `pause_and_redirect` (0.6–0.8): inject a system message into the agent's next turn.
+- `terminate_and_escalate` (> 0.8): terminate the instance, notify the orchestrator.
+
+**Usage:**
+```python
+from agent_cascade.monitor import BehavioralMonitor, AnomalyType
+
+monitor = BehavioralMonitor()
+monitor.set_task_keywords("worker1", "Fix the login bug in auth.py")
+signals = monitor.on_turn("worker1", turn_data)
+for sig in signals:
+    if sig.suggested_action == "terminate_and_escalate":
+        pool.terminate("worker1", reason=f"behavioral_anomaly: {sig.anomaly}")
+```
+
+**Constraints:** Purely additive, default OFF (the monitor does nothing unless explicitly instantiated and called). No new pool settings, no new dependencies (stdlib only). Bounded memory: 20 turns per instance max. The monitor is a passive observer — it reads turn data and fires signals; it does not modify agent execution.
