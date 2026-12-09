@@ -30,6 +30,9 @@ _KNOWN_DNA_PAIRS = {
     # 1.2.0 label; its hash is unchanged by the re-label (DNA_VERSION is excluded
     # from PROMPT_HASH by design).
     ('1.2.0', 'e350118fd6569324'): 'BUG_0491 re-label of accumulated 1.1.0 drift',
+    # BUG_0525: additive CRITICAL RULE 5 to compression prompt (security-note
+    # carry-forward). MINOR bump 1.2.0 -> 1.3.0; hash changed by content edit.
+    ('1.3.0', '66a2c74c6a1a69e4'): 'BUG_0525 compression security-rule addition',
 }
 
 
