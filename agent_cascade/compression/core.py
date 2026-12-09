@@ -435,69 +435,18 @@ def _validate_and_reconsolidate(
 
 
 # Max chars of an L2 summary's first line used as a fallback spine caption (single source of
-# truth for both spine writers — the legacy ``_archive_subsumed_l2s`` and the chaptered
-# ``_rotate_chaptered_log`` path).
+# truth for the chaptered ``_rotate_chaptered_log`` path).
 _L2_CAPTION_FALLBACK_CHARS = 60
 
 
 def _l2_caption_fallback(summary: str, seq: int) -> str:
     """Derive a short L2 spine caption from a summary's first line, else a positional label.
 
-    Shared by the two spine writers so the truncation length and the label format stay in
-    one place. ``summary`` may be empty (a marker with no extractable summary).
+    Used by the chaptered ``_rotate_chaptered_log`` path. ``summary`` may be empty
+    (a marker with no extractable summary).
     """
     return (summary.splitlines()[0][:_L2_CAPTION_FALLBACK_CHARS].strip()
             if summary else f'L2 segment {seq}')
-
-
-def _archive_subsumed_l2s(agent_pool, target_agent_name, target_inst,
-                          current_history, current_consolidate_indices):
-    """BUG_0439: archive L2 roll-up markers subsumed by a consolidation to a disposable spine.
-
-    On the 2nd+ consolidation the previous L2 marker is rolled into a new one and leaves the
-    context window entirely. To keep it recoverable without re-inflating context, its summary is
-    written to a disposable file under ``<log_dir>/spine/`` and a one-line pointer is appended to
-    the log's ``metadata['l2_spine']`` manifest, which the pool renders as a transient
-    table-of-contents at message-pool assembly.
-
-    Only markers whose content is an L2 roll-up are archived: L1 markers still have the raw
-    working set behind them, so they are not yet disposable. Call ONLY after
-    ``rebuild_conversation`` succeeded, so the manifest never points at a marker that is still in
-    the pool. Best-effort (caller swallows exceptions): the consolidation has already committed
-    and a spine write must not fail it. The ``spine/`` subdir is REQUIRED — the session-restore
-    log glob is non-recursive, so a top-level spine file would be mistaken for a session log.
-    The manifest ``file`` field stores the absolute spine-file path.
-    """
-    l2_markers = []
-    for idx in current_consolidate_indices:
-        content = extract_text_from_message(current_history[idx], add_upload_info=False)
-        if isinstance(content, str) and content.startswith('--- CONTEXT COMPRESSED (L2,'):
-            l2_markers.append(current_history[idx])
-    if not l2_markers:
-        return
-
-    log_inst = agent_pool.get_logger(target_agent_name, target_inst.agent_class)
-    manifest = log_inst.data['metadata'].setdefault('l2_spine', [])
-    spine_dir = os.path.join(os.path.dirname(os.path.abspath(log_inst.log_path)), 'spine')
-    os.makedirs(spine_dir, exist_ok=True)
-
-    for msg in l2_markers:
-        seq = len(manifest) + 1
-        summary = extract_summary_from_marker(msg) or ''
-        caption = extract_l2_caption_from_marker(msg)
-        if not caption:
-            caption = _l2_caption_fallback(summary, seq)
-        start_ts, end_ts = get_marker_time_range(msg)
-        spine_file = os.path.abspath(os.path.join(
-            spine_dir,
-            f'{target_agent_name}_{target_inst.agent_class}_L2_{seq}_'
-            f'{time.strftime('%Y%m%d_%H%M%S')}.jsonl'))
-        with open(spine_file, 'w', encoding='utf-8') as fh:
-            fh.write(json.dumps({'seq': seq, 'caption': caption,
-                                 'time_range': [start_ts, end_ts], 'content': summary},
-                                ensure_ascii=False) + '\n')
-        manifest.append({'seq': seq, 'caption': caption,
-                         'time_range': [start_ts, end_ts], 'file': spine_file})
 
 
 def _refresh_rotated_sys_log_path(agent_pool, target_inst, log_inst, working_set) -> bool:
@@ -991,11 +940,14 @@ def _consolidate_markers(
             # keeps a tail and deliberately does NOT reset it (see
             # AgentInstance._reset_memory_hint_state).
             target_inst._skill_hint_counts = {}
+            # BUG_0503: compression clears the tiered-routing sticky flag — a consolidated
+            # context is a fresh start, the session may return to the weak tier.
+            target_inst.routed_tier = None
 
             if settings.LOG_CHAPTERS_ENABLED:
                 # BUG_0472 P2–P6: turn this consolidation into a chapter boundary — seal the
                 # current log (append-only raw history + chapter-end L2 roll-up), rotate to a
-                # fresh working-set head, refresh SYS, repoint the spine/session manifest.
+                # fresh working-set head, refresh SYS, repoint the session manifest.
                 # Runs AFTER rebuild_conversation and under the same _compression_lock so the
                 # seal/rotate is ordered with the pool mutation it mirrors. Best-effort: the
                 # consolidation has already committed; on failure the handler's post-
@@ -1010,21 +962,6 @@ def _consolidate_markers(
                 except Exception as e:
                     logger.warning(f"Chapter rotation failed for '{target_agent_name}' "
                                    f"(non-fatal; falling back to the in-place log sync): {e}")
-            else:
-                # BUG_0439: archive any L2 roll-ups subsumed by this consolidation to the
-                # disposable session spine. Runs AFTER rebuild_conversation succeeded (above)
-                # and under the same _compression_lock, so the metadata['l2_spine'] manifest is
-                # ordered with the pool mutation that subsumes the markers it points at; Phase 4
-                # then flushes that manifest to the JSONL line-1. Best-effort: the consolidation
-                # has already committed, so a spine failure is logged and swallowed rather than
-                # rolled back.
-                try:
-                    _archive_subsumed_l2s(agent_pool, target_agent_name, target_inst,
-                                          current_history, current_consolidate_indices)
-                except Exception as e:
-                    logger.warning(f"Session-spine archive failed for '{target_agent_name}' "
-                                   f"(non-fatal; consolidation already committed): {e}")
-
         # ── Phase 4: Sync logger (outside lock, non-fatal) ──
         # The chaptered path already persisted the fresh head in Phase 3 (append+seal+rotate);
         # re-running the in-place consolidation rewrite would defeat the rotation, so skip it

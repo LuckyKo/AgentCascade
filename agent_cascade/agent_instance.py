@@ -300,6 +300,10 @@ class AgentInstance:
     # None = use the pool dial (default; feature inert). effective_effort_level resolves it.
     effort_level_override: Optional[str] = None
     auto_effort_score: Optional[float] = None  # Diagnostics: the 0..1 estimate behind the override
+    # Tiered routing sticky flag: 'strong' once escalated (tool-arg fault / LLM retry /
+    # user retry); cleared by compression or lifecycle reuse. None = not sticky (decide
+    # scores normally). Default None → feature inert until llm_router escalates it.
+    routed_tier: Optional[str] = None
     # Cost/token-budget Slice 2 runtime state: set by run_loop only when token_budget > 0.
     # Declared as fields so AgentInstance's __slots__ accepts them (slotted dataclass);
     # default OFF → turns-mode path is byte-identical when token_budget == 0.
@@ -1184,6 +1188,30 @@ class PoolSettings:
     auto_effort_enabled: bool = AUTO_EFFORT_ENABLED
     # 'classifier' (bounded decision-model call, heuristic fallback) or 'heuristic' (zero-cost).
     auto_effort_estimator: str = AUTO_EFFORT_ESTIMATOR
+
+    # Tiered model routing (FrugalGPT-style cascade, BUG_0503). Master toggle default OFF →
+    # llm_router.decide() always returns 'strong' and behavior is byte-identical to today.
+    # Weak tier only engages when this is True AND (weak_model or weak_endpoint_id) is set.
+    tiered_routing_enabled: bool = False
+    # Model NAME for the cheap tier (same-endpoint swap via merged_cfg['model']); non-empty
+    # weak_model is the model-level on-switch with tiered_routing_enabled. Ignored for a tier
+    # that has an endpoint_id (that endpoint carries its own model).
+    weak_model: str = ''
+    # Model NAME for the strong tier (same-endpoint swap). Empty → no override, the serving
+    # endpoint's configured model is used unchanged.
+    strong_model: str = ''
+    # Endpoint UUID for the cheap tier (different-endpoint routing, e.g. local llama.cpp weak
+    # / cloud strong). Prepended to the fallback chain by call_with_fallback; takes precedence
+    # over weak_model for that tier. None → weak_model path (same endpoint).
+    weak_endpoint_id: Optional[str] = None
+    # Endpoint UUID for the strong tier (see weak_endpoint_id). None → strong_model path.
+    strong_endpoint_id: Optional[str] = None
+    # Turn-difficulty score (0..1) cut-off: weak iff score < this. Conservative default 0.55
+    # routes only clearly-easy turns weak; live-tunable via update_settings.
+    tier_threshold: float = 0.55
+    # Per-agent-class difficulty weight table, comma-separated 'Class:weight' (weight 0..1),
+    # e.g. 'Compressor:0.2,Coder:0.65,Security:0.8'. Unknown class defaults to 0.5.
+    tier_class_weights: str = ''
 
     # Master dispatch-mode switch: when False, every call_agent takes the SYNC path
     # regardless of slot-collision analysis (tool_dispatcher.py:397).

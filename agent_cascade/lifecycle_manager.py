@@ -910,6 +910,10 @@ class AgentLifecycleManager:
                     instance.effort_level_override = None
                     instance.auto_effort_score = None
 
+            # Tiered routing (BUG_0503): a fresh/rotated child always starts unsticky —
+            # the sticky flag is per-session and must never leak across dispatches.
+            instance.routed_tier = None
+
             # Effort gate: 'ultra' forces budgeting OFF at READ time (the all-out notch
             # always uses max turns, no per-call token budget) — without overwriting the
             # stored toggle, so switching to a lower notch restores it verbatim.

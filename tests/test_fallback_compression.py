@@ -2844,6 +2844,11 @@ class TestToolSchemaTokenAccounting:
         pool.settings.loop_suspicion_threshold = 7
         pool.settings.loop_confirm_required = 3
         pool.settings.loop_cooldown_feeds = 50
+        # BUG_0503: llm_call.decide() reads pool.settings.tiered_routing_enabled; on a bare
+        # MagicMock it auto-truthies, so the router's disable gate is skipped and the score path
+        # compares MagicMock against int (TypeError). Pin the production default (OFF) so decide()
+        # returns TierDecision('strong', 'disabled') and the run path is byte-identical to pre-routing.
+        pool.settings.tiered_routing_enabled = False
         pool.telemetry = None
 
         engine = ExecutionEngine(pool)

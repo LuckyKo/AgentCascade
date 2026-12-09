@@ -87,10 +87,12 @@ _POOL_KEYS: Tuple[str, ...] = (
     'skill_score_nhalf', 'skill_score_nmin', 'skill_score_q0', 'skill_score_rflood',
     'skill_score_tau_turns', 'skill_selector_mode', 'sleeping_wakeup_interval', 'slot_queue_timeout_seconds',
     'soft_turn_limit', 'state_kv_save_enabled', 'stream_max_silence_seconds', 'stream_max_total_seconds',
+    'strong_endpoint_id', 'strong_model',
     'system_agent_idle_timeout_seconds', 'tail_sync_check_enabled', 'telegram_bridge_enabled',
+    'tier_class_weights', 'tier_threshold', 'tiered_routing_enabled',
     'tool_loop_detection_enabled', 'tool_loop_fuzzy_rollback_enabled', 'tool_result_max_chars',
     'unload_unused_tools_post_compression', 'untrusted_tool_output_wrapper',
-    'user_message_log_enabled', 'wild_read_truncation_chars', 'work_access_folders_ro', 'work_access_folders_rw',
+    'user_message_log_enabled', 'weak_endpoint_id', 'weak_model', 'wild_read_truncation_chars', 'work_access_folders_ro', 'work_access_folders_rw',
     'token_budget',
 )
 
@@ -212,6 +214,11 @@ _SEED_DEFAULTS: Dict[str, Any] = {
     'afk_mode': AFK_MODE_DEFAULT,
     'work_access_folders_ro': [],
     'work_access_folders_rw': [],
+    # Tiered-routing endpoint UUIDs (BUG_0503): the PoolSettings field default is None, but
+    # validate_registry() rejects a None spec default, so seed the registry default to '' ("unset").
+    # decide() and the config handlers treat '' and None identically as unset.
+    'weak_endpoint_id': '',
+    'strong_endpoint_id': '',
     # llm_cfg-sourced keys (seeded by api_server's initial llm_cfg).
     'tool_result_max_chars': DEFAULT_TOOL_RESULT_MAX_CHARS,
     'wild_read_truncation_chars': DEFAULT_WILD_READ_TRUNCATION_CHARS,
@@ -305,6 +312,11 @@ _PY_TYPES: Dict[str, Any] = {
     'cli_agent_enabled': dict,
     'cli_agent_images': dict,
     'cli_agent_models': dict,
+    # Tiered-routing endpoint UUIDs default to None, so type(default) would infer NoneType
+    # and reject a str delta from update_settings — pin (str, None) so an operator can set
+    # or clear them through the settings-delta path (BUG_0503).
+    'weak_endpoint_id': (str, type(None)),
+    'strong_endpoint_id': (str, type(None)),
 }
 
 #: Keys the server never imports from a client-side blob during migration.
@@ -555,7 +567,7 @@ def spec(key: str) -> SettingSpec:
 
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
-_POOL_SETTINGS_KEY_COUNT: int = 130
+_POOL_SETTINGS_KEY_COUNT: int = 137
 _EXTRA_PERSIST_KEY_COUNT: int = 5
 
 

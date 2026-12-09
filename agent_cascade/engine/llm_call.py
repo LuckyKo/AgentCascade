@@ -515,6 +515,13 @@ class LLMCallMixin:
 
         try:
             while state.retry_count < _max_attempts:
+                # BUG_0503: an in-turn retry (retry_count >= 1) signals a weak endpoint
+                # problem — escalate sticky so the NEXT turn runs strong. Set before
+                # dispatch so it is sticky even if this retry itself also fails. Gated on
+                # the feature flag so instance state is untouched when routing is off.
+                if state.retry_count >= 1 and getattr(self.pool.settings, 'tiered_routing_enabled', False):
+                    from agent_cascade import llm_router  # late import: keeps patch targets live
+                    instance.routed_tier = llm_router.STRONG
                 # Phase 1: Fix A2 — wall-clock deadline check. Placed at the TOP of the
                 # loop, OUTSIDE the inner try/except, so the yield+break below is NOT
                 # caught by the per-attempt `except Exception` (which would swallow it).
@@ -1749,6 +1756,13 @@ class LLMCallMixin:
             # resolution + router call)
             agent_type = instance.agent_class.lower() if hasattr(instance, 'agent_class') else 'agent'
 
+            # Tiered model routing (BUG_0503): one routing decision per turn. Feature
+            # defaults OFF → decide() returns 'strong' with model_override/endpoint_id
+            # unset, so every downstream line below is byte-identical. The sticky flag
+            # (instance.routed_tier) is written by llm_router / escalation sites.
+            from agent_cascade import llm_router
+            tier = llm_router.decide(instance, messages, self.pool)
+
             # Dynamic endpoint selection based on agent's actual token
             # requirements
             allocated_tokens = None
@@ -1821,6 +1835,17 @@ class LLMCallMixin:
                 # use_custom_sampling=True) win
                 merged_cfg = self._build_merged_cfg(llm, instance, endpoint_cfg=llm_cfg)
                 merged_cfg['agent_name'] = template.name
+                # BUG_0503: same-endpoint model swap (wins after layer-3 merge; consumed at
+                # oai.py:620). api_base stays from llm_cfg (same-endpoint only). None at
+                # default → merged_cfg byte-identical.
+                if tier.model_override:
+                    merged_cfg['model'] = tier.model_override
+                _tel = self._telemetry()
+                # Record only when the router actually ran: a 'disabled' decision keeps
+                # routing_decision None so the llm_call telemetry event stays byte-identical
+                # to the non-routed path when the feature is off.
+                if _tel is not None and tier.reason != 'disabled':
+                    _tel.record_routing_decision(instance.instance_name, tier.tier, tier.reason)
                 # Cache endpoint config for state save/restore decisions.
                 # This is the actual endpoint being used (may differ from template
                 # due to fallbacks/load balancing), so state_ops uses this instead
@@ -1886,6 +1911,8 @@ class LLMCallMixin:
                 agent_instance_name=instance.instance_name,
                 messages=messages,
                 functions=active_functions,
+                # BUG_0503: advisory preferred endpoint (None at default → omitted below).
+                **({'preferred_endpoint_id': tier.endpoint_id} if tier.endpoint_id is not None else {}),
             )
         else:
             # Direct call without router — same merge priority as fallback

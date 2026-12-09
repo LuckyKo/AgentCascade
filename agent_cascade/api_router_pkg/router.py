@@ -2187,6 +2187,7 @@ class APIRouter:
                            allocated_tokens: Optional[int] = None,
                            messages: Optional[list] = None,
                            functions: Optional[list] = None,
+                           preferred_endpoint_id: Optional[str] = None,
                            **kwargs) -> Any:
         """
         Execute ``call_fn(*args, **kwargs)`` with automatic endpoint fallback.
@@ -2241,6 +2242,25 @@ class APIRouter:
             allocated_tokens=allocated_tokens,
             instance_name=_inst_name,
         )
+
+        # BUG_0503: optional advisory preferred endpoint — prepend the chosen endpoint's
+        # cfg to the resolved chain (deduped) so breaker/fallback semantics stay intact.
+        # Unknown id → log and continue with the resolved chain unchanged (fail-safe).
+        if preferred_endpoint_id:
+            _pe = self.get_endpoint(preferred_endpoint_id)
+            if _pe is not None:
+                _pe_cfg = _pe.to_llm_cfg()
+                _pe_base = _pe_cfg.get('api_base') or ''
+                _pe_model = _pe_cfg.get('model')
+                chain = [_pe_cfg] + [
+                    c for c in chain
+                    if (c.get('api_base') or '') != _pe_base or c.get('model') != _pe_model
+                ]
+                logger.info(f"[APIRouter] {agent_type}: preferred endpoint '{preferred_endpoint_id}' "
+                            f"prepended to chain ({_pe_cfg.get('model')} @ {_pe_base})")
+            else:
+                logger.warning(f"[APIRouter] {agent_type}: preferred_endpoint_id "
+                               f"'{preferred_endpoint_id}' not found; using resolved chain unchanged")
 
         # FIX (Tier-4 visibility): the "only the global default will be used" log is emitted
         # in THREE places so it covers BOTH ways the effective chain ends up Tier-4-only:

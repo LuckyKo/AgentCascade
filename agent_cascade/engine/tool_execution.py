@@ -708,6 +708,12 @@ class ToolExecMixin:
                 tool_result = f'ERROR: {e}'
                 _tool_success = False
                 _tool_error = e.reason
+                # BUG_0503: tool-arg parse/schema rejection is a model-capability fault —
+                # escalate sticky so the NEXT turn runs strong. v1 escalates on any arg-gate
+                # fault; if a non-escalating reason is ever added, gate it here.
+                from agent_cascade import llm_router
+                if getattr(self.pool.settings, 'tiered_routing_enabled', False):
+                    instance.routed_tier = llm_router.STRONG
             except Exception as e:
                 # R3: present dispatcher/plumbing crashes with the SAME shape as a tool crash
                 # (agent.py:_call_tool) — one compact root-cause line at ERROR, full traceback

@@ -1140,6 +1140,9 @@ class TelemetryCollector:
                 # model-only fingerprint afterward — G1). Used to compute this
                 # call's cost in record_llm_call_end. None = unpriced.
                 'pricing': pricing,
+                # BUG_0503: tiered-routing decision ("weak:score" / "strong:sticky" / ...)
+                # bound later by record_routing_decision; None when routing is off/inert.
+                'routing_decision': None,
             }
 
     def record_llm_first_token(self, instance_name: str):
@@ -1148,6 +1151,18 @@ class TelemetryCollector:
             call = self._active_llm_calls.get(instance_name)
             if call and call['first_token_time'] == 0:
                 call['first_token_time'] = time.perf_counter()
+
+    def record_routing_decision(self, instance_name: str, tier: str, reason: str):
+        """BUG_0503: bind the tiered-routing decision to the in-flight LLM call.
+
+        Mirrors record_llm_call_endpoint: under the lock, no-op when no call is open.
+        Stores ``'<tier>:<reason>'`` (e.g. ``'weak:score'``) so the persisted ``llm_call``
+        event exposes the weak-tier share (hit-rate = weak ÷ total).
+        """
+        with _telemetry_lock:
+            call = self._active_llm_calls.get(instance_name)
+            if call is not None:
+                call['routing_decision'] = f"{tier}:{reason}"
 
     def record_llm_call_endpoint(self, instance_name: str, cache_key: str, model: str = ''):
         """Bind the RESOLVED endpoint's identity to the in-flight call.
@@ -1472,6 +1487,11 @@ class TelemetryCollector:
                 'tps': round(actual_output / (streaming_time_ms / 1000), 1) if streaming_time_ms > 0 and actual_output > 0 else 0,
                 'timestamp': _now_iso(),
             }
+
+            # BUG_0503: tiered-routing decision (None/inert when routing is off), present
+            # only when set so the JSONL event schema stays backward compatible.
+            if call.get('routing_decision'):
+                event['routing_decision'] = call['routing_decision']
 
             # Additive cache-waste fields — present only on calls
             # the detector flagged as a meaningful miss, so the JSONL event schema

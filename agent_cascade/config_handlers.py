@@ -1372,6 +1372,62 @@ def _handle_auto_effort_estimator(ui_cfg: dict, agent_pool: Optional[Any], agent
             agent_pool.settings.auto_effort_estimator = value
 
 
+# Tiered model routing (BUG_0503) handlers — all write onto pool.settings, mirroring
+# _handle_effort_level. Feature defaults OFF, so at default these never change behavior.
+@register_config_handler('tiered_routing_enabled')
+def _handle_tiered_routing_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Master tiered-routing switch. When False the router always returns 'strong'."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.tiered_routing_enabled = bool(ui_cfg['tiered_routing_enabled'])
+
+
+@register_config_handler('weak_model')
+def _handle_weak_model(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Model name for the cheap tier (same-endpoint swap). Empty → model-level switch off."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.weak_model = str(ui_cfg['weak_model'] or '')
+
+
+@register_config_handler('strong_model')
+def _handle_strong_model(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Model name for the strong tier (same-endpoint swap). Empty → no override."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.strong_model = str(ui_cfg['strong_model'] or '')
+
+
+@register_config_handler('weak_endpoint_id')
+def _handle_weak_endpoint_id(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Endpoint UUID for the cheap tier (different-endpoint routing). Empty → None."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        v = ui_cfg['weak_endpoint_id']
+        agent_pool.settings.weak_endpoint_id = (str(v) if v else None)
+
+
+@register_config_handler('strong_endpoint_id')
+def _handle_strong_endpoint_id(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Endpoint UUID for the strong tier (different-endpoint routing). Empty → None."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        v = ui_cfg['strong_endpoint_id']
+        agent_pool.settings.strong_endpoint_id = (str(v) if v else None)
+
+
+@register_config_handler('tier_threshold')
+def _handle_tier_threshold(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Turn-difficulty cut-off (weak iff score < this). Coerced to a clamped float."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        try:
+            agent_pool.settings.tier_threshold = max(0.0, min(1.0, float(ui_cfg['tier_threshold'])))
+        except (TypeError, ValueError):
+            pass  # keep the current dial on an unparseable value
+
+
+@register_config_handler('tier_class_weights')
+def _handle_tier_class_weights(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Per-agent-class difficulty weight table ('Class:weight,...'). Stored verbatim."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.tier_class_weights = str(ui_cfg['tier_class_weights'] or '')
+
+
 @register_config_handler('allow_parallel_agents')
 def _handle_allow_parallel_agents(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
