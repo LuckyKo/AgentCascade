@@ -12,56 +12,6 @@ from agent_cascade.utils.utils import extract_text_from_message
 
 logger = _AppLoggerProxy()
 
-# ── BUG_0525: security-relevant signal extraction ─────────────────────────
-
-# Markers that indicate a message carries security-relevant state the agent
-# must retain after compression. Matched case-insensitively against message
-# content (tool results, system notifications, etc.).
-_SECURITY_NOTE_MARKERS = (
-    'REJECTED',
-    'DENIED',
-    'FORBIDDEN',
-    '[SYSTEM WARNING]',
-)
-
-
-def extract_security_notes(messages: list) -> str:
-    """Scan *messages* for security-relevant signals and return a verbatim
-    ``SECURITY NOTES`` block (empty string when nothing is found).
-
-    A message is "security-relevant" when its text content contains any of
-    the markers in ``_SECURITY_NOTE_MARKERS``. The matching lines are
-    collected verbatim so the block survives LLM summarisation deterministically
-    (BUG_0525: the L1 compression prompt is best-effort; this carry-forward is
-    the hard guarantee).
-
-    Returns a string like::
-
-        SECURITY NOTES (preserved verbatim from compressed context):
-        - REJECTED: ...
-        - [SYSTEM WARNING] Context window at 93.1% ...
-
-    or ``""`` when no marker was found.
-    """
-    lines: list[str] = []
-    for msg in messages:
-        text = extract_text_from_message(msg, add_upload_info=False)
-        if not text:
-            continue
-        for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            upper = stripped.upper()
-            for marker in _SECURITY_NOTE_MARKERS:
-                if marker in upper:
-                    lines.append(stripped)
-                    break  # one marker hit per line is enough
-    if not lines:
-        return ''
-    header = 'SECURITY NOTES (preserved verbatim from compressed context):'
-    return header + '\n' + '\n'.join(f'- {ln}' for ln in lines)
-
 # Matches the timestamp interval embedded in compression marker headers, e.g.
 # "2026-09-06 10:14 → 2026-09-07 08:30, 22h 16m" (L1: prefixed "L1, ") or "L2, <same>, <caption>".
 # Anchored on the arrow pattern only — no surrounding parens and no level prefix required — so it
