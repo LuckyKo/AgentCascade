@@ -1170,6 +1170,725 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
     return router
 
 
+def build_media_gen_router() -> 'APIRouter':
+    """Build the media_gen config route family as a module-level APIRouter.
+
+    Pure move out of `create_app`. Depends only on module globals
+    (`_merge_media_gen_config`, `_list_backend_config_stems`,
+    `atomic_write_json`, plus `json`/`Path`/`open`/`logger`); the
+    `_media_gen_config_path` factory-local is recomputed here (same
+    expression — `__file__` is this same module). `Request` and
+    `JSONResponse` are `create_app` factory-locals, so they are lazily
+    imported. No `session` / `agent_pool` / event-loop / send-queue /
+    `broadcast` closure.
+
+    Routes (behavior-identical to the removed inline definitions):
+      GET  /api/media_gen                  settings + read-only project_root
+      POST /api/media_gen                  save settings (merge-preserve)
+      GET  /api/media_gen/manifest         data-driven backend manifest
+      GET  /api/media_gen/workflows        ComfyUI workflow stems by media type
+      GET  /api/media_gen/sdcpp_configs    sdcpp per-model config stems
+      GET  /api/media_gen/tts_configs      TTS voice-config stems
+    """
+    from fastapi import APIRouter, Request
+    from fastapi.responses import JSONResponse
+
+    router = APIRouter()
+
+    # Config lives at <AgentCascade_root>/config/media_gen/media_gen.json. api_server.py is
+    # inside agent_cascade/, so the project root is two levels up (parent.parent).
+    _media_gen_config_path = Path(__file__).resolve().parent.parent / 'config' / 'media_gen' / 'media_gen.json'
+
+    @router.get('/api/media_gen')
+    async def get_media_gen_config():
+        """Return the current media_gen settings (full object).
+
+        Adds a read-only ``project_root`` key (the AgentCascade install dir, NOT the
+        agent workspace — the two are different directories on a normal install). The
+        UI seeds its workflow_dir / sdcpp config_dir / TTS config_dir fallbacks from
+        this so a fresh install is portable instead of hardcoding one machine's layout.
+        The key is stripped on POST so it can never be persisted into media_gen.json.
+        """
+        from agent_cascade.tools.media_gen import _get_media_gen_config
+        cfg = dict(_get_media_gen_config())
+        # _media_gen_config_path is <root>/config/media_gen/media_gen.json, so three
+        # parents up is the install root itself (config → media_gen → root).
+        cfg['project_root'] = str(_media_gen_config_path.parent.parent.parent)
+        return cfg
+
+    @router.post('/api/media_gen')
+    async def save_media_gen_config(request: Request):
+        """Save media_gen settings. Must bust the config cache so the running
+        tool picks the new values up immediately (same contract as image_gen)."""
+        try:
+            data = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={'message': 'Invalid JSON body'})
+
+        if not isinstance(data, dict):
+            return JSONResponse(status_code=400, content={'message': 'Body must be a JSON object'})
+
+        # project_root is a read-only view field (see GET above); never persist it.
+        data.pop('project_root', None)
+
+        # Each backend block must be an object; a non-dict would break the tool's
+        # .get() calls at load time. Validation set is the data-driven manifest,
+        # so a newly registered backend validates without touching this file.
+        from agent_cascade.tools.media_backends import manifest_ids
+        for block_key in manifest_ids():
+            if block_key in data and not isinstance(data[block_key], dict):
+                return JSONResponse(status_code=400, content={'message': f'Invalid {block_key} block'})
+
+        try:
+            _media_gen_config_path.parent.mkdir(parents=True, exist_ok=True)
+            # Merge-preserve so fields the UI does not render survive the save
+            # (see the pure module-level _merge_media_gen_config).
+            existing = {}
+            try:
+                with open(_media_gen_config_path, 'r', encoding='utf-8') as f:
+                    existing = json.load(f)
+            except (OSError, ValueError):
+                existing = {}
+            merged = _merge_media_gen_config(existing, data)
+            atomic_write_json(_media_gen_config_path, merged, backup=False)
+        except OSError as e:
+            return JSONResponse(status_code=500, content={'message': f"Failed to write config: {e}"})
+
+        from agent_cascade.tools.media_gen import _invalidate_media_gen_config
+        _invalidate_media_gen_config()
+        return {'status': 'ok'}
+
+    @router.get('/api/media_gen/manifest')
+    async def get_media_gen_manifest():
+        """Data-driven backend manifest for the UI: ids, labels, field specs, defaults.
+
+        Composed in ``media_backends/__init__`` from each backend class's declared
+        ``manifest`` — the UI builds its backend tabs and field controls from this
+        instead of hardcoded per-backend markup, so adding a backend needs no UI edit.
+        """
+        from agent_cascade.tools.media_backends import BACKEND_MANIFEST
+        return {'backends': BACKEND_MANIFEST}
+
+    @router.get('/api/media_gen/workflows')
+    async def list_media_gen_workflows():
+        """List ComfyUI workflow stems grouped by media type ({image,video,audio}).
+
+        The grouping is the config's declared ownership (the same reverse index the
+        AUTO resolver uses), so the UI pulldown stays in lockstep with resolve_backend.
+        """
+        from agent_cascade.tools.media_gen import _get_media_gen_config
+        cfg = _get_media_gen_config()
+        block = cfg.get('comfyui') or {}
+        media_types = block.get('media_types') if isinstance(block, dict) else None
+        grouped = {'image': [], 'video': [], 'audio': []}
+        if isinstance(media_types, dict):
+            for mtype in ('image', 'video', 'audio'):
+                names = media_types.get(mtype)
+                if isinstance(names, list):
+                    grouped[mtype] = [n for n in names if isinstance(n, str)]
+        return grouped
+
+    @router.get('/api/media_gen/sdcpp_configs')
+    async def list_media_gen_sdcpp_configs():
+        """List sdcpp per-model config stems (mirrors /api/image_gen/sdcpp_configs)."""
+        return _list_backend_config_stems('sdcpp', ('config', 'sdcpp'))
+
+    @router.get('/api/media_gen/tts_configs')
+    async def list_media_gen_tts_configs():
+        """List TTS voice-config stems (kokoro_default, outetts_default, ...)."""
+        return _list_backend_config_stems('kobold_tts', ('config', 'media_gen', 'tts'))
+
+    return router
+
+
+def build_image_gen_router() -> 'APIRouter':
+    """Build the image_gen config route family as a module-level APIRouter.
+
+    Pure move out of `create_app`. Depends only on module globals
+    (`_validate_image_gen_config`, `atomic_write_json`, plus `Path`/`logger`);
+    the `_image_gen_config_path` factory-local is recomputed here (same
+    expression — `__file__` is this same module). `Request` and `JSONResponse`
+    are `create_app` factory-locals, so they are lazily imported. No `session`
+    / `agent_pool` / event-loop / send-queue / `broadcast` closure.
+
+    Routes (behavior-identical to the removed inline definitions):
+      GET  /api/image_gen                  current image gen config
+      POST /api/image_gen                  save image gen config (validated)
+      GET  /api/image_gen/workflows        available workflow files
+      GET  /api/image_gen/sdcpp_configs    available sdcpp model config files
+    """
+    from fastapi import APIRouter, Request
+    from fastapi.responses import JSONResponse
+
+    router = APIRouter()
+
+    # Config lives at <AgentCascade_root>/config/image_gen.json. api_server.py is
+    # inside agent_cascade/, so the project root is one level up (parent.parent).
+    _image_gen_config_path = Path(__file__).resolve().parent.parent / 'config' / 'image_gen.json'
+
+    @router.get('/api/image_gen')
+    async def get_image_gen_config():
+        """Return current image gen config."""
+        from agent_cascade.tools.image_gen import _get_image_gen_config
+        return _get_image_gen_config()
+
+    @router.post('/api/image_gen')
+    async def save_image_gen_config(request: Request):
+        """Save image gen config.
+
+        URL format, top-level timeout range, and any sdcpp-block timeout are
+        validated by ``_validate_image_gen_config``; this route only parses the
+        body and delegates to that helper.
+        """
+        try:
+            data = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={'message': 'Invalid JSON body'})
+
+        if not isinstance(data, dict):
+            return JSONResponse(status_code=400, content={'message': 'Body must be a JSON object'})
+
+        config, err = _validate_image_gen_config(data)
+        if err is not None:
+            return err
+
+        try:
+            _image_gen_config_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(_image_gen_config_path, config, backup=False)
+        except OSError as e:
+            return JSONResponse(status_code=500, content={'message': f"Failed to write config: {e}"})
+
+        from agent_cascade.tools.image_gen import _invalidate_image_gen_config
+        _invalidate_image_gen_config()
+        return {'status': 'ok'}
+
+    @router.get('/api/image_gen/workflows')
+    async def list_image_gen_workflows():
+        """List available workflow files from the configured workflow_dir."""
+        from agent_cascade.tools.image_gen import _get_image_gen_config, _list_workflows
+        cfg = _get_image_gen_config()
+        wf_dir = cfg.get('workflow_dir', '')
+        if not wf_dir:
+            # Fall back to the default workflows directory so the UI pulldown
+            # is populated even before the user has saved any settings.
+            wf_dir = str(Path(__file__).resolve().parent.parent / 'config' / 'workflows')
+        return _list_workflows(wf_dir)
+
+    @router.get('/api/image_gen/sdcpp_configs')
+    async def list_image_gen_sdcpp_configs():
+        """List available sdcpp model config files from the configured config_dir."""
+        from agent_cascade.tools.image_gen import _get_image_gen_config, _list_sdcpp_configs
+        cfg = _get_image_gen_config()
+        sdcpp = cfg.get('sdcpp') or {}
+        cfg_dir = sdcpp.get('config_dir', '') if isinstance(sdcpp, dict) else ''
+        if not cfg_dir:
+            # Fall back to the default sdcpp config dir so the UI pulldown is
+            # populated even before the user has saved any settings.
+            cfg_dir = str(Path(__file__).resolve().parent.parent / 'config' / 'sdcpp')
+        return _list_sdcpp_configs(cfg_dir)
+
+    return router
+
+
+def build_parse_media_router() -> 'APIRouter':
+    """Build the document-parse + media-upload route family as an APIRouter.
+
+    Pure move out of `create_app`. Depends only on module globals
+    (`DEFAULT_WORKSPACE`, `MAX_MEDIA_UPLOAD_BYTES`, plus `Path`/`logger`); the
+    `_classify_upload` helper is kept nested here because it is only used by
+    the upload route and closes over no `create_app` state. `File`,
+    `UploadFile`, and `JSONResponse` are `create_app` factory-locals, so they
+    are lazily imported. No `session` / `agent_pool` / event-loop / send-queue
+    / `broadcast` closure.
+
+    Routes (behavior-identical to the removed inline definitions):
+      POST /api/parse          multipart document -> extracted text
+      POST /api/media/upload   multipart media -> save_media_to_media path ref
+    """
+    from fastapi import APIRouter, File, UploadFile
+    from fastapi.responses import JSONResponse
+
+    router = APIRouter()
+
+    @router.post('/api/parse')
+    async def parse_document(file: UploadFile = File(...)):
+        try:
+            import shutil
+
+            from agent_cascade.tools.simple_doc_parser import SimpleDocParser
+
+            # Create a temporary directory inside the workspace
+            temp_dir = Path(DEFAULT_WORKSPACE) / 'temp_uploads'
+            temp_dir.mkdir(exist_ok=True)
+
+            # file.filename is client-controlled: take only the basename so a
+            # '../' or absolute component cannot escape temp_uploads (mirrors the
+            # media-upload handler's "do NOT mirror /api/parse's raw-filename write"
+            # note). A normal upload (plain filename) is unchanged.
+            safe_name = Path(file.filename or '').name or 'upload'
+            file_path = temp_dir / safe_name
+            with file_path.open('wb') as buffer:
+                shutil.copyfileobj(file.file, buffer)
+
+            doc_extractor = SimpleDocParser({'structured_doc': False, 'work_dir': str(DEFAULT_WORKSPACE)})
+            text = doc_extractor.call({'url': str(file_path)})
+
+            # Clean up the temp file
+            try:
+                file_path.unlink()
+            except Exception as cleanup_err:
+                logger.warning(f"Failed to clean up temp file {file_path}: {cleanup_err}")
+
+            return {'text': text, 'filename': file.filename}
+        except Exception as e:
+            logger.error(f"Failed to parse document: {e}")
+            return JSONResponse(status_code=500, content={'message': str(e)})
+
+    def _classify_upload(file: UploadFile):
+        """Resolve ``(modality, ext_hint)`` for an uploaded media file.
+
+        Modality comes from the MIME prefix (``image/*`` / ``audio/*`` /
+        ``video/*``), else the filename extension against the single-source
+        ``_MEDIA_EXTS_BY_MODALITY``. Images are MIME-gated (the server re-encodes
+        to JPEG regardless of input format, so the input extension only needs to
+        be PIL-openable — do NOT hard-gate images on a specific extension).
+        Audio/video keep their extension as the save hint because the downstream
+        decode path depends on the container.
+
+        Raises:
+            MediaStorageError: for anything that is not recognised media
+            (surfaced to the client as a 400).
+        """
+        from agent_cascade.utils.media_utils import _MEDIA_EXTS_BY_MODALITY, MediaStorageError
+
+        name = file.filename or ''
+        ext = name.rsplit('.', 1)[1].lower() if '.' in name else ''
+        ctype = (file.content_type or '').lower()
+
+        if ctype.startswith('image/'):
+            return 'image', ext
+        if ctype.startswith('audio/'):
+            return 'audio', ext
+        if ctype.startswith('video/'):
+            return 'video', ext
+        # No usable MIME prefix: classify by extension (the user filename is only
+        # ever a hint — save_media_to_media generates the stored name).
+        for modality, exts in _MEDIA_EXTS_BY_MODALITY.items():
+            if ext in exts:
+                return modality, ext
+        raise MediaStorageError(
+            f"Unsupported media type for '{name}' (mime={file.content_type!r})."
+        )
+
+    @router.post('/api/media/upload')
+    async def upload_media(file: UploadFile = File(...)):
+        """Save an uploaded image/audio/video and return a path reference.
+
+        Implements the media-as-links principle: the browser uploads the raw file
+        over multipart HTTP (sidestepping the chat WS frame size cap) and receives
+        ``{'path': <abs fwd-slash path>}`` to insert as ``![name](<path>)``. Raw
+        base64 is produced only later, at the adapter boundary.
+        """
+        from agent_cascade.utils.media_utils import save_media_to_media, MediaStorageError
+        try:
+            data = await file.read()
+            if len(data) > MAX_MEDIA_UPLOAD_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={'message': f'Media too large (max {MAX_MEDIA_UPLOAD_BYTES // (1024 * 1024)} MB).'},
+                )
+            modality, ext_hint = _classify_upload(file)
+            # Server-generated, traversal-safe filename (user filename is a hint
+            # only) — do NOT mirror /api/parse's raw-filename write.
+            path = save_media_to_media(
+                source=data, media_type=modality,
+                source_name='user_upload', ext=ext_hint,
+            )
+            return {'path': path}
+        except MediaStorageError as e:
+            return JSONResponse(status_code=400, content={'message': str(e)})
+        except Exception as e:
+            logger.error(f"Media upload failed: {e}")
+            return JSONResponse(status_code=500, content={'message': str(e)})
+
+    return router
+
+def _norm_root(x):
+    # Normalize a root to the same canonical form path_security matches against
+    # (resolve, then normcase + normpath — _is_path_allowed resolves each root
+    # before _is_within compares) so dedup can never disagree with the match.
+    # Returns None on failure — callers treat that as "include" (fail open), which
+    # is safe because base_dir is the legitimate workspace either way.
+    # Moved to module level (BUG_0504): pure (os/Path only), used only by
+    # build_files_router's nested _current_extra_roots.
+    try:
+        return os.path.normcase(os.path.normpath(str(Path(x).resolve())))
+    except (OSError, ValueError):
+        return None
+
+
+def build_mcp_router(agent_pool) -> 'APIRouter':
+    """Build the MCP config route family as an APIRouter.
+
+    Pure move out of `create_app`. `_mcp_config_path` was a `create_app` local and is
+    recomputed here; `_read_mcp_config()` is kept nested because it closes over that
+    path. `agent_pool` is the only closure dependency (POST /api/mcp-toggle reads
+    `agent_pool.templates`). `Path`/`json`/`logger` are module globals; `JSONResponse`
+    was a `create_app` factory-local, so it is lazily imported.
+
+    Routes (behavior-identical to the removed inline definitions):
+      GET  /api/mcp-config   read config/mcp_servers.json verbatim
+      PUT  /api/mcp-config   validate + write the servers map
+      GET  /api/mcp-status   per-server connection status
+      POST /api/mcp-toggle   connect/disconnect one server live + persist 'enabled'
+    """
+    from fastapi import APIRouter
+    from fastapi.responses import JSONResponse
+
+    router = APIRouter()
+
+    # MCP server config lives at <AgentCascade_root>/config/mcp_servers.json — the single
+    # source of truth for MCP. api_server.py is inside agent_cascade/, so the project
+    # root is one level up (parent.parent).
+    _mcp_config_path = Path(__file__).resolve().parent.parent / 'config' / 'mcp_servers.json'
+
+    def _read_mcp_config() -> dict | None:
+        """Read config/mcp_servers.json. Returns None if the file is absent or unparseable,
+        the parsed map otherwise. Each call re-reads from disk, so callers that mutate the
+        result (e.g. persisting an 'enabled' flag) only affect their own copy."""
+        if not _mcp_config_path.exists():
+            return None
+        try:
+            return json.loads(_mcp_config_path.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    @router.get('/api/mcp-config')
+    async def get_mcp_config():
+        """Return the MCP server config (config/mcp_servers.json) verbatim. {} if the
+        file is absent. The gate denies a VIEWER (ADMIN_ONLY_READ); a controller may
+        read raw secrets because it can already write them, and the WebUI editor PUTs
+        this response back verbatim — masking here would corrupt the on-disk secrets.
+        """
+        return _read_mcp_config() or {}
+
+    @router.put('/api/mcp-config')
+    async def put_mcp_config(data: dict):
+        """Validate and write the MCP server config to config/mcp_servers.json.
+
+        Body is the servers map: {server_name: {command, args, url, env, enabled?, ...}, ...}.
+        Validation reuses MCPManager.is_valid_mcp_servers (wrapped in its expected top-level form).
+        """
+        from agent_cascade.tools.mcp_manager import MCPManager
+        if not MCPManager().is_valid_mcp_servers({'mcpServers': data}):
+            return JSONResponse(status_code=400, content={'message': 'Invalid MCP server config'})
+        try:
+            _mcp_config_path.parent.mkdir(parents=True, exist_ok=True)
+            _mcp_config_path.write_text(json.dumps(data, indent=2), encoding='utf-8')
+        except OSError as e:
+            return JSONResponse(status_code=500, content={'message': f'Failed to write MCP config: {e}'})
+        return data
+
+    @router.get('/api/mcp-status')
+    async def get_mcp_status():
+        """Return per-server connection status: [{name, enabled, connected, tool_count}].
+
+        Servers and their `enabled` flag come from config/mcp_servers.json (single source of truth);
+        live connection state is read from the MCPManager singleton under its lock. `_connected_servers`
+        is keyed by "server_name:config_hash", so a server counts as connected if any key starts with
+        "{name}:"; `_server_tools` is keyed by the bare server name.
+        """
+        servers = _read_mcp_config()
+        if not isinstance(servers, dict):
+            servers = {}
+
+        connected_keys: list[str] = []
+        tool_counts: dict[str, int] = {}
+        try:
+            from agent_cascade.tools.mcp_manager import MCPManager
+            mgr = MCPManager()
+            with mgr._mcp_lock:
+                connected_keys = list(mgr._connected_servers.keys())
+                tool_counts = {name: len(tools) for name, tools in mgr._server_tools.items()}
+        except Exception as e:  # noqa: BLE001 — MCP package not installed / manager not initialized
+            logger.debug('[mcp-status] MCPManager unavailable, reporting all disconnected: %s', e)
+
+        status = []
+        for name, cfg in servers.items():
+            enabled = True
+            if isinstance(cfg, dict) and 'enabled' in cfg:
+                enabled = bool(cfg['enabled'])
+            status.append({
+                'name': name,
+                'enabled': enabled,
+                'connected': any(k.startswith(f'{name}:') for k in connected_keys),
+                'tool_count': tool_counts.get(name, 0),
+            })
+        return status
+
+    @router.post('/api/mcp-toggle')
+    async def post_mcp_toggle(data: dict):
+        """Toggle one MCP server on/off: connect or disconnect it live, then persist
+        the 'enabled' flag in config/mcp_servers.json.
+
+        Body: {"server_name": str, "enabled": bool}
+        """
+        server_name = data.get('server_name')
+        enabled = data.get('enabled')
+        if not server_name or not isinstance(server_name, str):
+            return JSONResponse(status_code=400, content={
+                'message': 'server_name (str) required'})
+        if not isinstance(enabled, bool):
+            return JSONResponse(status_code=400, content={
+                'message': 'enabled (bool) required'})
+
+        # Read the current config from disk (single source of truth).
+        config = _read_mcp_config()
+        if config is None:
+            return JSONResponse(status_code=404, content={
+                'message': 'mcp_servers.json missing or unreadable'})
+
+        if not isinstance(config, dict) or server_name not in config:
+            return JSONResponse(status_code=404, content={
+                'message': f"Server '{server_name}' not in config"})
+
+        if not isinstance(config[server_name], dict):
+            return JSONResponse(status_code=400, content={
+                'message': f"Config entry for '{server_name}' is not an object"})
+
+        try:
+            from agent_cascade.tools.mcp_manager import MCPManager
+            mcp_mgr = MCPManager()
+            templates = list(agent_pool.templates.values()) if agent_pool else []
+
+            if enabled:
+                server_cfg = {k: v for k, v in config[server_name].items()
+                              if k != 'enabled'}
+                success = mcp_mgr.connect_server(server_name, server_cfg, templates)
+            else:
+                success = mcp_mgr.disconnect_server(server_name, templates)
+        except Exception as e:
+            logger.warning('[mcp-toggle] MCPManager error: %s', e, exc_info=True)
+            return JSONResponse(status_code=500, content={
+                'message': f'MCPManager error: {e}'})
+
+        if not success:
+            return JSONResponse(status_code=500, content={
+                'message': f"Failed to {'enable' if enabled else 'disable'} "
+                           f"server '{server_name}'"})
+
+        # Persist the enabled state.
+        config[server_name]['enabled'] = enabled
+        try:
+            _mcp_config_path.write_text(json.dumps(config, indent=2),
+                                        encoding='utf-8')
+        except OSError as e:
+            logger.warning('[mcp-toggle] persist failed: %s', e)
+            return JSONResponse(status_code=500, content={
+                'message': f'Connected but failed to persist config: {e}'})
+
+        return {'server_name': server_name, 'enabled': enabled}
+
+    return router
+
+
+def build_static_router() -> 'APIRouter':
+    """Build the SPA static-asset route family as an APIRouter.
+
+    Pure move out of `create_app`. `web_ui_dir` was a `create_app` local and is
+    recomputed here with the original expression (served root unchanged);
+    `_NO_CACHE_HEADERS` is likewise recomputed. `os`/`Path`/`logger`/`_is_within`
+    are module globals; `FileResponse`/`JSONResponse` were `create_app`
+    factory-locals, so they are lazily imported. Zero closure dependencies.
+
+    Registration ORDERING MATTERS: `/{path:path}` is a catch-all GET and MUST stay
+    registered AFTER every other GET route (and before the POST parse/upload
+    router). The `include_router` call therefore stays at the same source site as the
+    original inline routes, so relative order is preserved.
+
+    Routes (behavior-identical to the removed inline definitions):
+      GET /                serve index.html (no-cache)
+      GET /{path:path}     serve static asset with containment check + SPA fallback
+    """
+    from fastapi import APIRouter
+    from fastapi.responses import FileResponse, JSONResponse
+
+    router = APIRouter()
+
+    # api_server.py is inside agent_cascade/, but web_ui/ is at the project root — go one level up
+    web_ui_dir = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'web_ui'))
+
+    # Validate that the web UI directory actually exists before serving static files
+    if not os.path.isdir(web_ui_dir):
+        logger.warning('Web UI directory does not exist: %s — static file serving will fail', web_ui_dir)
+
+    # Dev tool: serve the frontend with no-cache so JS/CSS edits take effect on a
+    # normal page refresh instead of being served from the browser's memory/disk cache.
+    _NO_CACHE_HEADERS = {'Cache-Control': 'no-store, max-age=0, must-revalidate'}
+
+    @router.get('/')
+    async def serve_index():
+        return FileResponse(os.path.join(web_ui_dir, 'index.html'), headers=_NO_CACHE_HEADERS)
+
+    @router.get('/{path:path}')
+    async def serve_static(path: str):
+        file_path = os.path.normpath(os.path.join(web_ui_dir, path))
+        # Resolve both candidate and served root through symlinks/junctions before
+        # containment. The root dir itself is servable (== root). Reusing the canonical
+        # _is_within guard keeps the trailing-separator sibling-prefix check that the
+        # normpath trap depends on. Fail closed on any resolution error.
+        try:
+            candidate = os.path.realpath(file_path)
+            root = os.path.realpath(web_ui_dir)
+        except OSError:
+            return JSONResponse(status_code=403, content={'message': 'Forbidden'})
+        if not _is_within(Path(candidate), Path(root)):
+            return JSONResponse(status_code=403, content={'message': 'Forbidden'})
+        if os.path.isfile(file_path):
+            return FileResponse(file_path, headers=_NO_CACHE_HEADERS)
+        # SPA fallback
+        return FileResponse(os.path.join(web_ui_dir, 'index.html'), headers=_NO_CACHE_HEADERS)
+
+    return router
+
+
+def build_files_router(agent_pool) -> 'APIRouter':
+    """Build the file/session-IO route family as an APIRouter.
+
+    Pure move out of `create_app`. `agent_pool` is the closure dependency.
+    `_current_extra_roots()` is kept nested here (it closes over `agent_pool` and is
+    only used by GET /api/file); the pure `_norm_root` it calls now lives at module
+    level. `os`/`asyncio`/`Path`/`logger`/`_is_path_allowed`/`_scan_sessions_sync`/
+    `DEFAULT_WORKSPACE`/`FIND_FILE_MAX_DEPTH` are module globals;
+    `Request`/`FileResponse`/`JSONResponse` were `create_app` factory-locals, so they
+    are lazily imported.
+
+    Routes (behavior-identical to the removed inline definitions):
+      GET  /api/sessions   list session logs
+      GET  /api/file       serve a file within allowed roots (incl. session extra paths)
+      POST /api/find_file  recursive filename search under the live workspace
+    """
+    from fastapi import APIRouter, Request
+    from fastapi.responses import FileResponse, JSONResponse
+
+    router = APIRouter()
+
+    # Resolve the session's extra work folders (RO + RW) at REQUEST time so /api/file
+    # can serve images that live in extra paths. It ALSO
+    # supplies the session's LIVE workspace root (om.base_dir) when it differs from the
+    # import-time DEFAULT_WORKSPACE, so files under a relocated/renamed live workspace
+    # render in the WebUI instead of 403. Read per-request (no caching) so live config
+    # changes (config_handlers.set_extra_work_folders, om.set_base_dir) take effect on
+    # the very next fetch. Returns [] when there is no pool/OM, keeping behavior
+    # identical to the built-in [media, workspace] roots. MUST be nested here:
+    # agent_pool is a closure parameter of this builder.
+    def _current_extra_roots():
+        om = getattr(agent_pool, 'operation_manager', None) if agent_pool else None
+        if om is None:
+            return []
+        roots = (list(getattr(om, 'extra_work_folders_ro', []) or [])
+                 + list(getattr(om, 'extra_work_folders_rw', []) or []))
+        # Also allow the LIVE workspace root when it differs from
+        # DEFAULT_WORKSPACE. getattr(om, 'base_dir', None) is MANDATORY (not om.base_dir)
+        # — the test stub _ExtraRootsOm has no base_dir attribute and a bare access would
+        # raise AttributeError inside the request handler. Dedup is hygiene, not
+        # correctness; on normalization failure we fail open (include the root).
+        base_dir = getattr(om, 'base_dir', None)
+        if base_dir is not None and str(base_dir).strip():
+            base_norm = _norm_root(base_dir)
+            default_norm = _norm_root(DEFAULT_WORKSPACE)
+            if base_norm is None or default_norm is None or base_norm != default_norm:
+                roots.insert(0, Path(base_dir))
+        return roots
+
+    @router.get('/api/sessions')
+    async def api_list_sessions():
+        from agent_cascade.instance_id import get_session_log_dir
+        log_dir = get_session_log_dir(agent_pool)
+
+        if not log_dir.exists():
+            return {'sessions': []}
+
+        # Offload blocking I/O to a thread so the event loop stays responsive.
+        sessions = await asyncio.to_thread(_scan_sessions_sync, log_dir)
+        return {'sessions': sessions}
+
+    @router.get('/api/file')
+    async def api_serve_file(path: str):
+        # Clean file:/// if present
+        if path.startswith('file:///'):
+            path = path[8:]
+        elif path.startswith('file://'):
+            path = path[7:]
+
+        # Support for windows paths like n:/...
+        # Sometimes file:///N:/... gets parsed as N:/...
+
+        # Security check: ensure path is within allowed roots (incl. session extra paths)
+        if not _is_path_allowed(path, extra_roots=_current_extra_roots()):
+            logger.warning(f"Blocked access to disallowed path via /api/file: {path}")
+            return JSONResponse(status_code=403, content={'message': 'Access denied'})
+
+        try:
+            if os.path.isfile(path):
+                return FileResponse(path)
+        except OSError as e:
+            logger.error(f"Error serving file {path}: {e}")
+            return JSONResponse(status_code=500, content={'message': 'Internal server error'})
+
+        return JSONResponse(status_code=404, content={'message': 'File not found'})
+
+    @router.post('/api/find_file')
+    async def find_file(request: Request):
+        try:
+            data = await request.json()
+            filename = data.get('filename')
+            if not filename:
+                return JSONResponse(status_code=400, content={'message': 'Filename required'})
+
+            base_dir = Path(DEFAULT_WORKSPACE)
+            if agent_pool and hasattr(agent_pool, 'operation_manager') and agent_pool.operation_manager:
+                base_dir = agent_pool.operation_manager.base_dir
+
+            matches = []
+
+            # Simple recursive search, ignoring common large/irrelevant directories
+            ignore_dirs = {'.git', 'node_modules', '__pycache__', '.pytest_cache', 'venv', 'env', '.env'}
+
+            # Termination guards for the recursive walk: a realpath visited-set breaks
+            # symlink/junction loops, and the depth cap bounds stack use for abnormally
+            # deep trees. Neither prunes content of a normal tree (no aliasing, depth <= cap).
+            seen_dirs = set()
+
+            def search_dir(current_dir, depth=0):
+                try:
+                    if depth > FIND_FILE_MAX_DEPTH:
+                        return
+                    try:
+                        key = os.path.realpath(str(current_dir))
+                    except OSError as e:
+                        logger.debug(f"Cannot resolve directory (skipping): {e}")
+                        return
+                    if key in seen_dirs:
+                        return
+                    seen_dirs.add(key)
+                    for item in current_dir.iterdir():
+                        if item.is_dir() and item.name not in ignore_dirs:
+                            search_dir(item, depth + 1)
+                        elif item.is_file() and item.name == filename:
+                            matches.append(str(item.absolute()))
+                except (PermissionError, OSError) as e:
+                    logger.debug(f"Cannot access directory during search (skipping): {e}")
+
+            search_dir(base_dir)
+
+            return {'matches': matches}
+        except Exception as e:
+            logger.error(f"Failed to find file: {e}")
+            return JSONResponse(status_code=500, content={'message': str(e)})
+
+    return router
+
 def _cors_kwargs() -> dict:
     """SEC-11: CORS config for the management API.
 
@@ -1415,45 +2134,6 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     logger.warning('[STACK_SWAP] shutdown event autosave failed (non-fatal): %s', e)
 
     app = FastAPI(title='AgentCascade API', lifespan=_lifespan)
-
-    # Resolve the session's extra work folders (RO + RW) at REQUEST time so /api/file
-    # can serve images that live in extra paths. It ALSO
-    # supplies the session's LIVE workspace root (om.base_dir) when it differs from the
-    # import-time DEFAULT_WORKSPACE, so files under a relocated/renamed live workspace
-    # render in the WebUI instead of 403. Read per-request (no caching) so live config
-    # changes (config_handlers.set_extra_work_folders, om.set_base_dir) take effect on
-    # the very next fetch. Returns [] when there is no pool/OM, keeping behavior
-    # identical to the built-in [media, workspace] roots. MUST be nested here:
-    # agent_pool is a closure variable of create_app, not a module global.
-    def _norm_root(x):
-        # Normalize a root to the same canonical form path_security matches against
-        # (resolve, then normcase + normpath — _is_path_allowed resolves each root
-        # before _is_within compares) so dedup can never disagree with the match.
-        # Returns None on failure — callers treat that as "include" (fail open), which
-        # is safe because base_dir is the legitimate workspace either way.
-        try:
-            return os.path.normcase(os.path.normpath(str(Path(x).resolve())))
-        except (OSError, ValueError):
-            return None
-
-    def _current_extra_roots():
-        om = getattr(agent_pool, 'operation_manager', None) if agent_pool else None
-        if om is None:
-            return []
-        roots = (list(getattr(om, 'extra_work_folders_ro', []) or [])
-                 + list(getattr(om, 'extra_work_folders_rw', []) or []))
-        # Also allow the LIVE workspace root when it differs from
-        # DEFAULT_WORKSPACE. getattr(om, 'base_dir', None) is MANDATORY (not om.base_dir)
-        # — the test stub _ExtraRootsOm has no base_dir attribute and a bare access would
-        # raise AttributeError inside the request handler. Dedup is hygiene, not
-        # correctness; on normalization failure we fail open (include the root).
-        base_dir = getattr(om, 'base_dir', None)
-        if base_dir is not None and str(base_dir).strip():
-            base_norm = _norm_root(base_dir)
-            default_norm = _norm_root(DEFAULT_WORKSPACE)
-            if base_norm is None or default_norm is None or base_norm != default_norm:
-                roots.insert(0, Path(base_dir))
-        return roots
 
     # Ensure media directory exists at startup (non-critical fallback)
     from agent_cascade.utils.media_utils import MediaStorageError, get_images_dir
@@ -2944,18 +3624,6 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             response['active_stack_id'] = load_active_stack_id() or None
         return response
 
-    @app.get('/api/sessions')
-    async def api_list_sessions():
-        from agent_cascade.instance_id import get_session_log_dir
-        log_dir = get_session_log_dir(agent_pool)
-
-        if not log_dir.exists():
-            return {'sessions': []}
-
-        # Offload blocking I/O to a thread so the event loop stays responsive.
-        sessions = await asyncio.to_thread(_scan_sessions_sync, log_dir)
-        return {'sessions': sessions}
-
     @app.get('/api/logs/search')
     async def api_logs_search(q: str, source: str = None, instance: str = None,
                               role: str = None, limit: int = 20):
@@ -3007,30 +3675,8 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
         return {'query': q, 'count': len(hits), 'hits': hits}
 
-    @app.get('/api/file')
-    async def api_serve_file(path: str):
-        # Clean file:/// if present
-        if path.startswith('file:///'):
-            path = path[8:]
-        elif path.startswith('file://'):
-            path = path[7:]
-
-        # Support for windows paths like n:/...
-        # Sometimes file:///N:/... gets parsed as N:/...
-
-        # Security check: ensure path is within allowed roots (incl. session extra paths)
-        if not _is_path_allowed(path, extra_roots=_current_extra_roots()):
-            logger.warning(f"Blocked access to disallowed path via /api/file: {path}")
-            return JSONResponse(status_code=403, content={'message': 'Access denied'})
-
-        try:
-            if os.path.isfile(path):
-                return FileResponse(path)
-        except OSError as e:
-            logger.error(f"Error serving file {path}: {e}")
-            return JSONResponse(status_code=500, content={'message': 'Internal server error'})
-
-        return JSONResponse(status_code=404, content={'message': 'File not found'})
+    # ── File/session-IO routes (see build_files_router) ────────────────────
+    app.include_router(build_files_router(agent_pool))
 
     @app.get('/api/telemetry')
     async def api_telemetry():
@@ -3271,318 +3917,14 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         await _broadcast_state()
         return {'status': 'ok', 'endpoints_revision': _runtime_state.endpoints_revision}
 
-    # ── MCP Config Endpoints ──────────────────────────────────────────────────
-    # MCP server config lives at <AgentCascade_root>/config/mcp_servers.json — the single
-    # source of truth for MCP. api_server.py is inside agent_cascade/, so the project
-    # root is one level up (parent.parent).
-    _mcp_config_path = Path(__file__).resolve().parent.parent / 'config' / 'mcp_servers.json'
-
-    def _read_mcp_config() -> dict | None:
-        """Read config/mcp_servers.json. Returns None if the file is absent or unparseable,
-        the parsed map otherwise. Each call re-reads from disk, so callers that mutate the
-        result (e.g. persisting an 'enabled' flag) only affect their own copy."""
-        if not _mcp_config_path.exists():
-            return None
-        try:
-            return json.loads(_mcp_config_path.read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError):
-            return None
-
-    @app.get('/api/mcp-config')
-    async def get_mcp_config():
-        """Return the MCP server config (config/mcp_servers.json) verbatim. {} if the
-        file is absent. The gate denies a VIEWER (ADMIN_ONLY_READ); a controller may
-        read raw secrets because it can already write them, and the WebUI editor PUTs
-        this response back verbatim — masking here would corrupt the on-disk secrets.
-        """
-        return _read_mcp_config() or {}
-
-    @app.put('/api/mcp-config')
-    async def put_mcp_config(data: dict):
-        """Validate and write the MCP server config to config/mcp_servers.json.
-
-        Body is the servers map: {server_name: {command, args, url, env, enabled?, ...}, ...}.
-        Validation reuses MCPManager.is_valid_mcp_servers (wrapped in its expected top-level form).
-        """
-        from agent_cascade.tools.mcp_manager import MCPManager
-        if not MCPManager().is_valid_mcp_servers({'mcpServers': data}):
-            return JSONResponse(status_code=400, content={'message': 'Invalid MCP server config'})
-        try:
-            _mcp_config_path.parent.mkdir(parents=True, exist_ok=True)
-            _mcp_config_path.write_text(json.dumps(data, indent=2), encoding='utf-8')
-        except OSError as e:
-            return JSONResponse(status_code=500, content={'message': f'Failed to write MCP config: {e}'})
-        return data
-
-    @app.get('/api/mcp-status')
-    async def get_mcp_status():
-        """Return per-server connection status: [{name, enabled, connected, tool_count}].
-
-        Servers and their `enabled` flag come from config/mcp_servers.json (single source of truth);
-        live connection state is read from the MCPManager singleton under its lock. `_connected_servers`
-        is keyed by "server_name:config_hash", so a server counts as connected if any key starts with
-        "{name}:"; `_server_tools` is keyed by the bare server name.
-        """
-        servers = _read_mcp_config()
-        if not isinstance(servers, dict):
-            servers = {}
-
-        connected_keys: list[str] = []
-        tool_counts: dict[str, int] = {}
-        try:
-            from agent_cascade.tools.mcp_manager import MCPManager
-            mgr = MCPManager()
-            with mgr._mcp_lock:
-                connected_keys = list(mgr._connected_servers.keys())
-                tool_counts = {name: len(tools) for name, tools in mgr._server_tools.items()}
-        except Exception as e:  # noqa: BLE001 — MCP package not installed / manager not initialized
-            logger.debug('[mcp-status] MCPManager unavailable, reporting all disconnected: %s', e)
-
-        status = []
-        for name, cfg in servers.items():
-            enabled = True
-            if isinstance(cfg, dict) and 'enabled' in cfg:
-                enabled = bool(cfg['enabled'])
-            status.append({
-                'name': name,
-                'enabled': enabled,
-                'connected': any(k.startswith(f'{name}:') for k in connected_keys),
-                'tool_count': tool_counts.get(name, 0),
-            })
-        return status
-
-    @app.post('/api/mcp-toggle')
-    async def post_mcp_toggle(data: dict):
-        """Toggle one MCP server on/off: connect or disconnect it live, then persist
-        the 'enabled' flag in config/mcp_servers.json.
-
-        Body: {"server_name": str, "enabled": bool}
-        """
-        server_name = data.get('server_name')
-        enabled = data.get('enabled')
-        if not server_name or not isinstance(server_name, str):
-            return JSONResponse(status_code=400, content={
-                'message': 'server_name (str) required'})
-        if not isinstance(enabled, bool):
-            return JSONResponse(status_code=400, content={
-                'message': 'enabled (bool) required'})
-
-        # Read the current config from disk (single source of truth).
-        config = _read_mcp_config()
-        if config is None:
-            return JSONResponse(status_code=404, content={
-                'message': 'mcp_servers.json missing or unreadable'})
-
-        if not isinstance(config, dict) or server_name not in config:
-            return JSONResponse(status_code=404, content={
-                'message': f"Server '{server_name}' not in config"})
-
-        if not isinstance(config[server_name], dict):
-            return JSONResponse(status_code=400, content={
-                'message': f"Config entry for '{server_name}' is not an object"})
-
-        try:
-            from agent_cascade.tools.mcp_manager import MCPManager
-            mcp_mgr = MCPManager()
-            templates = list(agent_pool.templates.values()) if agent_pool else []
-
-            if enabled:
-                server_cfg = {k: v for k, v in config[server_name].items()
-                              if k != 'enabled'}
-                success = mcp_mgr.connect_server(server_name, server_cfg, templates)
-            else:
-                success = mcp_mgr.disconnect_server(server_name, templates)
-        except Exception as e:
-            logger.warning('[mcp-toggle] MCPManager error: %s', e, exc_info=True)
-            return JSONResponse(status_code=500, content={
-                'message': f'MCPManager error: {e}'})
-
-        if not success:
-            return JSONResponse(status_code=500, content={
-                'message': f"Failed to {'enable' if enabled else 'disable'} "
-                           f"server '{server_name}'"})
-
-        # Persist the enabled state.
-        config[server_name]['enabled'] = enabled
-        try:
-            _mcp_config_path.write_text(json.dumps(config, indent=2),
-                                        encoding='utf-8')
-        except OSError as e:
-            logger.warning('[mcp-toggle] persist failed: %s', e)
-            return JSONResponse(status_code=500, content={
-                'message': f'Connected but failed to persist config: {e}'})
-
-        return {'server_name': server_name, 'enabled': enabled}
+    # ── MCP Config Endpoints (see build_mcp_router) ─────────────────────────
+    app.include_router(build_mcp_router(agent_pool))
 
     # ── Image Gen Config Endpoints ─────────────────────────────────────────
-    # Config lives at <AgentCascade_root>/config/image_gen.json. api_server.py is
-    # inside agent_cascade/, so the project root is one level up (parent.parent).
-    _image_gen_config_path = Path(__file__).resolve().parent.parent / 'config' / 'image_gen.json'
-
-    @app.get('/api/image_gen')
-    async def get_image_gen_config():
-        """Return current image gen config."""
-        from agent_cascade.tools.image_gen import _get_image_gen_config
-        return _get_image_gen_config()
-
-    @app.post('/api/image_gen')
-    async def save_image_gen_config(request: Request):
-        """Save image gen config.
-
-        URL format, top-level timeout range, and any sdcpp-block timeout are
-        validated by ``_validate_image_gen_config``; this route only parses the
-        body and delegates to that helper.
-        """
-        try:
-            data = await request.json()
-        except Exception:
-            return JSONResponse(status_code=400, content={'message': 'Invalid JSON body'})
-
-        if not isinstance(data, dict):
-            return JSONResponse(status_code=400, content={'message': 'Body must be a JSON object'})
-
-        config, err = _validate_image_gen_config(data)
-        if err is not None:
-            return err
-
-        try:
-            _image_gen_config_path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(_image_gen_config_path, config, backup=False)
-        except OSError as e:
-            return JSONResponse(status_code=500, content={'message': f"Failed to write config: {e}"})
-
-        from agent_cascade.tools.image_gen import _invalidate_image_gen_config
-        _invalidate_image_gen_config()
-        return {'status': 'ok'}
-
-    @app.get('/api/image_gen/workflows')
-    async def list_image_gen_workflows():
-        """List available workflow files from the configured workflow_dir."""
-        from agent_cascade.tools.image_gen import _get_image_gen_config, _list_workflows
-        cfg = _get_image_gen_config()
-        wf_dir = cfg.get('workflow_dir', '')
-        if not wf_dir:
-            # Fall back to the default workflows directory so the UI pulldown
-            # is populated even before the user has saved any settings.
-            wf_dir = str(Path(__file__).resolve().parent.parent / 'config' / 'workflows')
-        return _list_workflows(wf_dir)
-
-    @app.get('/api/image_gen/sdcpp_configs')
-    async def list_image_gen_sdcpp_configs():
-        """List available sdcpp model config files from the configured config_dir."""
-        from agent_cascade.tools.image_gen import _get_image_gen_config, _list_sdcpp_configs
-        cfg = _get_image_gen_config()
-        sdcpp = cfg.get('sdcpp') or {}
-        cfg_dir = sdcpp.get('config_dir', '') if isinstance(sdcpp, dict) else ''
-        if not cfg_dir:
-            # Fall back to the default sdcpp config dir so the UI pulldown is
-            # populated even before the user has saved any settings.
-            cfg_dir = str(Path(__file__).resolve().parent.parent / 'config' / 'sdcpp')
-        return _list_sdcpp_configs(cfg_dir)
+    app.include_router(build_image_gen_router())
 
     # ── Media Gen Config Endpoints ─────────────────────────────────────────
-    # Config lives at <AgentCascade_root>/config/media_gen/media_gen.json. api_server.py is
-    # inside agent_cascade/, so the project root is two levels up (parent.parent).
-    _media_gen_config_path = Path(__file__).resolve().parent.parent / 'config' / 'media_gen' / 'media_gen.json'
-
-    @app.get('/api/media_gen')
-    async def get_media_gen_config():
-        """Return the current media_gen settings (full object).
-
-        Adds a read-only ``project_root`` key (the AgentCascade install dir, NOT the
-        agent workspace — the two are different directories on a normal install). The
-        UI seeds its workflow_dir / sdcpp config_dir / TTS config_dir fallbacks from
-        this so a fresh install is portable instead of hardcoding one machine's layout.
-        The key is stripped on POST so it can never be persisted into media_gen.json.
-        """
-        from agent_cascade.tools.media_gen import _get_media_gen_config
-        cfg = dict(_get_media_gen_config())
-        # _media_gen_config_path is <root>/config/media_gen/media_gen.json, so three
-        # parents up is the install root itself (config → media_gen → root).
-        cfg['project_root'] = str(_media_gen_config_path.parent.parent.parent)
-        return cfg
-
-    @app.post('/api/media_gen')
-    async def save_media_gen_config(request: Request):
-        """Save media_gen settings. Must bust the config cache so the running
-        tool picks the new values up immediately (same contract as image_gen)."""
-        try:
-            data = await request.json()
-        except Exception:
-            return JSONResponse(status_code=400, content={'message': 'Invalid JSON body'})
-
-        if not isinstance(data, dict):
-            return JSONResponse(status_code=400, content={'message': 'Body must be a JSON object'})
-
-        # project_root is a read-only view field (see GET above); never persist it.
-        data.pop('project_root', None)
-
-        # Each backend block must be an object; a non-dict would break the tool's
-        # .get() calls at load time. Validation set is the data-driven manifest,
-        # so a newly registered backend validates without touching this file.
-        from agent_cascade.tools.media_backends import manifest_ids
-        for block_key in manifest_ids():
-            if block_key in data and not isinstance(data[block_key], dict):
-                return JSONResponse(status_code=400, content={'message': f'Invalid {block_key} block'})
-
-        try:
-            _media_gen_config_path.parent.mkdir(parents=True, exist_ok=True)
-            # Merge-preserve so fields the UI does not render survive the save
-            # (see the pure module-level _merge_media_gen_config).
-            existing = {}
-            try:
-                with open(_media_gen_config_path, 'r', encoding='utf-8') as f:
-                    existing = json.load(f)
-            except (OSError, ValueError):
-                existing = {}
-            merged = _merge_media_gen_config(existing, data)
-            atomic_write_json(_media_gen_config_path, merged, backup=False)
-        except OSError as e:
-            return JSONResponse(status_code=500, content={'message': f"Failed to write config: {e}"})
-
-        from agent_cascade.tools.media_gen import _invalidate_media_gen_config
-        _invalidate_media_gen_config()
-        return {'status': 'ok'}
-
-    @app.get('/api/media_gen/manifest')
-    async def get_media_gen_manifest():
-        """Data-driven backend manifest for the UI: ids, labels, field specs, defaults.
-
-        Composed in ``media_backends/__init__`` from each backend class's declared
-        ``manifest`` — the UI builds its backend tabs and field controls from this
-        instead of hardcoded per-backend markup, so adding a backend needs no UI edit.
-        """
-        from agent_cascade.tools.media_backends import BACKEND_MANIFEST
-        return {'backends': BACKEND_MANIFEST}
-
-    @app.get('/api/media_gen/workflows')
-    async def list_media_gen_workflows():
-        """List ComfyUI workflow stems grouped by media type ({image,video,audio}).
-
-        The grouping is the config's declared ownership (the same reverse index the
-        AUTO resolver uses), so the UI pulldown stays in lockstep with resolve_backend.
-        """
-        from agent_cascade.tools.media_gen import _get_media_gen_config
-        cfg = _get_media_gen_config()
-        block = cfg.get('comfyui') or {}
-        media_types = block.get('media_types') if isinstance(block, dict) else None
-        grouped = {'image': [], 'video': [], 'audio': []}
-        if isinstance(media_types, dict):
-            for mtype in ('image', 'video', 'audio'):
-                names = media_types.get(mtype)
-                if isinstance(names, list):
-                    grouped[mtype] = [n for n in names if isinstance(n, str)]
-        return grouped
-
-    @app.get('/api/media_gen/sdcpp_configs')
-    async def list_media_gen_sdcpp_configs():
-        """List sdcpp per-model config stems (mirrors /api/image_gen/sdcpp_configs)."""
-        return _list_backend_config_stems('sdcpp', ('config', 'sdcpp'))
-
-    @app.get('/api/media_gen/tts_configs')
-    async def list_media_gen_tts_configs():
-        """List TTS voice-config stems (kokoro_default, outetts_default, ...)."""
-        return _list_backend_config_stems('kobold_tts', ('config', 'media_gen', 'tts'))
+    app.include_router(build_media_gen_router())
 
     # ── start_gen wrapper: spawns run_agent_thread in a daemon thread ─────
     def start_gen(history, runner, gen_id, loop, target=None):
@@ -3664,190 +4006,10 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             ws_connections.discard(websocket)
             logger.info('[WS] client disconnected: id=%s', client_id)
 
-    # ── Serve frontend static files ───────────────────────────────────────
-    # api_server.py is inside agent_cascade/, but web_ui/ is at the project root — go one level up
-    web_ui_dir = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'web_ui'))
+    # ── Serve frontend static files (see build_static_router) ──────────────
+    app.include_router(build_static_router())
 
-    # Validate that the web UI directory actually exists before serving static files
-    if not os.path.isdir(web_ui_dir):
-        logger.warning('Web UI directory does not exist: %s — static file serving will fail', web_ui_dir)
-
-    @app.post('/api/find_file')
-    async def find_file(request: Request):
-        try:
-            data = await request.json()
-            filename = data.get('filename')
-            if not filename:
-                return JSONResponse(status_code=400, content={'message': 'Filename required'})
-
-            base_dir = Path(DEFAULT_WORKSPACE)
-            if agent_pool and hasattr(agent_pool, 'operation_manager') and agent_pool.operation_manager:
-                base_dir = agent_pool.operation_manager.base_dir
-
-            matches = []
-
-            # Simple recursive search, ignoring common large/irrelevant directories
-            ignore_dirs = {'.git', 'node_modules', '__pycache__', '.pytest_cache', 'venv', 'env', '.env'}
-
-            # Termination guards for the recursive walk: a realpath visited-set breaks
-            # symlink/junction loops, and the depth cap bounds stack use for abnormally
-            # deep trees. Neither prunes content of a normal tree (no aliasing, depth <= cap).
-            seen_dirs = set()
-
-            def search_dir(current_dir, depth=0):
-                try:
-                    if depth > FIND_FILE_MAX_DEPTH:
-                        return
-                    try:
-                        key = os.path.realpath(str(current_dir))
-                    except OSError as e:
-                        logger.debug(f"Cannot resolve directory (skipping): {e}")
-                        return
-                    if key in seen_dirs:
-                        return
-                    seen_dirs.add(key)
-                    for item in current_dir.iterdir():
-                        if item.is_dir() and item.name not in ignore_dirs:
-                            search_dir(item, depth + 1)
-                        elif item.is_file() and item.name == filename:
-                            matches.append(str(item.absolute()))
-                except (PermissionError, OSError) as e:
-                    logger.debug(f"Cannot access directory during search (skipping): {e}")
-
-            search_dir(base_dir)
-
-            return {'matches': matches}
-        except Exception as e:
-            logger.error(f"Failed to find file: {e}")
-            return JSONResponse(status_code=500, content={'message': str(e)})
-
-    # Dev tool: serve the frontend with no-cache so JS/CSS edits take effect on a
-    # normal page refresh instead of being served from the browser's memory/disk cache.
-    _NO_CACHE_HEADERS = {'Cache-Control': 'no-store, max-age=0, must-revalidate'}
-
-    @app.get('/')
-    async def serve_index():
-        return FileResponse(os.path.join(web_ui_dir, 'index.html'), headers=_NO_CACHE_HEADERS)
-
-    @app.get('/{path:path}')
-    async def serve_static(path: str):
-        file_path = os.path.normpath(os.path.join(web_ui_dir, path))
-        # Resolve both candidate and served root through symlinks/junctions before
-        # containment. The root dir itself is servable (== root). Reusing the canonical
-        # _is_within guard keeps the trailing-separator sibling-prefix check that the
-        # normpath trap depends on. Fail closed on any resolution error.
-        try:
-            candidate = os.path.realpath(file_path)
-            root = os.path.realpath(web_ui_dir)
-        except OSError:
-            return JSONResponse(status_code=403, content={'message': 'Forbidden'})
-        if not _is_within(Path(candidate), Path(root)):
-            return JSONResponse(status_code=403, content={'message': 'Forbidden'})
-        if os.path.isfile(file_path):
-            return FileResponse(file_path, headers=_NO_CACHE_HEADERS)
-        # SPA fallback
-        return FileResponse(os.path.join(web_ui_dir, 'index.html'), headers=_NO_CACHE_HEADERS)
-
-    @app.post('/api/parse')
-    async def parse_document(file: UploadFile = File(...)):
-        try:
-            import shutil
-
-            from agent_cascade.tools.simple_doc_parser import SimpleDocParser
-
-            # Create a temporary directory inside the workspace
-            temp_dir = Path(DEFAULT_WORKSPACE) / 'temp_uploads'
-            temp_dir.mkdir(exist_ok=True)
-
-            # file.filename is client-controlled: take only the basename so a
-            # '../' or absolute component cannot escape temp_uploads (mirrors the
-            # media-upload handler's "do NOT mirror /api/parse's raw-filename write"
-            # note). A normal upload (plain filename) is unchanged.
-            safe_name = Path(file.filename or '').name or 'upload'
-            file_path = temp_dir / safe_name
-            with file_path.open('wb') as buffer:
-                shutil.copyfileobj(file.file, buffer)
-
-            doc_extractor = SimpleDocParser({'structured_doc': False, 'work_dir': str(DEFAULT_WORKSPACE)})
-            text = doc_extractor.call({'url': str(file_path)})
-
-            # Clean up the temp file
-            try:
-                file_path.unlink()
-            except Exception as cleanup_err:
-                logger.warning(f"Failed to clean up temp file {file_path}: {cleanup_err}")
-
-            return {'text': text, 'filename': file.filename}
-        except Exception as e:
-            logger.error(f"Failed to parse document: {e}")
-            return JSONResponse(status_code=500, content={'message': str(e)})
-
-    def _classify_upload(file: UploadFile):
-        """Resolve ``(modality, ext_hint)`` for an uploaded media file.
-
-        Modality comes from the MIME prefix (``image/*`` / ``audio/*`` /
-        ``video/*``), else the filename extension against the single-source
-        ``_MEDIA_EXTS_BY_MODALITY``. Images are MIME-gated (the server re-encodes
-        to JPEG regardless of input format, so the input extension only needs to
-        be PIL-openable — do NOT hard-gate images on a specific extension).
-        Audio/video keep their extension as the save hint because the downstream
-        decode path depends on the container.
-
-        Raises:
-            MediaStorageError: for anything that is not recognised media
-            (surfaced to the client as a 400).
-        """
-        from agent_cascade.utils.media_utils import _MEDIA_EXTS_BY_MODALITY, MediaStorageError
-
-        name = file.filename or ''
-        ext = name.rsplit('.', 1)[1].lower() if '.' in name else ''
-        ctype = (file.content_type or '').lower()
-
-        if ctype.startswith('image/'):
-            return 'image', ext
-        if ctype.startswith('audio/'):
-            return 'audio', ext
-        if ctype.startswith('video/'):
-            return 'video', ext
-        # No usable MIME prefix: classify by extension (the user filename is only
-        # ever a hint — save_media_to_media generates the stored name).
-        for modality, exts in _MEDIA_EXTS_BY_MODALITY.items():
-            if ext in exts:
-                return modality, ext
-        raise MediaStorageError(
-            f"Unsupported media type for '{name}' (mime={file.content_type!r})."
-        )
-
-    @app.post('/api/media/upload')
-    async def upload_media(file: UploadFile = File(...)):
-        """Save an uploaded image/audio/video and return a path reference.
-
-        Implements the media-as-links principle: the browser uploads the raw file
-        over multipart HTTP (sidestepping the chat WS frame size cap) and receives
-        ``{'path': <abs fwd-slash path>}`` to insert as ``![name](<path>)``. Raw
-        base64 is produced only later, at the adapter boundary.
-        """
-        from agent_cascade.utils.media_utils import save_media_to_media, MediaStorageError
-        try:
-            data = await file.read()
-            if len(data) > MAX_MEDIA_UPLOAD_BYTES:
-                return JSONResponse(
-                    status_code=413,
-                    content={'message': f'Media too large (max {MAX_MEDIA_UPLOAD_BYTES // (1024 * 1024)} MB).'},
-                )
-            modality, ext_hint = _classify_upload(file)
-            # Server-generated, traversal-safe filename (user filename is a hint
-            # only) — do NOT mirror /api/parse's raw-filename write.
-            path = save_media_to_media(
-                source=data, media_type=modality,
-                source_name='user_upload', ext=ext_hint,
-            )
-            return {'path': path}
-        except MediaStorageError as e:
-            return JSONResponse(status_code=400, content={'message': str(e)})
-        except Exception as e:
-            logger.error(f"Media upload failed: {e}")
-            return JSONResponse(status_code=500, content={'message': str(e)})
+    app.include_router(build_parse_media_router())
 
     # Start media cleanup scheduler (non-critical)
     from agent_cascade.utils.media_utils import start_media_cleanup_scheduler
