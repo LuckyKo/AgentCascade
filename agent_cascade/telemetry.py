@@ -1447,12 +1447,16 @@ class TelemetryCollector:
                 event['idle_ms'] = round(scan['idle_ms'], 1)
 
             # Additive cache classification (hit/miss) for per-cohort cache-hit-ratio
-            # telemetry (dna_cohort). Present only when the server reported usable
-            # usage (cache_classified), so the llm_call event schema stays backward
-            # compatible: unclassified and pre-feature records carry no cache_status
-            # and read as neither-hit-nor-miss (consumers must .get(...)).
+            # telemetry (dna_cohort). Classified calls carry 'hit' or 'miss';
+            # unclassified calls (engine did not report usable usage, e.g. stream
+            # aborted before the trailing usage chunk) carry 'not_reported' so
+            # JSONL consumers can distinguish "blind" from "genuinely 0 cached".
+            # Pre-feature records carry no cache_status and read as neither-hit-
+            # nor-miss (consumers must .get(...)).
             if call.get('cache_classified'):
                 event['cache_status'] = call.get('cache_status')
+            else:
+                event['cache_status'] = 'not_reported'  # BUG_0527: explicit per-call marker
 
             self._update_session_stats_llm(call, actual_output, latency_ms, ttft_ms, streaming_time_ms)
             self._update_instance_usage(instance_name, call, actual_output)

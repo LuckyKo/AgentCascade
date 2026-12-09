@@ -281,7 +281,7 @@ class TestLlmCallEventCarriesCacheStatus:
     discipline. Drives the REAL record_token_usage -> record_llm_call_end path
     (not an injected value), which is the only way to prove the producer works."""
 
-    def test_hit_and_miss_persisted_and_absent_when_unclassified(self, collector):
+    def test_hit_and_miss_persisted_and_not_reported_when_unclassified(self, collector):
         _classify(collector, 'hit_inst', prompt=5000, cached=4000)   # hit (>=5% floor)
         _classify(collector, 'miss_inst', prompt=5000, cached=0)     # miss (no cache share)
         # Unclassified: start -> end with NO usage -> never cache-classified.
@@ -291,5 +291,7 @@ class TestLlmCallEventCarriesCacheStatus:
                    if e.get('type') == 'llm_call'}
         assert by_inst['hit_inst']['cache_status'] == 'hit'
         assert by_inst['miss_inst']['cache_status'] == 'miss'
-        # Unclassified call carries NO cache_status key (schema stays backward compatible).
-        assert 'cache_status' not in by_inst['raw_inst']
+        # BUG_0527: unclassified call now carries an explicit 'not_reported' marker
+        # so JSONL consumers can distinguish "engine didn't report usage" from
+        # "genuinely 0 cached" (pre-feature records still have no key).
+        assert by_inst['raw_inst']['cache_status'] == 'not_reported'
