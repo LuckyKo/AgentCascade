@@ -7759,6 +7759,68 @@ function updateTelemetryEvoCards(agg) {
   set('telem-evo-churn', formatNumber(agg && agg.net_inactive != null ? agg.net_inactive : 0));
 }
 
+// ── DNA Versions panel (BUG_0528) ────────────────────────────────────────────
+function updateTelemetryDnaTable(versions, currentHash) {
+  const tbody = document.getElementById('telem-dna-tbody');
+  if (!tbody) return;
+
+  if (!versions || versions.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--text-secondary)">No DNA version data yet</td></tr>';
+    return;
+  }
+
+  const fmtT = (t) => t ? String(t).replace('T', ' ').replace('Z', '') : '—';
+  tbody.innerHTML = versions.map(v => {
+    const isCur = currentHash && v.prompt_hash === currentHash;
+    const tr = v.time_range || {};
+    const range = escapeHtml(`${fmtT(tr.start)} → ${fmtT(tr.end)}`);
+    // cost / avg_cost are null when unpriced (server never emits a misleading $0) → '—'.
+    const cost = v.total_cost == null ? '—' : '$' + Number(v.total_cost).toFixed(2);
+    const gate = v.gate_status == null ? '—' : escapeHtml(v.gate_status);
+    return `<tr${isCur ? ' style="background:rgba(88,166,255,0.10)"' : ''}>
+      <td title="${escapeHtml(v.prompt_hash || '')}">${escapeHtml(v.dna_version || '?')}${isCur ? ' ◂ current' : ''}</td>
+      <td>${formatNumber(v.sessions || 0)}</td>
+      <td>${formatNumber(v.total_turns || 0)}</td>
+      <td>${formatNumber(v.total_tokens || 0)}</td>
+      <td>${cost}</td>
+      <td>${formatNumber(v.avg_tokens_per_turn || 0)}</td>
+      <td>${gate}</td>
+      <td title="${range}">${range}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function fetchDnaSummary() {
+  try {
+    const res = await fetch('/api/telemetry/dna_summary');
+    const data = await res.json();
+    updateTelemetryDnaTable(data.versions, data.current && data.current.prompt_hash);
+  } catch (err) {
+    console.warn('Failed to fetch DNA summary:', err);
+  }
+}
+
+// Poll on a fixed ~30s cadence matching the server cache TTL, independent of
+// _workInProgress() so the cohort table still refreshes when the main run is idle.
+// Guarded so a reconnect never spawns duplicate timers.
+let _dnaSummaryPollStarted = false;
+function startDnaSummaryPoll() {
+  if (_dnaSummaryPollStarted) return;
+  _dnaSummaryPollStarted = true;
+  setInterval(fetchDnaSummary, 30000);
+}
+
+// Trigger: on first Telemetry-tab open, start the poll and fetch once immediately.
+// Guarded by _dnaSummaryPollStarted so repeated tab clicks never stack timers.
+document.querySelectorAll('.settings-tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    if (tab.dataset.tab === 'settings-telemetry') {
+      startDnaSummaryPoll();
+      fetchDnaSummary();
+    }
+  });
+});
+
 // Fetch full telemetry from API (for config comparison data not in WebSocket)
 async function fetchTelemetry() {
   try {

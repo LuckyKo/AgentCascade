@@ -581,6 +581,115 @@ def _empty_skill_evolution_slice() -> dict:
         'table': [],
     }
 
+# BUG_0528 — compact per-DNA-version telemetry aggregation.
+# Pure (no network / no agent state): takes the prompt_hash-labeled records from
+# ``dna_cohort.scan_telemetry_with_totals`` and emits one compact row per cohort.
+# Read-only: no new telemetry events, no LLM calls — just a group-by + the
+# existing gate decisions. ``current_hash`` is the live ``dna.PROMPT_HASH`` so the
+# running version is surfaced as APPLIED; every other poolable candidate shows its
+# ``run_gate`` status mapped to the compact DRAFT/READY/CUT_CANDIDATE vocabulary.
+def _map_dna_gate_status(prompt_hash: str, current_hash: str, decision) -> str | None:
+    """Compact gate label for one cohort.
+
+    The live version is APPLIED (it is what is running). A candidate that the gate
+    skipped (e.g. the frozen baseline itself) has no decision -> ``None``. Every
+    other gate status collapses to the ticket's four-state ladder:
+    CUT_CANDIDATE / READY stay verbatim, ACCUMULATING / HOLD -> DRAFT.
+    """
+    if prompt_hash == current_hash:
+        return 'APPLIED'
+    if decision is None:
+        return None
+    status = getattr(decision, 'status', None)
+    if status == 'CUT_CANDIDATE':
+        return 'CUT_CANDIDATE'
+    if status == 'READY':
+        return 'READY'
+    return 'DRAFT'
+
+
+def aggregate_dna_summary(records: list, current_hash: str,
+                          baseline_hash: str | None = None) -> list:
+    """Build the compact ``versions`` list for ``/api/telemetry/dna_summary``.
+
+    ``records`` are the ``prompt_hash``-labeled dicts produced by
+    ``dna_cohort.scan_telemetry_with_totals`` (each carrying ``_session_id``).
+    Reuses ``count_cohorts`` for session/turn/time-range accounting and
+    ``_decide_all`` for gate status, and adds two fields the cohort row does not
+    carry: total_tokens (Σ turn_end token estimates) and total_cost (USD).
+
+    ``total_cost`` is an APPROXIMATION: it prices each ``llm_call`` record's
+    ``input_tokens_est``/``output_tokens_est`` via ``MODEL_PRICING``. The cached
+    subset is not on the event, so cache discounts are not applied — a priced
+    upper bound, not the billed figure. It is ``None`` (never a misleading $0)
+    when no priced call was seen, mirroring the ``session_cost`` absent-when-zero
+    convention. Ghost cohorts (zero LLM calls) are filtered from the view, matching
+    the sibling ``get_dna_comparison`` / config table ghost rule.
+    """
+    from agent_cascade.cost import tokens_to_cost
+    from agent_cascade.settings import MODEL_PRICING
+    from . import dna_cohort
+
+    if baseline_hash is None:
+        baseline_hash = dna_cohort.DEFAULT_BASELINE_HASH
+
+    cohorts = dna_cohort.count_cohorts(records)
+    decisions = dna_cohort._decide_all(cohorts, baseline_hash)
+
+    # Second pass for the two fields the cohort row omits, keyed by prompt_hash.
+    rollup: dict[str, dict] = {}
+    for r in records:
+        ph = r.get('prompt_hash')
+        if not ph:
+            continue
+        g = rollup.setdefault(ph, {'tokens': 0, 'cost': 0.0, 'priced': False})
+        rtype = r.get('type')
+        if rtype == 'turn_end':
+            g['tokens'] += int(r.get('input_tokens_est', 0) or 0)
+            g['tokens'] += int(r.get('output_tokens_est', 0) or 0)
+        elif rtype == 'llm_call' and MODEL_PRICING:
+            call_cost = tokens_to_cost(
+                {
+                    'prompt_tokens': r.get('input_tokens_est', 0),
+                    'completion_tokens': r.get('output_tokens_est', 0),
+                    'cached_tokens': 0,
+                },
+                MODEL_PRICING.get(r.get('model') or ''),
+            )
+            if call_cost:
+                g['cost'] += call_cost
+                g['priced'] = True
+
+    rows: list = []
+    for ph, co in cohorts.items():
+        if co.ghost:  # zero completed LLM calls — not a usable cohort row.
+            continue
+        g = rollup.get(ph, {'tokens': 0, 'cost': 0.0, 'priced': False})
+        tasks = co.tasks
+        total_cost = round(g['cost'], 6) if g['priced'] else None
+        rows.append({
+            'dna_version': co.dna_version_label,
+            'prompt_hash': ph,
+            'sessions': co.n_sessions,
+            'total_turns': tasks,
+            'total_tokens': g['tokens'],
+            'total_cost': total_cost,
+            'avg_tokens_per_turn': round(g['tokens'] / tasks, 1) if tasks else 0,
+            'avg_cost_per_turn': round(g['cost'] / tasks, 6) if (g['priced'] and tasks) else None,
+            'gate_status': _map_dna_gate_status(ph, current_hash, decisions.get(ph)),
+            'time_range': {'start': co.first_seen, 'end': co.last_seen},
+        })
+    rows.sort(key=lambda r: (-r['sessions'], r['prompt_hash']))
+    return rows
+
+
+# BUG_0528: tiny in-process cache for /api/telemetry/dna_summary so a UI poll
+# every ~30s does not re-run the full telemetry-dir scan. Module-level; read by
+# the endpoint inside create_app. Concurrent-poll races are benign (worst case
+# two polls both recompute once, last writer wins — the result is idempotent).
+_DNA_SUMMARY_TTL = 30.0
+_dna_summary_cache = {'ts': 0.0, 'data': None}
+
 
 def _coerce_timeout_int(raw, label: str):
     """Coerce a timeout value to int, rejecting floats (int() would truncate).
@@ -3737,6 +3846,41 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             if os.path.exists(path):
                 return FileResponse(path, media_type='application/jsonlines', filename=os.path.basename(path))
         return JSONResponse(status_code=404, content={'message': 'No telemetry data available'})
+
+    @app.get('/api/telemetry/dna_summary')
+    async def get_dna_summary():
+        """Return compact per-DNA-version telemetry aggregates (BUG_0528).
+
+        Read-only aggregation over the existing ``prompt_hash``-labeled telemetry
+        JSONL (the dna_cohort full scan) — no new telemetry events, no LLM calls.
+        Cached ~30s via module-level ``_dna_summary_cache`` so the UI auto-refresh
+        does not re-scan on every poll. The blocking scan runs off the event loop
+        via ``asyncio.to_thread``. Any hiccup degrades to a well-shaped empty
+        response so the panel never blanks or 500s.
+        """
+        now = time.time()
+        if (_dna_summary_cache['data'] is not None
+                and (now - _dna_summary_cache['ts']) < _DNA_SUMMARY_TTL):
+            return _dna_summary_cache['data']
+        try:
+            from .prompts import dna
+            from . import dna_cohort
+            current_hash = dna.PROMPT_HASH
+            current = {'dna_version': dna.DNA_VERSION, 'prompt_hash': current_hash}
+            telemetry_dir, _ws = _dna_cohort_dirs()
+            if telemetry_dir:
+                records, _seen = await asyncio.to_thread(
+                    dna_cohort.scan_telemetry_with_totals, telemetry_dir)
+                versions = aggregate_dna_summary(records, current_hash)
+            else:
+                versions = []
+            data = {'versions': versions, 'current': current}
+        except Exception as e:  # noqa: BLE001 — observability must never break the API
+            logger.debug('dna_summary aggregation failed: %s', e)
+            data = {'versions': [], 'current': {}}
+        _dna_summary_cache['data'] = data
+        _dna_summary_cache['ts'] = time.time()
+        return data
 
     # ── API Router Endpoints ──────────────────────────────────────────────
     @app.post('/api/dna_cohort')
