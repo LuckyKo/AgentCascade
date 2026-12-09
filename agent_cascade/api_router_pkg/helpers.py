@@ -70,4 +70,4 @@ def _interruptible_sleep(duration: float, pool, instance_name: str, interval: fl
         if _should_abort_locked(pool, instance_name):
             raise AgentTerminatedError(instance_name or 'unknown')
         remaining = duration - (time.monotonic() - start)
-        time.sleep(min(interval, remaining))
+        time.sleep(max(0, min(interval, remaining)))

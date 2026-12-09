@@ -68,6 +68,7 @@ rest_api:
     - {method: GET,    path: /api/file,                 summary: "Serve a file by absolute path (restricted to allowed roots)."}
     - {method: GET,    path: /api/telemetry,            summary: "Session telemetry summary + per-config comparison + recent events."}
     - {method: GET,    path: /api/telemetry/export,     summary: "Download the raw telemetry JSONL log file."}
+    - {method: GET,    path: /api/telemetry/dna_summary, summary: "Compact per-DNA-version telemetry (version, sessions, turns, tokens, cost, gate status, time range)."}
     - {method: GET,    path: /api/dna_cohort,           summary: "DNA-cohort A/B analysis vs frozen baseline (BUG_0401); read-only report."}
     - {method: POST,   path: /api/dna_cohort,           summary: "DNA-cohort run; body {stage_cut,candidate_content} also stages a human-approve cut (never commits)."}
     - {method: POST,   path: /api/dna_cohort/approve,   summary: "Human-only apply of a staged DNA cut: git apply --cached (no commit unless commit=true); dirty tree returns manual cmd."}
