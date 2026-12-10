@@ -760,6 +760,9 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                                remove the interpreter-exit race deterministically)
           4b. job worker + scheduler -> .stop() then atexit.unregister() so the bound-method
                                registrations (process-global GC roots) stop pinning the pool.
+          4c. OperationManager + TelemetryCollector -> atexit.unregister() their bound
+                               handlers (per-pool under the test harness, so each pins the
+                               whole pool graph), then telemetry.close() to flush the handle.
           5. ZMQ clients    -> cleanup_kernels_for_session(...) per instance: drains the
                                sockets, then terms the owned zmq.Context LAST (the ordering
                                that prevents the observed zmq.Context.__del__->term() hang).
@@ -801,6 +804,31 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                 atexit.unregister(_svc.stop)
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"{_svc_attr} atexit unregister failed (non-critical): {e}")
+
+        # ── (4c) OperationManager + TelemetryCollector: release their atexit pins ──
+        # These are per-pool (not process singletons) under the test harness, so
+        # atexit.register() pins the entire pool graph (OM -> agent_pool ->
+        # instances -> message/conversation buffers) as a permanent GC root.
+        # shutdown() is test-teardown-only (see docstring), so unregistering here
+        # changes no production behavior. Both are null/type-safe and idempotent
+        # (a double unregister is a no-op in CPython); a raising unregister or
+        # close never breaks teardown.
+        _om = getattr(self, 'operation_manager', None)
+        if _om is not None:
+            try:
+                atexit.unregister(_om.cleanup_backups)
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"operation_manager atexit unregister failed (non-critical): {e}")
+        _tel = getattr(self, 'telemetry', None)
+        if _tel is not None:
+            try:
+                atexit.unregister(_tel._atexit_checkpoint)
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"telemetry atexit unregister failed (non-critical): {e}")
+            try:
+                _tel.close()
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"telemetry close failed (non-critical): {e}")
 
         # ── (5) ZMQ clients: drain the sockets, then term the owned context LAST ──
         # cleanup_kernels_for_session() shuts down each session's kernel-client sockets and
