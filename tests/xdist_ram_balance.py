@@ -108,7 +108,7 @@ def resolve_xdist_n(log: bool = True):
     budget_mb = _env_int('AGENT_CASCADE_XDIST_RAM_BUDGET_MB', 4096)
     per_worker_bytes = budget_mb * 1024 * 1024
     floor = _env_int('AGENT_CASCADE_XDIST_FLOOR', 2)
-    ceiling = _env_int('AGENT_CASCADE_XDIST_CEILING', None)  # None -> nproc (inside compute_xdist_n)
+    ceiling = _env_int('AGENT_CASCADE_XDIST_CEILING', 10)  # default cap: 10 workers (leave RAM for LM Studio + AC server + OS)
 
     n = compute_xdist_n(available, nproc, per_worker_bytes, floor, ceiling)
 
