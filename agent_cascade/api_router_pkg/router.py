@@ -409,14 +409,20 @@ class APIRouter:
         # self._lock (simple assignment inside the existing lock block — no compound RMW).
         self._last_active_endpoint: Optional[str] = None  # endpoint ID (UUID)
 
-        # Last-released ENDPOINT preference (Tier 1.5 capability matching). Records the
-        # endpoint ID (UUID) of the endpoint the most recently RELEASED holder was committed
-        # to — i.e. what it actually succeeded on. Written in release_slot_permit (the single
-        # release funnel) and read in Tier 1.5 (for all agents), where it takes
-        # precedence over the racy global _last_active_endpoint. In-memory only — NOT cleared
-        # by from_dict (same reasoning as _last_active_endpoint: after a reload a stale ID
-        # simply fails to match any enabled endpoint and degrades gracefully). Guarded by
-        # self._lock; written under it in release_slot_permit, read inside get_endpoint_chain's
+        # Last-released ENDPOINT preference (Tier 1.5 capability matching). Records an endpoint
+        # ID (UUID). Written in TWO places (BUG_0532 sync): (1) release_slot_permit (the single
+        # release funnel) — the most recently RELEASED holder's committed endpoint; and (2) on
+        # every named LLM success, mirrored from _last_active_endpoint (see call_with_fallback
+        # success path). Read in Tier 1.5 (for all agents) as `_last_released_endpoint or
+        # _last_active_endpoint`, so released still takes precedence. The success-path mirror is
+        # the invariant: after any named success the two markers hold the SAME endpoint ID, so
+        # released is NEVER staler than active. (Previously released was written only on slot
+        # release, so it froze whenever no slot-holder released — conc=-1 agents never hold one,
+        # sticky slots live for a holder's whole run — and a frozen released value beat the fresher
+        # active marker at Tier 1.5, handing opt-in agents a stale/foreign endpoint.) In-memory
+        # only — NOT cleared by from_dict (same reasoning as _last_active_endpoint: after a reload
+        # a stale ID simply fails to match any enabled endpoint and degrades gracefully to Tier-4).
+        # Guarded by self._lock; both writes run under it, read inside get_endpoint_chain's
         # existing lock scope.
         self._last_released_endpoint: Optional[str] = None  # endpoint ID (UUID)
 
@@ -2704,7 +2710,23 @@ class APIRouter:
                                 # agent (e.g. a child spawned via call_agent) picks up the
                                 # endpoint this call just succeeded on. Store the endpoint ID
                                 # for O(1) Tier 1.5 lookup — immune to name/model changes.
-                                self._last_active_endpoint = self._endpoint_id_for_key(_det_key[0], _det_key[1])
+                                _la_id = self._endpoint_id_for_key(_det_key[0], _det_key[1])
+                                self._last_active_endpoint = _la_id
+                                # BUG_0532: keep _last_released_endpoint in sync with active.
+                                # It is otherwise written ONLY on slot release (slot_queue.py),
+                                # so it freezes while no slot-holder releases (conc=-1 agents
+                                # never hold one; sticky slots live for the holder's whole run).
+                                # A frozen released marker then BEATS the fresher active marker
+                                # at Tier 1.5 (`released or active` in get_endpoint_chain) →
+                                # opt-in agents inherit a stale/foreign endpoint. Invariant after
+                                # this write: released == active, so released is never staler.
+                                # Unconditional mirror (incl. None): if the endpoint no longer
+                                # maps to an enabled endpoint both markers clear → Tier 1.5
+                                # degrades to Tier-4 via the existing graceful path.
+                                # _endpoint_id_for_key is lock-required and does NOT re-acquire
+                                # (same with self._lock scope above). No new log line: session
+                                # -restore tests count `last_released_endpoint →` DEBUG per release.
+                                self._last_released_endpoint = _la_id
 
                         # Sticky slot: no per-call release on success (generator or not) —
                         # the permit lives on the instance and is released only at lifecycle

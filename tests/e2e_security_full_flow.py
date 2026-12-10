@@ -112,6 +112,16 @@ def _build_two_endpoint_router(cfg_dir):
     with router._lock:
         router.agent_priorities['coder'] = ['ep_conc0']
         router._agent_types_with_priorities.add('coder')
+        # Security is unassigned (endpointless) and must resolve via the Tier 1.5
+        # last-active path — but since Scope B an UNASSIGNED agent only auto-inherits
+        # last-active when it EXPLICITLY opts in via the USE_LAST_ENDPOINT sentinel.
+        # Without this the chain collapses to Tier-4 and Tier 1.5 is never exercised.
+        # Intentionally NOT added to _agent_types_with_priorities: production prunes
+        # sentinel-only lists out of Tier-3 eligibility, so we mirror that here — Tier 1.5
+        # resolves Security via the manual agent_priorities write below (a
+        # set_agent_priorities() call would deadlock on the non-reentrant lock).
+        from agent_cascade.api_router_pkg.router import USE_LAST_ENDPOINT
+        router.agent_priorities['security'] = [USE_LAST_ENDPOINT]
     # The mock endpoints point at a dead port, so the router's lazy sanity probe would fail and
     # push them into cooldown (making every later call skip them). Stub the probe to "healthy" so
     # endpoint resolution is exercised for real without any network I/O.

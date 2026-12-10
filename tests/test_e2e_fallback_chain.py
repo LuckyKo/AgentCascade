@@ -1382,3 +1382,72 @@ class TestAssignedAgentLastActiveFallback:
         bases = [cfg['api_base'] for cfg in chain]
         assert bases == ['http://c-api', 'http://default-api'], \
             f"opted-in unassigned path must still yield last-active first, got {bases}"
+
+
+# ============================================================================
+# BUG_0532 — a named success must keep _last_released_endpoint in sync so Tier 1.5
+# cannot inherit a stale (frozen) released endpoint.
+# ============================================================================
+
+
+class TestBug0532SuccessSyncsReleasedMarker:
+    """BUG_0532: _last_released_endpoint is written ONLY on slot release, so it freezes
+    whenever no slot-holder releases — conc=-1 (truly-unlimited) agents never hold a slot,
+    and sticky slots live for the holder's whole run. Tier 1.5 reads
+    `_last_released_endpoint or _last_active_endpoint` (released first), so a frozen released
+    marker BEATS the fresher active marker and hands an opted-in (__use_last_endpoint__) agent
+    a stale/foreign endpoint.
+
+    Fix (option A): mirror the same endpoint ID into _last_released_endpoint on every named
+    success, so the two markers stay in sync and released is never staler than active.
+
+    This test uses conc=-1 endpoints (the exact slot-less class that produces the stale marker)
+    and drives a REAL named success through call_with_fallback (only the HTTP call_fn is mocked).
+    """
+
+    def test_named_success_syncs_released_marker_and_chain_head(self, router):
+        """Seed a stale released marker, perform a real named success on B, assert BOTH markers
+        point at ep_b AND a __use_last_endpoint__ agent's chain head resolves to B's model.
+
+        Fails pre-fix: _last_released_endpoint stays 'ep_a' (no slot release happened) and the
+        stale model-a wins at Tier 1.5.
+        """
+        # conc=-1 (truly unlimited) — these agents never acquire a slot, hence never touch the
+        # release path, which is the source of the stale marker.
+        _add_endpoint(router, 'a', 'http://a-api', model='model-a', concurrency_limit=-1, max_retries=0)
+        _add_endpoint(router, 'b', 'http://b-api', model='model-b', concurrency_limit=-1, max_retries=0)
+
+        # Seed the stale state an old release would have left behind: released frozen on A,
+        # active cleared. This is exactly the pre-incident condition.
+        with router._lock:
+            router._last_released_endpoint = 'ep_a'
+            router._last_active_endpoint = None
+
+        # Named instance 'inst-b' performs a REAL successful call; its chain is [ep_b, default],
+        # so the success lands on B. Only call_fn (the HTTP payload) is mocked.
+        router.set_agent_priorities('coder', ['ep_b'])
+        landed_on = []
+
+        def call_fn(cfg, *a, **k):
+            landed_on.append(cfg['api_base'])
+            return 'ok'
+
+        result = router.call_with_fallback('coder', call_fn, agent_instance_name='inst-b')
+        assert result == 'ok'
+        assert landed_on == ['http://b-api'], \
+            f"the named success should land on B, got {landed_on}"
+
+        # CORE INVARIANT (BUG_0532): after a named success both markers hold the SAME endpoint.
+        # Pre-fix, _last_released_endpoint stays 'ep_a'.
+        assert router._last_active_endpoint == 'ep_b', \
+            f"expected _last_active_endpoint == ep_b, got {router._last_active_endpoint}"
+        assert router._last_released_endpoint == 'ep_b', \
+            f"BUG_0532: named success must sync _last_released_endpoint, got {router._last_released_endpoint}"
+
+        # The end-user symptom: an opted-in Security agent must now resolve to B, not the stale A.
+        router.set_agent_priorities('security', [USE_LAST_ENDPOINT])
+        chain = router.get_endpoint_chain('security')
+        head = chain[0]
+        assert head['model'] == 'model-b', \
+            f"BUG_0532: Tier 1.5 must not inherit stale model-a, got {[(c['model'], c['api_base']) for c in chain]}"
+        assert head['api_base'] == 'http://b-api'
