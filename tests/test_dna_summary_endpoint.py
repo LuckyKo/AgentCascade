@@ -57,6 +57,10 @@ def test_groups_ghost_filter_and_sorts_by_sessions():
     # token rollup = sum over turn_end (input+output) = 2 * 150.
     assert a['total_tokens'] == 300
     assert a['avg_tokens_per_turn'] == 150.0
+    # BUG_0533: generated = output-only rollup = 2 * 50; root_runs = distinct _file (a1/a2).
+    assert a['generated_tokens'] == 100
+    assert a['root_runs'] == 2
+    assert a['avg_generated_tokens_per_root_run'] == 50.0
     # time_range is min/max timestamp across all of A's records.
     assert a['time_range'] == {'start': '2026-12-01T00:00:00Z',
                                'end': '2026-12-09T00:00:00Z'}
@@ -65,6 +69,10 @@ def test_groups_ghost_filter_and_sorts_by_sessions():
     assert b['sessions'] == 1
     assert b['total_turns'] == 1
     assert b['total_tokens'] == 300
+    # BUG_0533: generated = output-only rollup = 100; root_runs = distinct _file (b1).
+    assert b['generated_tokens'] == 100
+    assert b['root_runs'] == 1
+    assert b['avg_generated_tokens_per_root_run'] == 100.0
 
 
 def test_cost_is_none_when_unpriced_and_a_number_when_priced(monkeypatch):

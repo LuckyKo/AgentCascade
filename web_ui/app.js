@@ -7765,7 +7765,7 @@ function updateTelemetryDnaTable(versions, currentHash) {
   if (!tbody) return;
 
   if (!versions || versions.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--text-secondary)">No DNA version data yet</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" style="text-align:center; color:var(--text-secondary)">No DNA version data yet</td></tr>';
     return;
   }
 
@@ -7781,9 +7781,10 @@ function updateTelemetryDnaTable(versions, currentHash) {
       <td title="${escapeHtml(v.prompt_hash || '')}">${escapeHtml(v.dna_version || '?')}${isCur ? ' ◂ current' : ''}</td>
       <td>${formatNumber(v.sessions || 0)}</td>
       <td>${formatNumber(v.total_turns || 0)}</td>
-      <td>${formatNumber(v.total_tokens || 0)}</td>
+      <td>${formatNumber(v.generated_tokens || 0)}</td>
       <td>${cost}</td>
       <td>${formatNumber(v.avg_tokens_per_turn || 0)}</td>
+      <td>${formatNumber(v.avg_generated_tokens_per_root_run || 0)}</td>
       <td>${gate}</td>
       <td title="${range}">${range}</td>
     </tr>`;

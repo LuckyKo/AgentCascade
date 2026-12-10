@@ -648,11 +648,15 @@ def aggregate_dna_summary(records: list, current_hash: str,
         ph = r.get('prompt_hash')
         if not ph:
             continue
-        g = rollup.setdefault(ph, {'tokens': 0, 'cost': 0.0, 'priced': False})
+        g = rollup.setdefault(ph, {'tokens': 0, 'generated': 0, 'cost': 0.0, 'priced': False, 'root_runs': set()})
         rtype = r.get('type')
         if rtype == 'turn_end':
             g['tokens'] += int(r.get('input_tokens_est', 0) or 0)
             g['tokens'] += int(r.get('output_tokens_est', 0) or 0)
+            g['generated'] += int(r.get('output_tokens_est', 0) or 0)
+            _f = r.get('_file')
+            if _f:
+                g['root_runs'].add(_f)
         elif rtype == 'llm_call' and MODEL_PRICING:
             call_cost = tokens_to_cost(
                 {
@@ -670,8 +674,10 @@ def aggregate_dna_summary(records: list, current_hash: str,
     for ph, co in cohorts.items():
         if co.ghost:  # zero completed LLM calls — not a usable cohort row.
             continue
-        g = rollup.get(ph, {'tokens': 0, 'cost': 0.0, 'priced': False})
+        g = rollup.get(ph, {'tokens': 0, 'generated': 0, 'cost': 0.0, 'priced': False, 'root_runs': set()})
         tasks = co.tasks
+        generated = g['generated']
+        root_runs = len(g['root_runs'])
         total_cost = round(g['cost'], 6) if g['priced'] else None
         rows.append({
             'dna_version': co.dna_version_label,
@@ -679,8 +685,11 @@ def aggregate_dna_summary(records: list, current_hash: str,
             'sessions': co.n_sessions,
             'total_turns': tasks,
             'total_tokens': g['tokens'],
+            'generated_tokens': generated,
             'total_cost': total_cost,
             'avg_tokens_per_turn': round(g['tokens'] / tasks, 1) if tasks else 0,
+            'root_runs': root_runs,
+            'avg_generated_tokens_per_root_run': round(generated / root_runs, 1) if root_runs else 0,
             'avg_cost_per_turn': round(g['cost'] / tasks, 6) if (g['priced'] and tasks) else None,
             'gate_status': _map_dna_gate_status(ph, current_hash, decisions.get(ph)),
             'time_range': {'start': co.first_seen, 'end': co.last_seen},
