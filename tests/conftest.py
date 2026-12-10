@@ -641,13 +641,6 @@ def _stop_real_agent_pools():
                         t.join(timeout=2.0)
                     except Exception:
                         pass
-        # Force a full GC pass so reference cycles from test data (message lists,
-        # tool-result dicts, LLM history buffers) are collected promptly instead of
-        # accumulating across the ~600 tests one xdist worker runs sequentially.
-        # Without this, CPython's generational GC defers cycle collection and the
-        # worker's RSS grows steadily until the host runs out of RAM.
-        import gc
-        gc.collect()
 
 
 @pytest.fixture(autouse=True)
@@ -696,8 +689,6 @@ def _stop_real_memory_hint_managers():
                     worker.join(timeout=2.0)
                 except Exception:
                     pass
-        import gc
-        gc.collect()
 
 
 # ---------------------------------------------------------------------------
