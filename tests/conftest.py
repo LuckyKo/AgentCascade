@@ -593,13 +593,6 @@ def _stop_real_agent_pools():
     """
     import threading
 
-    # Setup-phase GC: free the previous test's data (message lists, tool results,
-    # LLM history) BEFORE this test allocates new objects. Without this, surviving
-    # objects get promoted to gen-2 (collected 10× less frequently), causing a
-    # sudden RSS spike once the gen-2 threshold is hit.
-    import gc as _gc_setup
-    _gc_setup.collect()
-
     created: list = []
     try:
         from agent_cascade.pool.core import AgentPool
@@ -883,21 +876,11 @@ def _thread_hist_top(limit: int = 12) -> list:
 
 def pytest_runtest_logreport(report):
     """Cheap thread-leak checkpoint: count one per executed test, sample every N.
-
-    Also runs gc.collect() every 50 tests to prevent memory accumulation
-    in xdist workers (test data: message lists, tool results, LLM history
-    buffers outpace the per-test fixture teardown GC).
     """
     if report.when != 'call':
         return
     state = _thread_leak_state
     state['count'] += 1
-    # Periodic GC: free accumulated test data after EVERY test.
-    # The pool shutdown() gc.collect() only runs when a pool is destroyed,
-    # but test data (message lists, tool results, LLM history) accumulates
-    # between pool creations. Collecting every test keeps worker RSS flat.
-    import gc as _gc
-    _gc.collect()
     if state['count'] % _THREAD_LEAK_INTERVAL:
         return
     try:
