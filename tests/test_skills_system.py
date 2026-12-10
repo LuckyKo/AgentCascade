@@ -747,6 +747,10 @@ class TestSkillManager:
         # see the full real registry regardless of production status=inactive entries — so these
         # discovery tests are order-independent (see plans/test_isolation_AUDIT_PLAN.md §3.1).
         self.manager = hermetic_skill_manager
+        yield
+        # BUG_0531: release the heavy manager so pytest's session-retained test
+        # instance does not pin the ~30 MB full-corpus matcher index across tests.
+        self.manager = None
 
     # -- Discovery --
 

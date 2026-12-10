@@ -1596,14 +1596,20 @@ def mock_servers():
     t2 = _threading.Thread(target=healthy_srv.serve_forever, daemon=True)
     t1.start()
     t2.start()
-    yield {
-        'busy': f'http://127.0.0.1:{busy_srv.server_address[1]}/v1',
-        'healthy': f'http://127.0.0.1:{healthy_srv.server_address[1]}/v1',
-        'busy_ref': busy_ref,
-        'healthy_ref': healthy_ref,
-    }
-    busy_srv.shutdown()
-    healthy_srv.shutdown()
+    try:
+        yield {
+            'busy': f'http://127.0.0.1:{busy_srv.server_address[1]}/v1',
+            'healthy': f'http://127.0.0.1:{healthy_srv.server_address[1]}/v1',
+            'busy_ref': busy_ref,
+            'healthy_ref': healthy_ref,
+        }
+    finally:
+        # BUG_0531: shut down in finally so an erroring test can't pin the
+        # servers + listening sockets + handler threads.
+        busy_srv.shutdown()
+        busy_srv.server_close()
+        healthy_srv.shutdown()
+        healthy_srv.server_close()
 
 
 class _EchoRequiredHandler(_http_server.BaseHTTPRequestHandler):
@@ -1677,5 +1683,10 @@ def echo_server():
     srv = _http_server.ThreadingHTTPServer(('127.0.0.1', free_port()), _EchoRequiredHandler)
     t = _threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
-    yield f'http://127.0.0.1:{srv.server_address[1]}/v1'
-    srv.shutdown()
+    try:
+        yield f'http://127.0.0.1:{srv.server_address[1]}/v1'
+    finally:
+        # BUG_0531: shut down in finally so an erroring test can't pin the
+        # server + listening socket + handler threads.
+        srv.shutdown()
+        srv.server_close()
