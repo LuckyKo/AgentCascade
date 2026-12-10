@@ -885,6 +885,14 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                         setattr(_sub, _back, None)
             setattr(self, _attr, None)
 
+        # Force collection of the now-orphaned sub-managers and their data.
+        # The sub-managers (SkillManager, APIRouter, etc.) held message lists,
+        # tool results, and LLM history buffers. Without an explicit collect,
+        # CPython's generational GC defers cycle collection, letting worker RSS
+        # grow until host OOM.
+        import gc as _gc
+        _gc.collect()
+
         logger.debug('Pool shutdown complete (work threads joined, ZMQ clients drained, instances + sub-managers released)')
 
     def set_auto_security(self, enabled: bool) -> None:
