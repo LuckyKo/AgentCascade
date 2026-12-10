@@ -511,6 +511,67 @@ def pytest_collection_modifyitems(config, items):
 # wrapping __init__) and stops each on teardown, so no background threads leak between
 # tests. This is test-layer only — it changes no production behavior.
 
+# ---------------------------------------------------------------------------
+# RAM guard: stop the suite before the host runs out of memory
+# ---------------------------------------------------------------------------
+#
+# The xdist workers' RSS grows steadily over the course of the suite (test data
+# accumulation: message lists, tool results, LLM history buffers). On a 64 GB
+# host with 10-16 workers, free RAM can drop from 43 GB to <4 GB in ~5 minutes,
+# triggering a Windows OOM crash (video driver hang, system freeze).
+#
+# This guard runs a daemon thread in the CONTROLLER process (conftest is imported
+# by the controller, not the workers) that polls free RAM every 5 s and calls
+# os._exit(2) when the threshold is breached. A pytest hook (pytest_runtest_logreport)
+# does NOT work here because under xdist it runs in the worker processes, where
+# pytest.exit only kills that one worker.
+#
+# Override the threshold with AGENT_CASCADE_RAM_GUARD_MB (default 32768).
+# Set to 0 to disable the guard entirely.
+
+_RAM_GUARD_THRESHOLD_MB = int(os.environ.get('AGENT_CASCADE_RAM_GUARD_MB', '32768'))
+
+
+def _free_ram_mb() -> int:
+    """Return free physical RAM in MB, or -1 on failure."""
+    try:
+        import subprocess as _sp
+        r = _sp.run(
+            ['powershell', '-NoProfile', '-Command',
+             '[math]::Floor((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1024)'],
+            capture_output=True, text=True, timeout=8,
+        )
+        return int(r.stdout.strip())
+    except Exception:
+        return -1
+
+
+def _ram_guard_loop():
+    """Daemon thread: poll free RAM every 5 s, os._exit(2) if below threshold."""
+    import time
+    while True:
+        time.sleep(5)
+        if _RAM_GUARD_THRESHOLD_MB <= 0:
+            return
+        free = _free_ram_mb()
+        if free < 0:
+            continue
+        if free < _RAM_GUARD_THRESHOLD_MB:
+            import sys
+            print(
+                f'\n[RAM GUARD] free RAM {free} MB < {_RAM_GUARD_THRESHOLD_MB} MB threshold. '
+                f'Stopping suite to prevent host OOM crash.',
+                file=sys.stderr, flush=True,
+            )
+            os._exit(2)
+
+
+if _RAM_GUARD_THRESHOLD_MB > 0 and not os.environ.get('PYTEST_XDIST_WORKER'):
+    import threading as _threading
+    _ram_guard_thread = _threading.Thread(target=_ram_guard_loop, daemon=True, name='ram-guard')
+    _ram_guard_thread.start()
+
+
 @pytest.fixture(autouse=True)
 def _stop_real_agent_pools():
     """Stop every real AgentPool created during this test so its daemon background
@@ -580,6 +641,13 @@ def _stop_real_agent_pools():
                         t.join(timeout=2.0)
                     except Exception:
                         pass
+        # Force a full GC pass so reference cycles from test data (message lists,
+        # tool-result dicts, LLM history buffers) are collected promptly instead of
+        # accumulating across the ~600 tests one xdist worker runs sequentially.
+        # Without this, CPython's generational GC defers cycle collection and the
+        # worker's RSS grows steadily until the host runs out of RAM.
+        import gc
+        gc.collect()
 
 
 @pytest.fixture(autouse=True)
@@ -628,6 +696,8 @@ def _stop_real_memory_hint_managers():
                     worker.join(timeout=2.0)
                 except Exception:
                     pass
+        import gc
+        gc.collect()
 
 
 # ---------------------------------------------------------------------------
