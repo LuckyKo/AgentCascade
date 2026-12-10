@@ -55,6 +55,11 @@ def make_engine(instance):
 
     # Suspension source of truth: a real set we can mutate from tests.
     pool._compression_halted = set()
+    # Real dict (not MagicMock's auto-generated attribute) so a name halted
+    # *without* a per-instance wake event yields wake=None in the run loop
+    # (run_loop.py:1353) → the bounded time.sleep(_COMPRESSION_WAIT_TIMEOUT)
+    # branch, which is exactly the BUG-6 contract this suite pins.
+    pool._compression_wake_events = {}
     return engine, pool
 
 

@@ -51,6 +51,7 @@ def _make_pool(order=None):
     registry._executor._threads = {_FakeThread(name='async_tool', order=order)}
     pool._async_registry = registry
     pool.instances = {'Maine': object()}
+    pool.templates = {}  # production __init__ sets this; shutdown() clears it (core.py:864)
     return pool
 
 
@@ -66,6 +67,11 @@ def test_shutdown_stops_joins_all_threads_and_terms_zmq_last():
     pool.memory_hint_manager.stop.side_effect = lambda: order.append('hint_stop')
     pool._async_registry.shutdown.side_effect = lambda **k: order.append('async_shutdown')
 
+    # shutdown() nulls self.memory_hint_manager in its cycle-break step (core.py:886)
+    # AFTER calling .stop() — hold the reference so the post-shutdown assertions below
+    # still verify the real stop+join happened.
+    mhm = pool.memory_hint_manager
+
     with patch('agent_cascade.pool.core.cleanup_kernels_for_session') as cleanup:
         cleanup.side_effect = lambda name: order.append('zmq')
         pool.shutdown()
@@ -76,8 +82,8 @@ def test_shutdown_stops_joins_all_threads_and_terms_zmq_last():
     pool._candidate_eval_stop.set.assert_called_once()
     assert pool._candidate_eval_thread.joined is True
     # (3) memory-hint: sentinel stop then bounded-join
-    pool.memory_hint_manager.stop.assert_called_once()
-    assert pool.memory_hint_manager._worker.joined is True
+    mhm.stop.assert_called_once()
+    assert mhm._worker.joined is True
     # (4) async executor: quick stop with cancel_futures, then join each worker
     pool._async_registry.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
     async_worker = next(iter(pool._async_registry._executor._threads))

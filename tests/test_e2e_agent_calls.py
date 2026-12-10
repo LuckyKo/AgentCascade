@@ -144,11 +144,19 @@ class ProgrammableMockLLMHandler(BaseHTTPRequestHandler):
                         if m:
                             agent_id = m.group(1).strip()
 
-                    # Also capture last message content for context
+                    # Also capture last message content for context. For a STRING last
+                    # message (e.g. an async child's wrapped tool result), keep head+tail so
+                    # a trailing completion sentinel that sits after a long '[Agent ... Completed]'
+                    # header stays assertable instead of being cut off at 80 (BUG_0534 T5).
+                    # Multimodal (list) content keeps the prior rendering unchanged.
                     try:
                         last_msg_obj = messages[-1]
-                        last_msg = last_msg_obj.get('content', '')[:80] if isinstance(last_msg_obj,
-                                                                                      dict) else str(last_msg_obj)[:80]
+                        raw_last = last_msg_obj.get('content', '') if isinstance(last_msg_obj,
+                                                                                 dict) else str(last_msg_obj)
+                        if isinstance(raw_last, list):
+                            last_msg = raw_last[:80]  # prior multimodal behavior, unchanged
+                        else:
+                            last_msg = (raw_last[:80] + '…' + raw_last[-80:]) if len(raw_last) > 160 else raw_last
                     except Exception:
                         last_msg = ''
                     summary = f"agent='{agent_id}' msgs={len(messages)} last='{last_msg}'"
