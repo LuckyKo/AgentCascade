@@ -30,6 +30,7 @@ from agent_cascade.settings import (DEFAULT_TOOL_RESULT_MAX_CHARS, DEFAULT_WILD_
                                     UNTRUSTED_TOOL_OUTPUT_TAG)
 from agent_cascade.tools.mcp_manager import MCPManager
 from agent_cascade.utils.pool_validation import validate_message_pool
+from agent_cascade.safety import describe_violations, pre_action_check
 
 
 class DispatchResult(NamedTuple):
@@ -619,6 +620,23 @@ class ToolExecMixin:
             return (True, True, True, True, is_first_guard, is_last_guard)
         return (True, True, True, True, True, True)
 
+    def _safety_context(self, instance: AgentInstance, tool_name: str) -> dict:
+        """Assemble the advisory context for the safety gate from instance state (v1, thin).
+
+        Forwards any explicit ``instance.safety_context`` the caller already declared, then
+        records the one safeguard the harness guarantees without agent involvement:
+        ``delete_file`` always stages a move-to-backup, so its reversibility precondition is
+        already met. A declared task scope (list of allowed path prefixes) is honoured only
+        when an upstream caller wired ``instance.task_scope``; otherwise scope checks stay
+        inert, avoiding false positives for un-instrumented callers.
+        """
+        context = dict(getattr(instance, 'safety_context', None) or {})
+        if tool_name == 'delete_file':
+            context.setdefault('backup_created', True)
+        if 'task_scope' not in context and getattr(instance, 'task_scope', None):
+            context['task_scope'] = instance.task_scope
+        return context
+
     def _dispatch_single_tool(self, instance: AgentInstance, inst_name: str, tool_name: str,
                               tool_args: dict, llm_messages: List[Message], function_id: Optional[str],
                               ca_indices: set[int], mg_indices: set[int], guard_indices: set[int],
@@ -639,6 +657,18 @@ class ToolExecMixin:
         # isToolFailure()
         _tool_success = True
         _tool_error = ''
+
+        # ── Constitutional safety gate (v1: advisory only, never blocks) ──────
+        # Pure regex/set heuristic over the pending call. It runs AHEAD of the dispatch
+        # try/except below and inside its own handler, so a gate fault is logged apart
+        # from the tool and can never masquerade as the tool's failure or mutate result.
+        _safety_violations: list[str] = []
+        try:
+            _safety_violations = pre_action_check(
+                tool_name, tool_args, self._safety_context(instance, tool_name))
+        except Exception as _gate_err:
+            logger.debug('safety gate skipped for %s (%s): %s',
+                         tool_name, type(_gate_err).__name__, _gate_err)
 
         # Telemetry: record tool call start (non-blocking)
         if tel is not None:
@@ -779,6 +809,14 @@ class ToolExecMixin:
             terminate_active = True
             tool_result = TOOL_TERMINATED_TEXT.format(inst_name=inst_name)
             _tool_success = False
+
+        # ── Constitutional advisory (v1: non-blocking) ──────────────────────────
+        # The action already ran; record the violation (always) and append an advisory
+        # to the agent-facing result only when it is plain text and not terminated.
+        if _safety_violations:
+            logger.warning('safety gate: %s violated %s', tool_name, _safety_violations)
+            if isinstance(tool_result, str) and not terminate_active:
+                tool_result = f"{tool_result}\n\n{describe_violations(_safety_violations)}"
 
         return DispatchResult(
             tool_result=tool_result,
