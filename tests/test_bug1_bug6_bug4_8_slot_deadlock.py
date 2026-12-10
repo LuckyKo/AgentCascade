@@ -238,7 +238,7 @@ class TestBug6WaitLoopSleeps:
         assert result is True
         assert len(sleeps) == 3, f"expected exactly 3 sleep ticks, got {len(sleeps)}"
         assert all(s == rl_mod._COMPRESSION_WAIT_TIMEOUT for s in sleeps)
-        wip.assert_not_called(), 'pool.wait_if_paused (global-event spin) must not be used'
+        assert not wip.called, 'pool.wait_if_paused (global-event spin) must not be used'
 
     def test_loop_exits_promptly_when_flag_clears(self):
         """No suspension → zero iterations, immediate True."""
