@@ -264,6 +264,28 @@ def _resolve_active_log(sf, log_dir: Path):
     return None
 
 
+def _is_loadable_jsonl(path: Path, size: int) -> bool:
+    """A ``*.jsonl`` log is loadable iff it is non-empty and its first line is valid JSON.
+
+    A zero-byte or first-line-corrupt log is listed but flagged non-loadable. Fail-soft:
+    any read or parse error is non-loadable (never raises into the listing).
+    """
+    if size <= 0:
+        return False
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            line1 = f.readline()
+    except Exception:
+        return False
+    if not line1:
+        return False
+    try:
+        json.loads(line1)
+    except Exception:
+        return False
+    return True
+
+
 def _session_from_manifest(sf, log_dir: Path, manifest_path: Path) -> dict:
     """Build a legacy-shaped session listing entry from a manifest (BUG_0473 P2).
 
@@ -279,16 +301,7 @@ def _session_from_manifest(sf, log_dir: Path, manifest_path: Path) -> dict:
         st = active.stat(follow_symlinks=False)
         size = st.st_size
         mtime = st.st_mtime
-        loadable = False
-        if size > 0:
-            try:
-                with open(active, 'r', encoding='utf-8', errors='replace') as f:
-                    line1 = f.readline()
-                    if line1:
-                        json.loads(line1)
-                        loadable = True
-            except Exception:
-                loadable = False
+        loadable = _is_loadable_jsonl(active, size)
         # Stale-field fallback (dual-write staleness window until P3+ mints are updated):
         # P0 only writes the caption at creation, so a present-but-stale manifest can have an
         # empty caption while the legacy path would compute one fresh. Never show a blank that
