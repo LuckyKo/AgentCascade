@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,11 @@ def _has_vision_content(messages: List[Any]) -> bool:
     return False
 
 
+def _msg_field(obj: Any, field: str, default: Any = None) -> Any:
+    """Read a field from a dict- or object-shaped message (dict -> .get, else -> getattr)."""
+    return obj.get(field, default) if isinstance(obj, dict) else getattr(obj, field, default)
+
+
 def _newest_user_text(messages: List[Any]) -> str:
     """Return the text of the newest user-role message ('' if none).
 
@@ -112,10 +117,7 @@ def _newest_user_text(messages: List[Any]) -> str:
         if isinstance(content, list):
             parts = []
             for item in content:
-                if isinstance(item, dict):
-                    txt = item.get('text')
-                else:
-                    txt = getattr(item, 'text', None)
+                txt = _msg_field(item, 'text', None)
                 if txt:
                     parts.append(txt)
             return '\n'.join(parts)
@@ -138,7 +140,7 @@ def _estimate_input_tokens(messages: List[Any]) -> int:
             total += len(content)
         elif isinstance(content, list):
             for item in content:
-                txt = item.get('text') if isinstance(item, dict) else getattr(item, 'text', None)
+                txt = _msg_field(item, 'text', None)
                 if txt:
                     total += len(txt)
     # SSOT: divide by the shared char/token divisor (settings.py) so the estimate tracks
@@ -217,7 +219,7 @@ def _history_component(messages: List[Any]) -> float:
         return m.get('role') if isinstance(m, dict) else getattr(m, 'role', '')
 
     def _call_count(m: Any) -> int:
-        tc = m.get('tool_calls') if isinstance(m, dict) else getattr(m, 'tool_calls', None)
+        tc = _msg_field(m, 'tool_calls', None)
         return len(tc) if isinstance(tc, (list, tuple)) else 0
 
     # 1) Newest tool-result only decides the ERROR signal (bounded — not whole history).
@@ -249,7 +251,7 @@ def _weak_endpoint(pool: Any, endpoint_id: str) -> Optional[Any]:
         return None
 
 
-def _resolve_targets(pool: Any, settings: Any, tier: str) -> (Optional[str], Optional[str]):
+def _resolve_targets(pool: Any, settings: Any, tier: str) -> Tuple[Optional[str], Optional[str]]:
     """Return (model_override, endpoint_id) for a chosen tier.
 
     Endpoint-level wins: when the tier's ``*_endpoint_id`` is set, that endpoint carries
