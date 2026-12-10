@@ -469,9 +469,11 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                     # cannot nuke the corpus (clamped [0,1000] in the manager as well).
                     'max_evictions_per_pass': clamp_skill_setting('skill_max_evictions_per_pass', _cfg.get('skill_max_evictions_per_pass')),
                 }
+                self._skill_rebalance_stop = threading.Event()
                 self._skill_rebalance_thread = threading.Thread(
                     target=self.skill_manager.rebalance_active_skills,
-                    kwargs={'k': _k, 'min_cap': _min_cap, 'max_cap': _max_cap, **_score_kwargs},
+                    kwargs={'k': _k, 'min_cap': _min_cap, 'max_cap': _max_cap,
+                            'stop_event': self._skill_rebalance_stop, **_score_kwargs},
                     name='skill-rebalance',
                     daemon=True,
                 )
@@ -663,7 +665,16 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         except Exception as e:  # noqa: BLE001 — a failing stop must never break teardown
             logger.debug(f"Idle checker stop failed (non-critical): {e}")
 
-        # ── (1b) skill-rebalance: one-shot self-exiting daemon — bounded join ──
+        # ── (1b) skill-rebalance: cooperative stop-signal, then bounded join ────────────
+        # Signal the one-shot to exit at its next safe boundary BEFORE joining, so a pass that
+        # reached a slow/blocking step returns promptly instead of always consuming the full 2.0s
+        # join timeout — a still-live rebalance thread pins its bound pool as a permanent GC root.
+        try:
+            _rstop = getattr(self, '_skill_rebalance_stop', None)
+            if isinstance(_rstop, threading.Event):
+                _rstop.set()  # stop the one-shot rebalance pass
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"Skill rebalance stop signal failed (non-critical): {e}")
         if join_threads:
             _rebal = getattr(self, '_skill_rebalance_thread', None)
             if isinstance(_rebal, threading.Thread) and _rebal.is_alive():

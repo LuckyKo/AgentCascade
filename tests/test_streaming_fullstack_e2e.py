@@ -597,6 +597,14 @@ def fullstack_server(mock_llm_server, tmp_path_factory):
 
     server.should_exit = True
     thread.join(timeout=5)
+    # Reclaim the real AgentPool. shutdown() releases the per-pool atexit pins (the
+    # atexit.unregister lives inside it) AND cooperatively joins the skill-rebalance daemon
+    # thread; without it this module-scoped pool is pinned for the life of the worker.
+    # Best-effort: a shutdown hiccup must never abort the rest of teardown.
+    try:
+        pool.shutdown()
+    except Exception:  # noqa: BLE001 — teardown cleanup must never raise into the run
+        pass
 
 
 # ══════════════════════════════════════════════════════════════════════════════

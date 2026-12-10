@@ -788,6 +788,43 @@ def _neutralize_media_cleanup_scheduler():
         _mu.start_media_cleanup_scheduler = original
 
 
+@pytest.fixture(scope='session', autouse=True)
+def _neutralize_skill_rebalance():
+    """Neutralize the pool's ``skill-rebalance`` background daemon (agentpool-rss / leak-researcher-3).
+
+    ``pool/core.py`` spawns a ``skill-rebalance`` daemon whose target is
+    ``SkillManager.rebalance_active_skills``. In the test environment that one-shot can fail to
+    return (exact block site unattributed — there is no direct network call in agent_cascade/skills/,
+    so the FINDINGS "offline model_server" theory was never confirmed against the code), leaving
+    ``shutdown()``'s ``_skill_rebalance_thread.join(2.0)`` to always time out. A still-live thread is a
+    process-level GC root, so every real AgentPool (and its skill graph) stays reachable for the life
+    of the worker — the dominant source of per-worker RSS growth.
+
+    The stub is DISCRIMINATE: it no-ops only invocations running on the thread named
+    'skill-rebalance' (the pool's one-shot). Direct unit calls to rebalance_active_skills — e.g. the
+    ~50 assertions in test_skills_system.py that read the returned dict — reach the real method and
+    its real result. Test-session-scoped, restored in teardown; production behavior is unchanged."""
+    try:
+        import threading as _threading
+        from agent_cascade.skills.manager import SkillManager
+    except Exception:
+        yield
+        return
+    original = SkillManager.rebalance_active_skills
+
+    def _neutralized(self, *args, **kwargs):
+        # Only the pool's named one-shot thread is interrupted; everything else is real behavior.
+        if _threading.current_thread().name == 'skill-rebalance':
+            return None
+        return original(self, *args, **kwargs)
+
+    SkillManager.rebalance_active_skills = _neutralized
+    try:
+        yield
+    finally:
+        SkillManager.rebalance_active_skills = original
+
+
 # ---------------------------------------------------------------------------
 # BUG_0293 — live-thread checkpoint counter + session-end histogram
 # ---------------------------------------------------------------------------

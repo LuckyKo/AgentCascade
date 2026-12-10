@@ -876,8 +876,16 @@ class SkillManager:
                                 q0: float = None, kq: int = None, n_half: float = None,
                                 g_half: float = None, r_floor: float = None, tau_turns: int = None,
                                 dq: float = None, n_min: int = None, fair_window_turns: int = None,
-                                max_evictions_per_pass: int = _SKILL_MAX_EVICTIONS_PER_PASS_DEFAULT) -> dict:
+                                max_evictions_per_pass: int = _SKILL_MAX_EVICTIONS_PER_PASS_DEFAULT,
+                                stop_event: Optional['threading.Event'] = None) -> dict:
         """One-shot adaptive rebalance pass (plan §7 + Phase C OR-composition). Best-effort; never raises.
+
+        ``stop_event`` (optional): a caller-supplied threading.Event — pool/core.py passes one so
+        shutdown() can interrupt the one-shot at a safe boundary (before/after any apply or the
+        potentially blocking registry refresh) and make its join(2.0) succeed. A live, never-returning
+        thread is a process-level GC root that permanently pins its bound AgentPool, so an interruptible
+        target is required. When None (all other callers, incl. compute_rebalance_preview) behavior is
+        byte-identical to before.
 
         ``n_valuable`` is counted over the SERVE-CANDIDATE set (active ∪ servable, non-env-disabled
         inactive) so deactivating a skill cannot ratchet the desired count down. The desired count is
@@ -930,6 +938,12 @@ class SkillManager:
         """
         summary = {'evicted': [], 'reenabled': [], 'n_qualified': 0, 'n_valuable': 0, 'target': 0,
                    'active_before': 0, 'iterations': 0}
+        # Cooperative stop (pool/core.py passes this Event): if teardown already signalled a stop,
+        # return immediately so the one-shot never does work the pool is about to discard. This is
+        # the primary interrupt point — a thread that never returns pins its bound pool forever.
+        if stop_event is not None and stop_event.is_set():
+            logger.debug('[SKILLS] Rebalance skipped at entry (stop_event already set)')
+            return summary
         try:
             # (0) one-time porting + orphan cleanup (post-discover; registry/_skill_paths ready).
             self._migrate_metrics_to_v13()
@@ -1029,6 +1043,12 @@ class SkillManager:
             cache_owns_eviction = self._cache_enabled()
 
             for iteration in range(1, max_iterations + 1):
+                # Cooperative stop: exit before doing more apply/flush work this iteration. The
+                # pre-refresh guard below then skips the (potentially blocking) registry scan so
+                # an interrupted one-shot returns promptly instead of stalling teardown's join.
+                if stop_event is not None and stop_event.is_set():
+                    logger.debug('[SKILLS] Rebalance stopped early before iteration %d', iteration)
+                    break
                 iterations = iteration
 
                 # (a-iter) Re-read the FRESH active set + classify so this iteration sees the state the
@@ -1156,7 +1176,11 @@ class SkillManager:
 
             # (e) ONE deferred registry refresh for the FINAL state only — the convergence loop
             # read _metrics directly each iteration, so per-iteration rescans were redundant I/O.
-            if all_evicted or all_reenabled:
+            # Skipped when a stop_event was set: this refresh path (invalidate_cache + _ensure_discovered
+            # -> discover) is the last place the one-shot can block, so an interrupted teardown must not
+            # re-enter it. The metrics mutations applied above are already consistent without it.
+            _stopped = stop_event is not None and stop_event.is_set()
+            if (all_evicted or all_reenabled) and not _stopped:
                 self.invalidate_cache()
                 self._ensure_discovered()  # evicted dropped, re-enabled registered (final state only)
 
