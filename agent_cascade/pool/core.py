@@ -766,6 +766,8 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
           5. ZMQ clients    -> cleanup_kernels_for_session(...) per instance: drains the
                                sockets, then terms the owned zmq.Context LAST (the ordering
                                that prevents the observed zmq.Context.__del__->term() hang).
+          6. instances/templates -> .clear() so gc.collect() can free the AgentInstance
+                               objects (message lists, tool results, LLM history buffers).
 
         Every stop/join is bounded (timeout<=2.0) and null/type-safe; a raising stop is
         swallowed (it never breaks teardown). Idempotent: a second call is a no-op.
@@ -841,7 +843,16 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                 except Exception as e:  # noqa: BLE001
                     logger.debug(f"ZMQ kernel cleanup for '{_name}' failed (non-critical): {e}")
 
-        logger.debug('Pool shutdown complete (work threads joined, ZMQ clients drained)')
+        # ── (6) Release instance references so gc.collect() can free the data ──
+        # The instances dict holds all AgentInstance objects, which in turn hold
+        # message lists, tool results, and LLM history buffers. Without clearing
+        # it, the pool (and all its data) stays reachable from any reference to
+        # the pool object, defeating gc.collect(). shutdown() is test-teardown-
+        # only, so clearing is safe — the pool is not reused after shutdown.
+        self.instances.clear()
+        self.templates.clear()
+
+        logger.debug('Pool shutdown complete (work threads joined, ZMQ clients drained, instances released)')
 
     def set_auto_security(self, enabled: bool) -> None:
         """The single writer for auto-security mode.
