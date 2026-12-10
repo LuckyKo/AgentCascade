@@ -4,6 +4,7 @@ AgentPool — thin coordinator for all agent state. Composes the Phase-2 mixins 
 
 from __future__ import annotations
 
+import atexit
 import os
 import threading
 from pathlib import Path
@@ -757,6 +758,8 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                                of the executor's private _threads (a lingering worker there
                                is acceptable — the point is not to block indefinitely, and to
                                remove the interpreter-exit race deterministically)
+          4b. job worker + scheduler -> .stop() then atexit.unregister() so the bound-method
+                               registrations (process-global GC roots) stop pinning the pool.
           5. ZMQ clients    -> cleanup_kernels_for_session(...) per instance: drains the
                                sockets, then terms the owned zmq.Context LAST (the ordering
                                that prevents the observed zmq.Context.__del__->term() hang).
@@ -775,6 +778,29 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # counterpart to the signal-only ``stopped`` setter. The ZMQ client drain below
         # runs LAST, after these threads have been joined.
         self._perform_teardown(join_threads=True)
+
+        # ── (4b) job worker + scheduler: retire per-pool services registered with atexit ──
+        # These are created lazily per pool and register their bound ``.stop`` with
+        # atexit (job_driver.py, job_scheduler.py). The atexit registry is a process-global
+        # permanent GC root, so each registered bound method pins the service → the service
+        # pins its ``_pool`` for the whole process lifetime — keeping the pool (and all its
+        # message lists / tool results / history buffers) reachable even after _ATRACKERS was
+        # made weak. Stop the service first (its .stop is the same clean shutdown the atexit
+        # hook would perform: signal + bounded join, idempotent), then unregister so the pin
+        # is gone. Both are null/type-safe; a raising stop/unregister never breaks teardown.
+        # Skipped entirely when the pool never used async jobs (attributes absent).
+        for _svc_attr in ('_job_worker', '_job_scheduler'):
+            _svc = getattr(self, _svc_attr, None)
+            if _svc is None:
+                continue
+            try:
+                _svc.stop()
+            except Exception as e:  # noqa: BLE001 — a failing stop must never break teardown
+                logger.debug(f"{_svc_attr} stop failed (non-critical): {e}")
+            try:
+                atexit.unregister(_svc.stop)
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"{_svc_attr} atexit unregister failed (non-critical): {e}")
 
         # ── (5) ZMQ clients: drain the sockets, then term the owned context LAST ──
         # cleanup_kernels_for_session() shuts down each session's kernel-client sockets and

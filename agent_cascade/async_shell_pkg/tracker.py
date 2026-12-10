@@ -16,6 +16,7 @@ import re
 import subprocess
 import threading
 import time
+import weakref
 from typing import Dict, List, Optional, Tuple
 
 from agent_cascade.async_shell_pkg import constants
@@ -111,7 +112,14 @@ def _dead_shell_message(agent_name: str, tool_id: int) -> str:
 # A single atexit callback (registered once per process) iterates this list so
 # that tasks from EVERY tracker instance are cleaned up — not just the first
 # one created (tests and pool restarts create multiple instances).
-_ATRACKERS: 'list' = []
+# Entries are WEAKREFS (memory-leak fix): a strong list is a permanent CPython
+# GC root, so every registered tracker pinned its owning AgentPool — and thus
+# all of that pool's message lists / tool results / LLM history buffers — forever.
+# Neither gc.collect() nor pool.shutdown() could reclaim them while the process
+# lived. The pool holds the strong refs (_async_shell_tracker / _cli_agent_tracker),
+# so a live tracker's weakref resolves for the whole pool lifetime; a dead ref means
+# the tracker (and its tasks) were already retired, so the atexit net has nothing to kill.
+_ATRACKERS: 'list' = []  # list[weakref.ref[AsyncShellTracker]]
 _ATEXIT_REGISTERED = [False]  # mutable guard so __init__ flips it without `global`
 
 # BUG_0061: bounds for the completed-run store. A late __wait/__status after the live
@@ -123,9 +131,24 @@ COMPLETED_RUNS_MAX_ENTRIES = 64
 COMPLETED_RUNS_TTL = 300.0  # seconds
 
 
+def _prune_dead_refs() -> None:
+    """Drop weakref entries whose tracker object has already been collected.
+
+    Keeps ``_ATRACKERS`` bounded to live trackers. Callers resolve each ref before
+    use; a dead ref has no owner left and no live tasks to clean up. Mutates the
+    list in place (slice assignment) so existing module-level references — and the
+    test save/restore — observe the pruned list rather than a rebound one.
+    """
+    _ATRACKERS[:] = [r for r in _ATRACKERS if r() is not None]
+
+
 def _atexit_kill_all_trackers() -> None:
-    """Single process-wide atexit hook: kill live tasks in every tracker instance."""
-    for tracker in list(_ATRACKERS):
+    """Single process-wide atexit hook: kill live tasks in every still-alive tracker."""
+    _prune_dead_refs()
+    for ref in list(_ATRACKERS):
+        tracker = ref()
+        if tracker is None:  # tracker already collected: nothing left to kill
+            continue
         try:
             tracker._atexit_kill_all()
         except Exception as e:  # atexit must never raise or hang shutdown
@@ -250,10 +273,14 @@ class AsyncShellTracker:
         # Register the process-wide atexit safety net ONCE, and track this instance
         # so tasks from EVERY tracker (tests, pool restarts create multiple) are
         # cleaned up on shutdown. See _atexit_kill_all_trackers / _atexit_kill_all.
+        # We store a WEAKREF so a retired tracker never pins its owning pool (the
+        # registry is a process-global GC root), and prune dead refs opportunistically
+        # so the list stays bounded across pool restarts in a long-lived process.
         if not _ATEXIT_REGISTERED[0]:
             _ATEXIT_REGISTERED[0] = True
             atexit.register(_atexit_kill_all_trackers)
-        _ATRACKERS.append(self)
+        _prune_dead_refs()
+        _ATRACKERS.append(weakref.ref(self))
 
     # ────────────────────────────────────────────────────────────────
     def _atexit_kill_all(self) -> None:

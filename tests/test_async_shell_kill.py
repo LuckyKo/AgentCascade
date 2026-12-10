@@ -1067,12 +1067,18 @@ class TestAtexitCleanup:
 
             assert mock_register.call_count == 1, \
                 f"atexit.register should be called exactly once, got {mock_register.call_count}"
-            assert tracker_mod._ATRACKERS == [t1, t2], \
-                'Both tracker instances must be in the atexit registry'
+            # _ATRACKERS stores weakrefs; resolve them (t1/t2 are alive here) so the
+            # comparison is against the trackers, not the weakref cells.
+            live = [r() for r in tracker_mod._ATRACKERS if r() is not None]
+            assert live == [t1, t2], \
+                'Both tracker instances must be reachable in the atexit registry'
         finally:
             tracker_mod._ATEXIT_REGISTERED[0] = saved_registered
             tracker_mod._ATRACKERS.clear()
-            tracker_mod._ATRACKERS.extend(saved_registry)
+            # saved_registry holds weakrefs taken before the test ran; some may have
+            # died since the snapshot (their trackers GC'd), so restore only the ones
+            # that still resolve — a dead ref has no owner and nothing for atexit to do.
+            tracker_mod._ATRACKERS.extend(r for r in saved_registry if r() is not None)
 
     def test_atexit_kill_all_kills_running_tasks(self):
         """_atexit_kill_all force-kills a live tracked process (cross-platform)."""
