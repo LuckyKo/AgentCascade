@@ -863,7 +863,29 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self.instances.clear()
         self.templates.clear()
 
-        logger.debug('Pool shutdown complete (work threads joined, ZMQ clients drained, instances released)')
+        # ── (7) Release sub-manager references to break the pool↔sub-manager cycle ──
+        # Each sub-manager (SkillManager, APIRouter, ParallelAgentManager, etc.) holds
+        # a back-reference to the pool (self.pool / self._pool). The pool holds a forward
+        # reference to each sub-manager (self.skill_manager, self.api_router, …). This
+        # cycle is collectable by gc.collect() ONLY if no external GC root pins it.
+        # Under the test harness, atexit pins and module-level registries can pin the
+        # cycle, so we break it explicitly by nulling the forward references. shutdown()
+        # is test-teardown-only, so nulling is safe — the pool is not reused after shutdown.
+        for _attr in (
+            'skill_manager', 'api_router', 'parallel_manager', 'logger_manager',
+            'idle_manager', 'async_tool_registry', 'async_shell_tracker',
+            'cli_agent_tracker', 'operation_manager', 'telemetry',
+            'memory_hint_manager', '_job_worker', '_job_scheduler',
+        ):
+            _sub = getattr(self, _attr, None)
+            if _sub is not None:
+                # Clear the back-reference in the sub-manager (self.pool / self._pool)
+                for _back in ('pool', '_pool'):
+                    if hasattr(_sub, _back):
+                        setattr(_sub, _back, None)
+            setattr(self, _attr, None)
+
+        logger.debug('Pool shutdown complete (work threads joined, ZMQ clients drained, instances + sub-managers released)')
 
     def set_auto_security(self, enabled: bool) -> None:
         """The single writer for auto-security mode.
