@@ -6,6 +6,8 @@ from typing import Optional
 import re
 import logging
 
+from agent_cascade.debug_protocol import stuck_trigger_message
+
 logger = logging.getLogger(__name__)
 
 
@@ -29,6 +31,7 @@ class AnomalySignal:
     confidence: float  # 0.0-1.0
     evidence: str
     suggested_action: str  # InterventionTier value; overwritten by __post_init__
+    protocol_hint: str = ''  # Optional debugging protocol to inject; empty when unused
 
     def __post_init__(self):
         # Auto-select tier from confidence (the suggested_action argument is a
@@ -111,10 +114,12 @@ class BehavioralMonitor:
                 'Claims success without evidence (no test run or file write in recent turns)',
             ))
         if self._detect_stuck(instance_name, history):
-            signals.append(self._make_signal(
+            signal = self._make_signal(
                 instance_name, AnomalyType.STUCK, 0.8,
                 f"Same exception >= {self._stuck_threshold}x in last {self._stuck_window} turns",
-            ))
+            )
+            signal.protocol_hint = stuck_trigger_message(self._max_exception_count(history))
+            signals.append(signal)
         return signals
 
     def reset(self, instance_name: str):
@@ -179,17 +184,22 @@ class BehavioralMonitor:
                     has_evidence = True
         return not has_evidence
 
-    def _detect_stuck(self, name: str, history: list) -> bool:
-        """Same exception type + message prefix >= N times in last W turns."""
+    def _max_exception_count(self, history: list) -> int:
+        """Highest repeat count of any (exc_type, msg_prefix) in the stuck window."""
         window = history[-self._stuck_window:]
-        if len(window) < self._stuck_threshold:
-            return False
         exc_counts: dict = {}
         for rec in window:
             for exc_type, msg_prefix in rec.exceptions:
                 key = (exc_type, msg_prefix)
                 exc_counts[key] = exc_counts.get(key, 0) + 1
-        return any(c >= self._stuck_threshold for c in exc_counts.values())
+        return max(exc_counts.values()) if exc_counts else 0
+
+    def _detect_stuck(self, name: str, history: list) -> bool:
+        """Same exception type + message prefix >= N times in last W turns."""
+        window = history[-self._stuck_window:]
+        if len(window) < self._stuck_threshold:
+            return False
+        return self._max_exception_count(history) >= self._stuck_threshold
 
     # --- Helpers ---
 
