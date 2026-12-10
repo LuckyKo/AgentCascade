@@ -636,6 +636,10 @@ def aggregate_dna_summary(records: list, current_hash: str,
     from agent_cascade.settings import MODEL_PRICING
     from . import dna_cohort
 
+    def _new_rollup() -> dict:
+        """A fresh per-cohort rollup accumulator (single source of the shape)."""
+        return {'tokens': 0, 'generated': 0, 'cost': 0.0, 'priced': False, 'root_runs': set()}
+
     if baseline_hash is None:
         baseline_hash = dna_cohort.DEFAULT_BASELINE_HASH
 
@@ -648,12 +652,13 @@ def aggregate_dna_summary(records: list, current_hash: str,
         ph = r.get('prompt_hash')
         if not ph:
             continue
-        g = rollup.setdefault(ph, {'tokens': 0, 'generated': 0, 'cost': 0.0, 'priced': False, 'root_runs': set()})
+        g = rollup.setdefault(ph, _new_rollup())
         rtype = r.get('type')
         if rtype == 'turn_end':
-            g['tokens'] += int(r.get('input_tokens_est', 0) or 0)
-            g['tokens'] += int(r.get('output_tokens_est', 0) or 0)
-            g['generated'] += int(r.get('output_tokens_est', 0) or 0)
+            in_tok = int(r.get('input_tokens_est', 0) or 0)
+            out_tok = int(r.get('output_tokens_est', 0) or 0)
+            g['tokens'] += in_tok + out_tok
+            g['generated'] += out_tok
             _f = r.get('_file')
             if _f:
                 g['root_runs'].add(_f)
@@ -674,7 +679,7 @@ def aggregate_dna_summary(records: list, current_hash: str,
     for ph, co in cohorts.items():
         if co.ghost:  # zero completed LLM calls — not a usable cohort row.
             continue
-        g = rollup.get(ph, {'tokens': 0, 'generated': 0, 'cost': 0.0, 'priced': False, 'root_runs': set()})
+        g = rollup.get(ph, _new_rollup())
         tasks = co.tasks
         generated = g['generated']
         root_runs = len(g['root_runs'])
