@@ -9,17 +9,9 @@ Ollama without external API keys when a server is available, and skip cleanly
 import json
 import os
 import sys
-import gc
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
-# Aggressive GC thresholds: collect gen-0 every 100 allocations, gen-1 every
-# gen-0 collection, gen-2 every gen-1 collection. The default (700, 10, 10)
-# lets test data (message lists, tool results, LLM history) survive into
-# gen-2 where it's collected 100× less frequently, causing the RSS cliff
-# observed at ~t=200s in the full suite.
-gc.set_threshold(700, 5, 5)  # BUG_0530: moderate — 2× more aggressive than default for gen-1/gen-2
 
 import pytest
 
