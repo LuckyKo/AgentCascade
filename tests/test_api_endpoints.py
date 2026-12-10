@@ -279,8 +279,8 @@ class TestAppSetup:
     """Verify FastAPI app can be created with TestClient."""
 
     def test_create_test_client(self, client):
-        """TestClient can be instantiated from create_app output."""
-        assert client is not None
+        """TestClient can be instantiated from create_app output and serve a request."""
+        assert client.get('/api/keys').status_code == 200
 
     def test_root_endpoint_serves_index_or_fails_gracefully(self, client_no_exceptions):
         """Root endpoint responds without crashing (may serve index.html or return error)."""

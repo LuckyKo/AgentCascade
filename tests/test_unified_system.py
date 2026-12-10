@@ -36,7 +36,7 @@ class TestImportChain:
     def test_import_agent_pool_from_package(self):
         """AgentPool is exported from agent_cascade.agent_pool."""
         from agent_cascade.agent_pool import AgentPool  # noqa: F401
-        assert AgentPool is not None
+        assert callable(AgentPool)
 
     def test_import_create_app_from_api_server(self):
         """create_app factory function exists in agent_cascade.api_server."""
@@ -46,12 +46,12 @@ class TestImportChain:
     def test_import_execution_engine(self):
         """ExecutionEngine can be imported from agent_cascade.execution_engine."""
         from agent_cascade.execution_engine import ExecutionEngine  # noqa: F401
-        assert ExecutionEngine is not None
+        assert callable(ExecutionEngine)
 
     def test_import_operation_manager(self):
         """OperationManager can be imported from agent_cascade.operation_manager."""
         from agent_cascade.operation_manager import OperationManager  # noqa: F401
-        assert OperationManager is not None
+        assert callable(OperationManager)
 
     def test_import_load_orchestrator_agent(self):
         """load_orchestrator_agent can be imported from agent_cascade.agent_factory."""
@@ -72,7 +72,7 @@ class TestImportChain:
         from agent_cascade.api_router import APIRouter  # noqa: F401
         from agent_cascade.operation_manager import OperationManager  # noqa: F401
         from agent_cascade.telemetry import TelemetryCollector  # noqa: F401
-        assert Agent is not None
+        assert callable(APIRouter) and callable(OperationManager) and callable(TelemetryCollector)
 
     def test_import_agent_cascade_tools(self):
         """Core tool modules can be imported from agent_cascade.tools."""
@@ -83,7 +83,7 @@ class TestImportChain:
     def test_import_llm_schema(self):
         """LLM schema can be imported."""
         from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER, Message  # noqa: F401
-        assert Message is not None
+        assert callable(Message)
 
     def test_import_agent_instance_proxy(self):
         """Agent instance proxy can be imported and builds schema from TOOL_METADATA."""

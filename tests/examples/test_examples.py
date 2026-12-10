@@ -163,6 +163,8 @@ def test_qwen2vl_assistant_tooluse(local_vl_llm_cfg):
     qwen2vl_assistant_tooluse(vl_llm_cfg=local_vl_llm_cfg)
 
 
+# Still pending (re-verified): UnboundLocalError persists at agent_cascade/llm/qwenvl_dashscope.py:58
+# — _do_stream() shadows the closure `messages` with an assignment and no `nonlocal`.
 @pytest.mark.extra_examples
 @pytest.mark.extra_vl
 @pytest.mark.skip_if_no_local

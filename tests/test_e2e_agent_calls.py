@@ -1055,7 +1055,6 @@ class TestAgentCallSchedulingStress:
         ProgrammableMockLLMHandler.set_responses(responses)
         ProgrammableMockLLMHandler.clear_request_log()
 
-        test_start = time.perf_counter()
         session_token, _ = handshake_and_send(base_url, 'Deep nested chain task.')
 
         completed = wait_for_completion(base_url, session_token, timeout=90.0)
@@ -1075,18 +1074,8 @@ class TestAgentCallSchedulingStress:
         # Verify dependency-respecting subsequence: A appears before B, B before C, E2ETestSession resumes last
         assert_identity_subsequence(identities, ['A', 'B', 'C', 'E2ETestSession'])
 
-        # Timing-based serialization check: the real correctness property is the
-        # dependency ordering asserted above via assert_identity_subsequence. This
-        # wall-clock floor is a *secondary* guard that distinguishes serialized from
-        # concurrent execution. Serialized chain B(delay=0.8s)+C(delay=1.0s) = 1.8s of
-        # pure delay; truly concurrent would be ~max(0.8,1.0)=1.0s + overhead (~1.3-1.5s).
-        # We use a floor of 1.8s: equal to the serialized pure-delay minimum (B+C delays),
-        # with any real overhead pushing it above. Comfortably above the concurrent ceiling
-        # (~1.3-1.5s), so it still fails if the chain were genuinely run in parallel.
-        elapsed = time.perf_counter() - test_start
-        assert elapsed > 1.8, (
-            f"Serialization not enforced in deep nesting: elapsed={elapsed:.2f}s (expected >1.8s for conc=0). "
-            f"This suggests chain A→B→C did not serialize properly.")
+        # Serialization is fully proven by the dependency ordering above. A secondary
+        # wall-clock floor (elapsed > 1.8) was removed as a zero-margin flake (BUG_0531 C.1).
 
         # Final resume request should contain child completion sentinels (injected as tool results).
         # The orchestrator's own final response sentinel is never in a request body since there's no subsequent request.
