@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 # lets test data (message lists, tool results, LLM history) survive into
 # gen-2 where it's collected 100× less frequently, causing the RSS cliff
 # observed at ~t=200s in the full suite.
-gc.set_threshold(100, 1, 1)
+gc.set_threshold(700, 5, 5)  # BUG_0530: moderate — 2× more aggressive than default for gen-1/gen-2
 
 import pytest
 
