@@ -867,11 +867,20 @@ def _thread_hist_top(limit: int = 12) -> list:
 
 
 def pytest_runtest_logreport(report):
-    """Cheap thread-leak checkpoint: count one per executed test, sample every N."""
+    """Cheap thread-leak checkpoint: count one per executed test, sample every N.
+
+    Also runs gc.collect() every 50 tests to prevent memory accumulation
+    in xdist workers (test data: message lists, tool results, LLM history
+    buffers outpace the per-test fixture teardown GC).
+    """
     if report.when != 'call':
         return
     state = _thread_leak_state
     state['count'] += 1
+    # Periodic GC: free accumulated test data every 50 tests.
+    if state['count'] % 50 == 0:
+        import gc as _gc
+        _gc.collect()
     if state['count'] % _THREAD_LEAK_INTERVAL:
         return
     try:
