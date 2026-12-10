@@ -312,6 +312,18 @@ def _log_ref_matches(active_log_path, target_name_normcase: str) -> bool:
     return os.path.normcase(Path(active_log_path).name) == target_name_normcase
 
 
+def _manifest_references_log(sf: Optional[SessionFile], target_name_normcase: str) -> bool:
+    """True when ``sf`` (if any) is a manifest whose ``active_log_path`` names ``target_name_normcase``.
+
+    ``target_name_normcase`` is the log's basename, already ``os.path.normcase``-folded — the
+    caller supplies it pre-normcased, as :func:`_log_ref_matches` expects. The single "does this
+    manifest point at this log" predicate, shared by the fast path and the post-rotation scan in
+    :func:`resolve_session_file` so the two can never drift.
+    """
+    return sf is not None and bool(sf.session_id) and _log_ref_matches(
+        sf.active_log_path, target_name_normcase)
+
+
 def resolve_session_file(log_path) -> Optional[SessionFile]:
     """Resolve the session-file manifest for ``log_path`` (its immutable ``session_id`` manifest).
 
@@ -338,7 +350,7 @@ def resolve_session_file(log_path) -> Optional[SessionFile]:
         # Fast path: manifest co-located under its own session_id (== active log stem), pointing
         # at this log. Hits whenever the log has not been rotated.
         sf = load_session_file(session_file_path(sessions_dir, lp.stem))
-        if sf is not None and sf.session_id and _log_ref_matches(sf.active_log_path, target_name):
+        if _manifest_references_log(sf, target_name):
             return sf
         # Rotated: active log's stem differs from the immutable session_id, so the manifest lives
         # under the original id and reaches here via active_log_path.
@@ -346,7 +358,7 @@ def resolve_session_file(log_path) -> Optional[SessionFile]:
             return None
         for cand in sessions_dir.glob('*.session.json'):
             c = load_session_file(cand)
-            if c is not None and c.session_id and _log_ref_matches(c.active_log_path, target_name):
+            if _manifest_references_log(c, target_name):
                 return c
         return None
     except Exception:  # best-effort identity resolution — never abort capture/load
