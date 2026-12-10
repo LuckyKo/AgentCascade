@@ -526,10 +526,10 @@ def pytest_collection_modifyitems(config, items):
 # does NOT work here because under xdist it runs in the worker processes, where
 # pytest.exit only kills that one worker.
 #
-# Override the threshold with AGENT_CASCADE_RAM_GUARD_MB (default 32768).
+# Override the threshold with AGENT_CASCADE_RAM_GUARD_MB (default 16384).
 # Set to 0 to disable the guard entirely.
 
-_RAM_GUARD_THRESHOLD_MB = int(os.environ.get('AGENT_CASCADE_RAM_GUARD_MB', '32768'))
+_RAM_GUARD_THRESHOLD_MB = int(os.environ.get('AGENT_CASCADE_RAM_GUARD_MB', '16384'))
 
 
 def _free_ram_mb() -> int:
