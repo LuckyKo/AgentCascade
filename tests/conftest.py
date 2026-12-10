@@ -877,10 +877,12 @@ def pytest_runtest_logreport(report):
         return
     state = _thread_leak_state
     state['count'] += 1
-    # Periodic GC: free accumulated test data every 50 tests.
-    if state['count'] % 50 == 0:
-        import gc as _gc
-        _gc.collect()
+    # Periodic GC: free accumulated test data after EVERY test.
+    # The pool shutdown() gc.collect() only runs when a pool is destroyed,
+    # but test data (message lists, tool results, LLM history) accumulates
+    # between pool creations. Collecting every test keeps worker RSS flat.
+    import gc as _gc
+    _gc.collect()
     if state['count'] % _THREAD_LEAK_INTERVAL:
         return
     try:
