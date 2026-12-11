@@ -55,6 +55,11 @@ _KNOWN_DNA_PAIRS = {
     # PROMPT_HASH is UNCHANGED because the notice is a hash-invisible lowercase
     # constant (same "bump DNA_VERSION, hash unchanged" case as 1.4.0).
     ('1.4.1', '0d1dc5638dc6322d'): 'User Approval notice tightening (lowercase fragment; hash unchanged)',
+    # 1.4.2: BUG_0540 — added the "mcp" help topic to the system_info tool's help-param
+    # description (TOOL_METADATA, a dict) so the schema advertises it. PATCH bump;
+    # PROMPT_HASH is UNCHANGED because TOOL_METADATA is hash-invisible (only uppercase
+    # str constants + AVAILABLE_TOOLS names are hashed).
+    ('1.4.2', '0d1dc5638dc6322d'): 'system_info help-param: advertise the mcp help topic (hash-invisible dict; hash unchanged)',
 }
 
 

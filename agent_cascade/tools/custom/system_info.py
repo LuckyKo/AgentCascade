@@ -33,6 +33,29 @@ def _mcp_servers_path() -> Path:
     return Path(__file__).resolve().parents[3] / 'config' / 'mcp_servers.json'
 
 
+def _mcp_enabled_server_names() -> list:
+    """Return enabled MCP server names from config/mcp_servers.json.
+
+    A server counts as enabled when its ``enabled`` flag is True or absent (absent
+    defaults to enabled, matching the MCP config validator). Fail-soft: returns an
+    empty list when the config is missing, empty, unreadable, or malformed. Used by
+    the help="mcp" detail view to cover config-known servers that MCPManager has no
+    live record of (those render as ``disconnected``).
+    """
+    path = _mcp_servers_path()
+    if not path.exists():
+        return []
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            cfg = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(cfg, dict):
+        return []
+    return [name for name, spec in cfg.items()
+            if isinstance(spec, dict) and spec.get('enabled', True)]
+
+
 def _pct(v) -> str:
     """Format a 0..1 ratio as a percentage string; 'n/a' for non-numeric/None."""
     return f"{v * 100:.1f}%" if isinstance(v, (int, float)) else 'n/a'
@@ -817,6 +840,81 @@ class SystemInfo(BaseTool):
             lines.append(f"  - {name} — {desc}" if desc else f"  - {name}")
         return '\n'.join(lines) if lines else '  (no MCP servers enabled)'
 
+    def _render_mcp_detail(self) -> str:
+        """Render per-server MCP connection state and tool inventory (help="mcp").
+
+        Reads the live ``MCPManager`` singleton in one snapshot under its
+        ``_mcp_lock`` (the same lock the connect/disconnect paths hold; this is a
+        short read-only critical section that acquires no other lock, so it cannot
+        deadlock). For each server it reports a state — suppressed (turned off) >
+        connected (live client) > parked (config known, no client) > disconnected
+        (config-known only) — and the union of tool names attributed to it: stub
+        registrations (``_tool_server_map``) ∪ live cached schemas
+        (``_server_tools``). Register names (``'{server}-{tool}'``) are shown with
+        the server prefix stripped, since it is already the block header. This
+        complements the default no-help ``--- MCP Servers
+        ---`` view (static name + description); it does not reuse that method.
+        Never raises; degrades to a clear message if the manager is unavailable or
+        its state cannot be read.
+        """
+        max_tools = 8  # tool names shown before truncating with an ellipsis
+        header = '--- MCP Servers (detail) ---'
+        try:
+            from agent_cascade.tools.mcp_manager import MCPManager
+            mgr = MCPManager()
+        except Exception as e:  # noqa: BLE001 — detail view must never break the tool
+            logger.debug(f"system_info mcp detail: MCPManager unavailable: {e}")
+            return f'{header}\n  (MCP manager unavailable)'
+
+        try:
+            with mgr._mcp_lock:
+                # connected keys are 'server_name:config_hash'; the server name is
+                # the segment before the first ':'.
+                connected = {k.split(':', 1)[0] for k in mgr._connected_servers}
+                parked = set(mgr._parked_servers)
+                suppressed = set(mgr._suppressed)
+                tool_server_map = dict(mgr._tool_server_map)
+                server_tools = {
+                    srv: [getattr(t, 'name', '') for t in tools]
+                    for srv, tools in mgr._server_tools.items()
+                }
+        except Exception as e:  # noqa: BLE001 — degrade, never raise
+            logger.debug(f"system_info mcp detail: state read failed: {e}")
+            return f'{header}\n  (MCP state unavailable)'
+
+        # Union config-known servers so ones with no live MCPManager record render as
+        # 'disconnected' rather than vanishing from the detail view.
+        servers = sorted(set(_mcp_enabled_server_names()) | connected | parked | suppressed)
+        if not servers:
+            return f'{header}\n  (no MCP servers known)'
+
+        lines = [header]
+        for srv in servers:
+            if srv in suppressed:
+                state = 'suppressed'
+            elif srv in connected:
+                state = 'connected'
+            elif srv in parked:
+                state = 'parked'
+            else:
+                state = 'disconnected'
+            names = sorted(
+                n[len(srv) + 1:] if n.startswith(f'{srv}-') else n
+                for n in ({k for k, s in tool_server_map.items() if s == srv}
+                          | set(server_tools.get(srv, [])))
+            )
+            count = len(names)
+            if not names:
+                tools_part = 'tools (0): (none)'
+            elif count > max_tools:
+                tools_part = f'tools ({count}): {', '.join(names[:max_tools])}, …'
+            else:
+                tools_part = f'tools ({count}): {', '.join(names)}'
+            lines.append(f'  {srv}:')
+            lines.append(f'    state: {state}')
+            lines.append(f'    {tools_part}')
+        return '\n'.join(lines)
+
     def _query_nvidia_gpus(self) -> list:
         """Query per-GPU status via nvidia-smi.
 
@@ -864,11 +962,11 @@ class SystemInfo(BaseTool):
     def _available_help_topics(self) -> list:
         """Return the full list of valid system_info(help=...) topics.
 
-        The special-cased topics (agents, telemetry) plus the YAML-defined
+        The special-cased topics (agents, telemetry, mcp) plus the YAML-defined
         reference sections. Never raises; degrades to the special-cased set
         if the help file is unavailable.
         """
-        topics = ['agents', 'telemetry']
+        topics = ['agents', 'telemetry', 'mcp']
         try:
             import yaml
             path = _help_file_path()
@@ -954,6 +1052,10 @@ class SystemInfo(BaseTool):
             # pool — same accessors as /api/agents, not static YAML.
             if help_key.lower() == 'agents':
                 return self._render_agents()
+            # Live per-server MCP detail (connection state + tool inventory), read from
+            # the MCPManager singleton — not the static config the default view uses.
+            if help_key.lower() == 'mcp':
+                return self._render_mcp_detail()
             return self._render_help(help_key)
 
         # Just return the information as a string

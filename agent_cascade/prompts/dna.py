@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.4.1'
+DNA_VERSION: str = '1.4.2'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -823,6 +823,7 @@ TOOL_METADATA = {
                 'Optional. Instead of the live summary, return a reference section about the '
                 'AgentCascade system. Valid values: "agents" (agent classes, taglines, active tools, '
                 'and live active instances), "telemetry" (a live dump of current session telemetry), '
+                '"mcp" (live per-server MCP tool lists + connection state), '
                 'and the protocol/config references "rest_api", "websocket", "parallel_instances", '
                 '"settings_env". Omit or leave empty for the basic live summary.'
         }
