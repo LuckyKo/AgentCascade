@@ -55,6 +55,13 @@ class QwenVLChatAtDS(BaseFnCallModel):
             raise NotImplementedError
 
         def _do_stream():
+            # BUG_0545: `messages` is rebound on every following line, which made Python
+            # treat it as a LOCAL of _do_stream; its very first read
+            # (_format_local_files(messages)) then raised UnboundLocalError on EVERY call,
+            # so the whole vl streaming path was dead code. `nonlocal` rebinds the
+            # enclosing _chat_stream param instead (harmless — it is never read after
+            # `return _do_stream()`).
+            nonlocal messages
             messages = _format_local_files(messages)
             if not self.support_audio_input:
                 messages = rm_unsupported_modality(messages)
@@ -253,6 +260,25 @@ class QwenVLChatAtDS(BaseFnCallModel):
         messages = [msg.model_dump() for msg in messages]
         if messages[-1]['role'] == ASSISTANT:
             messages[-1]['partial'] = True
+        # BUG_0545 (secondary): route through the shared OAI converter ONLY when an echo
+        # capability flag is on, to stay behavior-safe for the default working path. Both
+        # the constructor cfg and the merged call-time generate_cfg are checked (same flag
+        # source as _do_stream / qwen_dashscope). When both are off (the default; no
+        # dashscope endpoint sets them) the raw AC-dump above reaches dashscope unchanged.
+        # NOTE (asymmetry is deliberate): _chat_stream routes through the converter
+        # UNCONDITIONALLY because that is the intended streaming path (and was dead until
+        # the nonlocal fix above), whereas _chat_no_stream works today and must not change
+        # wire format for existing endpoints. A reviewer preferring symmetry can make this
+        # unconditional, but that would alter the wire format of every default endpoint.
+        echo_rb = bool(self.cfg.get('supports_encrypted_reasoning')
+                       or generate_cfg.get('supports_encrypted_reasoning'))
+        echo_ts = bool(self.cfg.get('supports_thought_signature')
+                       or generate_cfg.get('supports_thought_signature'))
+        if echo_rb or echo_ts:
+            messages = self._conv_agent_cascade_messages_to_oai(
+                messages,
+                echo_reasoning_blocks=echo_rb,
+                echo_gemini_thought_signature=echo_ts)
         logger.debug(f'LLM Input:\n{pformat(messages, indent=2)}')
         response = dashscope.MultiModalConversation.call(model=self.model,
                                                          messages=messages,
