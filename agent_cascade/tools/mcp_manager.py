@@ -221,6 +221,9 @@ class MCPManager:
             # "enabled" is optional; when present it must be a boolean (defaults to true when absent)
             if 'enabled' in server and not isinstance(server['enabled'], bool):
                 return False
+            # "description" is optional; when present it must be a string (shown in the prompt resources block)
+            if 'description' in server and not isinstance(server['description'], str):
+                return False
         return True
 
     def initConfig(self, config: Dict):

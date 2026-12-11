@@ -8,15 +8,34 @@ instead of overwriting.
 All tests are self-contained — no LLM or API server required.
 """
 
+import json
 import threading
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+import agent_cascade.engine.helpers as helpers
 from agent_cascade.engine.helpers import _build_resources_block, _get_active_functions_from_template
 from agent_cascade.llm.schema import SYSTEM, Message
 from agent_cascade.tools.base import TOOL_REGISTRY
 from agent_cascade.utils.disabled_tools import resolve_disabled_tools_for_agent
+
+
+# ──────────────────────────────────────────────
+# Isolation (BUG_0535)
+#
+# _build_resources_block now appends an MCP subsection sourced from
+# config/mcp_servers.json. This machine's real config has enabled servers, so
+# tests that assert an empty / exact block must NOT read it. This autouse
+# fixture redirects the path to a guaranteed-absent file -> _collect_enabled_mcp_lines()
+# returns [] -> no MCP subsection, i.e. pre-BUG_0535 behavior. The MCP-specific
+# test class overrides the path explicitly.
+# ──────────────────────────────────────────────
+@pytest.fixture(autouse=True)
+def _isolate_mcp_servers_config(monkeypatch):
+    monkeypatch.setattr(helpers, '_mcp_servers_path',
+                        lambda: Path(helpers.__file__) / '_no_such_mcp_servers.json')
 
 # ──────────────────────────────────────────────
 # Test Helpers — lightweight mock objects
@@ -336,6 +355,161 @@ class TestBuildResourcesBlockFallback:
 
         # Should not raise and should include cache pool info (default enabled)
         assert 'Available Agent Types' in result or 'call_agent' in result
+
+
+# ──────────────────────────────────────────────
+# BUG_0535: "### Available MCP Servers" subsection in the resources block
+# ──────────────────────────────────────────────
+
+
+def _write_mcp_cfg(tmp_path, mapping: dict) -> Path:
+    """Write a temp config/mcp_servers.json-shaped file and return its path."""
+    cfg = tmp_path / 'mcp_servers.json'
+    cfg.write_text(json.dumps(mapping), encoding='utf-8')
+    return cfg
+
+
+def _mcp_tmpl_and_pool():
+    """Non-empty-block template/pool: call_agent present, cache pool off, no agent
+    templates -> 'Available Agent Types' renders but cache block does not, so the
+    MCP subsection is the variable part under test."""
+    tmpl = _make_mock_template(
+        llm=None,
+        function_map={
+            'call_agent': MagicMock(function={'name': 'call_agent'}),
+            'normal_tool': MagicMock(function={'name': 'normal_tool'}),
+        },
+    )
+    pool = MagicMock()
+    pool.templates = {}
+    pool.settings.cache_pool_enabled = False
+    return pool, tmpl
+
+
+class TestBuildResourcesBlockMcpServers:
+    """_build_resources_block appends an MCP subsection sourced from config
+    (single source of truth). MCPManager is faked so the real singleton — which
+    spawns a daemon thread — is never constructed in these tests."""
+
+    @pytest.fixture(autouse=True)
+    def _fake_mcp_manager(self, monkeypatch):
+        """Default fake: lists no tools. Tests that need names override _server_tool_names.
+        is_mcp_tool must exist because helpers._get_active_functions_from_template
+        (helpers.py:122) calls it on the patched class before our MCP code runs."""
+        class _NoToolMgr:
+            @classmethod
+            def is_mcp_tool(cls, tool_name):  # noqa: ARG003
+                return False
+            def _server_tool_names(self, name):  # noqa: ARG002
+                return set()
+        monkeypatch.setattr('agent_cascade.tools.mcp_manager.MCPManager', _NoToolMgr)
+
+    def test_enabled_with_description_is_listed(self, tmp_path, monkeypatch):
+        cfg = _write_mcp_cfg(tmp_path, {
+            'srv': {'command': 'x', 'args': [], 'enabled': True, 'description': 'does stuff'}})
+        monkeypatch.setattr(helpers, '_mcp_servers_path', lambda: cfg)
+        pool, tmpl = _mcp_tmpl_and_pool()
+
+        result = _build_resources_block(pool, tmpl, instance=None)
+        assert '### Available MCP Servers' in result
+        assert '- **srv**: does stuff' in result
+
+    def test_disabled_server_is_absent(self, tmp_path, monkeypatch):
+        cfg = _write_mcp_cfg(tmp_path, {
+            'srv': {'command': 'x', 'args': [], 'enabled': False, 'description': 'd'}})
+        monkeypatch.setattr(helpers, '_mcp_servers_path', lambda: cfg)
+        pool, tmpl = _mcp_tmpl_and_pool()
+
+        result = _build_resources_block(pool, tmpl, instance=None)
+        # No enabled servers -> no heading at all (never an empty subsection),
+        # even though other content (Available Agent Types) still renders.
+        assert '### Available MCP Servers' not in result
+        assert 'srv' not in result
+
+    def test_missing_config_file_yields_no_subsection(self, monkeypatch):
+        # Path points at a non-existent file (mirrors test_system_info_server pattern).
+        monkeypatch.setattr(helpers, '_mcp_servers_path',
+                            lambda: Path('/definitely/not/here/mcp.json'))
+        pool, tmpl = _mcp_tmpl_and_pool()
+
+        result = _build_resources_block(pool, tmpl, instance=None)
+        assert '### Available MCP Servers' not in result
+
+    def test_missing_description_falls_back_to_tool_names(self, tmp_path, monkeypatch):
+        cfg = _write_mcp_cfg(tmp_path, {'srv': {'command': 'x', 'args': [], 'enabled': True}})
+        monkeypatch.setattr(helpers, '_mcp_servers_path', lambda: cfg)
+
+        class _SomeToolMgr:
+            @classmethod
+            def is_mcp_tool(cls, tool_name):  # noqa: ARG003
+                return False
+            def _server_tool_names(self, name):  # noqa: ARG002
+                return {'tool_1', 'tool_2', 'tool_3'}
+        monkeypatch.setattr('agent_cascade.tools.mcp_manager.MCPManager', _SomeToolMgr)
+
+        pool, tmpl = _mcp_tmpl_and_pool()
+        result = _build_resources_block(pool, tmpl, instance=None)
+        assert '- **srv**: tool_1, tool_2, tool_3' in result
+
+    def test_tool_name_fallback_is_capped_at_eight(self, tmp_path, monkeypatch):
+        cfg = _write_mcp_cfg(tmp_path, {'srv': {'command': 'x', 'args': [], 'enabled': True}})
+        monkeypatch.setattr(helpers, '_mcp_servers_path', lambda: cfg)
+
+        class _ManyToolMgr:
+            @classmethod
+            def is_mcp_tool(cls, tool_name):  # noqa: ARG003
+                return False
+            def _server_tool_names(self, name):  # noqa: ARG002
+                # 9 names; sorted() -> tool_1..tool_9; cap keeps tool_1..tool_8.
+                return {f'tool_{i}' for i in range(1, 10)}
+        monkeypatch.setattr('agent_cascade.tools.mcp_manager.MCPManager', _ManyToolMgr)
+
+        pool, tmpl = _mcp_tmpl_and_pool()
+        result = _build_resources_block(pool, tmpl, instance=None)
+        assert '- **srv**: tool_1, tool_2, tool_3, tool_4, tool_5, tool_6, tool_7, tool_8' in result
+        # Only 8 names appear; tool_9 (the 9th sorted name) is dropped by the cap.
+        assert 'tool_9' not in result
+
+    def test_no_description_and_manager_unavailable(self, tmp_path, monkeypatch):
+        cfg = _write_mcp_cfg(tmp_path, {'srv': {'command': 'x', 'args': [], 'enabled': True}})
+        monkeypatch.setattr(helpers, '_mcp_servers_path', lambda: cfg)
+
+        class _UnavailableMgr:
+            @classmethod
+            def is_mcp_tool(cls, tool_name):  # noqa: ARG003
+                return False
+            def __init__(self):  # construction raises -> _collect_enabled_mcp_lines degrades to mgr None
+                raise RuntimeError('mcp unavailable')
+        monkeypatch.setattr('agent_cascade.tools.mcp_manager.MCPManager', _UnavailableMgr)
+
+        pool, tmpl = _mcp_tmpl_and_pool()
+        result = _build_resources_block(pool, tmpl, instance=None)
+        assert '- **srv**: (no description)' in result
+
+    def test_enabled_absent_treated_as_enabled(self, tmp_path, monkeypatch):
+        # No 'enabled' key -> enabled (convention parity with validator/mcp_manager/api_server).
+        cfg = _write_mcp_cfg(tmp_path, {'srv': {'command': 'x', 'args': [], 'description': 'd'}})
+        monkeypatch.setattr(helpers, '_mcp_servers_path', lambda: cfg)
+        pool, tmpl = _mcp_tmpl_and_pool()
+
+        result = _build_resources_block(pool, tmpl, instance=None)
+        assert '### Available MCP Servers' in result
+        assert '- **srv**: d' in result
+
+    def test_behavior_additive_byte_identical(self, tmp_path, monkeypatch):
+        """Config with only disabled servers -> block byte-identical to the block
+        produced with the MCP path stubbed to [] (no MCP text at all)."""
+        pool, tmpl = _mcp_tmpl_and_pool()
+
+        cfg = _write_mcp_cfg(tmp_path, {'srv': {'command': 'x', 'args': [], 'enabled': False}})
+        monkeypatch.setattr(helpers, '_mcp_servers_path', lambda: cfg)
+        result = _build_resources_block(pool, tmpl, instance=None)
+
+        monkeypatch.setattr(helpers, '_collect_enabled_mcp_lines', lambda: [])
+        baseline = _build_resources_block(pool, tmpl, instance=None)
+
+        assert result == baseline
+        assert '### Available MCP Servers' not in result
 
 
 # ──────────────────────────────────────────────

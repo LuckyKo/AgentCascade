@@ -12,6 +12,7 @@ import json
 import os
 import re
 from enum import Enum, auto
+from pathlib import Path
 from typing import Any, List, Optional
 
 from agent_cascade import __version__ as AC_VERSION
@@ -579,6 +580,82 @@ def _is_incomplete_state(turn_output: List[Message]) -> str | None:
     return None
 
 
+# MCP server surfacing (BUG_0535) — surfaced in the resources block's
+# "### Available MCP Servers" subsection. Pure helpers: they read only
+# config/mcp_servers.json + (best-effort) the MCPManager singleton, never
+# engine/pool state, so _build_resources_block stays free of pool coupling.
+_MCP_TOOL_NAME_FALLBACK_MAX = 8   # cap to bound prompt bloat in the tool-name fallback
+
+
+def _mcp_servers_path() -> Path:
+    """Resolved path to config/mcp_servers.json.
+
+    Module-level (mirrors tools/custom/system_info.py::_mcp_servers_path) so tests
+    can monkeypatch it. helpers.py is at <root>/agent_cascade/engine/, so
+    parents[2] is the AgentCascade project root.
+    """
+    return Path(__file__).resolve().parents[2] / 'config' / 'mcp_servers.json'
+
+
+def _tool_names_fallback(mgr, server_name: str) -> list[str]:
+    """Sorted tool names for `server_name` from the MCPManager singleton.
+
+    Uses the existing lock-safe accessor ``MCPManager._server_tool_names`` (unions
+    stub + live tools, so it works for parked or connected servers). Returns [] when
+    the manager is unavailable or raises — this is best-effort, never propagated.
+    """
+    if mgr is None:
+        return []
+    try:
+        names = mgr._server_tool_names(server_name)
+    except Exception:   # noqa: BLE001 — best-effort, mirrors api_server mcp-status path
+        return []
+    return sorted(names)   # deterministic order; caller caps at _MCP_TOOL_NAME_FALLBACK_MAX
+
+
+def _collect_enabled_mcp_lines() -> list[str]:
+    """Return formatted '- **<name>**: <desc>' lines for each ENABLED MCP server.
+
+    Enabled set comes solely from config/mcp_servers.json ('enabled' flag; absent
+    == True, matching mcp_manager/validator/api_server/system_info). The enabled
+    set is NEVER derived from connection state. Description per server falls back:
+    config description (stripped) -> first _MCP_TOOL_NAME_FALLBACK_MAX tool names
+    -> '(no description)'. Fail-soft: missing/unreadable/invalid config -> [].
+    Sorted for deterministic prompt bytes (KV-cache friendly).
+    """
+    try:
+        with open(_mcp_servers_path(), 'r', encoding='utf-8') as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(cfg, dict):
+        return []
+
+    # Lazily probe MCPManager once, only used for the tool-name fallback.
+    # Function-local + try/except mirrors api_server.py (mcp package absent /
+    # manager uninitialized must never break the prompt build).
+    mgr = None
+    try:
+        from agent_cascade.tools.mcp_manager import MCPManager
+        mgr = MCPManager()
+    except Exception:   # noqa: BLE001 — best-effort
+        mgr = None
+
+    lines: list[str] = []
+    for name, spec in sorted(cfg.items()):
+        if not isinstance(spec, dict) or not spec.get('enabled', True):
+            continue   # skip disabled; absent 'enabled' == enabled (convention)
+        desc = spec.get('description')
+        desc = desc.strip() if isinstance(desc, str) else ''
+        if desc:
+            text = desc
+        else:
+            names = _tool_names_fallback(mgr, name)
+            text = ', '.join(names[:_MCP_TOOL_NAME_FALLBACK_MAX]) if names else '(no description)'
+        lines.append(f"- **{name}**: {text}\n")
+    return lines
+
+
 def _build_resources_block(pool, template, instance=None) -> str:
     """Build the '## AVAILABLE AGENTS' block reflecting current disabled_tools.
 
@@ -636,6 +713,13 @@ def _build_resources_block(pool, template, instance=None) -> str:
             'Each placeholder is independently resolved and replaced with its cached value.\n'
             'Use system_info to view the current cache pool state. When entries are cached, you will see a [CACHE INFO] notification.'
         )
+
+    # MCP servers enabled in config (single source of truth). Purely additive:
+    # returns [] when nothing enabled, so the whole subsection is omitted.
+    mcp_lines = _collect_enabled_mcp_lines()
+    if mcp_lines:
+        content_parts.append('\n### Available MCP Servers\n')
+        content_parts.extend(mcp_lines)
 
     if not content_parts:
         return ''
