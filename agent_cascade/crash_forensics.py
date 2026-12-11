@@ -243,6 +243,79 @@ def _maybe_warn_size_cap(log_path: Path) -> None:
                     '(informational only, no rotation performed)' % (size, cap))
 
 
+def _dump_minidump(exc_pointers_ptr, kernel32, dbghelp):
+    """Best-effort minidump via MiniDumpWriteDump. Never raises.
+
+    B2: ``hFile`` must be a real Win32 HANDLE (CreateFileW / get_osfhandle),
+    not a Python file object or ``fileno()``. ``pExceptionParam`` is the
+    ``PEXCEPTION_POINTERS`` we were given.
+
+    Module-level helper: takes the DLL objects as parameters (injected fakes in
+    tests, real ctypes DLLs in production) instead of capturing them.
+    """
+    import ctypes
+    try:
+        MINIDUMP_TYPE_NORMAL = 0
+        GENERIC_WRITE = 0x40000000
+        CREATE_ALWAYS = 2
+        FILE_ATTRIBUTE_NORMAL = 0x80
+        dump_dir = (_LOG_PATH.parent / _MINIDUMP_DIRNAME) if _LOG_PATH else None
+        if dump_dir is not None:
+            try:
+                dump_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+        stamp = int(time.time())
+        dmp_name = 'native_fault_%d_%d.dmp' % (stamp, os.getpid())
+        dmp_path = str(dump_dir / dmp_name) if dump_dir is not None else dmp_name
+
+        # Configure argtypes only on a real ctypes DLL (a fake may reject the
+        # attribute set; swallow so wiring still proceeds).
+        try:
+            dbghelp.MiniDumpWriteDump.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+                ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            dbghelp.MiniDumpWriteDump.restype = ctypes.c_bool
+        except Exception:
+            pass
+
+        # F2 (x64 correctness): kernel32 handle-taking APIs need explicit
+        # restype/argtypes. Without them CreateFileW's default c_int restype
+        # truncates the 64-bit HANDLE and the bare-str path marshals ANSI (not
+        # wide PCWSTR) -> h_file is garbage -> MiniDumpWriteDump silently no-ops.
+        if os.name == 'nt':
+            try:
+                kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+                kernel32.CreateFileW.restype = ctypes.c_void_p
+                kernel32.CreateFileW.argtypes = [
+                    ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p,
+                    ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p,
+                ]
+            except Exception:
+                pass
+
+        h_process = kernel32.GetCurrentProcess()
+        h_file = kernel32.CreateFileW(
+            dmp_path, GENERIC_WRITE, 0, None, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, 0)
+        # INVALID_HANDLE_VALUE == -1 (as a void_p it is a large unsigned value).
+        if h_file in (None, -1, ctypes.c_void_p(-1).value):
+            return None
+        written = dbghelp.MiniDumpWriteDump(
+            h_process, os.getpid(), h_file, MINIDUMP_TYPE_NORMAL,
+            exc_pointers_ptr, None, None)
+        try:
+            kernel32.CloseHandle(h_file)
+        except Exception:
+            pass
+        if written:
+            return dmp_path
+        return None
+    except Exception:
+        return None
+
+
 def _install_native_fatal_filter(kernel32=None, dbghelp=None) -> bool:
     """Testable core for Layer B (injectable kernel32/dbghelp), mirroring
     ``_install_windows_console_guard``. Returns True if a filter was installed.
@@ -285,74 +358,6 @@ def _install_native_fatal_filter(kernel32=None, dbghelp=None) -> bool:
     functype = getattr(ctypes, 'WINFUNCTYPE', ctypes.CFUNCTYPE)
     filter_proto = functype(ctypes.c_long, ctypes.POINTER(EXCEPTION_POINTERS))
 
-    def _dump_minidump(exc_pointers_ptr):
-        """Best-effort minidump via MiniDumpWriteDump. Never raises.
-
-        B2: ``hFile`` must be a real Win32 HANDLE (CreateFileW / get_osfhandle),
-        not a Python file object or ``fileno()``. ``pExceptionParam`` is the
-        ``PEXCEPTION_POINTERS`` we were given.
-        """
-        try:
-            MINIDUMP_TYPE_NORMAL = 0
-            GENERIC_WRITE = 0x40000000
-            CREATE_ALWAYS = 2
-            FILE_ATTRIBUTE_NORMAL = 0x80
-            dump_dir = (_LOG_PATH.parent / _MINIDUMP_DIRNAME) if _LOG_PATH else None
-            if dump_dir is not None:
-                try:
-                    dump_dir.mkdir(parents=True, exist_ok=True)
-                except OSError:
-                    pass
-            stamp = int(time.time())
-            dmp_name = 'native_fault_%d_%d.dmp' % (stamp, os.getpid())
-            dmp_path = str(dump_dir / dmp_name) if dump_dir is not None else dmp_name
-
-            # Configure argtypes only on a real ctypes DLL (a fake may reject the
-            # attribute set; swallow so wiring still proceeds).
-            try:
-                dbghelp.MiniDumpWriteDump.argtypes = [
-                    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
-                    ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ]
-                dbghelp.MiniDumpWriteDump.restype = ctypes.c_bool
-            except Exception:
-                pass
-
-            # F2 (x64 correctness): kernel32 handle-taking APIs need explicit
-            # restype/argtypes. Without them CreateFileW's default c_int restype
-            # truncates the 64-bit HANDLE and the bare-str path marshals ANSI (not
-            # wide PCWSTR) -> h_file is garbage -> MiniDumpWriteDump silently no-ops.
-            if os.name == 'nt':
-                try:
-                    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-                    kernel32.CreateFileW.restype = ctypes.c_void_p
-                    kernel32.CreateFileW.argtypes = [
-                        ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p,
-                        ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p,
-                    ]
-                except Exception:
-                    pass
-
-            h_process = kernel32.GetCurrentProcess()
-            h_file = kernel32.CreateFileW(
-                dmp_path, GENERIC_WRITE, 0, None, CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL, 0)
-            # INVALID_HANDLE_VALUE == -1 (as a void_p it is a large unsigned value).
-            if h_file in (None, -1, ctypes.c_void_p(-1).value):
-                return None
-            written = dbghelp.MiniDumpWriteDump(
-                h_process, os.getpid(), h_file, MINIDUMP_TYPE_NORMAL,
-                exc_pointers_ptr, None, None)
-            try:
-                kernel32.CloseHandle(h_file)
-            except Exception:
-                pass
-            if written:
-                return dmp_path
-            return None
-        except Exception:
-            return None
-
     def _filter(exception_pointers_ptr):
         """Runs on the OS fault thread — minimal + fully guarded. Capture, then
         return EXCEPTION_EXECUTE_HANDLER (let normal terminate proceed)."""
@@ -361,7 +366,7 @@ def _install_native_fatal_filter(kernel32=None, dbghelp=None) -> bool:
             code = record.ExceptionCode
             addr = record.ExceptionAddress or 0
             thread_id = threading.get_ident()
-            dmp = _dump_minidump(exception_pointers_ptr)
+            dmp = _dump_minidump(exception_pointers_ptr, kernel32, dbghelp)
             _write_line('[FOR] NATIVE_FAULT code=0x%08X addr=0x%016X thread=%d dump=%s'
                         % (code & 0xFFFFFFFF, addr & 0xFFFFFFFFFFFFFFFF,
                            thread_id, dmp or '-'))
