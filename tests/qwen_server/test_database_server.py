@@ -12,29 +12,43 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import os
 import shutil
-from pathlib import Path
 
 from agent_cascade.utils.utils import get_basename_from_url, hash_sha256
-from agent_server.schema import GlobalConfig
 from agent_server.utils import read_meta_data_by_condition
 
 
 def test_database_server():
-    server_config_path = Path(__file__).resolve().parent.parent.parent / 'agent_server/server_config.json'
-    with open(server_config_path, 'r') as f:
-        server_config = json.load(f)
-        server_config = GlobalConfig(**server_config)
-    if os.path.exists('workspace'):
-        shutil.rmtree('workspace')
+    # Import the module (not just the functions) so we can point its module-level
+    # `server_config` at a per-worker scratch root: cache_page/update_pop_url write to
+    # `database_server.server_config.path.*` (read at call time), not to a config the
+    # caller passes in. Mutating the module object's path attrs is what redirects them.
+    import agent_server.database_server as db_server
+
+    # Make the scratch workspace root unique per xdist worker AND per process so
+    # concurrent workers (and even two simultaneous pytest sessions) don't contend on
+    # the shared relative 'workspace/' dir (Windows PermissionError "in use by another
+    # process" under -n 4). PYTEST_XDIST_WORKER is unique within a run; the PID makes it
+    # unique across sessions too.
+    suffix = os.environ.get('PYTEST_XDIST_WORKER') or 's'
+    root = 'workspace_%s_%d' % (suffix, os.getpid())
+    db_server.server_config.path.work_space_root = root + '/'
+    db_server.server_config.path.download_root = root + '/download/'
+    db_server.server_config.path.code_interpreter_ws = root + '/tools/code_interpreter/'
+    server_config = db_server.server_config
+    # Rebind the module-level path constants too: they were computed at import time from
+    # the ORIGINAL work_space_root, so mutating server_config.path.* alone does not
+    # redirect cache_page/update_pop_url (they read these already-bound strings).
+    db_server.meta_file = os.path.join(root, 'meta_data.jsonl')
+    db_server.cache_file_popup_url = os.path.join(root, 'popup_url.jsonl')
+    db_server.history_dir = os.path.join(root, 'history')
+
+    if os.path.exists(root):
+        shutil.rmtree(root)
     os.makedirs(server_config.path.work_space_root)
     os.makedirs(server_config.path.download_root)
     os.makedirs(server_config.path.code_interpreter_ws)
-
-    # cache
-    from agent_server.database_server import cache_page, update_pop_url
 
     data = {
         'url':
@@ -42,7 +56,7 @@ def test_database_server():
         'content':
             '<p>AgentCascade is a framework for developing LLM applications based on the instruction following, tool usage, planning, and memory capabilities of Qwen. </p>'
     }
-    cache_page(**data)
+    db_server.cache_page(**data)
 
     new_url = os.path.join(server_config.path.download_root, hash_sha256(data['url']),
                            get_basename_from_url(data['url']))
@@ -55,6 +69,6 @@ def test_database_server():
     assert res['url'] == new_url
 
     # pop up
-    update_pop_url(new_url)
+    db_server.update_pop_url(new_url)
     cache_file_popup_url = os.path.join(server_config.path.work_space_root, 'popup_url.jsonl')
     assert os.path.exists(cache_file_popup_url)
