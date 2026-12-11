@@ -1876,23 +1876,49 @@ def _iter_root_session_files(pool) -> Iterator[Tuple[Path, 'SessionFile']]:
     yield from iter_root_session_files(_sessions_dir(pool))
 
 
+def _stack_state_recency(sf: 'SessionFile') -> Tuple[float, str]:
+    """Sort key for a manifest's embedded ``stack_state``: the newest capture wins.
+
+    ``created_at`` is the capture's wall-clock stamp; a legacy/hand-edited state without
+    a numeric one sorts oldest (``0.0``). ``last_update`` breaks ties so two captures in
+    the same clock tick still order deterministically.
+    """
+    state = sf.stack_state if isinstance(sf.stack_state, dict) else {}
+    created = state.get('created_at')
+    try:
+        created_num = float(created)
+    except (TypeError, ValueError):
+        created_num = 0.0
+    return created_num, sf.last_update or ''
+
+
 def _find_root_session_for_stack(pool, stack_id: str) -> Tuple[Optional[Path], Optional['SessionFile']]:
     """Resolve ``(path, SessionFile)`` for ``stack_id``; ``(None, None)`` when unknown.
 
-    Join order: a manifest whose embedded ``stack_state`` names the stack wins outright;
-    otherwise a manifest whose ``instance_name`` matches (a freshly registered root that
-    has not parked yet). Among ``instance_name`` matches the one already carrying a
-    ``stack_state`` wins, then the newest ``created_at`` (ISO strings compare
-    lexicographically). Read-only.
+    Join order: a manifest whose embedded ``stack_state`` names the stack wins outright —
+    and among those the NEWEST capture (``stack_state.created_at``) wins, because a root
+    log rotates and leaves older manifests holding stale captures whose logs retention
+    may already have removed (BUG_0539). Returning the first sorted-filename match would
+    pick the oldest manifest and shadow the live capture, so boot would refuse the stale
+    state and lose the idle fleet to legacy replay. Only when no manifest embeds the
+    stack does a manifest whose ``instance_name`` matches (a freshly registered root that
+    has not parked yet) apply; among those the one already carrying a ``stack_state``
+    wins, then the newest ``created_at``. Read-only.
     """
+    best_embedded: Optional[Tuple[Tuple[float, str], Path, Any]] = None
     best: Optional[Tuple[bool, str, Path, Any]] = None
     for path, sf in _iter_root_session_files(pool):
         if (sf.stack_state or {}).get('stack_id') == stack_id:
-            return path, sf
+            key = _stack_state_recency(sf)
+            if best_embedded is None or key > best_embedded[0]:
+                best_embedded = (key, path, sf)
+            continue
         if sf.instance_name == stack_id:
             cand = (bool(sf.stack_state), sf.created_at or '', path, sf)
             if best is None or cand[:2] > best[:2]:
                 best = cand
+    if best_embedded is not None:
+        return best_embedded[1], best_embedded[2]
     if best is None:
         return None, None
     return best[2], best[3]

@@ -636,7 +636,12 @@ now** on the active card (refused while generating).
 `stack_restore_on_boot` (ON by default, independent of the autosave knob) restores the persisted active
 stack at boot (`load_boot_stack` → `activate_stack`), re-pointing `session_name` to the restored root.
 Only `active_stack_id` is persisted (`session_state.json`); the frozen state itself is read from the
-stack's root session file (`stack_state`) — no registry rebuild, no envelope-file scan.
+stack's root session file (`stack_state`) — no registry rebuild, no envelope-file scan. Because a root
+log rotates and mints a new session manifest while older manifests keep their older embedded captures,
+the resolver (`_find_root_session_for_stack`) picks the **newest** capture by `stack_state.created_at`
+(not the first sorted filename). A stale capture's referenced logs may already be aged away; letting it
+shadow the live one refused the whole restore and dropped the idle fleet to legacy root-only replay
+(BUG_0539).
 
 **Append-tolerant integrity** (`prefix_sha256` over `bytes[:offset]`): a captured log reference stores
 the byte `offset` and the sha256 of exactly `bytes[:offset]`. At restore, a log that has only **grown**
