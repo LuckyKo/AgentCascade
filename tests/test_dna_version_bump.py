@@ -50,6 +50,11 @@ _KNOWN_DNA_PAIRS = {
     # excluded by the isinstance(..., str) filter. This is the documented "bump
     # DNA_VERSION, hash unchanged" case (dna.py _compute_prompt_hash docstring).
     ('1.4.0', '0d1dc5638dc6322d'): 'dna-audit: list_dir/grep no-glob-tool hint + shell_cmd justification required-ness',
+    # 1.4.1: tightened the User Approval notice (drop move/copy from the mutating
+    # list, name security_guard, drop the read-ops "free access" line). PATCH bump;
+    # PROMPT_HASH is UNCHANGED because the notice is a hash-invisible lowercase
+    # constant (same "bump DNA_VERSION, hash unchanged" case as 1.4.0).
+    ('1.4.1', '0d1dc5638dc6322d'): 'User Approval notice tightening (lowercase fragment; hash unchanged)',
 }
 
 

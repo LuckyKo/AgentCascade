@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.4.0'
+DNA_VERSION: str = '1.4.1'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -30,10 +30,9 @@ DNA_VERSION: str = '1.4.0'
 user_approval_system_notice = """
 
 User Approval System:
-- All mutating operations (file write, edit, delete, move, copy) require explicit user approval.
-- When you call a tool like write_file or edit_file, the user will see a prompt and can approve or reject.
+- All mutating operations (file write, edit, delete) require explicit user approval.
+- When you call a tool like write_file or edit_file, the user/security_guard will see a prompt and can approve or reject.
 - If rejected, you'll receive the user's reason. Adjust your approach accordingly.
-- Read operations (read_file, list_dir, grep, view_image) are free access.
 """
 
 available_agents_header = '\n\n## AVAILABLE AGENTS\n'
