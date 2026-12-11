@@ -360,6 +360,73 @@ class TestQuery:
         assert len(search_logs(db, 'deploy')) >= 1
 
 
+class TestMetacharQueries:
+    """BUG_0536: plain hyphenated / colonized search terms must match literally.
+
+    ``_prepare_fts_query`` neutralizes FTS5 operators (``-``, ``:``, ``*``) by
+    default — quoting each whitespace-separated token as a string literal — so a
+    hyphenated skill/memory name no longer parses as ``reload NOT apply`` ("no such
+    column: apply"), while a genuine raw-FTS5 query passes through unchanged.
+    """
+
+    @pytest.fixture
+    def db(self, log_dir):
+        f = log_dir / 'meta.jsonl'
+        _write_log(f, [
+            json.dumps(METADATA),
+            _entry('user', 'reload apply gate on item staleness'),
+            _entry('tool', 'a b colon separated fragment'),
+            _entry('assistant', 'alpha beta gamma quick brown fox'),
+            _entry('user', 'deploy the widget now'),
+        ])
+        update_index(log_dir, sync=True)
+        return index_path_for(log_dir)
+
+    def test_hyphenated_term_matches_literally(self, db):
+        # The everyday skill/memory-name case: a literal phrase, NOT ``reload NOT
+        # apply``. Returns hits instead of raising ``SearchError``.
+        assert len(search_logs(db, 'reload-apply-gate-on-item-staleness')) == 1
+
+    def test_hyphenated_term_absent_is_clean_empty(self, db):
+        # Still no parse error when the term is simply absent from the corpus.
+        assert search_logs(db, 'no-such-widget-name') == []
+
+    def test_colonized_term_matches_literally(self, db):
+        # ``a:b`` is not a column filter; escaped, it matches the ``a b`` token pair.
+        assert len(search_logs(db, 'a:b')) == 1
+
+    def test_metachar_term_on_knowledge_does_not_raise(self, db):
+        # FTS5 parses MATCH even on an empty corpus, so an unescaped hyphenated term
+        # would raise "no such column" here too; escaped it is a clean empty result.
+        assert search_knowledge(db, 'reload-apply-gate-on-item-staleness') == []
+        # search_all inherits the escape: the log hit survives, the (empty) knowledge
+        # side contributes nothing -> exactly 1, not a vacuous "is not None".
+        assert len(search_all(db, 'reload-apply-gate-on-item-staleness')) == 1
+
+    def test_power_user_operators_pass_through(self, db):
+        assert len(search_logs(db, 'alpha AND beta')) == 1
+        assert len(search_logs(db, 'alpha OR reload')) == 2
+
+    def test_power_user_quoted_phrase_passes_through(self, db):
+        assert len(search_logs(db, '"quick brown"')) == 1
+        assert search_logs(db, '"brown quick"') == []  # order-sensitive phrase survives
+
+    def test_plain_literal_still_matches(self, db):
+        assert len(search_logs(db, 'deploy')) == 1
+
+    def test_prepare_fts_query_escapes_or_passes_through(self):
+        """Single source of truth: default literal-escape, raw pass-through on markers."""
+        from agent_cascade.log_index.search import _prepare_fts_query
+        assert _prepare_fts_query('reload-apply') == '"reload-apply"'
+        assert _prepare_fts_query('a:b') == '"a:b"'
+        assert _prepare_fts_query('widget alpha') == '"widget" "alpha"'
+        # Uppercase operators / wildcard / parens / quotes are raw FTS5 -> unchanged.
+        assert _prepare_fts_query('alpha AND beta') == 'alpha AND beta'
+        assert _prepare_fts_query('"quick brown"') == '"quick brown"'
+        assert _prepare_fts_query('x*y') == 'x*y'
+        assert _prepare_fts_query('paren (x)') == 'paren (x)'
+
+
 class TestDbLocation:
 
     def test_index_db_lives_in_log_dir(self, log_dir):

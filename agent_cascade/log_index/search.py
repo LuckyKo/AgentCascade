@@ -9,6 +9,7 @@ by raw cross-table score.
 from __future__ import annotations
 
 import itertools
+import re
 import sqlite3
 from dataclasses import dataclass, asdict  # noqa: F401 — re-exported for API serialization
 from pathlib import Path
@@ -25,6 +26,14 @@ FTS5_UNAVAILABLE_MSG = ('SQLite FTS5 is unavailable in this interpreter; the log
 #: Hard bounds applied to any caller-supplied ``limit``.
 _MIN_LIMIT = 1
 _MAX_LIMIT = 200
+
+#: FTS5 syntax markers whose presence means the caller is writing a raw FTS5 query,
+#: which ``_prepare_fts_query`` passes through verbatim instead of literal-escaping.
+#: ``-`` and ``:`` are deliberately absent: they are the everyday false positives
+#: (hyphenated skill/memory names, ``a:b`` fragments) a plain term must survive, not
+#: signals of intended FTS5 syntax. Lowercase ``and``/``or``/``not`` are ordinary terms
+#: to FTS5, so only the uppercase keywords are treated as operators.
+_RAW_QUERY_RE = re.compile(r'[\(\)\*"]|\b(?:AND|OR|NOT)\b')
 
 
 class SearchError(Exception):
@@ -61,6 +70,25 @@ def _clamp_limit(limit) -> int:
     except (TypeError, ValueError):
         value = 20
     return max(_MIN_LIMIT, min(value, _MAX_LIMIT))
+
+
+def _prepare_fts_query(query: str) -> str:
+    """Escape FTS5 metacharacters so a plain term matches as literal text.
+
+    A caller searching for an ordinary string — e.g. a hyphenated skill/memory name or
+    an ``a:b`` fragment — is not using FTS5 syntax, yet FTS5 reserves ``-`` as NOT and
+    ``:`` as a column filter, so a raw ``reload-apply`` parses as ``reload NOT apply``
+    and the bare operand is read as a column name ("no such column: apply"). By default
+    each whitespace-separated token is quoted as a string literal, which turns those
+    metacharacters into ordinary text while keeping multi-word terms as an
+    order-independent implicit AND — the semantics a plain query already has.
+
+    If the query already carries real FTS5 syntax markers (see :data:`_RAW_QUERY_RE`)
+    it is returned unchanged so power users keep the operators the tool advertises.
+    """
+    if _RAW_QUERY_RE.search(query):
+        return query
+    return ' '.join('"{}"'.format(tok.replace('"', '""')) for tok in query.split())
 
 
 def _connect_read(db_path: Path) -> sqlite3.Connection:
@@ -123,7 +151,7 @@ def search_logs(db_path: Path, query: str, *, instance: str | None = None,
            'bm25(log_entries) AS score, '
            "snippet(log_entries, 3, '[', ']', ' … ', 16) "
            'FROM log_entries WHERE log_entries MATCH ?')
-    params: list = [query]
+    params: list = [_prepare_fts_query(query)]
     if instance:
         sql += ' AND instance_name = ?'
         params.append(instance)
@@ -154,7 +182,7 @@ def search_knowledge(db_path: Path, query: str, *, source: str | None = None,
     sql = ('SELECT name, type, path, bm25(knowledge_entries) AS score, '
            "snippet(knowledge_entries, 3, '[', ']', ' … ', 16) "
            'FROM knowledge_entries WHERE knowledge_entries MATCH ?')
-    params: list = [query]
+    params: list = [_prepare_fts_query(query)]
     if source in ('memory', 'skill'):
         sql += ' AND type = ?'
         params.append(source)
