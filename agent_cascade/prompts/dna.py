@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.3.3'
+DNA_VERSION: str = '1.4.0'
 
 # ── Available Tools Registry ────────────────────────────────────────────────
 # Master list of ALL tools that agents can use. Toggle True/False to enable/disable
@@ -634,6 +634,7 @@ TOOL_METADATA = {
             'Lists files and subdirectories within a specified directory path. '
             'Supports recursive traversal, glob-based filtering (single or comma-separated patterns), '
             'file-size and modification-date filters, sorting by name/size/date/type. Use filters for quick file search.'
+            ' There is no dedicated glob tool — to match files by NAME pattern use the `include`/`exclude` glob patterns (or the `grep` tool for content).'
         ),
         'parameters': {
             'path':
@@ -680,7 +681,8 @@ TOOL_METADATA = {
                         'Very long lines (e.g. single-line JSONL log records) are abbreviated with a '
                         '"[… line abbreviated: +N chars]" suffix so they cannot flood the result; use '
                         'count_only=true for counts of those files, or read_logs/read_file with a '
-                        'range/offset to inspect one record.'),
+                        'range/offset to inspect one record.'
+                        " There is no dedicated glob tool — to match files by NAME pattern (not content), use `list_dir`'s `include`/`exclude` glob patterns; `grep` matches by content."),
         'parameters': {
             'pattern':
                 'Text or regex pattern to search for (Python regex syntax)',
@@ -761,7 +763,7 @@ TOOL_METADATA = {
             'command':
                 'The exact shell command to execute. In async mode with an existing tool_id, use special commands: __kill (terminate), __wait (waits to next heartbeat + output),  __status (immediate status check), __heartbeat=N (set new heartbeat interval in seconds), __ctrl_c (send interrupt signal). Any other text is sent as stdin input to the running process — this is NOT a shell command and should not be validated as one.',
             'justification':
-                'Why you need to execute this command.',
+                'REQUIRED (except the special commands listed in the tool description): why you need to execute this command.',
             'cwd':
                 'Optional working directory, absolute or relative to the workspace root.',
             'timeout':

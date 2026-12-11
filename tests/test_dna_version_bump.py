@@ -43,6 +43,13 @@ _KNOWN_DNA_PAIRS = {
     # (the extract_security_notes carry-forward was the actual source of the
     # noise, not the LLM). Also removed the marker from helpers.py.
     ('1.3.3', '0d1dc5638dc6322d'): 'compression prompt: drop [SYSTEM NOTIFICATIONS] rule (redundant with helpers fix)',
+    # 1.4.0: dna-audit clarity edits to TOOL_METADATA descriptions (list_dir/grep
+    # "no dedicated glob tool" hint; shell_cmd justification required-ness wording).
+    # PROMPT_HASH is UNCHANGED from 1.3.3 because _compute_prompt_hash hashes only
+    # the uppercase str constants + AVAILABLE_TOOLS names; TOOL_METADATA (a dict) is
+    # excluded by the isinstance(..., str) filter. This is the documented "bump
+    # DNA_VERSION, hash unchanged" case (dna.py _compute_prompt_hash docstring).
+    ('1.4.0', '0d1dc5638dc6322d'): 'dna-audit: list_dir/grep no-glob-tool hint + shell_cmd justification required-ness',
 }
 
 
