@@ -11,6 +11,7 @@ in BUG_0476:
   in-place restore.
 """
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from agent_cascade.logger.agent_instance_logger import AgentInstanceLogger
 from agent_cascade.session_file import (
     SCHEMA_VERSION,
     SessionFile,
+    _SESSION_FILE_FIELDS,
     session_files_dir_for_log_dir,
 )
 from tests._snapshot_fleet_double import PoolDouble, ROOT, make_instance, write_jsonl
@@ -141,3 +143,20 @@ def test_reattach_in_place_keeps_original_ref_and_birth_ts_valid(tmp_path):
     # unchanged — this is exactly what preserves the KV birth-TS lookup across restores.
     assert snapshot.validate_log_reference(log_ref) is None
     assert log_ref['path'] == str(origin)
+
+
+# ── Schema drift guard ────────────────────────────────────────────────────────
+
+def test_from_dict_registry_covers_all_dataclass_fields():
+    """Drift guard: the hand-maintained ``_SESSION_FILE_FIELDS`` registry (used by
+    ``SessionFile.from_dict``) must list exactly the dataclass fields. A newly-added
+    ``SessionFile`` field with no registry entry would be silently dropped on load;
+    a registry entry with no matching field is dead code. Set-equality — there are no
+    exemptions, the registry and the dataclass are in exact lock-step."""
+    registry_names = {name for name, _ in _SESSION_FILE_FIELDS}
+    dataclass_names = {f.name for f in dataclasses.fields(SessionFile)}
+    assert registry_names == dataclass_names, (
+        'SessionFile registry/dataclass drift:\n'
+        f'  in registry but not dataclass: {sorted(registry_names - dataclass_names)}\n'
+        f'  in dataclass but not registry: {sorted(dataclass_names - registry_names)}'
+    )
