@@ -108,7 +108,7 @@ def clean_en_token(token: str) -> str:
     return token
 
 
-def tokenize_and_filter(input_text: str) -> str:
+def tokenize_and_filter(input_text: str) -> List[str]:
     patterns = r"""(?x)                    # Enable verbose mode, allowing regex to be on multiple lines and ignore whitespace
                 (?:[A-Za-z]\.)+          # Match abbreviations, e.g., U.S.A.
                 |\d+(?:\.\d+)?%?         # Match numbers, including percentages
@@ -141,7 +141,7 @@ def string_tokenizer(text: str) -> List[str]:
     else:
         try:
             _wordlist = tokenize_and_filter(text)
-        except Exception:
+        except Exception:  # safety net: tokenizer uses hardcoded regex, should not raise
             logger.warning('Tokenize words by spaces.')
             _wordlist = text.split()
     _wordlist_res = []
@@ -169,7 +169,8 @@ def split_text_into_keywords(text: str) -> List[str]:
 def parse_keyword(text):
     try:
         res = json5.loads(text)
-    except Exception:
+    except ValueError:
+        # json5.JSONDecodeError is a subclass of ValueError
         return split_text_into_keywords(text)
 
     import snowballstemmer
@@ -191,6 +192,7 @@ def parse_keyword(text):
         split_wordlist = split_text_into_keywords(res['text'])
         wordlist += split_wordlist
         return wordlist
-    except Exception:
-        # TODO: This catch is too broad.
+    except (TypeError, KeyError, AttributeError):
+        # res is not a dict (TypeError), missing 'text' key (KeyError),
+        # or a keyword entry is not a string (AttributeError on .lower())
         return split_text_into_keywords(text)
