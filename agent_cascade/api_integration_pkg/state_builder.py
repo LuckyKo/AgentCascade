@@ -960,7 +960,9 @@ def serialize_message(
         # multi-turn echo. It is NOT char-counted by _get_msg_reasoning (opaque, billed by the
         # provider as reasoning tokens, not visible text) and NOT added to the streaming-dedup
         # fingerprint (it does not change mid-stream).
-        for k in ['role', 'content', 'name', 'function_call', 'reasoning_content', 'reasoning_blocks']:
+        # thought_signature: Gemini per-tool-call signature — same class as reasoning_blocks here
+        # (opaque, not char-counted, not in the dedup fingerprint); preserve for parity (BUG_0543).
+        for k in ['role', 'content', 'name', 'function_call', 'reasoning_content', 'reasoning_blocks', 'thought_signature']:
             val = getattr(msg, k, None)
             if val is not None:
                 d[k] = val

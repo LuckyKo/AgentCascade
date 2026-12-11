@@ -731,7 +731,8 @@ class BaseChatModel(ABC):
             return '{}'
 
     @staticmethod
-    def _conv_agent_cascade_messages_to_oai(messages: List[Union[Message, Dict]], echo_reasoning_blocks: bool = False):
+    def _conv_agent_cascade_messages_to_oai(messages: List[Union[Message, Dict]], echo_reasoning_blocks: bool = False,
+                                           echo_gemini_thought_signature: bool = False):
         # Lazy import: agent_cascade.agents.__init__ pulls in the whole agent tree (and thus llm);
         # importing it at module load here would be circular. This runs at request time, well after
         # package init, so the import is always resolved from sys.modules. See BUG_0415.
@@ -781,14 +782,32 @@ class BaseChatModel(ABC):
                     # Sanitize arguments to ensure valid JSON string (OpenAI spec requirement)
                     fn_args = BaseChatModel._sanitize_fn_args(msg['function_call'].get('arguments', ''))
 
-                    new_messages[-1]['tool_calls'].append({
+                    new_call = {
                         'id': msg.get('extra', {}).get('function_id', ORPHAN_TOOL_CALL_ID),
                         'type': 'function',
                         'function': {
                             'name': msg['function_call']['name'],
                             'arguments': fn_args
                         }
-                    })
+                    }
+                    # Gemini thought_signature echo (per functionCall part). Gated on the per-endpoint
+                    # flag (default off → strict no-op: non-Gemini endpoints never see an extra_content
+                    # key). Only attach when a real signature was captured — never emit an empty/None one,
+                    # which would itself trigger a 400. The signature must sit on the exact tool_call
+                    # entry that produced it; siblings of a parallel batch carry none (only the first).
+                    if echo_gemini_thought_signature:
+                        sig = msg.get('thought_signature')
+                        if sig:
+                            new_call['extra_content'] = {'google': {'thought_signature': sig}}
+                    new_messages[-1]['tool_calls'].append(new_call)
+                elif echo_gemini_thought_signature:
+                    # Message-level thought_signature (non-functionCall turn; recommended, optional).
+                    # Attach at the merged assistant message level. A functionCall message carries its
+                    # signature on the tool_call entry above, so this branch must skip those (elif).
+                    # Gated on the same flag; absent signature emits NO key.
+                    msg_sig = msg.get('thought_signature')
+                    if msg_sig:
+                        new_messages[-1]['extra_content'] = {'google': {'thought_signature': msg_sig}}
             elif msg['role'] == FUNCTION:
                 # OpenAI spec: tool messages need 'tool_call_id', not 'id'
                 tool_call_id = msg.get('extra', {}).get('function_id', ORPHAN_TOOL_CALL_ID)

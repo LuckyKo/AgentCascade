@@ -737,6 +737,7 @@ def format_as_multimodal_message(
                   content=content,
                   reasoning_content=msg.reasoning_content,
                   reasoning_blocks=msg.reasoning_blocks,
+                  thought_signature=msg.thought_signature,
                   name=msg.name if msg.role == FUNCTION else None,
                   function_call=msg.function_call,
                   extra=msg.extra)

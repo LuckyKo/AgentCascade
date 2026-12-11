@@ -170,6 +170,14 @@ class Message(BaseModelCompatibleDict):
     # (some gateways return multiple reasoning items); the Chat-Completions echo intentionally collapses
     # to the first block (providers return one reasoning item per turn) — deliberate, not a leak.
     reasoning_blocks: Optional[List[ReasoningBlock]] = None
+    # Gemini thought_signature (opaque; echo-gated per-endpoint via supports_thought_signature).
+    # Parallel to reasoning_blocks but per-tool-call and semantically distinct: Gemini thinking
+    # models attach this to a functionCall part and 400 if a prior tool-call is replayed without
+    # it (hard error, vs OpenAI's silent-quality-loss blob). NOT exclude=True: model_dump() forces
+    # exclude_none=True, so an absent signature emits no key (strict "no echo" default) while a
+    # present one survives serialization for replay. Stored 1:1 on the functionCall Message (AC
+    # stores each tool call as its own assistant Message). See BUG_0543.
+    thought_signature: Optional[str] = None
     name: Optional[str] = None
     function_call: Optional[FunctionCall] = None
     extra: Optional[dict] = None
@@ -189,6 +197,7 @@ class Message(BaseModelCompatibleDict):
                  content: Union[str, List[ContentItem]],
                  reasoning_content: Optional[Union[str, List[ContentItem]]] = None,
                  reasoning_blocks: Optional[List[ReasoningBlock]] = None,
+                 thought_signature: Optional[str] = None,
                  name: Optional[str] = None,
                  function_call: Optional[FunctionCall] = None,
                  extra: Optional[dict] = None,
@@ -199,6 +208,7 @@ class Message(BaseModelCompatibleDict):
                          content=content,
                          reasoning_content=reasoning_content,
                          reasoning_blocks=reasoning_blocks,
+                         thought_signature=thought_signature,
                          name=name,
                          function_call=function_call,
                          extra=extra,

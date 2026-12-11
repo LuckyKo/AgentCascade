@@ -257,6 +257,14 @@ def _format_messages_for_summary(target_messages: List[Any]) -> str:
         # tail; blobs on the summarized portion drop with it. Consequence: the reasoning chain
         # RESTARTS at the compression boundary — acceptable, compression already discards exact
         # history and matches the provider's "starts from scratch" fallback (no hard error).
+        # Same for thought_signature (Gemini per-tool-call signature, BUG_0543): it rides on the
+        # kept Message object and is never folded into summary text. LOAD-BEARING caveat vs the
+        # OpenAI blob: if a functionCall message SURVIVES compression, its thought_signature MUST
+        # survive with it — unlike the blob (dropping it = silent quality loss), dropping the
+        # signature on a KEPT functionCall resurfaces the provider 400. This holds automatically
+        # because compression keeps real Message objects intact (it summarizes by replacing a
+        # discarded range with a marker); a summarized-away functionCall drops its signature, which
+        # is fine (that FC is no longer replayed). Do NOT rebuild kept messages via this text path.
         rc = _msg_field_or_extra(msg, 'reasoning_content') or ''
 
         rc_text = _reasoning_to_text(rc)

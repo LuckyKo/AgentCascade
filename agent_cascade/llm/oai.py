@@ -272,6 +272,42 @@ def _extract_reasoning_blocks(reasoning) -> Optional[List[dict]]:
     return blocks or None
 
 
+def _extract_thought_signature(obj) -> Optional[str]:
+    """Extract Gemini's opaque ``thought_signature`` from an assistant message or a
+    tool_call object, or ``None`` when absent.
+
+    Gemini thinking models return it at ``extra_content.google.thought_signature`` —
+    per ``tool_calls[i]`` for functionCall turns (mandatory: replaying a prior tool-call
+    without it returns HTTP 400) and at the message level for plain-text turns (recommended
+    only). The ``openai`` SDK may surface ``extra_content`` as a typed attribute OR only in
+    ``model_extra`` (a future/unknown field), and each nested level may arrive as a plain
+    dict (non-stream / some proxies) or an SDK object (streaming chunks). Try every shape
+    and return the verbatim string; return ``None`` when nothing usable is present so
+    ``model_dump``'s forced ``exclude_none=True`` drops the key — the strict "no echo"
+    default. Never synthesize or truncate: a corrupted signature returns 400.
+    """
+    if obj is None:
+        return None
+
+    def _pick(container, key):
+        return container.get(key) if isinstance(container, dict) else getattr(container, key, None)
+
+    # extra_content may be a typed attr, a plain-dict key (some proxies return raw dicts),
+    # or land only in model_extra (R2 — SDK keeps unknown fields there).
+    extra_content = _pick(obj, 'extra_content')
+    if extra_content is None:
+        model_extra = getattr(obj, 'model_extra', None)
+        if isinstance(model_extra, dict):
+            extra_content = model_extra.get('extra_content')
+    if extra_content is None:
+        return None
+    google = _pick(extra_content, 'google')
+    if google is None:
+        return None
+    sig = _pick(google, 'thought_signature')
+    return sig if isinstance(sig, str) and sig else None
+
+
 def _extract_usage(usage_obj):
     """Extract usage data from an OpenAI/DashScope usage object, including completion_tokens_details.
 
@@ -479,6 +515,16 @@ class TextChatAtOAI(BaseFnCallModel):
         self.supports_encrypted_reasoning = bool(
             self.cfg.get('supports_encrypted_reasoning')
             or self.generate_cfg.get('supports_encrypted_reasoning'))
+
+        # Capability flag for echoing Gemini thought_signature on tool-call parts. DEFAULT OFF →
+        # strict no-op: non-Gemini endpoints never emit the 'extra_content' echo key. Gemini
+        # thinking models (gemini-4-hydrogen etc.) attach an opaque thought_signature to each
+        # functionCall part and return HTTP 400 if a prior tool-call is replayed without it. Opt
+        # in per-endpoint via the config key 'supports_thought_signature' (top-level cfg or
+        # generate_cfg). NOT inferred from model name — explicit opt-in only. See BUG_0543.
+        self.supports_thought_signature = bool(
+            self.cfg.get('supports_thought_signature')
+            or self.generate_cfg.get('supports_thought_signature'))
 
         if api_base and self.model and 'max_input_tokens' not in self.generate_cfg:
             self._detect_context_window(api_base, api_key)
@@ -726,6 +772,10 @@ class TextChatAtOAI(BaseFnCallModel):
                 # Encrypted-reasoning blobs arrive out-of-band from text deltas (the completed
                 # reasoning item is emitted as its own chunk). Accumulate separately.
                 full_reasoning_blocks = None
+                # Gemini message-level thought_signature (non-FC turns; recommended, optional).
+                # Accumulate separately from per-tool-call signatures (those ride on the
+                # full_tool_calls entries directly). See BUG_0543.
+                full_thought_signature = None
                 full_tool_calls = []
                 last_usage = None  # Track most recent usage; may arrive in a chunk without choices
                 _usage_emitted = False
@@ -785,6 +835,13 @@ class TextChatAtOAI(BaseFnCallModel):
                         if new_blocks:
                             full_reasoning_blocks = full_reasoning_blocks or []
                             full_reasoning_blocks.extend(new_blocks)
+                        # Message-level thought_signature (non-FC turn): may arrive on a delta with
+                        # empty content. Keep the FIRST non-empty one verbatim (sig is constant per
+                        # turn), guarded by `is None` below so later deltas don't re-read it.
+                        if full_thought_signature is None:
+                            _delta_sig = _extract_thought_signature(chunk.choices[0].delta)
+                            if _delta_sig:
+                                full_thought_signature = _delta_sig
                         if hasattr(chunk.choices[0].delta, 'tool_calls') and chunk.choices[0].delta.tool_calls:
                             # Track which positions were matched in this chunk to handle parallel tool calls sharing same index
                             _chunk_matched = set()
@@ -795,6 +852,9 @@ class TextChatAtOAI(BaseFnCallModel):
                                 tc_func = getattr(tc, 'function', None)
                                 tc_name = getattr(tc_func, 'name', None) or '' if tc_func else ''
                                 tc_args = getattr(tc_func, 'arguments', None) or '' if tc_func else ''
+                                # Per-tool-call thought_signature may arrive on ANY delta for this
+                                # index — including a continuation delta with empty name/args (R3).
+                                tc_sig = _extract_thought_signature(tc)
 
                                 # Find existing tool call to append to (by ID, then reverse fallback for Grok compat)
                                 matched = None
@@ -846,12 +906,17 @@ class TextChatAtOAI(BaseFnCallModel):
                                     if tc_args:
                                         matched.function_call.arguments = (matched.function_call.arguments or
                                                                            '') + tc_args
+                                    # Signature may arrive on a later continuation delta for the
+                                    # same index — attach when present (never overwrite with None).
+                                    if tc_sig:
+                                        matched.thought_signature = tc_sig
                                 else:
                                     new_idx = len(full_tool_calls)
                                     full_tool_calls.append(
                                         Message(role=ASSISTANT,
                                                 content='',
                                                 function_call=FunctionCall(name=tc_name, arguments=tc_args),
+                                                thought_signature=tc_sig,
                                                 extra={'function_id': tc_id or f'call_{new_idx}'}))
                                     # Mark the newly created entry so subsequent deltas in this chunk
                                     # won't merge into it (parallel tool calls should stay separate)
@@ -874,6 +939,7 @@ class TextChatAtOAI(BaseFnCallModel):
                                         content=full_response,
                                         reasoning_content=full_reasoning_content,
                                         reasoning_blocks=full_reasoning_blocks,
+                                        thought_signature=full_thought_signature,
                                         extra=extra))
                         if full_tool_calls:
                             for tc in full_tool_calls:
@@ -904,6 +970,7 @@ class TextChatAtOAI(BaseFnCallModel):
                                     content=full_response,
                                     reasoning_content=full_reasoning_content,
                                     reasoning_blocks=full_reasoning_blocks,
+                                    thought_signature=full_thought_signature,
                                     extra=extra))
                     if full_tool_calls:
                         for tc in full_tool_calls:
@@ -1024,6 +1091,7 @@ class TextChatAtOAI(BaseFnCallModel):
                         Message(role=ASSISTANT,
                                 content='',
                                 function_call=FunctionCall(name=tc_name, arguments=tc_args),
+                                thought_signature=_extract_thought_signature(tc),
                                 extra={'function_id': tc_id}))
                 # Also include content/reasoning if present alongside tool_calls
                 reasoning = getattr(msg, 'reasoning_content', None) or ''
@@ -1034,6 +1102,7 @@ class TextChatAtOAI(BaseFnCallModel):
                                           content=content,
                                           reasoning_content=reasoning,
                                           reasoning_blocks=reasoning_blocks,
+                                          thought_signature=_extract_thought_signature(msg),
                                           extra=extra))
             else:
                 # No tool_calls — standard text response
@@ -1043,6 +1112,7 @@ class TextChatAtOAI(BaseFnCallModel):
                             content=msg.content or '',
                             reasoning_content=reasoning,
                             reasoning_blocks=reasoning_blocks,
+                            thought_signature=_extract_thought_signature(msg),
                             extra=extra))
             return result
         except OpenAIError as ex:
@@ -1080,7 +1150,9 @@ class TextChatAtOAI(BaseFnCallModel):
         messages = [format_as_text_message(msg, add_upload_info=False) for msg in messages]
         messages = [msg.model_dump() for msg in messages]
         messages = self._conv_agent_cascade_messages_to_oai(
-            messages, echo_reasoning_blocks=self.supports_encrypted_reasoning)
+            messages,
+            echo_reasoning_blocks=self.supports_encrypted_reasoning,
+            echo_gemini_thought_signature=self.supports_thought_signature)
 
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(f'LLM Input: \n{pformat(messages, indent=2)}')

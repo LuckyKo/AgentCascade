@@ -431,8 +431,9 @@ class AgentInstanceLogger:
         msg_dict = {}
         # reasoning_blocks: provider encrypted-reasoning blobs (opaque). The Pydantic (model_dump)
         # and dict branches above already carry it; add it here for parity so non-Pydantic message
-        # objects don't silently drop the blob.
-        for k in ['role', 'content', 'name', 'function_call', 'extra', 'timestamp', 'reasoning_blocks']:
+        # objects don't silently drop the blob. Same for thought_signature (Gemini per-tool-call
+        # signature, BUG_0543) — preserve it on the generic-object fallback too.
+        for k in ['role', 'content', 'name', 'function_call', 'extra', 'timestamp', 'reasoning_blocks', 'thought_signature']:
             if hasattr(message, k):
                 val = getattr(message, k)
                 if val is not None:
