@@ -21,6 +21,9 @@ from agent_cascade.engine.system_prompt import (SECTION_ACTIVE_SKILLS, SECTION_A
                                                 upsert_section)
 from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER, Message
 from agent_cascade.log import logger
+from agent_cascade.prompts.dna import (available_agent_types_label, available_agents_header,
+                                       available_mcp_servers_header, arg_caching_pool_text,
+                                       no_agents_available)
 from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
 from agent_cascade.utils.utils import estimate_functions_tokens, msg_field, msg_set
 
@@ -688,7 +691,7 @@ def _build_resources_block(pool, template, instance=None) -> str:
 
     # List available agent types only if this agent can call other agents
     if can_call_agents:
-        content_parts.append('\nAvailable Agent Types (call via call_agent):\n')
+        content_parts.append(available_agent_types_label)
         has_agents = False
         templates_dict = getattr(pool, 'templates', {})
         for name in sorted(templates_dict.keys()):
@@ -698,33 +701,24 @@ def _build_resources_block(pool, template, instance=None) -> str:
                 content_parts.append(f"- **{name}**: {tagline}\n")
                 has_agents = True
         if not has_agents:
-            content_parts.append('- None currently available.\n')
+            content_parts.append(no_agents_available)
 
     # Append Argument Caching Pool instructions only if the feature is enabled
     cache_enabled = getattr(getattr(pool, 'settings', None), 'cache_pool_enabled', True)
     if cache_enabled:
-        content_parts.append(
-            '\n### Advanced Feature: Argument Caching Pool\n'
-            'The system maintains a rolling cache of tool arguments and large outputs (>1000 chars).\n'
-            'Each cached entry is assigned a sequential index N. You can insert any cached entry by using\n'
-            'the placeholder "{USE_CACHED_ENTRY_N}" inside any tool argument value, where N is the cache index.\n'
-            'A single argument value can contain multiple placeholders, e.g.\n'
-            '  content: "I found {USE_CACHED_ENTRY_12} from X and {USE_CACHED_ENTRY_23} from Y."\n'
-            'Each placeholder is independently resolved and replaced with its cached value.\n'
-            'Use system_info to view the current cache pool state. When entries are cached, you will see a [CACHE INFO] notification.'
-        )
+        content_parts.append(arg_caching_pool_text)
 
     # MCP servers enabled in config (single source of truth). Purely additive:
     # returns [] when nothing enabled, so the whole subsection is omitted.
     mcp_lines = _collect_enabled_mcp_lines()
     if mcp_lines:
-        content_parts.append('\n### Available MCP Servers\n')
+        content_parts.append(available_mcp_servers_header)
         content_parts.extend(mcp_lines)
 
     if not content_parts:
         return ''
 
-    return '\n\n## AVAILABLE AGENTS\n' + ''.join(content_parts)
+    return available_agents_header + ''.join(content_parts)
 
 
 _SELF_AUG_SKILL_NAME = 'self-augmentation'

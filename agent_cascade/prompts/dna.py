@@ -19,6 +19,41 @@ from typing import List, Set
 # tracks declared intent.
 DNA_VERSION: str = '1.4.0'
 
+# ── Static Prompt Fragments ──────────────────────────────────────────────────
+# Static (non-dynamic) prompt text that is assembled into the system prompt at
+# runtime by agent_factory.py and engine/helpers._build_resources_block. Kept in
+# dna.py so all LLM-facing text has a single source of truth. Defined LOWERCASE on
+# purpose: _compute_prompt_hash only scans name.isupper() str globals, so these
+# fragments are hash-invisible — moving them does not perturb PROMPT_HASH and
+# requires no DNA_VERSION bump. Preserve leading/trailing newlines exactly; the
+# assembled prompt must stay byte-identical.
+user_approval_system_notice = """
+
+User Approval System:
+- All mutating operations (file write, edit, delete, move, copy) require explicit user approval.
+- When you call a tool like write_file or edit_file, the user will see a prompt and can approve or reject.
+- If rejected, you'll receive the user's reason. Adjust your approach accordingly.
+- Read operations (read_file, list_dir, grep, view_image) are free access.
+"""
+
+available_agents_header = '\n\n## AVAILABLE AGENTS\n'
+
+available_agent_types_label = '\nAvailable Agent Types (call via call_agent):\n'
+
+no_agents_available = '- None currently available.\n'
+
+arg_caching_pool_text = """
+### Advanced Feature: Argument Caching Pool
+The system maintains a rolling cache of tool arguments and large outputs (>1000 chars).
+Each cached entry is assigned a sequential index N. You can insert any cached entry by using
+the placeholder "{USE_CACHED_ENTRY_N}" inside any tool argument value, where N is the cache index.
+A single argument value can contain multiple placeholders, e.g.
+  content: "I found {USE_CACHED_ENTRY_12} from X and {USE_CACHED_ENTRY_23} from Y."
+Each placeholder is independently resolved and replaced with its cached value.
+Use system_info to view the current cache pool state. When entries are cached, you will see a [CACHE INFO] notification."""
+
+available_mcp_servers_header = '\n### Available MCP Servers\n'
+
 # ── Available Tools Registry ────────────────────────────────────────────────
 # Master list of ALL tools that agents can use. Toggle True/False to enable/disable
 # a tool system-wide. Per-agent enable/disable is handled via UI disabled_tools settings.

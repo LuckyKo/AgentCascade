@@ -8,6 +8,7 @@ controlled via the disabled_tools policy, not by which loader function was used.
 """
 
 from agent_cascade.log import logger
+from agent_cascade.prompts.dna import user_approval_system_notice
 from agent_cascade.settings import DEFAULT_WORKSPACE
 from agent_cascade.soul_loader import create_agent_from_soul
 from agent_cascade.tools.code_interpreter import CodeInterpreter
@@ -173,14 +174,7 @@ def register_standard_tools(agent, agent_pool, agent_name: str):
             agent.function_map[name] = instance
 
     # ── User approval system notice ──
-    agent.system_message += """
-
-User Approval System:
-- All mutating operations (file write, edit, delete, move, copy) require explicit user approval.
-- When you call a tool like write_file or edit_file, the user will see a prompt and can approve or reject.
-- If rejected, you'll receive the user's reason. Adjust your approach accordingly.
-- Read operations (read_file, list_dir, grep, view_image) are free access.
-"""
+    agent.system_message += user_approval_system_notice
 
 
 def load_agent(agent_pool, agent_name: str, llm_cfg: dict = None):
