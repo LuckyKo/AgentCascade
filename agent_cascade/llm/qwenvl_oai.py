@@ -233,11 +233,14 @@ class QwenVLChatAtOAI(TextChatAtOAI):
             new_msg = msg.model_dump()
             new_msg['content'] = new_content
             new_messages.append(new_msg)
-        # Pass the Gemini thought_signature echo flag through the override so the per-tool-call
-        # signature is replayed for endpoints using this model_type (BUG_0543). The flag is
-        # inherited from the OAI base; without it the override would silently drop the echo.
+        # Thread BOTH echo flags through the override so the per-tool-call signature (BUG_0543)
+        # and the encrypted-reasoning blob (BUG_0544) are replayed for endpoints using this
+        # model_type. Both flags are inherited from the OAI base; without them the override
+        # would silently drop the echo even when the endpoint opts in.
         new_messages = self._conv_agent_cascade_messages_to_oai(
-            new_messages, echo_gemini_thought_signature=self.supports_thought_signature)
+            new_messages,
+            echo_reasoning_blocks=getattr(self, 'supports_encrypted_reasoning', False),
+            echo_gemini_thought_signature=self.supports_thought_signature)
 
         return new_messages
 

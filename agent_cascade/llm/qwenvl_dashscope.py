@@ -62,7 +62,14 @@ class QwenVLChatAtDS(BaseFnCallModel):
             messages = [msg.model_dump() for msg in messages]
             if messages[-1]['role'] == ASSISTANT:
                 messages[-1]['partial'] = True
-            messages = self._conv_agent_cascade_messages_to_oai(messages)
+            # Thread both echo params (BUG_0544). No instance attr on this class; read from
+            # top-level cfg OR the merged call-time generate_cfg (closure var). Default off → no-op.
+            messages = self._conv_agent_cascade_messages_to_oai(
+                messages,
+                echo_reasoning_blocks=bool(self.cfg.get('supports_encrypted_reasoning')
+                                           or generate_cfg.get('supports_encrypted_reasoning')),
+                echo_gemini_thought_signature=bool(self.cfg.get('supports_thought_signature')
+                                                   or generate_cfg.get('supports_thought_signature')))
             logger.debug(f'LLM Input: \n{pformat(messages, indent=2)}')
             logger.debug(f'LLM Input generate_cfg: \n{generate_cfg}')
             response = dashscope.MultiModalConversation.call(model=self.model,
