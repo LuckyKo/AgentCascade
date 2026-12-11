@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import agent_cascade.engine.helpers as helpers
+from agent_cascade import constants as ac_constants
 from agent_cascade.engine.helpers import _build_resources_block, _get_active_functions_from_template
 from agent_cascade.llm.schema import SYSTEM, Message
 from agent_cascade.tools.base import TOOL_REGISTRY
@@ -356,6 +357,33 @@ class TestBuildResourcesBlockFallback:
         # Should not raise and should include cache pool info (default enabled)
         assert 'Available Agent Types' in result or 'call_agent' in result
 
+    def test_call_agent_disabled_omits_agents_header(self):
+        """When call_agent is absent, the whole resources block is omitted (returns '').
+        The '## AVAILABLE AGENTS' header is the section anchor the placement engine keys on
+        (turn_setup.upsert_section/has_section); emitting content without it would let
+        first-injection re-insert the block every turn. So even though the cache-pool note
+        would otherwise render (cache_pool_enabled=True), a no-call_agent agent gets no block.
+        Contrast: the same template WITH call_agent renders header + cache note."""
+        function_map = {
+            'tool_search': MagicMock(function={'name': 'tool_search'}),
+            'normal_tool': MagicMock(function={'name': 'normal_tool'}),
+        }
+        tmpl = _make_mock_template(llm=None, function_map=dict(function_map))
+        pool = MagicMock()
+        pool.templates = {}
+        pool.settings.cache_pool_enabled = True  # content WOULD render, but gate suppresses it
+
+        result = _build_resources_block(pool, tmpl, instance=None)
+        # No call_agent -> no section anchor -> whole block suppressed (no header, no cache text).
+        assert result == ''
+
+        # Contrast: identical template WITH call_agent -> header + cache note render.
+        function_map['call_agent'] = MagicMock(function={'name': 'call_agent'})
+        tmpl_with = _make_mock_template(llm=None, function_map=function_map)
+        result_with = _build_resources_block(pool, tmpl_with, instance=None)
+        assert '## AVAILABLE AGENTS' in result_with
+        assert 'Argument Caching Pool' in result_with
+
 
 # ──────────────────────────────────────────────
 # BUG_0535: "### Available MCP Servers" subsection in the resources block
@@ -370,13 +398,16 @@ def _write_mcp_cfg(tmp_path, mapping: dict) -> Path:
 
 
 def _mcp_tmpl_and_pool():
-    """Non-empty-block template/pool: call_agent present, cache pool off, no agent
-    templates -> 'Available Agent Types' renders but cache block does not, so the
-    MCP subsection is the variable part under test."""
+    """Non-empty-block template/pool: call_agent + tool_search present, cache pool off,
+    no agent templates -> 'Available Agent Types' renders but cache block does not, so the
+    MCP subsection is the variable part under test. tool_search must be present: the MCP
+    subsection is gated on it (helpers._build_resources_block), so without it the MCP
+    lines would be omitted and these assertions meaningless."""
     tmpl = _make_mock_template(
         llm=None,
         function_map={
             'call_agent': MagicMock(function={'name': 'call_agent'}),
+            'tool_search': MagicMock(function={'name': 'tool_search'}),
             'normal_tool': MagicMock(function={'name': 'normal_tool'}),
         },
     )
@@ -510,6 +541,40 @@ class TestBuildResourcesBlockMcpServers:
 
         assert result == baseline
         assert '### Available MCP Servers' not in result
+
+    def test_tool_search_disabled_omits_mcp_subsection(self, tmp_path, monkeypatch):
+        """The MCP subsection is shown only when the agent can use tool_search to
+        discover those servers. tool_search is present in function_map but hard-disabled
+        (the resolver marks it disabled), so can_use_tool_search is False and the whole
+        '### Available MCP Servers' block is omitted even with an enabled server in config.
+        (Mirrors security/compressor agents, which disable tool_search.)"""
+        cfg = _write_mcp_cfg(tmp_path, {
+            'srv': {'command': 'x', 'args': [], 'enabled': True, 'description': 'does stuff'}})
+        monkeypatch.setattr(helpers, '_mcp_servers_path', lambda: cfg)
+        # tool_search is runtime-registered by agent_factory in production; in an isolated
+        # unit test it is not in TOOL_REGISTRY, and resolve_disabled_tools_for_agent drops
+        # disabled names that are unknown (use-time registry filter). Register it here so the
+        # real resolver chain keeps 'tool_search' in the disabled set.
+        monkeypatch.setattr(
+            ac_constants, 'RUNTIME_REGISTERED_TOOLS',
+            frozenset(ac_constants.RUNTIME_REGISTERED_TOOLS | {'tool_search'}),
+        )
+
+        tmpl = _make_mock_template(
+            llm=MagicMock(generate_cfg={'disabled_tools': ['tool_search']}),
+            function_map={
+                'call_agent': MagicMock(function={'name': 'call_agent'}),
+                'tool_search': MagicMock(function={'name': 'tool_search'}),
+                'normal_tool': MagicMock(function={'name': 'normal_tool'}),
+            },
+        )
+        pool = MagicMock()
+        pool.templates = {}
+        pool.settings.cache_pool_enabled = False
+
+        result = _build_resources_block(pool, tmpl, instance=None)
+        assert '### Available MCP Servers' not in result
+        assert 'srv' not in result
 
 
 # ──────────────────────────────────────────────

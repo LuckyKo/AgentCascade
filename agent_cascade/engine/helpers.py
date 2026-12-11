@@ -688,6 +688,9 @@ def _build_resources_block(pool, template, instance=None) -> str:
     disabled_tools = set(template.function_map.keys()) - {f['name'] for f in active_functions}
 
     can_call_agents = 'call_agent' in template.function_map and 'call_agent' not in disabled_tools
+    # "registered AND not disabled" — a tool absent from function_map yields False, same
+    # two-part pattern as can_call_agents above.
+    can_use_tool_search = 'tool_search' in template.function_map and 'tool_search' not in disabled_tools
 
     # List available agent types only if this agent can call other agents
     if can_call_agents:
@@ -709,13 +712,24 @@ def _build_resources_block(pool, template, instance=None) -> str:
         content_parts.append(arg_caching_pool_text)
 
     # MCP servers enabled in config (single source of truth). Purely additive:
-    # returns [] when nothing enabled, so the whole subsection is omitted.
+    # returns [] when nothing enabled, so the whole subsection is omitted. Shown only
+    # when the agent can actually use tool_search to discover those tools — listing
+    # MCP servers to an agent that cannot load them is noise.
     mcp_lines = _collect_enabled_mcp_lines()
-    if mcp_lines:
+    if mcp_lines and can_use_tool_search:
         content_parts.append(available_mcp_servers_header)
         content_parts.extend(mcp_lines)
 
-    if not content_parts:
+    # The '## AVAILABLE AGENTS' header is not decoration — it is the SECTION ANCHOR the
+    # placement engine (turn_setup.upsert_section / has_section) uses to find and update
+    # this block. Stripping the header while still returning content (cache-pool text is
+    # emitted for every agent, cache_pool_enabled defaults True) means has_section never
+    # matches, so first-injection re-inserts the block every turn (prompt grows + KV bust).
+    # So the whole block is gated on can_call_agents: no call_agent -> nothing to anchor,
+    # return '' (no header, no misplaced wrapper). When can_call_agents is True the agent
+    # types label is already appended above, so content_parts is never empty — no separate
+    # empty-content check needed. See lesson available-agents-header-is-upsert-section-anchor.
+    if not can_call_agents:
         return ''
 
     return available_agents_header + ''.join(content_parts)

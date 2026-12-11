@@ -25,6 +25,7 @@ warm cache-hit, called only after a forced working-set bust. We spy on it.
 """
 
 import json
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -105,7 +106,17 @@ def _fingerprint():
 
 
 def _freeze(inst, pool, engine):
-    """Drive turn 1 to build+inject the block, then freeze (turn 1 forces a rebuild)."""
+    """Drive turn 1 to build+inject the block, then freeze (turn 1 forces a rebuild).
+
+    Adds tool_search to the agent template first: the '### Available MCP Servers'
+    subsection in the resources block is gated on tool_search (the agent must be able to
+    discover the deferred tools it lists), so a test that asserts the MCP block is present
+    must model an agent that can use it. (helpers._build_resources_block gate.)"""
+    tmpl = pool.get_template(inst.agent_class)
+    if 'tool_search' not in tmpl.function_map:
+        _ts = MagicMock()
+        _ts.function = {'name': 'tool_search', 'description': 'tool_search tool', 'parameters': {}}
+        tmpl.function_map['tool_search'] = _ts
     inst._last_config_version = -1
     _drive_setup_turn(engine, inst)
 
