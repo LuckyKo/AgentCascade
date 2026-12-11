@@ -8977,6 +8977,7 @@ if (btnAddEndpoint) {
         api_base: 'http://localhost:1234/v1',
         api_key: 'EMPTY',
         model: '',
+        model_type: 'qwenvl_oai',
         enabled: true,
         max_retries: 2,
         concurrency_limit: -1, // -1 = unlimited (backend default)
