@@ -180,17 +180,6 @@ User Approval System:
 - When you call a tool like write_file or edit_file, the user will see a prompt and can approve or reject.
 - If rejected, you'll receive the user's reason. Adjust your approach accordingly.
 - Read operations (read_file, list_dir, grep, view_image) are free access.
-
-Workspace & Path Reference:
-- ALL file tool paths (read_file, write_file, edit_file, list_dir, grep, etc.) are RELATIVE to the workspace root.
-  Example: to read "src/main.py" within your workspace, use path "src/main.py" (NOT an absolute host path).
-- shell_cmd executes commands with the workspace directory as the working directory.
-- code_interpreter runs Python inside a Docker container where the workspace is mounted at "/workspace/".
-  So a file at "src/main.py" (used by host tools) is available at "/workspace/src/main.py" inside Docker.
-  The container's working directory is /workspace, so relative paths like "src/main.py" also work.
-  Additional mounted folders (if configured) appear as "/extra_rw_N" (writable) and
-  "/extra_ro_N" (read-only). A path mapping file "path_mapping_{kernel_id}.json" in the
-  work_dir lists all mounts with their host paths and access modes — read it to discover available folders.
 """
 
 
