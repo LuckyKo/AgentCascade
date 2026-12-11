@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from functools import partial
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -35,6 +36,54 @@ SESSION_FILES_SUBDIR = 'sessions'
 # On-disk schema version. Bump only on a breaking field change; readers must stay tolerant of
 # older versions (``from_dict`` ignores unknown keys and defaults missing ones).
 SCHEMA_VERSION = 2
+
+
+# ── from_dict field registry (single source of truth for the on-disk field set) ──
+# Fail-soft coercers: each takes (raw, key) and degrades a malformed/missing value to the
+# field's default so one bad value never blanks a whole listing.
+def _coerce_str(raw: Dict[str, Any], key: str, default: str = '') -> str:
+    v = raw.get(key, default)
+    return v if isinstance(v, str) else default
+
+
+def _coerce_list(raw: Dict[str, Any], key: str) -> List[Any]:
+    v = raw.get(key)
+    return list(v) if isinstance(v, list) else []
+
+
+def _coerce_dict(raw: Dict[str, Any], key: str) -> Dict[str, Any]:
+    v = raw.get(key)
+    return dict(v) if isinstance(v, dict) else {}
+
+
+def _coerce_schema_version(raw: Dict[str, Any], key: str) -> int:
+    v = raw.get(key)
+    return v if isinstance(v, int) else SCHEMA_VERSION
+
+
+# One (field_name, coercer) entry per ``SessionFile`` dataclass field, in declaration order.
+# KEEP IN LOCK-STEP with the dataclass fields: a newly-added field needs a matching entry here
+# or it is silently dropped on load (the exact drift this registry exists to prevent).
+_SESSION_FILE_FIELDS: Tuple[Tuple[str, Any], ...] = (
+    ('session_id', _coerce_str),
+    ('agent_class', _coerce_str),
+    ('instance_name', _coerce_str),
+    ('schema_version', _coerce_schema_version),
+    ('display_name', _coerce_str),
+    ('caption', _coerce_str),
+    ('created_at', _coerce_str),
+    ('last_update', _coerce_str),
+    ('active_log_path', _coerce_str),
+    ('chapter_log_paths', _coerce_list),
+    ('parent_instance', _coerce_str),
+    ('stack_state', _coerce_dict),
+    ('working_dir', _coerce_str),
+    ('supervisor', partial(_coerce_str, default='System')),
+    ('extra_work_folders_ro', _coerce_list),
+    ('extra_work_folders_rw', _coerce_list),
+    ('agent_priorities_snapshot', _coerce_dict),
+    ('l2_spine', _coerce_list),
+)
 
 
 def session_files_dir_for_log_dir(log_dir) -> Path:
@@ -118,41 +167,11 @@ class SessionFile:
         """Reconstruct tolerantly from an on-disk dict — unknown keys ignored, missing ones default.
 
         Fail-soft on type mismatches: a malformed list/dict field degrades to the default rather
-        than raising, so one bad value never blanks a whole listing.
+        than raising, so one bad value never blanks a whole listing. The field set is the single
+        module-level ``_SESSION_FILE_FIELDS`` registry (one entry per dataclass field); add the
+        matching registry entry when you add a field, or it is silently dropped on load.
         """
-        def _str(key: str, default: str = '') -> str:
-            v = raw.get(key, default)
-            return v if isinstance(v, str) else default
-
-        def _list(key: str) -> List[Any]:
-            v = raw.get(key)
-            return list(v) if isinstance(v, list) else []
-
-        def _dict(key: str) -> Dict[str, Any]:
-            v = raw.get(key)
-            return dict(v) if isinstance(v, dict) else {}
-
-        sv = raw.get('schema_version', SCHEMA_VERSION)
-        return cls(
-            session_id=_str('session_id'),
-            agent_class=_str('agent_class'),
-            instance_name=_str('instance_name'),
-            schema_version=sv if isinstance(sv, int) else SCHEMA_VERSION,
-            display_name=_str('display_name'),
-            caption=_str('caption'),
-            created_at=_str('created_at'),
-            last_update=_str('last_update'),
-            active_log_path=_str('active_log_path'),
-            chapter_log_paths=_list('chapter_log_paths'),
-            parent_instance=_str('parent_instance'),
-            stack_state=_dict('stack_state'),
-            working_dir=_str('working_dir'),
-            supervisor=_str('supervisor', 'System'),
-            extra_work_folders_ro=_list('extra_work_folders_ro'),
-            extra_work_folders_rw=_list('extra_work_folders_rw'),
-            agent_priorities_snapshot=_dict('agent_priorities_snapshot'),
-            l2_spine=_list('l2_spine'),
-        )
+        return cls(**{name: coercer(raw, name) for name, coercer in _SESSION_FILE_FIELDS})
 
 
 def session_file_path(sessions_dir, session_id: str) -> Path:
