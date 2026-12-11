@@ -110,6 +110,11 @@ def _classify_tool_failure(error: str) -> str:
 # this floor — small deltas are normal prompt variation, not wasted recompute.
 CACHE_MISS_NOISE_FLOOR_TOKENS = 1024
 
+#: Fraction of the prompt that must be cached for classify_cache_hit to count a
+#: call as a hit. Combined with a 1-token minimum, so a trivial overlap on a
+#: large prompt is not mistaken for a real cache hit.
+_CACHE_HIT_MIN_SHARE = 0.05
+
 #: Allow-list for the telemetry session key. The active-stack id is persisted by
 #: session_state_store but originates from user/UI text and is NOT sanitized
 #: upstream, so it is gated through this pattern before it can become a filename
@@ -1243,8 +1248,9 @@ class TelemetryCollector:
 
         Returns:
             "hit"   — a non-trivial share of the prompt was cached.
-                      Floor: ``cached_tokens >= max(1, int(0.05 * prompt_tokens))`` so a
-                      1-token overlap on a large prompt is not counted as a hit.
+                      Floor: ``cached_tokens >= max(1, int(_CACHE_HIT_MIN_SHARE * prompt_tokens))``
+                      (the 5% floor) so a 1-token overlap on a large prompt is not
+                      counted as a hit.
             "miss"  — usage present with a real prompt (prompt_tokens > 0) but no
                       meaningful cached share: ``cached_tokens`` is 0, absent, or below
                       the floor. (A backend that reports usage but omits the field means
@@ -1260,7 +1266,7 @@ class TelemetryCollector:
                 # No prompt reported — cannot meaningfully classify a cache outcome.
                 return None
             ct = int(cached_tokens or 0)  # absent / None → treated as 0 (a miss)
-            floor = max(1, int(0.05 * pt))
+            floor = max(1, int(_CACHE_HIT_MIN_SHARE * pt))
             if ct >= floor:
                 return 'hit'
             return 'miss'
@@ -1394,18 +1400,15 @@ class TelemetryCollector:
                         # move and stay the un-keyed source of truth.
                         cache_key = call.get('cache_key') or ''
                         fp = call.get('config_fingerprint') or ''
-                        if status == 'hit':
-                            self._session_stats['llm_cache_hits'] += 1
-                            if cache_key:
-                                self._ensure_cache_stats(cache_key)['cache_hits'] += 1
-                            elif fp and fp in self._config_stats:
-                                self._config_stats[fp]['cache_hits'] += 1
-                        else:
-                            self._session_stats['llm_cache_misses'] += 1
-                            if cache_key:
-                                self._ensure_cache_stats(cache_key)['cache_misses'] += 1
-                            elif fp and fp in self._config_stats:
-                                self._config_stats[fp]['cache_misses'] += 1
+                        is_hit = (status == 'hit')
+                        bucket = 'cache_hits' if is_hit else 'cache_misses'
+                        session_counter = 'llm_cache_hits' if is_hit else 'llm_cache_misses'
+                        self._session_stats[session_counter] += 1
+                        if cache_key:
+                            self._ensure_cache_stats(cache_key)[bucket] += 1
+                        elif fp and fp in self._config_stats:
+                            self._config_stats[fp][bucket] += 1
+                        if not is_hit:
                             # Retained for the [KV_CACHE_MISS] debug line emitted in
                             # record_llm_call_end.
                             call['cached_tokens'] = int(cached or 0)
