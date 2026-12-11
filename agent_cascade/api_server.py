@@ -4041,6 +4041,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 model_type=data.get('model_type', 'qwenvl_oai'),
                 enabled=data.get('enabled', True),
                 max_retries=data.get('max_retries', 2),
+                extra_body=data.get('extra_body') or {},
             )
             ep_id = router.add_endpoint(ep)
             await _broadcast_state()

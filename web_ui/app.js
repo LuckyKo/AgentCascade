@@ -8028,6 +8028,16 @@ function renderApiEndpoints() {
                 </label>
               </div>
 
+              <!-- Per-endpoint extra_body (raw request-body params) -->
+              <div style="display:flex;gap:8px;margin-top:6px;">
+                <label class="setting-field" style="flex:1;" title="Extra request-body params merged verbatim into the chat/completion POST body, as a JSON object, e.g. {&quot;safety_identifier&quot;:&quot;&lt;token&gt;&quot;}. Empty = nothing extra sent. Rejected on save if not a JSON object.">
+                  <span>Extra Body (JSON)</span>
+                  <input type="text" class="ep-input-extra-body" style="width:100%;font-family:monospace;"
+                         value="${escapeHtml(Object.keys(ep.extra_body ?? {}).length ? JSON.stringify(ep.extra_body) : '')}">
+                  <span class="ep-extra-body-error" style="color:var(--danger);font-size:11px;display:block;min-height:14px;"></span>
+                </label>
+              </div>
+
               <!-- Collapsible Sampling Parameters section (shown/hidden based on custom sampling toggle) -->
              <div class="ep-sampling-section ${epCustomSampling ? '' : 'ep-sampling-hidden'}">
                <div class="ep-sampling-header">Sampling Parameters</div>
@@ -8335,12 +8345,35 @@ function handleApiEndpointBlur(e) {
   _epSet(ep, card, 'frequency_penalty', '.ep-input-frequency-penalty', parseFloat);
   _epSet(ep, card, 'max_tokens', '.ep-input-max-tokens', parseInt);
 
+  // extra_body — parse JSON text; reject malformed / non-object. Must run BEFORE the PUT.
+  const extraBodyInput = card.querySelector('.ep-input-extra-body');
+  if (extraBodyInput) {
+    const errEl = card.querySelector('.ep-extra-body-error');
+    const raw = extraBodyInput.value.trim();
+    let parsed;
+    try {
+      parsed = raw ? JSON.parse(raw) : {};
+    } catch (e) {
+      if (errEl) errEl.textContent = '✕ extra_body: invalid JSON — ' + e.message;
+      return;                       // do not PUT; mirrors app.js:5105-5106
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      if (errEl) errEl.textContent = '✕ extra_body: must be a JSON object, e.g. {"key":"value"}';
+      return;
+    }
+    // Only re-stamp ep.extra_body on an actual value change (the blur→PUT below is unconditional).
+    if (JSON.stringify(parsed) !== JSON.stringify(ep.extra_body ?? {})) {
+      ep.extra_body = parsed;
+    }
+    if (errEl) errEl.textContent = '';
+  }
+
   updateEndpointRest(ep);
 }
 
 function handleApiEndpointKeydown(e) {
   if (e.key !== 'Enter') return;
-  const input = e.target.closest('input.ep-input-name, input.ep-input-base, input.ep-input-key, input.ep-input-model, input.ep-input-retries, input.ep-input-concurrency, input.ep-input-tokens, input.ep-input-base-delay, input.ep-input-max-delay, input.ep-input-rate-limit, input.ep-input-cost-input, input.ep-input-cost-output, input.ep-input-cost-cache-read, input.ep-input-cost-cache-write, input.ep-input-top-k, input.ep-input-min-p, input.ep-input-repeat-penalty, input.ep-input-presence-penalty, input.ep-input-frequency-penalty, input.ep-input-max-tokens');
+  const input = e.target.closest('input.ep-input-name, input.ep-input-base, input.ep-input-key, input.ep-input-model, input.ep-input-retries, input.ep-input-concurrency, input.ep-input-tokens, input.ep-input-base-delay, input.ep-input-max-delay, input.ep-input-rate-limit, input.ep-input-cost-input, input.ep-input-cost-output, input.ep-input-cost-cache-read, input.ep-input-cost-cache-write, input.ep-input-top-k, input.ep-input-min-p, input.ep-input-repeat-penalty, input.ep-input-presence-penalty, input.ep-input-frequency-penalty, input.ep-input-max-tokens, input.ep-input-extra-body');
   if (input) input.blur();
 }
 
@@ -8963,7 +8996,8 @@ if (btnAddEndpoint) {
         state_save_enabled: false,
         audio_enabled: false,
         video_enabled: false,
-        reasoning_effort: 'none'
+        reasoning_effort: 'none',
+        extra_body: {}
       });
 
     sendApiRouterUpdate();
