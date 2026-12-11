@@ -84,7 +84,7 @@ def _has_vision_content(messages: List[Any]) -> bool:
     Mirrors the content-shape probe in tool_execution._has_media, restricted to images.
     """
     for msg in messages or []:
-        content = getattr(msg, 'content', msg) if not isinstance(msg, dict) else msg.get('content')
+        content = _msg_field(msg, 'content', msg)  # msg default preserves the fall-back probe
         if not isinstance(content, list):
             continue
         for item in content:
@@ -111,7 +111,7 @@ def _newest_user_text(messages: List[Any]) -> str:
         role = msg.get('role') if isinstance(msg, dict) else getattr(msg, 'role', '')
         if role != 'user':
             continue
-        content = msg.get('content') if isinstance(msg, dict) else getattr(msg, 'content', '')
+        content = _msg_field(msg, 'content', '')
         if isinstance(content, str):
             return content
         if isinstance(content, list):
@@ -135,7 +135,7 @@ def _estimate_input_tokens(messages: List[Any]) -> int:
     """Rough char-based token estimate of the message payload (matches llm_call.py pattern)."""
     total = 0
     for msg in messages or []:
-        content = msg.get('content') if isinstance(msg, dict) else getattr(msg, 'content', '')
+        content = _msg_field(msg, 'content', '')
         if isinstance(content, str):
             total += len(content)
         elif isinstance(content, list):
@@ -155,7 +155,7 @@ def _char_len(msg: Any) -> int:
     str content → len(content); anything else (list / None) → repr length, so turn-size
     buckets never depend on content shape.
     """
-    content = msg.get('content') if isinstance(msg, dict) else getattr(msg, 'content', '')
+    content = _msg_field(msg, 'content', '')
     if isinstance(content, str):
         return len(content)
     return len(str(content or ''))
@@ -225,7 +225,7 @@ def _history_component(messages: List[Any]) -> float:
     # 1) Newest tool-result only decides the ERROR signal (bounded — not whole history).
     for m in reversed(msgs):
         if _role(m) == 'tool':
-            content = m.get('content') if isinstance(m, dict) else getattr(m, 'content', '')
+            content = _msg_field(m, 'content', '')
             if isinstance(content, str) and content.startswith('ERROR:'):
                 return 0.9
             break
