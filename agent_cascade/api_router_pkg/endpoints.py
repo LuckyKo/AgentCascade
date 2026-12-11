@@ -6,7 +6,7 @@ Moved verbatim from api_router.py (Phase 3a pure-move refactor).
 import json
 import sys
 import uuid
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -195,6 +195,11 @@ class APIEndpoint:
     # support `reasoning_effort` (e.g., OpenAI o1/o3); others ignore it or 400.
     reasoning_effort: str = 'none'
 
+    # Extra request-body params merged verbatim into the chat/completion POST body
+    # (e.g. {"safety_identifier": "<stable-opaque-token>"} for providers that require it).
+    # Empty/absent = nothing extra sent (byte-identical to today). Accepts a dict or a JSON string.
+    extra_body: dict = field(default_factory=dict)
+
     # ── Cost / pricing (accounting-only, per 1M tokens in USD) ─────────────
     # Used ONLY to compute session spend for the telemetry cost line; never sent
     # to the provider. All 0.0 = unpriced (feature is off for this endpoint and
@@ -241,6 +246,24 @@ class APIEndpoint:
         effort = str(self.reasoning_effort or 'none')
         if effort in REASONING_EFFORT_VALUES and effort != 'none':
             cfg['reasoning_effort'] = 'high' if effort == 'xhigh' else effort
+
+        # Extra request-body params (e.g. {"safety_identifier": "..."} for providers that
+        # require it). Emitted independently of custom sampling, like reasoning_effort.
+        # Only when non-empty → endpoints without it stay byte-identical to today. Accepts a
+        # dict or a JSON string (update_endpoint stores whatever the PUT sends with no coercion,
+        # so normalize defensively; the wire value must always be a dict).
+        if self.extra_body:
+            eb = self.extra_body
+            if isinstance(eb, str):
+                try:
+                    eb = json.loads(eb)
+                except ValueError as e:
+                    logger.warning(
+                        f"[endpoints] endpoint '{self.name}': "
+                        f"extra_body is not valid JSON, ignoring: {e}")
+                    eb = None
+            if isinstance(eb, dict) and eb:
+                cfg['extra_body'] = eb
 
         if self.use_custom_sampling:
             # Only include non-zero sampler params (zero = "use default")
