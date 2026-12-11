@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import os
 import re
+import hashlib
 from typing import List, Optional
 
 from agent_cascade.agent_instance import AgentInstance
-from agent_cascade.engine.helpers import _build_resources_block, _build_session_metadata
+from agent_cascade.engine.helpers import (_build_resources_block, _build_session_metadata,
+                                          _collect_enabled_mcp_lines)
 from agent_cascade.engine.system_prompt import (SECTION_ACTIVE_SKILLS, SECTION_AVAILABLE_AGENTS,
                                                 SECTION_SESSION_METADATA,
                                                 SECTION_TRUST_BOUNDARY as _TRUST_BOUNDARY_HEADING,
@@ -51,6 +53,16 @@ def _resolve_untrusted_wrapper_flag(pool) -> bool:
         return False
     val = getattr(pool_settings, 'untrusted_tool_output_wrapper', False)
     return val if isinstance(val, bool) else False
+
+
+def _mcp_lines_fingerprint(lines: List[str]) -> str:
+    """Short stable fingerprint of the rendered enabled-MCP lines.
+
+    The lines from ``_collect_enabled_mcp_lines()`` already end in ``'\\n'``, so
+    ``''.join`` is exact and drops any delimiter concern. Empty list → a stable
+    hash of the empty string, so "no servers → no servers" is correctly a no-op.
+    """
+    return hashlib.sha256(''.join(lines).encode('utf-8')).hexdigest()[:16]
 
 
 class TurnSetupMixin:
@@ -182,6 +194,59 @@ class TurnSetupMixin:
         _effective = _resolve_untrusted_wrapper_flag(self.pool)
         settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER = _effective
         return _effective
+
+    def _reconcile_mcp_resources_block(self, instance: AgentInstance, inst_name: str,
+                                       conv: List[Message], template) -> None:
+        """Targeted, freeze-bypassing re-injection of the ## AVAILABLE AGENTS block
+        when the MCP enabled-set/tool-set changed.
+
+        Runs ABOVE the working-set cache gate in ``_setup_turn`` (same reason as
+        ``_refresh_untrusted_wrapper_runtime``), so warm-cache + frozen sessions
+        see an MCP change without rebuilding for any other reason. No-op
+        (byte-identical, no cache bust) when the MCP surface is unchanged. Not to
+        be merged into ``_refresh_system_prompt``: that is only reached on a
+        working-set miss and its block refresh is freeze-gated.
+        """
+        if not conv:
+            return
+        m0 = conv[0]
+        if (m0.get('role') if isinstance(m0, dict) else getattr(m0, 'role', '')) != SYSTEM:
+            return
+        m0_content = m0.get('content', '') if isinstance(m0, dict) else getattr(m0, 'content', '')
+        if not isinstance(m0_content, str):
+            return
+
+        fp = _mcp_lines_fingerprint(_collect_enabled_mcp_lines())  # pure, fail-soft
+        if fp == instance._last_seen_mcp_fp:
+            return                                                  # fast KV-safe path (incl. no-op push)
+
+        # Only touch an EXISTING block. A missing block is owned by the first-injection
+        # self-heal in _refresh_system_prompt (which places it before ## Active Skills via
+        # insert_before_section); upsert without that insert= would mis-place it.
+        if not has_section(m0_content, SECTION_AVAILABLE_AGENTS):
+            instance._last_seen_mcp_fp = fp   # stamp so the upcoming first-injection turn is not re-churned
+            return
+
+        fresh_block = _build_resources_block(self.pool, template, instance)   # same pure builder
+        # _build_resources_block returns '' when template/function_map is unavailable;
+        # upsert_section would then leave content unchanged, so we must NOT stamp the
+        # marker for content that was never rendered (a false "current"). Leave it stale
+        # so we retry next turn when the template is healthy.
+        if not fresh_block:
+            return
+        new_content = upsert_section(m0_content, SECTION_AVAILABLE_AGENTS, fresh_block)
+        if new_content != m0_content:
+            # Direct in-place write (NOT edit_message_in_place, which raises on frozen).
+            # This intentionally bypasses the logger's in-memory history[0] refresh (that
+            # only runs in _refresh_system_prompt on a detected change) — log-observability
+            # only; conv[0] (what the LLM actually sees) is written correctly here.
+            if isinstance(m0, dict):
+                m0['content'] = new_content
+            else:
+                m0.content = new_content
+            instance._last_config_version = -1   # house idiom: force ONE working-set rebuild so LLM sees it
+            logger.info('[MCP_RECONCILE] re-injected AVAILABLE AGENTS block for %s (MCP surface changed)', inst_name)
+        instance._last_seen_mcp_fp = fp
 
     def _refresh_system_prompt(self, instance: AgentInstance, inst_name: str,
                                conv: List[Message], template) -> None:
@@ -393,6 +458,16 @@ class TurnSetupMixin:
         """
         inst_name = instance.instance_name
 
+        # Load the agent template ONCE above the working-set cache gate. Hoisted here
+        # (it used to be fetched only in the rebuild branch below) so the targeted MCP
+        # reconcile and _refresh_system_prompt share a single lookup. Neither intervening
+        # call below (_restore_turn_state, _refresh_untrusted_wrapper_runtime) rebuilds
+        # pool.templates or mutates instance.agent_class, so this reference stays valid.
+        # Caveat: get_template itself may do an mtime-based staleness reload
+        # (config_persist.py:607-609), so warm turns now exercise a per-turn stat /
+        # possible-reload path (harmless; the within-turn validity claim still holds).
+        template = self.pool.get_template(instance.agent_class)
+
         conv = self._restore_turn_state(instance, inst_name)
         if conv is None:
             return None, None, None
@@ -403,6 +478,12 @@ class TurnSetupMixin:
         # working set rebuilds. Idempotent with the call inside _refresh_system_prompt.
         self._refresh_untrusted_wrapper_runtime()
 
+        # BUG_0535 follow-up: MCP config (config/mcp_servers.json) is NOT covered by
+        # pool._config_version, so an MCP toggle/edit never rebuilds, and the frozen
+        # gate in _refresh_system_prompt blocks the block refresh. Do a targeted
+        # re-injection ABOVE the working-set cache gate so warm-cache + frozen turns see it.
+        self._reconcile_mcp_resources_block(instance, inst_name, conv, template)
+
         cached = self._get_or_extend_working_set(instance, inst_name)
         if cached is not None:
             return cached
@@ -410,9 +491,6 @@ class TurnSetupMixin:
         # Cache miss or config change - rebuild from pool (Fix 3: promoted to
         # INFO for visibility)
         logger.info(f"[CACHE_REBUILD] Rebuilding working set for {inst_name} (conv_len={len(conv)})")
-
-        # Load template to get system message if needed
-        template = self.pool.get_template(instance.agent_class)
 
         self._refresh_system_prompt(instance, inst_name, conv, template)
 

@@ -494,6 +494,13 @@ class AgentInstance:
     _saved_agent_priorities: Optional[dict] = None
     _cached_llm_messages: List[Message] = field(default_factory=list)  # Sliced working set for LLM
     _last_config_version: int = field(default=-1)  # Pool config version at last rebuild
+    # Fingerprint of the MCP enabled-set/tool-set last rendered into the
+    # '### Available MCP Servers' subsection of conversation[0]. None = unknown
+    # vintage (force the first reconcile to re-stamp). Not reset by
+    # reset_conversation/rebuild_conversation: those already force a working-set
+    # rebuild and the next reconcile re-syncs. See
+    # engine.turn_setup.TurnSetupMixin._reconcile_mcp_resources_block.
+    _last_seen_mcp_fp: Optional[str] = field(default=None)
     _system_prompt_frozen: bool = field(
         default=False)  # True after first successful _setup_turn; conversation[0] is immutable
     # Soul-body staleness marker for the "refresh souls" feature (see pool.refresh_agents /
