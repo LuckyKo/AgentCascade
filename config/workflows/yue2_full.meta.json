@@ -1,0 +1,7 @@
+{
+  "description": "text→music (YuE2) — pass overrides.style + overrides.lyrics",
+  "style_node": "22",
+  "style_field": "style",
+  "lyrics_node": "22",
+  "lyrics_field": "lyrics"
+}

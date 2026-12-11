@@ -195,6 +195,26 @@ def _load_workflow(workflow_path: str) -> dict:
     return workflow
 
 
+def _load_workflow_meta(workflow_path: str) -> dict:
+    """Load the ``.meta.json`` sidecar for a workflow.
+
+    Returns ``{}`` when the sidecar is absent or unreadable.  The sidecar
+    carries optional fields such as ``prompt_node``, ``prompt_field``,
+    ``negative_field`` that tell ``_inject_params`` exactly where to write
+    the prompt without relying on auto-detection.
+    """
+    path = Path(workflow_path)
+    meta_path = path.with_name(path.stem + '.meta.json')
+    if not meta_path.exists():
+        return {}
+    try:
+        with open(meta_path, 'r', encoding='utf-8') as f:
+            meta = json.load(f)
+        return meta if isinstance(meta, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
 def _list_workflows(workflow_dir: str) -> List[dict]:
     """Return available workflows as ``[{'name': ..., 'path': ...}, ...]``.
 
@@ -227,13 +247,20 @@ def _list_sdcpp_configs(config_dir: str) -> List[dict]:
 
 def _inject_params(workflow: dict, prompt: str, negative_prompt: str = '',
                    width: Optional[int] = None, height: Optional[int] = None,
-                   seed: Optional[int] = None) -> Tuple[dict, List[str]]:
+                   seed: Optional[int] = None,
+                   prompt_config: Optional[dict] = None) -> Tuple[dict, List[str]]:
     """Inject generation parameters into a ComfyUI workflow (mutates in place).
 
     Handles the two observed workflow shapes:
       * direct integer dims + CLIPTextEncode nodes (zimg_turbo pattern)
       * PrimitiveStringMultiline prompt + node-reference dims via PrimitiveInt
         (flux2 pattern)
+
+    ``prompt_config`` (optional, from the ``.meta.json`` sidecar) can pin
+    the prompt to a specific node/field so custom text-encode nodes work
+    without code changes::
+
+        {"prompt_node": "5", "prompt_field": "prompt", "negative_field": "negative_prompt"}
 
     Returns ``(workflow, report)`` where ``report`` lists what was injected.
     Raises ValueError if the positive prompt could not be placed anywhere.
@@ -242,6 +269,27 @@ def _inject_params(workflow: dict, prompt: str, negative_prompt: str = '',
         seed = random.randint(0, 2**32 - 1)  # ComfyUI uses 32-bit unsigned seeds
 
     report: List[str] = []
+
+    # 0. Explicit prompt_config from the .meta.json sidecar (highest priority).
+    positive_node_id = None
+    negative_field_override = None
+    negative_node_override = None
+    if prompt_config:
+        pn = prompt_config.get('prompt_node')
+        pf = prompt_config.get('prompt_field', 'prompt')
+        nf = prompt_config.get('negative_field')
+        nn = prompt_config.get('negative_node')
+        if pn is not None:
+            target_node = workflow.get(str(pn))
+            if target_node is not None:
+                target_node['inputs'][pf] = prompt
+                positive_node_id = str(pn)
+                negative_field_override = nf
+                negative_node_override = nn
+                ct = target_node.get('class_type', 'unknown')
+                report.append(f"prompt → {pn} ({ct}, via meta)")
+            else:
+                report.append(f"meta prompt_node '{pn}' not in workflow — falling back to auto-detect")
 
     # 1. Collect candidate text nodes in document order.
     clip_nodes = []   # (node_id, node) — CLIPTextEncode with a "text" input
@@ -256,42 +304,81 @@ def _inject_params(workflow: dict, prompt: str, negative_prompt: str = '',
         elif ct == 'PrimitiveStringMultiline' and 'value' in inputs:
             prim_nodes.append((node_id, node))
 
-    # 2. Inject the positive prompt.
-    # Priority: PrimitiveStringMultiline (flux2 pattern), else first CLIPTextEncode
-    # that already carries non-empty text (the positive slot), else the first one.
-    positive_node_id = None
-    if prim_nodes:
-        nid, node = prim_nodes[0]
-        node['inputs']['value'] = prompt
-        positive_node_id = nid
-        report.append(f"prompt → {nid} (PrimitiveStringMultiline)")
-    elif clip_nodes:
-        target = None
-        for nid, node in clip_nodes:
-            if node['inputs']['text']:  # non-empty ⇒ likely the positive slot
-                target = (nid, node)
-                break
-        if target is None:
-            target = clip_nodes[0]
-        positive_node_id = target[0]
-        target[1]['inputs']['text'] = prompt
-        report.append(f"prompt → {positive_node_id} (CLIPTextEncode)")
+    # 2. Inject the positive prompt (auto-detect, only if step 0 didn't place it).
+    if positive_node_id is None:
+        # Priority: PrimitiveStringMultiline (flux2 pattern), else first CLIPTextEncode
+        # that already carries non-empty text (the positive slot), else the first one.
+        if prim_nodes:
+            nid, node = prim_nodes[0]
+            node['inputs']['value'] = prompt
+            positive_node_id = nid
+            report.append(f"prompt → {nid} (PrimitiveStringMultiline)")
+        elif clip_nodes:
+            target = None
+            for nid, node in clip_nodes:
+                if node['inputs']['text']:  # non-empty ⇒ likely the positive slot
+                    target = (nid, node)
+                    break
+            if target is None:
+                target = clip_nodes[0]
+            positive_node_id = target[0]
+            target[1]['inputs']['text'] = prompt
+            report.append(f"prompt → {positive_node_id} (CLIPTextEncode)")
+
+        # 2b. Fallback: custom text-encode nodes with a "prompt" string field
+        # (e.g., TextEncodeQwenImage21, future custom nodes).
+        if positive_node_id is None:
+            for node_id, node in workflow.items():
+                if not isinstance(node, dict):
+                    continue
+                inputs = node.get('inputs', {}) or {}
+                if 'prompt' in inputs and isinstance(inputs['prompt'], str):
+                    inputs['prompt'] = prompt
+                    positive_node_id = node_id
+                    ct = node.get('class_type', 'unknown')
+                    report.append(f"prompt → {node_id} ({ct})")
+                    break
 
     if positive_node_id is None:
         raise ValueError(
-            'Could not inject prompt into workflow. No CLIPTextEncode or '
-            'PrimitiveStringMultiline nodes found — check the workflow format.'
+            'Could not inject prompt into workflow. No CLIPTextEncode, '
+            'PrimitiveStringMultiline, or custom prompt-field nodes found '
+            '— check the workflow format.'
         )
 
-    # 3. Inject the negative prompt (a CLIPTextEncode that is NOT the positive one).
+    # 3. Inject the negative prompt.
     if negative_prompt:
         placed = False
-        for nid, node in clip_nodes:
-            if nid != positive_node_id:
-                node['inputs']['text'] = negative_prompt
-                report.append(f"negative → {nid} (CLIPTextEncode)")
+        # 3a. Meta-specified negative node/field.
+        if negative_node_override and negative_field_override:
+            neg_node = workflow.get(str(negative_node_override))
+            if neg_node and negative_field_override in (neg_node.get('inputs', {}) or {}):
+                neg_node['inputs'][negative_field_override] = negative_prompt
+                report.append(f"negative → {negative_node_override} ({negative_field_override}, via meta)")
                 placed = True
-                break
+        if not placed and negative_field_override and positive_node_id:
+            pos_node = workflow.get(positive_node_id)
+            if pos_node and negative_field_override in (pos_node.get('inputs', {}) or {}):
+                pos_node['inputs'][negative_field_override] = negative_prompt
+                report.append(f"negative → {positive_node_id} ({negative_field_override}, via meta)")
+                placed = True
+        # 3b. Standard: a secondary CLIPTextEncode node.
+        if not placed:
+            for nid, node in clip_nodes:
+                if nid != positive_node_id:
+                    node['inputs']['text'] = negative_prompt
+                    report.append(f"negative → {nid} (CLIPTextEncode)")
+                    placed = True
+                    break
+        # 3c. Custom nodes: a "negative_prompt" string field on the same node.
+        if not placed and positive_node_id:
+            pos_node = workflow.get(positive_node_id)
+            if pos_node:
+                pos_inputs = pos_node.get('inputs', {}) or {}
+                if 'negative_prompt' in pos_inputs and isinstance(pos_inputs['negative_prompt'], str):
+                    pos_inputs['negative_prompt'] = negative_prompt
+                    report.append(f"negative → {positive_node_id} (negative_prompt field)")
+                    placed = True
         if not placed:
             logger.debug(
                 'image_gen: negative prompt ignored — no secondary CLIPTextEncode node found'
@@ -1026,6 +1113,7 @@ class ImageGen(BaseTool):
         # the model unloaded with state saved.
         try:
             workflow = _load_workflow(workflow_path)
+            meta = _load_workflow_meta(workflow_path)
         except FileNotFoundError as e:
             available = _list_workflows(config.get('workflow_dir', ''))
             names = ', '.join(w['name'] for w in available) if available else 'none'
@@ -1041,6 +1129,7 @@ class ImageGen(BaseTool):
                 width=params.get('width'),
                 height=params.get('height'),
                 seed=params.get('seed'),
+                prompt_config=meta,
             )
             # Optional non-destructive cfg/steps override on KSampler-family nodes.
             # A true no-op (writes nothing) when both guidance and steps are None, so

@@ -1,3 +1,5 @@
 {
-  "description": "text→image (30s) — best overall quality: photorealism (skin, hands), artistic/stylized (Ghibli, watercolor), text rendering; use when quality matters over speed"
+  "description": "text→image (30s) — best overall quality: photorealism (skin, hands), artistic/stylized (Ghibli, watercolor), text rendering; use when quality matters over speed",
+  "prompt_node": "76",
+  "prompt_field": "value"
 }

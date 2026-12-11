@@ -1,0 +1,7 @@
+{
+  "description": "image→video (Wan2.2 14B i2v) — pass reference_file as the FIRST FRAME",
+  "prompt_node": "129_93",
+  "prompt_field": "text",
+  "negative_node": "129_89",
+  "negative_field": "text"
+}

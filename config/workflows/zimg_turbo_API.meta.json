@@ -1,3 +1,7 @@
 {
-  "description": "text→image (32-38s) — solid general-purpose; slightly muted palette; no clear advantage over moss (faster) or flux2 (better quality)"
+  "description": "text→image (32-38s) — solid general-purpose; slightly muted palette; no clear advantage over moss (faster) or flux2 (better quality)",
+  "prompt_node": "6",
+  "prompt_field": "text",
+  "negative_node": "7",
+  "negative_field": "text"
 }

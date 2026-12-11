@@ -121,24 +121,24 @@ def save_image_to_media(
     """Save an image to the media directory and return its absolute path.
 
     Opens the image from a file path, bytes, or BytesIO buffer. Resizes if the
-    shorter dimension exceeds max_short_side, converts to RGB (handling transparency),
-    and saves as JPEG. Checks final file size against max_file_size_mb.
+    shorter dimension exceeds max_short_side, preserves alpha channels (RGBA),
+    and saves as PNG. Checks final file size against max_file_size_mb.
 
     Args:
         image_source: File path (str/Path), raw bytes, or BytesIO containing image data.
         source_name: Optional hint for logging; not used in filename for safety.
         max_short_side: Resize if shorter dimension exceeds this value. Uses LANCZOS.
-        quality: JPEG quality 0-1.
+        quality: Legacy param (unused for PNG; kept for API compat).
         max_file_size_mb: Maximum allowed file size after encoding.
 
     Returns:
-        Absolute path to saved .jpg file with forward slashes.
+        Absolute path to saved .png file with forward slashes.
 
     Raises:
         MediaStorageError: If any step fails (open, resize, encode, write, size check).
     """
     images_dir = get_images_dir()
-    filename = _generate_media_filename('img', 'jpg')
+    filename = _generate_media_filename('img', 'png')
     dest_path = Path(images_dir) / filename
 
     try:
@@ -166,20 +166,15 @@ def save_image_to_media(
         if new_size != (width, height):
             image = image.resize(new_size, resample=Image.Resampling.LANCZOS)
 
-        # Convert to RGB for JPEG compatibility (handles RGBA, LA, P modes with transparency)
-        if image.mode in ('RGBA', 'LA', 'P'):
-            # Composite onto white background to preserve visible content of transparent areas
-            rgb_image = Image.new('RGB', image.size, (255, 255, 255))
-            if image.mode == 'P':
-                image = image.convert('RGBA')
-            rgb_image.paste(image, mask=image.split()[-1] if image.mode in ('RGBA', 'LA') else None)
-            image = rgb_image
-        elif image.mode != 'RGB':
+        # Preserve alpha channels (RGBA/PA); convert other modes to RGB.
+        if image.mode in ('LA', 'P', 'L', '1'):
+            image = image.convert('RGBA')
+        elif image.mode != 'RGBA' and image.mode != 'RGB':
             image = image.convert('RGB')
 
-        # Encode to JPEG in memory first (to check size before writing)
+        # Encode to PNG in memory first (preserves alpha; to check size before writing)
         output_buffer = io.BytesIO()
-        image.save(output_buffer, format='JPEG', quality=int(quality * 100))
+        image.save(output_buffer, format='PNG')
         encoded_data = output_buffer.getvalue()
 
         # Check file size limit

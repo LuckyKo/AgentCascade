@@ -1,0 +1,7 @@
+{
+  "description": "moss_SFT_t2i (comfyui)",
+  "prompt_node": "18_17",
+  "prompt_field": "value",
+  "negative_node": "18_5",
+  "negative_field": "text"
+}

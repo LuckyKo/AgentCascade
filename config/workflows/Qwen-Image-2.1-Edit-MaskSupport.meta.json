@@ -1,0 +1,6 @@
+{
+  "description": "image→image editor (20-40s) — Qwen-Image-2.1 with mask support. Produces RGBA PNG output with alpha channels. Capabilities: (1) extract characters/objects from scenes into transparent PNGs, (2) reposition or re-pose characters while maintaining appearance consistency (face, hair, outfit), (3) edit scenes (lighting, add/remove elements, style transfer), (4) character consistency across multiple edits when using the same reference. Best for: sprite/character extraction, VN asset production, compositing pipelines. Pass a reference image via reference_file. Use prompt to describe the desired edit/extraction. Transparent background output is automatic for extraction prompts.",
+  "prompt_node": "5",
+  "prompt_field": "prompt",
+  "negative_field": "negative_prompt"
+}

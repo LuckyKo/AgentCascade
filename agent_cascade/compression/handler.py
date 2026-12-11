@@ -1170,6 +1170,12 @@ class CompressionHandler:
             return
 
         instance._unloaded_mcp_tools.extend(unloaded)
+        # Remove from discovered so tool_search can find them again (they are no longer
+        # "already discovered" — they need to be re-unlocked via a new search).
+        _disc = getattr(instance, '_discovered_mcp_tools', None)
+        if _disc:
+            unloaded_set = set(unloaded)
+            instance._discovered_mcp_tools = [n for n in _disc if n not in unloaded_set]
         # ONE marker line queued onto the next tool result (zero new conversation messages,
         # KV-stable, no prompt-template adjacency hazard). session_io re-derives the unloaded
         # set from this marker when the log is replayed on session reload. MARKER + name list

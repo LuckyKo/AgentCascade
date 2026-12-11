@@ -38,6 +38,7 @@ from .manifest import BackendManifest, FieldSpec
 
 from agent_cascade.tools.image_gen import (
     _load_workflow,
+    _load_workflow_meta,
     _inject_params,
     _inject_sampler_params,
     _comfyui_generate,
@@ -368,6 +369,7 @@ class ComfyUIBackend(MediaBackend):
         # the model unloaded with state saved.
         try:
             workflow = _load_workflow(workflow_path)
+            meta = _load_workflow_meta(workflow_path)
         except FileNotFoundError as e:
             available = _list_workflows(block.get('workflow_dir', ''))
             names = ', '.join(w['name'] for w in available) if available else 'none'
@@ -410,6 +412,7 @@ class ComfyUIBackend(MediaBackend):
                     width=size.get('width'),
                     height=size.get('height'),
                     seed=overrides.get('seed'),
+                    prompt_config=meta,
                 )
                 # Optional non-destructive cfg/steps override on KSampler-family nodes.
                 _, sampler_report = _inject_sampler_params(

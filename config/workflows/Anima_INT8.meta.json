@@ -1,3 +1,7 @@
 {
-  "description": "anime/illustration text→image (~23s) — expressive eyes, soft cel shading, vibrant pastel palette, strong on character portraits; anime-tuned (not photorealistic — use flux2 for realism)"
+  "description": "anime/illustration text→image (~23s) — expressive eyes, soft cel shading, vibrant pastel palette, strong on character portraits; anime-tuned (not photorealistic — use flux2 for realism)",
+  "prompt_node": "60:11",
+  "prompt_field": "text",
+  "negative_node": "60:12",
+  "negative_field": "text"
 }

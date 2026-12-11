@@ -1,0 +1,288 @@
+{
+  "1": {
+    "inputs": {
+      "image": "063804_00001.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "参考图 · 上传或替换"
+    }
+  },
+  "2": {
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ],
+      "alpha": [
+        "1",
+        1
+      ]
+    },
+    "class_type": "JoinImageWithAlpha",
+    "_meta": {
+      "title": "还原参考图的透明通道"
+    }
+  },
+  "3": {
+    "inputs": {
+      "clip_name": "qwen3vl_8b_fp8_scaled.safetensors",
+      "type": "qwen_image",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Qwen3-VL 8B · BF16"
+    }
+  },
+  "4": {
+    "inputs": {
+      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Qwen Image 2.1 VAE · BF16"
+    }
+  },
+  "5": {
+    "inputs": {
+      "prompt": "extract the character from the scene",
+      "negative_prompt": "",
+      "resolution": 1024,
+      "clip": [
+        "3",
+        0
+      ],
+      "images.image_1": [
+        "2",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "TextEncodeQwenImage21",
+    "_meta": {
+      "title": "编辑指令 · Qwen Image 2.1"
+    }
+  },
+  "6": {
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ]
+    },
+    "class_type": "GetImageSize",
+    "_meta": {
+      "title": "读取第一张参考图尺寸"
+    }
+  },
+  "7": {
+    "inputs": {
+      "expression": "max(256, 32 * round(sqrt(1048576 * min(4, max(0.25, a / b))) / 32))",
+      "values.a": [
+        "6",
+        0
+      ],
+      "values.b": [
+        "6",
+        1
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "输出宽度 · 约 1 MP，32 对齐"
+    }
+  },
+  "8": {
+    "inputs": {
+      "expression": "max(256, 32 * round(sqrt(1048576 / min(4, max(0.25, a / b))) / 32))",
+      "values.a": [
+        "6",
+        0
+      ],
+      "values.b": [
+        "6",
+        1
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "输出高度 · 约 1 MP，32 对齐"
+    }
+  },
+  "9": {
+    "inputs": {
+      "width": [
+        "7",
+        1
+      ],
+      "height": [
+        "8",
+        1
+      ],
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage",
+    "_meta": {
+      "title": "目标画布 · 单张"
+    }
+  },
+  "10": {
+    "inputs": {
+      "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Qwen 2.1 · 已融合 step90000 ×1"
+    }
+  },
+  "12": {
+    "inputs": {
+      "device": "auto",
+      "dtype": "default",
+      "model": [
+        "17",
+        0
+      ]
+    },
+    "class_type": "QwenImage21Cache",
+    "_meta": {
+      "title": "参考图 KV 缓存"
+    }
+  },
+  "13": {
+    "inputs": {
+      "max_shift": 0.69,
+      "base_shift": 0.5,
+      "width": [
+        "7",
+        1
+      ],
+      "height": [
+        "8",
+        1
+      ],
+      "model": [
+        "12",
+        0
+      ]
+    },
+    "class_type": "ModelSamplingFlux",
+    "_meta": {
+      "title": "动态 FlowMatch shift · 无终点拉伸"
+    }
+  },
+  "14": {
+    "inputs": {
+      "seed": 12368,
+      "steps": 8,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "13",
+        0
+      ],
+      "positive": [
+        "5",
+        0
+      ],
+      "negative": [
+        "5",
+        1
+      ],
+      "latent_image": [
+        "9",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "Euler · 8 步 · CFG 1"
+    }
+  },
+  "15": {
+    "inputs": {
+      "samples": [
+        "14",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "解码图像"
+    }
+  },
+  "16": {
+    "inputs": {
+      "filename_prefix": "luckyw/Qimg21/qimg_2026_12_11",
+      "images": [
+        "18",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "编辑结果 · PNG"
+    }
+  },
+  "17": {
+    "inputs": {
+      "PowerLoraLoaderHeaderWidget": {
+        "type": "PowerLoraLoaderHeaderWidget"
+      },
+      "lora_1": {
+        "on": true,
+        "lora": "qwen21\\chatrlabs-omni-turbo-8step-fp32.safetensors",
+        "strength": 1
+      },
+      "lora_2": {
+        "on": true,
+        "lora": "qwen21\\NSFW Qwen by TheseAlpacas V2.safetensors",
+        "strength": 0.7
+      },
+      "lora_3": {
+        "on": false,
+        "lora": "qwen21\\qwen-image-2.1_penis_coachbate_preview1.safetensors",
+        "strength": 0.7
+      },
+      "lora_4": {
+        "on": true,
+        "lora": "qwen21\\qwen-image-2.1-fix-1.0-comfy.safetensors",
+        "strength": 0.3
+      },
+      "➕ Add Lora": "",
+      "model": [
+        "10",
+        0
+      ]
+    },
+    "class_type": "Power Lora Loader (rgthree)",
+    "_meta": {
+      "title": "Power Lora Loader (rgthree)"
+    }
+  },
+  "18": {
+    "inputs": {
+      "clear_vram": true,
+      "clear_cache": true,
+      "value": [
+        "15",
+        0
+      ]
+    },
+    "class_type": "FreeMemory",
+    "_meta": {
+      "title": "Free Memory (VRAM + Cache)"
+    }
+  }
+}

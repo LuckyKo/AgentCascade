@@ -299,6 +299,159 @@ class TestInjectParamsFlux2:
         assert wf['11']['inputs']['seed'] == 42
 
 
+class TestInjectParamsCustomPromptField:
+    """Custom text-encode nodes (e.g. TextEncodeQwenImage21) use a 'prompt' field."""
+
+    @staticmethod
+    def _qwen_style_workflow():
+        return {
+            '1': {
+                'class_type': 'LoadImage',
+                'inputs': {'image': 'test.png'},
+            },
+            '5': {
+                'class_type': 'TextEncodeQwenImage21',
+                'inputs': {
+                    'prompt': 'extract the character',
+                    'negative_prompt': '',
+                    'resolution': 1024,
+                    'clip': ['3', 0],
+                    'images.image_1': ['2', 0],
+                    'vae': ['4', 0],
+                },
+            },
+            '14': {
+                'class_type': 'KSampler',
+                'inputs': {
+                    'seed': 12368,
+                    'steps': 8,
+                    'cfg': 1,
+                    'model': ['13', 0],
+                    'positive': ['5', 0],
+                    'negative': ['5', 1],
+                    'latent_image': ['9', 0],
+                },
+            },
+        }
+
+    def test_prompt_injected_into_custom_node(self):
+        wf = self._qwen_style_workflow()
+        _, report = _inject_params(wf, prompt='remove background', seed=7)
+        assert wf['5']['inputs']['prompt'] == 'remove background'
+        assert any('prompt → 5 (TextEncodeQwenImage21)' in r for r in report)
+
+    def test_negative_prompt_injected_into_same_node(self):
+        wf = self._qwen_style_workflow()
+        _, report = _inject_params(wf, prompt='ok', negative_prompt='blurry', seed=7)
+        assert wf['5']['inputs']['prompt'] == 'ok'
+        assert wf['5']['inputs']['negative_prompt'] == 'blurry'
+        assert any('negative → 5 (negative_prompt field)' in r for r in report)
+
+    def test_no_prompt_field_raises(self):
+        """A workflow with no recognizable text node should still raise."""
+        wf = {
+            '1': {'class_type': 'LoadImage', 'inputs': {'image': 'x.png'}},
+            '2': {'class_type': 'KSampler', 'inputs': {'seed': 1, 'steps': 4}},
+        }
+        with pytest.raises(ValueError, match='Could not inject prompt'):
+            _inject_params(wf, prompt='test', seed=1)
+
+    def test_node_ref_prompt_not_injected(self):
+        """A 'prompt' field that is a node reference (list) should be skipped,
+        causing a ValueError since no other text node exists."""
+        wf = {
+            '1': {
+                'class_type': 'CustomNode',
+                'inputs': {
+                    'prompt': ['99', 0],  # node ref, not a string
+                },
+            },
+        }
+        with pytest.raises(ValueError, match='Could not inject prompt'):
+            _inject_params(wf, prompt='test', seed=1)
+
+
+class TestLoadWorkflowMeta:
+    """_load_workflow_meta reads the .meta.json sidecar."""
+
+    def test_returns_meta_dict(self, tmp_path):
+        wf = tmp_path / 'mywf.json'
+        wf.write_text('{"1": {}}')
+        meta = tmp_path / 'mywf.meta.json'
+        meta.write_text('{"prompt_node": "5", "prompt_field": "prompt"}')
+        from agent_cascade.tools.image_gen import _load_workflow_meta
+        result = _load_workflow_meta(str(wf))
+        assert result == {'prompt_node': '5', 'prompt_field': 'prompt'}
+
+    def test_missing_meta_returns_empty(self, tmp_path):
+        wf = tmp_path / 'mywf.json'
+        wf.write_text('{"1": {}}')
+        from agent_cascade.tools.image_gen import _load_workflow_meta
+        result = _load_workflow_meta(str(wf))
+        assert result == {}
+
+    def test_malformed_meta_returns_empty(self, tmp_path):
+        wf = tmp_path / 'mywf.json'
+        wf.write_text('{"1": {}}')
+        meta = tmp_path / 'mywf.meta.json'
+        meta.write_text('not json')
+        from agent_cascade.tools.image_gen import _load_workflow_meta
+        result = _load_workflow_meta(str(wf))
+        assert result == {}
+
+
+class TestInjectParamsMetaConfig:
+    """_inject_params with prompt_config from the .meta.json sidecar."""
+
+    @staticmethod
+    def _qwen_wf():
+        return {
+            '5': {
+                'class_type': 'TextEncodeQwenImage21',
+                'inputs': {
+                    'prompt': 'default',
+                    'negative_prompt': '',
+                },
+            },
+            '14': {'class_type': 'KSampler', 'inputs': {'seed': 0}},
+        }
+
+    def test_meta_config_targets_correct_node(self):
+        wf = self._qwen_wf()
+        cfg = {'prompt_node': '5', 'prompt_field': 'prompt'}
+        _, report = _inject_params(wf, prompt='extract character', seed=1, prompt_config=cfg)
+        assert wf['5']['inputs']['prompt'] == 'extract character'
+        assert any('via meta' in r for r in report)
+
+    def test_meta_config_negative_field(self):
+        wf = self._qwen_wf()
+        cfg = {'prompt_node': '5', 'prompt_field': 'prompt', 'negative_field': 'negative_prompt'}
+        _, report = _inject_params(wf, prompt='ok', negative_prompt='blurry', seed=1, prompt_config=cfg)
+        assert wf['5']['inputs']['prompt'] == 'ok'
+        assert wf['5']['inputs']['negative_prompt'] == 'blurry'
+        assert any('via meta' in r for r in report)
+
+    def test_meta_config_missing_node_falls_back(self):
+        """When the meta-specified node isn't in the workflow, auto-detect kicks in."""
+        wf = {
+            '1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': 'old'}},
+        }
+        cfg = {'prompt_node': '99', 'prompt_field': 'prompt'}
+        _, report = _inject_params(wf, prompt='hello', seed=1, prompt_config=cfg)
+        # Falls back to the CLIPTextEncode node
+        assert wf['1']['inputs']['text'] == 'hello'
+        assert any('falling back' in r for r in report)
+
+    def test_no_config_no_meta_uses_autodetect(self):
+        """Without prompt_config, standard auto-detection still works."""
+        wf = {
+            '1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': 'old'}},
+        }
+        _, report = _inject_params(wf, prompt='hello', seed=1)
+        assert wf['1']['inputs']['text'] == 'hello'
+        assert any('CLIPTextEncode' in r for r in report)
+
+
 class TestInjectParamsEdgeCases:
 
     def test_all_empty_clip_nodes_first_becomes_positive(self):

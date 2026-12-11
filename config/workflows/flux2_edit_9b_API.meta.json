@@ -1,0 +1,5 @@
+{
+  "description": "image edit (flux2 9B) — pass reference_file as the image to edit",
+  "prompt_node": "128",
+  "prompt_field": "value"
+}
