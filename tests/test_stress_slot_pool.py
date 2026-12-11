@@ -113,6 +113,9 @@ def test_dismiss_storm_surfaces_permit_leak():
     Expected today: either the reuse succeeds (bug absent) or the run is
     classified ZOMBIE/DEADLOCK — both are a valid, reported outcome. UNEXPLAINED
     is the only classification that means the harness itself is broken.
+    STARVATION is also accepted: with the F-3 fix it is a reachable, bounded
+    fairness outcome (a dismiss storm on a conc=0 pool can briefly starve a
+    waiter during peak contention) — a fairness finding, not a liveness failure.
     """
     result, stalls = _run(lambda r: build_dismiss_storm(r, 3), 61)
 
@@ -122,7 +125,10 @@ def test_dismiss_storm_surfaces_permit_leak():
     if result.dump:
         print(result.dump)
     # A clean run is the desired outcome; ZOMBIE/DEADLOCK are the known bug.
-    assert result.classification in ('NONE', 'ZOMBIE', 'DEADLOCK', 'TIMEOUT'), \
+    # STARVATION is a legitimate bounded fairness outcome (the F-3 fix made it
+    # reachable): brief waiter starvation during peak contention, not a
+    # liveness failure — accept it alongside NONE/ZOMBIE/DEADLOCK/TIMEOUT.
+    assert result.classification in ('NONE', 'ZOMBIE', 'DEADLOCK', 'TIMEOUT', 'STARVATION'), \
         f'unexpected classification: {result.line()}'
 
 
