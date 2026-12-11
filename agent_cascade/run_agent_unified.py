@@ -180,8 +180,19 @@ def run_agent_thread_unified(
 
         # Shared stop-check helper (used by the main loop)
         def is_stopped():
+            # A COMPRESSION-halt (quick-job endpoint contention) is a cooperative
+            # SUSPENSION, not a stop: the engine parks in _wait_for_compression_to_clear,
+            # saves KV, releases its endpoint slot and wakes in place on resume. Treating
+            # it as terminal here aborts THIS consumer loop and closes the engine
+            # generator mid-turn — the in-flight turn is discarded and the instance is
+            # left IDLE with no thread for the resume to wake. Only a MANUAL halt (in
+            # _halted_instances but not compression-owned) ends the run, the same split
+            # child_runner's was_manual_halt applies.
+            compression_halted = getattr(pool, '_compression_halted', set())
+            manually_halted = (instance_name in getattr(pool, '_halted_instances', set())
+                               and instance_name not in compression_halted)
             stopped = (pool.stopped or current_generation != pool._run_generation or
-                       instance_name in pool._halted_instances or pool.is_instance_terminated(instance_name))
+                       manually_halted or pool.is_instance_terminated(instance_name))
             return stopped
 
         # NEW (tg push model): reset this run's per-run TG/auto-skill state so stale values from a

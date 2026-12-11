@@ -1133,43 +1133,58 @@ The `shell_cmd` tool implements this architecture by launching a subprocess via 
 
 ### 5.5 Halt / Resume / Terminate
 
-Any agent instance can be paused or resumed at any time from the WebUI. This is useful when a user wants to intervene, redirect an agent, or wait for approval on a security check.
+Any agent instance can be held or resumed at any time from the WebUI. This is useful when a user wants to intervene, redirect an agent, or wait for approval on a security check.
 
-**Mechanism:**
+Two distinct signals exist and they must not be conflated:
+
+- **Global pause** (`pool.pause()` / `_paused` Event) is pool-wide and cooperative: it never
+  touches the per-instance halt sets. Agents keep their run and their stream; only the
+  tool-dispatch gate (`_wait_until_resumed`) parks them.
+- **Per-instance halt** lives in `pool._halted_instances` (refcounted via
+  `_manual_halt_refcount`), with two flavours:
+
+| Flavour | Extra state | Effect on the running turn |
+|---------|-------------|----------------------------|
+| **Compression-halt** (quick-job endpoint contention) | also in `pool._compression_halted`, with a per-name wake Event in `_compression_wake_events` | **Suspension**: the engine's `_is_terminal_stop` excludes it; `_wait_for_compression_to_clear` saves KV, releases the endpoint slot, waits on the wake Event, then re-acquires the slot, restores KV and continues the run in place. The turn currently streaming is allowed to finish; its uncommitted output is re-issued after resume (the turn is not committed mid-suspension, so no tool can double-fire). |
+| **Manual halt** | `_halted_instances` only (no compression claim) | **Terminal for the current run**: used by the compression-corruption guard, the security-advisor timeout, and the stack-swap park (which force-halts every member). The WS consumer loop in `run_agent_unified` ends the run on it. |
 
 ```
-Halt:
-  User clicks "Pause" in UI
+Halt (compression, e.g. /quick):
+  pool.halt_instances_by_names(names)       # adds _compression_halted + wake Event
     │
     ▼
-  API Server calls pool.halt_instance(instance_name)
+  Engine reaches its next post-stream / pre-tool / pre-LLM checkpoint
     │
     ▼
-  instance_name added to pool._halted_instances set
+  _wait_for_compression_to_clear:
+    save KV → release slot → wait on wake Event → re-acquire slot → restore KV
+    │
+    ▼
+  pool.resume_instances_by_names(names)     # drops one ref per name; last ref clears
+                                            # the flags and SETS the wake Event
+    │
+    ▼
+  Engine continues the same run in place
 
-  At next phase boundary, ExecutionEngine checks:
-  if self.pool.is_instance_halted(instance.instance_name):
-      yield final_response
-      continue  (loop pauses at this point)
-
-Resume:
-  User clicks "Resume" in UI
+Halt (manual):
+  pool.halt_instance(name)                  # _halted_instances only
     │
     ▼
-  API Server calls pool.resume_instance(instance_name)
-    │
-    ▼
-  instance_name removed from pool._halted_instances set
-
-  ExecutionEngine continues from where it paused
+  run_agent_unified's stop check ends the run; a later run is a fresh turn
 ```
+
+Because a compression-halt is a suspension, the WS consumer loop
+(`run_agent_unified.run_agent_thread_unified`) treats **only a manual halt** as terminal —
+treating a compression-halt as a stop there would close the engine generator mid-turn and
+leave the instance IDLE with no thread for the resume Event to wake (a stranded root).
 
 **When Halt Is Used Automatically:**
 
 | Scenario | What Gets Halted | Why |
 |----------|-----------------|-----|
-| Compression | Target agent only | Prevents concurrent conversation mutation |
-| Security Review | Requesting agent only | Waits for Security Advisor verdict |
+| Quick job (`/quick`) endpoint contention | Holders + waiters of the job's endpoint slot | Frees foreground capacity for the solo job |
+| Compression (corruption guard) | Target agent only (manual halt) | Prevents concurrent conversation mutation |
+| Security Review timeout | Security advisor (manual halt) | Abandons a verdict that missed its deadline |
 | System Shutdown | All instances | Emergency stop via `_stopped_event` |
 
 **Global Terminate:** The pool has a `_stopped_event` that, when set, halts all active agents. This is used for emergency shutdowns or session termination.
