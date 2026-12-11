@@ -876,9 +876,14 @@ class CompressionHandler:
         *between* this readout and the append; the tool path returns instead of
         appending and guards the suppress flag under ``if conv``).
 
+        Drops a stale queued context-limit banner from an earlier turn (BUG_0540): it cites
+        the pre-compression count and would contradict this readout. A banner queued in the
+        same turn as the compression is kept (the pre-compression notice, BUG_0498).
+
         Must be called BEFORE the notification is appended so the reported count
         excludes the notification itself (see tests/test_bug0446_*.py T8).
         """
+        self.engine._purge_stale_compression_warnings(instance)
         return self._measure_and_format(
             instance,
             conv,

@@ -37,6 +37,10 @@ FALLBACK_COMPRESSION_MAX_ROUNDS = 5       # Maximum outer loop iterations before
 FALLBACK_COMPRESSION_INITIAL_FRACTION = 0.70  # Start by discarding 70% of active history
 FALLBACK_COMPRESSION_MIN_SLICE_FRACTION = 0.05  # Minimum slice: prevents degenerate case where a single massive message cannot be compressed
 
+# Exact prefix of the queued context-limit banner. Owned here (the emitter) and reused by
+# _purge_stale_compression_warnings so identification and emission cannot drift apart.
+CONTEXT_WINDOW_WARNING_PREFIX = '[SYSTEM WARNING: Context window at'
+
 
 class CompressionExecMixin:
     """Mixin providing engine-side fallback-compression methods."""
@@ -303,9 +307,8 @@ class CompressionExecMixin:
             # Replace any prior compression warning so they don't pile up across turns:
             # each turn's warning has a different percentage (91.0%, 92.0%, …) so the
             # exact-string dedup in _queue_tool_warning does not collapse them.
-            prefix = '[SYSTEM WARNING: Context window at'
             instance._tool_warnings = [
-                w for w in instance._tool_warnings if not w.startswith(prefix)
+                w for w in instance._tool_warnings if not w.startswith(CONTEXT_WINDOW_WARNING_PREFIX)
             ]
 
         warning = (
@@ -315,6 +318,24 @@ class CompressionExecMixin:
         )
         from agent_cascade.operation_manager.path_security import _queue_tool_warning
         _queue_tool_warning(self.pool, instance.instance_name, warning)
+
+
+    def _purge_stale_compression_warnings(self, instance: AgentInstance) -> None:
+        """Drop a queued context-limit banner that predates the compression just run.
+
+        A warning queued in an earlier turn cites the pre-compression token count. Once a
+        compression succeeds that figure is stale: leaving it queued decorates the next inbound
+        message with a percentage that contradicts the post-compression readout (e.g. a 94.1%
+        banner right after compression reported 48.7%). Warned-then-compressed in the SAME turn
+        is kept deliberately — that is the pre-compression banner required by BUG_0498.
+        """
+        current_turn = getattr(instance, '_current_turn', 0)
+        with instance._compression_lock:
+            if getattr(instance, '_last_compression_warning_turn', -1) >= current_turn:
+                return
+            instance._tool_warnings = [
+                w for w in instance._tool_warnings if not w.startswith(CONTEXT_WINDOW_WARNING_PREFIX)
+            ]
 
 
     def _inline_rollback_and_hint(
