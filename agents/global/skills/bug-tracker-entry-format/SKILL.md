@@ -1,8 +1,8 @@
 ---
 name: bug-tracker-entry-format
-description: Consistent format + lifecycle for .bug_tracker/BUG_XXXX.md entries (one file per bug, /fixed/ subfolder on resolution) and which tracker a bug belongs to.
+description: "Consistent format + lifecycle for .bug_tracker/BUG_XXXX.md entries (one file per ticket, /fixed/ subfolder on resolution) and which tracker a ticket belongs to."
 source: auto-generated
-version: 1.1.0
+version: 1.2.2
 triggers:
   - "log a bug"
   - "file a bug"
@@ -35,12 +35,14 @@ Judge by **what the defect is in**, not where you happened to be when you notice
 .bug_tracker/
   README.txt            # terse; points to this skill
   BUG_0001_title1.md    # open bug — zero-padded 4 digits
+  BUG_0002_feat.md      # open feature request — filed at the root like a bug, marked "feature, not a defect"
   fixed/
     BUG_0003_title3.md  # resolved — MOVED here, never deleted
 ```
 
-- **One file per bug.** Name `BUG_NNNN_title.md`; `NNNN` is the next free number (scan root AND `fixed/`). Never reuse a number.
-- **Open bugs at the root; fixed bugs MOVED into `fixed/`.** Moving preserves history and keeps the root a live "what's broken" list.
+- **One file per ticket.** Name `BUG_NNNN_title.md`; `NNNN` is the next free number — scan the root AND **every numbered-ticket subfolder** (`fixed/`, `wontfix/`, `deferred/`, …), not just `fixed/`. Never reuse a number.
+- **Open tickets at the root; fixed bugs MOVED into `fixed/`.** Moving preserves history and keeps the root a live "what's open" list.
+- **Feature requests are filed at the root, not moved away.** A ticket that describes a *wanted feature* (not a broken behavior) is not a bug: it is NOT "fixed" (nothing was broken), but it is also NOT parked in a `deferred/` folder. File it at the root as a normal ticket, clearly marked as a feature request (e.g. `Status: OPEN` + a `Type: feature (not a defect)` line), and track it like any other open ticket. (Standing user convention: new tickets go in the root, never a `deferred/` folder.)
 
 ## File template
 
@@ -72,15 +74,18 @@ How the fix was confirmed (test that now passes, before/after numbers). Required
 [[other-bug-or-memory]] links — connect to `.agent_lessons/` memories and sibling BUG files.
 ```
 
+For a **feature request** (not a defect), use the same template but set `**Status:** OPEN` and add a `**Type:** feature (not a defect)` line; leave the Fix/Verification sections as "the capability to add" / "how to confirm it works once built."
+
 ## Procedure
 
 1. **Pick the tracker** per the table above (harness vs project).
-2. **Find the next number in that tracker**: list its `.bug_tracker/*.md` AND `.bug_tracker/fixed/*.md`, take max `NNNN` + 1. Expect gaps and pre-existing duplicate numbers in `fixed/` — never reuse a number that appears anywhere.
+2. **Find the next number in that tracker**: `list_dir` the root **and every numbered-ticket subfolder** — `.bug_tracker/*.md`, `fixed/`, `wontfix/`, `deferred/`, and any other — then take max `NNNN` + 1. Numbers live across ALL subfolders; undercounting (root + `fixed/` only) silently reuses a taken number. Expect gaps and pre-existing duplicate numbers — never reuse a number that appears anywhere. **Also skip numbers that are in-flight as task IDs**: if an orchestrator task is mid-delivery under a given `BUG_NNNN` that will itself become a tracker entry, pick past the highest of {highest on disk, highest in-flight task ID} so you don't collide with an entry the orchestrator is about to file.
 3. **Create** from the template. Fill Symptom + Evidence first (always verifiable); Root cause only if actually diagnosed — never invent it.
 4. **Severity heuristic**: `critical` = data loss/crash/blocks all runs; `high` = wrong results or a broken feature path; `medium` = degraded behavior with workaround; `low` = cosmetic/log noise.
-5. **Search for a sibling before filing**: grep the tracker for the tool/symbol name. Several entries often describe facets of one subsystem (e.g. multiple grep-attribution bugs); file a new atomic bug but link the siblings.
+5. **Search for a sibling before filing**: grep the tracker for the tool/symbol name. Several entries often describe facets of one subsystem (e.g. multiple grep-attribution bugs); file a new atomic ticket but link the siblings.
 6. **On resolution**: fill Fix + Verification, set `Status: FIXED`, then **move** to `.bug_tracker/fixed/`. Don't edit in place and leave it at the root.
-7. **Cross-link**: add a `[[memory-name]]` link to any related `.agent_lessons/` memory (and vice-versa) so bug + root-cause knowledge are discoverable from both sides.
+7. **Feature-request ticket (a "not a defect"):** file it at the root, marked as a feature request (e.g. `Status: OPEN` + `Type: feature (not a defect)`). Do NOT mark it FIXED (nothing was broken) and do NOT move it to a `deferred/` folder — it stays at the root as a tracked open ticket.
+8. **Cross-link**: add a `[[memory-name]]` link to any related `.agent_lessons/` memory (and vice-versa) so bug + root-cause knowledge is discoverable from both sides.
 
 ### Closing an entry that is "fixed in code but left OPEN at root"
 A common AFK/triage finding: the fix is already committed, but the tracker entry was never moved to `fixed/`. Do NOT just move the file — verify first, then reconcile:
@@ -99,4 +104,6 @@ A common AFK/triage finding: the fix is already committed, but the tracker entry
 - **One atomic bug per file.** 3 distinct bugs from one run = 3 files, not one giant entry.
 - **Fixed ≠ deleted.** `fixed/` is the regression history — future agents check it to avoid re-filing known-and-fixed issues.
 - **"OPEN" at root with a matching in-tree fix = hygiene gap, not a live bug.** Verify-then-close per the procedure above; don't trust the label and don't move blindly.
-- **Leftover verification reports** (`BUG_NNNN_verification.md`, `..._e2e_verification.md`) are dated *reports*, not open bugs. They clutter the root "what's broken" list — but archiving them is an organizational preference, so flag it to the user rather than moving them unilaterally.
+- **A "not a defect" ticket (feature request) is not fixed, and it is NOT moved to a `deferred/` folder.** When clearing a bug list, the valid outcomes for each ticket are: fix it → `fixed/`; it's a feature ask → leave OPEN at the root, marked as a feature; it's a monitoring/watch ticket with unknown root cause → leave OPEN at the root (do NOT close). Don't force a monitoring ticket into `fixed/`, and don't invent a `deferred/` parking lot.
+- **Numbers are consumed by every subfolder, not just `fixed/`.** `wontfix/` and `deferred/` tickets take numbers too — `list_dir` the whole tracker tree before picking the next free `NNNN`, and skip any number that is currently an in-flight task ID about to become its own entry.
+- **Leftover verification reports** (`BUG_NNNN_verification.md`, `..._e2e_verification.md`) are dated *reports*, not open bugs. They clutter the root "what's open" list — but archiving them is an organizational preference, so flag it to the user rather than moving them unilaterally.
