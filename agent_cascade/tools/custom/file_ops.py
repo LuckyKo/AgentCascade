@@ -1807,20 +1807,11 @@ class ListDir(BaseTool):
                 'type': 'string',
                 'description': TOOL_METADATA['list_dir']['parameters']['include']
             },
-            'exclude': {
-                'type': 'string',
-                'description': TOOL_METADATA['list_dir']['parameters']['exclude']
-            },
             'sort_by': {
                 'type': 'string',
                 'enum': ['name', 'size', 'date', 'type'],
                 'default': 'name',
                 'description': TOOL_METADATA['list_dir']['parameters']['sort_by']
-            },
-            'show_summary': {
-                'type': 'boolean',
-                'default': False,
-                'description': TOOL_METADATA['list_dir']['parameters']['show_summary']
             },
             'max_entries': {
                 'type': 'integer',
@@ -1828,22 +1819,6 @@ class ListDir(BaseTool):
                 'minimum': 1,
                 'maximum': MAX_LIST_DIR_ENTRIES,
                 'description': TOOL_METADATA['list_dir']['parameters']['max_entries']
-            },
-            'min_size': {
-                'type': 'string',
-                'description': TOOL_METADATA['list_dir']['parameters']['min_size']
-            },
-            'max_size': {
-                'type': 'string',
-                'description': TOOL_METADATA['list_dir']['parameters']['max_size']
-            },
-            'modified_after': {
-                'type': 'string',
-                'description': TOOL_METADATA['list_dir']['parameters']['modified_after']
-            },
-            'modified_before': {
-                'type': 'string',
-                'description': TOOL_METADATA['list_dir']['parameters']['modified_before']
             },
             'files_only': {
                 'type': 'boolean',
@@ -1854,11 +1829,6 @@ class ListDir(BaseTool):
                 'type': 'boolean',
                 'default': False,
                 'description': TOOL_METADATA['list_dir']['parameters']['dirs_only']
-            },
-            'skip_vcs': {
-                'type': 'boolean',
-                'default': True,
-                'description': TOOL_METADATA['list_dir']['parameters']['skip_vcs']
             }
         },
         required=['path'],

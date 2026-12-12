@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.4.3'
+DNA_VERSION: str = '1.4.4'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -665,42 +665,27 @@ TOOL_METADATA = {
     },
     'list_dir': {
         'description': (
-            'Lists files and subdirectories within a specified directory path. '
-            'Supports recursive traversal, glob-based filtering (single or comma-separated patterns), '
-            'file-size and modification-date filters, sorting by name/size/date/type. Use filters for quick file search.'
-            ' There is no dedicated glob tool — to match files by NAME pattern use the `include`/`exclude` glob patterns (or the `grep` tool for content).'
+            'List files and subdirectories in a directory. Supports glob filtering, recursive '
+            'traversal, and sorting. For anything beyond that (size/date filters, exclusions, '
+            'complex searches) use `shell_cmd` (e.g. `dir /s /b <pattern>` or `ls`).'
         ),
         'parameters': {
             'path':
-                "Path to the directory, absolute or relative to the workspace root (e.g., '.', 'src', 'data/images')",
-            'recursive':
-                'When true, recurse into subdirectories. Default: false.',
-            'max_depth':
-                'Maximum recursion depth when recursive=true. -1 means unlimited, 0 or negative behaves like non-recursive. Default: -1.',
+                'Directory to list, absolute or relative to the workspace root.',
             'include':
-                "Optional glob pattern(s) to include only matching files. Single pattern ('*.py') or comma-separated list ('*.py,*.js,test_*'). Simple globs only; '**' patterns are not supported. Note: a pattern cannot itself contain a comma.",
-            'exclude':
-                "Optional glob pattern(s) to exclude matching entries. Single or comma-separated (e.g., '__pycache__/*,*.pyc,node_modules/*').",
-            'sort_by':
-                'Sorting order. Options: "name" (default), "size" (largest first), "date" (newest first), "type" (extension). For size and date, descending order is used.',
-            'show_summary':
-                'When true, append summary statistics (total files/dirs, total size) at the end. Default: false.',
-            'max_entries':
-                'Maximum number of entries to display before truncating output. Helps control verbosity in large directories. Default: 500.',
-            'min_size':
-                "Minimum file size filter. Accepts human-readable sizes: '500B', '1.5KB', '5MB', '2.5GB' or raw bytes as string ('1048576'). Only files at or above this size are shown; directories are unaffected. Default: no limit.",
-            'max_size':
-                "Maximum file size filter. Same format as min_size (e.g., '10KB', '1.5MB'). Only files at or below this size are shown. Default: no limit.",
-            'modified_after':
-                "Only show files modified after this time. Accepts: ISO date ('2026-09-01'), ISO datetime ('2026-09-01T14:30:00'), relative expressions ('2 days ago', '1 week ago', '3 hours ago'), compact forms ('2h', '90min', '1d', '2.5w'), or epoch seconds as string ('1725187200'). All non-epoch times use the server's local timezone; comparisons are done on raw epoch seconds. Default: no limit.",
-            'modified_before':
-                'Only show files modified before this time. Same formats as modified_after (ISO, relative, compact, epoch). Default: no limit.',
+                "Glob pattern(s) to keep matching files, e.g. '*.py' or '*.py,*.md'. No '**' patterns.",
+            'recursive':
+                'Recurse into subdirectories. Default: false.',
+            'max_depth':
+                'Maximum recursion depth when recursive; -1 = unlimited. Default: -1.',
             'files_only':
-                'When true, show only files (suppress all directory entries). Useful for pure file-finding to reduce noise. Mutually exclusive with dirs_only. Default: false.',
+                'Show only files (mutually exclusive with dirs_only). Default: false.',
             'dirs_only':
-                'When true, show only directories (suppress all file entries). Mutually exclusive with files_only. Default: false.',
-            'skip_vcs':
-                'When true (default), prune common VCS/build directories from recursive traversal: .git, node_modules, __pycache__, *.egg-info, .venv, venv, dist, build, .tox (mirrors grep\'s ignore_vcs default). Set false to list them.'
+                'Show only directories (mutually exclusive with files_only). Default: false.',
+            'sort_by':
+                "Sort order: 'name' (default), 'size', 'date', or 'type'.",
+            'max_entries':
+                'Maximum entries to display before truncating. Default: 500.',
         }
     },
     'grep': {
@@ -717,7 +702,7 @@ TOOL_METADATA = {
                         '"[… line abbreviated: +N chars]" suffix so they cannot flood the result; use '
                         'count_only=true for counts of those files, or read_logs/read_file with a '
                         'range/offset to inspect one record.'
-                        " There is no dedicated glob tool — to match files by NAME pattern (not content), use `list_dir`'s `include`/`exclude` glob patterns; `grep` matches by content."),
+                        " There is no dedicated glob tool — to match files by NAME pattern (not content), use `list_dir`'s `include` glob pattern (or `shell_cmd` for richer filters); `grep` matches by content."),
         'parameters': {
             'pattern':
                 'Text or regex pattern to search for (Python regex syntax)',

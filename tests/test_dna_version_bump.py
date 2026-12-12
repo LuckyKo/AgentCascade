@@ -65,6 +65,11 @@ _KNOWN_DNA_PAIRS = {
     # VCS/build dirs). Wording-only TOOL_METADATA edit; PROMPT_HASH unchanged (dict is
     # hash-invisible, same case as 1.4.0/1.4.1/1.4.2).
     ('1.4.3', '0d1dc5638dc6322d'): 'grep: document the ignore_vcs=false gitignored-file escape hatch (hash-invisible dict; hash unchanged)',
+    # 1.4.4: BUG_0550 — list_dir schema diet: dropped size/date/exclude/show_summary/
+    # skip_vcs params (0.1–4.8% usage) and pointed complex filters at shell_cmd; grep's
+    # "no glob tool" hint no longer claims list_dir has `exclude`. TOOL_METADATA-only
+    # edit; PROMPT_HASH unchanged (dict is hash-invisible, same case as 1.4.0–1.4.3).
+    ('1.4.4', '0d1dc5638dc6322d'): 'list_dir schema diet: basic args only, complex filters -> shell_cmd (hash-invisible dict; hash unchanged)',
 }
 
 
