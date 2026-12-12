@@ -850,11 +850,18 @@ class CompressionHandler:
     # ── Forced Compression Methods (extracted from _force_compression) ────────
 
     def _measure_and_format(self, instance: AgentInstance, conv, label: str,
-                            messages_discarded: int, fallback_tokens: int = 0) -> str:
-        """Measure post-compression token usage and format the feedback string."""
+                            messages_discarded: int, fallback_tokens: int = 0) -> tuple[str, int, int]:
+        """Measure post-compression token usage and format the feedback string.
+
+        Returns ``(feedback_text, tokens_after, max_tokens)``. The caller needs the
+        numerator/denominator to re-evaluate a queued context-limit banner against the
+        post-compression state (BUG_0549): a same-turn banner is only truthful while the
+        context remains above the warning threshold.
+        """
         tokens_after, max_tokens = _authoritative_usage(
             self.pool, instance, conv, fallback_tokens, instance._allocated_max_input_tokens or 0)
-        return self._format_compression_feedback(label, messages_discarded, tokens_after, max_tokens)
+        text = self._format_compression_feedback(label, messages_discarded, tokens_after, max_tokens)
+        return text, tokens_after, max_tokens
 
     def _finalize_compression(self, instance: AgentInstance, result, conv, label: str) -> str:
         """Build the authoritative post-compression feedback string.
@@ -876,21 +883,27 @@ class CompressionHandler:
         *between* this readout and the append; the tool path returns instead of
         appending and guards the suppress flag under ``if conv``).
 
-        Drops a stale queued context-limit banner from an earlier turn (BUG_0540): it cites
-        the pre-compression count and would contradict this readout. A banner queued in the
-        same turn as the compression is kept (the pre-compression notice, BUG_0498).
+        Drops a queued context-limit banner made stale by this compression (BUG_0540 /
+        BUG_0549): an earlier-turn banner always, and a same-turn banner once the
+        post-compression readout is at/below the warning threshold (a "before forced
+        compression" notice is moot after the compression already happened). A same-turn
+        banner is kept while the context is still genuinely above the threshold, which
+        preserves the BUG_0498 pre-compression notice.
 
         Must be called BEFORE the notification is appended so the reported count
         excludes the notification itself (see tests/test_bug0446_*.py T8).
         """
-        self.engine._purge_stale_compression_warnings(instance)
-        return self._measure_and_format(
+        feedback, tokens_after, max_tokens = self._measure_and_format(
             instance,
             conv,
             label,
             result.messages_discarded if result is not None else 0,
             result.tokens_after if result is not None else 0,
         )
+        post_usage_pct = (tokens_after / max_tokens * 100.0) if max_tokens > 0 else None
+        self.engine._purge_stale_compression_warnings(
+            instance, post_compression_usage_pct=post_usage_pct)
+        return feedback
 
     def _inject_usage_warning(self, instance: AgentInstance, llm_messages: List[Message],
                               usage_pct: float) -> None:

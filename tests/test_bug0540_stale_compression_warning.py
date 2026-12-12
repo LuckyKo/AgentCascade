@@ -62,13 +62,15 @@ def _make_handler():
     return handler, engine, instance
 
 
-def _finalize(handler, instance, label):
+def _finalize(handler, instance, label, tokens_after=0, max_tokens=0):
     """Run the shared post-compression success hook with the token readout stubbed out.
 
-    The readout is irrelevant here; the hook's ordering (purge before feedback text) is what
-    matters and the real purge must run.
+    The readout text is irrelevant here; the hook's ordering (measurement → purge) is what
+    matters and the real purge must run. ``tokens_after``/``max_tokens`` model the
+    post-compression readout used to re-evaluate a same-turn banner (BUG_0549).
     """
-    with patch.object(handler, '_measure_and_format', return_value='[COMPRESSION] done.'):
+    with patch.object(handler, '_measure_and_format',
+                      return_value=('[COMPRESSION] done.', tokens_after, max_tokens)):
         return handler._finalize_compression(instance, None, [], label)
 
 
@@ -95,16 +97,19 @@ def test_stale_banner_from_earlier_turn_is_not_delivered_after_compression():
 
 
 def test_same_turn_banner_before_forced_compression_is_kept():
-    """BUG_0498 guard: warn-then-compress in one turn must still deliver the banner."""
+    """BUG_0498 guard: warn-then-compress in one turn must still deliver the banner while
+    the post-compression context is still above the warning threshold (BUG_0549 only drops
+    the far-below-threshold case)."""
     handler, engine, inst = _make_handler()
     inst._current_turn = 9
     inst._last_compression_warning_turn = 9
     inst._tool_warnings = [STALE_WARNING]
 
-    _finalize(handler, inst, 'forced')
+    # 95% post-compression is still above the 90% warning threshold → banner stays truthful.
+    _finalize(handler, inst, 'forced', tokens_after=95_000, max_tokens=100_000)
     assert STALE_WARNING in inst._tool_warnings, (
         'a banner queued in the same turn as the compression is the pre-compression notice '
-        'and must survive the finalizer')
+        'and must survive the finalizer while the context is still above the threshold')
 
 
 def test_control_unrelated_warnings_are_never_purged():

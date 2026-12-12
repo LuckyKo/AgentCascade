@@ -320,19 +320,39 @@ class CompressionExecMixin:
         _queue_tool_warning(self.pool, instance.instance_name, warning)
 
 
-    def _purge_stale_compression_warnings(self, instance: AgentInstance) -> None:
-        """Drop a queued context-limit banner that predates the compression just run.
+    def _purge_stale_compression_warnings(
+        self, instance: AgentInstance, post_compression_usage_pct: Optional[float] = None
+    ) -> None:
+        """Drop a queued context-limit banner that the compression just run made stale.
 
         A warning queued in an earlier turn cites the pre-compression token count. Once a
         compression succeeds that figure is stale: leaving it queued decorates the next inbound
         message with a percentage that contradicts the post-compression readout (e.g. a 94.1%
-        banner right after compression reported 48.7%). Warned-then-compressed in the SAME turn
-        is kept deliberately — that is the pre-compression banner required by BUG_0498.
+        banner right after compression reported 48.7%).
+
+        A banner queued in the SAME turn is the pre-compression notice required by BUG_0498 and
+        is normally kept. It is only meaningful while the context is still genuinely above the
+        warning threshold, though: if the compression dropped usage below that threshold, the
+        banner is delivered after the compression citing a figure that is already moot
+        (BUG_0549 — e.g. a 96.1% banner surfacing on a 52.7% context). ``post_compression_usage_pct``
+        is the post-compression readout (same basis as the feedback the user sees); when it is
+        known and at/below the warning threshold the same-turn banner is dropped too. When it is
+        unknown the banner is kept (fail-safe: never lose the legitimate BUG_0498 notice).
         """
         current_turn = getattr(instance, '_current_turn', 0)
         with instance._compression_lock:
-            if getattr(instance, '_last_compression_warning_turn', -1) >= current_turn:
-                return
+            warned_turn = getattr(instance, '_last_compression_warning_turn', -1)
+            if warned_turn >= current_turn:
+                # Same-turn banner — keep the BUG_0498 pre-compression notice unless the
+                # compression has already brought usage below the warning threshold.
+                if post_compression_usage_pct is None:
+                    return
+                settings = getattr(self.pool, 'settings', None)
+                threshold = getattr(settings, 'compression_warning_threshold', None)
+                if not isinstance(threshold, (int, float)):
+                    return
+                if post_compression_usage_pct > float(threshold):
+                    return
             instance._tool_warnings = [
                 w for w in instance._tool_warnings if not w.startswith(CONTEXT_WINDOW_WARNING_PREFIX)
             ]
