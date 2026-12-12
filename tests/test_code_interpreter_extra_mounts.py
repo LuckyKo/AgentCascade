@@ -927,6 +927,42 @@ class TestIopubIdleTimeout(unittest.TestCase):
         self.assertEqual(err['kind'], 'silence')
         self.assertIn('no output for 60s', err['message'])
 
+    def test_watchdog_kill_surfaces_inactivity_error_not_finished(self):
+        """BUG_0562: a watchdog-killed kernel must surface the inactivity ERROR in the
+        result, NOT a bare 'Finished execution.' (the dead `text` store dropped the
+        message, so call() fell through to 'Finished execution.').
+
+        Uses object.__new__ to bypass __init__ (which runs _check_docker_availability),
+        so this regression test runs without a Docker daemon.
+        """
+        import agent_cascade.tools.code_interpreter as ci
+        import queue as _queue
+
+        class StubKC:
+            def execute(self, code):
+                pass
+
+            def get_iopub_msg(self, timeout=None):
+                # Serves the pre-loop drain (which catches queue.Empty to exit). The
+                # main loop's IOPub read must NOT be reached: the loop-top watchdog-kill
+                # check short-circuits first, so returning here for the main read would
+                # turn into a silence TimeoutError, not the inactivity ERROR we assert.
+                raise _queue.Empty()
+
+        ci_instance = object.__new__(ci.CodeInterpreter)
+        ci_instance.work_dir = '.'
+        kid = 'ci_bug0562_kill'
+        ci._WATCHDOG_KILLED.add(kid)
+        try:
+            result = ci_instance._execute_code(StubKC(), 'pass', timeout=120, kernel_id=kid)
+        finally:
+            ci._WATCHDOG_KILLED.discard(kid)
+            ci._KERNEL_ACTIVITY.pop(kid, None)
+
+        self.assertIn('terminated due to inactivity', result)
+        self.assertIn('fresh kernel', result)
+        self.assertNotIn('Finished execution.', result)
+
     # ── Schema exposure ──
 
     def test_schema_contains_idle_timeout(self):

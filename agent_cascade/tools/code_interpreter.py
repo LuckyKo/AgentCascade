@@ -2305,10 +2305,13 @@ class CodeInterpreter(BaseToolWithFileAccess):
             with _KERNEL_LOCK:
                 was_killed = kernel_id in _WATCHDOG_KILLED
             if was_killed:
-                result = ''  # Discard partial output — it's stale/unreliable
-                text = (f'ERROR: The code interpreter kernel was terminated due to '
-                        f'inactivity (no response for {CONTAINER_WATCHDOG_TIMEOUT} seconds). '
-                        f'The next call will start a fresh kernel.')
+                # Surface the inactivity ERROR in `result` (overwriting the partial
+                # accumulator) so the caller sees it. A dead `text` store here was
+                # silently dropped by the break (skipping the `if text: result += …`
+                # below), masking the kill as an empty 'Finished execution.' — BUG_0562.
+                result = (f'ERROR: The code interpreter kernel was terminated due to '
+                          f'inactivity (no response for {CONTAINER_WATCHDOG_TIMEOUT} seconds). '
+                          f'The next call will start a fresh kernel.')
                 finished = True
                 break
 
@@ -2334,10 +2337,12 @@ class CodeInterpreter(BaseToolWithFileAccess):
                 with _KERNEL_LOCK:
                     was_killed = kernel_id in _WATCHDOG_KILLED
                 if was_killed:
-                    result = ''  # Discard partial output
-                    text = (f'ERROR: The code interpreter kernel was terminated due to '
-                            f'inactivity (no response for {CONTAINER_WATCHDOG_TIMEOUT} seconds). '
-                            f'The next call will start a fresh kernel.')
+                    # Surface the inactivity ERROR in `result` (overwriting the partial
+                    # accumulator) — a dead `text` store here was dropped by the break
+                    # (BUG_0562).
+                    result = (f'ERROR: The code interpreter kernel was terminated due to '
+                              f'inactivity (no response for {CONTAINER_WATCHDOG_TIMEOUT} seconds). '
+                              f'The next call will start a fresh kernel.')
                     finished = True
                     break
 
