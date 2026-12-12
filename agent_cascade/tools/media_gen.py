@@ -58,7 +58,6 @@ import json
 import jsonschema
 import os
 import random
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -76,7 +75,7 @@ from agent_cascade.tools.media_backends import manifest_ids
 from agent_cascade.tools.media_backends import BACKEND_MANIFEST
 from agent_cascade.tools.schema_common import tool_params
 from agent_cascade.tools.media_backends.base import (
-    MEDIA_TYPES, MAX_SEED, MediaRequest, resolve_media_timeout, resolve_release_model_around_call,
+    MAX_SEED, MediaRequest, resolve_media_timeout, resolve_release_model_around_call,
     resolve_block_dir, list_voice_samples,
 )
 
@@ -154,6 +153,29 @@ def _probe_server_status(url: str) -> str:
         return 'LIVE'
     except Exception:
         return 'OFFLINE'
+
+
+def _unlink_quiet(path) -> None:
+    """Unlink a file, ignoring OSError. Idempotent V8 temp-file cleanup: every
+    caller's finally already tolerates a missing/already-removed path."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _read_description_field(path) -> Optional[str]:
+    """Return the JSON file's 'description' field (a str), or None on any I/O /
+    parse failure or when the field is absent. Shared by _describe_config's
+    sidecar and inline lookups; never raises."""
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get('description'), str):
+        return data['description']
+    return None
 
 
 @register_tool('media_gen')
@@ -236,16 +258,20 @@ class MediaGen(BaseTool):
         # the reference_file path.
         self.agent_pool = kwargs.get('agent_pool')
 
+    def _resolve_instance_name(self, kwargs: dict) -> Optional[str]:
+        """Resolve the calling instance NAME (same order as _get_instance's lookup)."""
+        return (
+            kwargs.get('agent_instance_name')
+            or kwargs.get('agent_name')
+            or getattr(self, 'agent_name', None)
+        )
+
     def _get_instance(self, kwargs: dict) -> Optional[object]:
         """Resolve the calling AgentInstance (defensive; None if unavailable)."""
         pool = getattr(self, 'agent_pool', None)
         if pool is None:
             return None
-        inst_name = (
-            kwargs.get('agent_instance_name')
-            or kwargs.get('agent_name')
-            or getattr(self, 'agent_name', None)
-        )
+        inst_name = self._resolve_instance_name(kwargs)
         if not inst_name:
             return None
         try:
@@ -402,6 +428,17 @@ class MediaGen(BaseTool):
             return
         if defer_for_caption and self._defer_restore_for_caption(instance, state, defer_for_caption):
             return
+        self._restore_pending(instance, state)
+
+    def _restore_pending(self, instance, state: dict) -> None:
+        """The shared restore decision, used by _restore_if_needed AND the
+        deferred-restore callback (the replay at fire time is the SAME code).
+
+        The saved+held branch is deliberately label-INDEPENDENT — it restores via
+        the stable kv_save_label, so a system agent clearing _state_label inside
+        the deferral window (e.g. _clear_orphaned_state_label) cannot kill it.
+        Only the batch label branch is gated on the pending label.
+        """
         if state['saved'] and state['held']:
             self._restore_vram_state(instance, state['held'])
         elif getattr(instance, '_state_label', None) is not None:
@@ -436,15 +473,9 @@ class MediaGen(BaseTool):
                 return False
 
             def _restore():
-                # Replay _restore_if_needed's decision at fire time with the SAME structure:
-                # the saved+held branch is deliberately label-INDEPENDENT — it restores via
-                # the stable kv_save_label, so a system agent clearing _state_label inside
-                # the deferral window (e.g. _clear_orphaned_state_label) cannot kill it.
-                # Only the batch label branch is gated on the pending label.
-                if state['saved'] and state['held']:
-                    self._restore_vram_state(instance, state['held'])
-                elif getattr(instance, '_state_label', None) is not None:
-                    self._restore_vram_from_label(instance)
+                # Replay _restore_if_needed's decision at fire time via the shared
+                # helper (the label-independence guarantee is documented there).
+                self._restore_pending(instance, state)
 
             router.register_deferred_vram_restore(inst_name, _restore)
             logger.info('[MediaGen] VRAM restore deferred for caption pass (BUG_0554): %s', inst_name)
@@ -547,12 +578,7 @@ class MediaGen(BaseTool):
         # Canonical instance name for foreground-handle registration (BUG_0457): the same
         # resolution order as _get_instance, kept as a plain string so a backend's run() can
         # key the Popen in the pool's foreground-process registry. '' when unresolved.
-        inst_name = (
-            kwargs.get('agent_instance_name')
-            or kwargs.get('agent_name')
-            or getattr(self, 'agent_name', None)
-            or ''
-        )
+        inst_name = self._resolve_instance_name(kwargs) or ''
         # Parallel-media_gen batch flags (threaded per-call by the dispatch loop, single source of truth
         # there — never recomputed here). Defaults True so a single call is byte-identical to today: only the
         # FIRST call of a batch does the save/unload prologue, only the LAST does the restore.
@@ -629,10 +655,7 @@ class MediaGen(BaseTool):
             # V8 belt-and-suspenders: unlink every preflighted temp file (idempotent;
             # _run_item's own finally already did it for every item it entered).
             for p in out_paths:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+                _unlink_quiet(p)
 
     # ── Batch internals (BUG_0350) ────────────────────────────────────────────
 
@@ -842,10 +865,7 @@ class MediaGen(BaseTool):
             # paths; double-unlink is guarded by try/except OSError.
             out_path = (req.prepared or {}).get('out_path')
             if out_path:
-                try:
-                    os.remove(out_path)
-                except OSError:
-                    pass
+                _unlink_quiet(out_path)
 
         # ── POST: TEXT-output backends return the transcript inline (no media save). ──
         # Result shaping only: skip save_media_to_media + the typed media item. The VRAM restore
@@ -1001,7 +1021,6 @@ class MediaGen(BaseTool):
                 for stems in (block.get('media_types') or {}).values():
                     if isinstance(stems, list):
                         claimed.update(s for s in stems if isinstance(s, str))
-        from agent_cascade.tools.media_backends import BACKEND_MANIFEST
         backend_filter = (backend_filter or '').strip().lower()
         matched = False
         for manifest in BACKEND_MANIFEST.values():
@@ -1153,22 +1172,13 @@ class MediaGen(BaseTool):
         path = self._config_json_path(backend_id, stem, config)
         if path:
             # 1) Sidecar metadata file
-            meta_path = path.replace('.json', '.meta.json')
-            try:
-                with open(meta_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                if isinstance(data, dict) and isinstance(data.get('description'), str):
-                    return data['description']
-            except (OSError, ValueError):
-                pass
+            desc = _read_description_field(path.replace('.json', '.meta.json'))
+            if desc is not None:
+                return desc
             # 2) Inline description in the config/workflow JSON
-            try:
-                with open(path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                if isinstance(data, dict) and isinstance(data.get('description'), str):
-                    return data['description']
-            except (OSError, ValueError):
-                pass
+            desc = _read_description_field(path)
+            if desc is not None:
+                return desc
         return self._CONFIG_DESCRIPTIONS.get(stem) or f"{stem} ({backend_id})"
 
     def _config_json_path(self, backend_id: str, stem: str, config: dict) -> str | None:
