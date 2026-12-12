@@ -35,14 +35,17 @@ available configs, what each produces, and the exact params to pass per case;
 the backend id list in the tool schema comes from the composed manifest too.
 
 VRAM management (every backend, gated per backend by the manifest's
-``release_model_around_call`` — default on): before generation we save the
-owning instance's KV state and unload all models from llama-autoloader to free
-VRAM. The sequence is preflight → save → unload → generate → save media →
-restore. The restore is NOT in a ``finally`` block: it is called explicitly at
-the end and on every early error path (generation failure, media-save failure)
-so the agent's KV is never left dangling. ``preflight`` runs strictly BEFORE
-any VRAM work, so a bad config / missing model / out-of-roots ``reference_file``
-never leaves the model unloaded.
+``release_model_around_call`` — default on): when the toggle is on, generation
+ALWAYS kicks the owning instance's model out of VRAM (unload all models from
+llama-autoloader). Saving the instance's KV state first is a best-effort BONUS
+attempted only for state-save-capable endpoints — a save failure (or an
+incapable endpoint) never aborts the unload; the next LLM call then cold-reloads
+via autoloader JIT. The sequence is preflight → (save) → unload → generate →
+save media → (restore). The restore is NOT in a ``finally`` block: it is called
+explicitly at the end and on every early error path (generation failure,
+media-save failure) so the agent's KV is never left dangling. ``preflight`` runs
+strictly BEFORE any VRAM work, so a bad config / missing model / out-of-roots
+``reference_file`` never leaves the model unloaded.
 
 No captioning happens inside this tool: the generated image is returned
 uncaptioned and the router's ``caption_images`` flow supplies the caption later
@@ -252,50 +255,69 @@ class MediaGen(BaseTool):
             return None
 
     # ── VRAM seam (ported verbatim from image_gen's _vram_release / _restore_vram_state) ──
+    # NOTE: `_vram_release` now DELIBERATELY diverges — unload is unconditional under the
+    # release toggle (user directive 2026-12-12; save is a bonus). Do NOT re-sync with
+    # image_gen, which keeps the old capability-gates-release behavior.
 
     def _vram_release(self, instance, state: dict, *, release: bool = True) -> None:
         """Additive VRAM save+unload prologue, used by every backend.
 
-        Three explicit gates, in order:
+        Gate order:
           1. ``release`` — the per-backend ``release_model_around_call`` opt-out
              (resolved by ``base.resolve_release_model_around_call``; default True).
              When False NOTHING is saved and NOTHING is unloaded, so every restore
              site no-ops (``state['saved']`` stays False).
           2. ``instance is None`` (no calling agent).
-          3. capability — the shared predicate ``state_ops.is_state_save_capable``
-             (``state_save_enabled`` + ``api_base`` + ``model``; port-independent),
-             replacing the inline verbatim copy of image_gen's gate.
+          3. a dict endpoint config carrying ``api_base`` — the unload target.
+
+        State save is a best-effort BONUS on top of the toggle, NOT a gate: it is
+        attempted only when ``state_ops.is_state_save_capable`` holds
+        (``state_save_enabled`` + ``api_base`` + ``model``). A save failure — or an
+        incapable endpoint — never aborts the unload: the model is kicked out
+        regardless and the next LLM call cold-reloads via autoloader JIT (KV
+        continuity is the accepted loss; user directive 2026-12-12 — the toggle
+        means "always free VRAM around the call", save is a bonus).
 
         ``state`` is a mutable holder dict with keys ``'saved'`` and ``'held'``.
         ``saved`` is set True as soon as ``save_instance_state`` succeeds — BEFORE
         ``unload_all_models`` runs — so a raise from unload still lets the caller's
         except-block restore the KV (V2/F1), mirroring the inline prologue.
+        ``held`` is set only on a successful save (it feeds the held-endpoint
+        restore path; the no-save path relies on JIT cold reload).
         """
         state['saved'] = False
         state['held'] = None
         if not release or instance is None:
             return
         endpoint_cfg = getattr(instance, '_last_endpoint_config', None)
-        from agent_cascade.state_ops import (
-            is_state_save_capable, save_instance_state, unload_all_models,
-        )
-        if not is_state_save_capable(endpoint_cfg):
+        if not isinstance(endpoint_cfg, dict) or not endpoint_cfg.get('api_base'):
             return
         api_base = endpoint_cfg.get('api_base')
         model = endpoint_cfg.get('model', '')
-        logger.info('[MediaGen] VRAM release: saving state for %s (model=%s)', instance.instance_name, model)
-
-        if not save_instance_state(instance):
-            logger.warning('[MediaGen] VRAM release: state save failed for %s', instance.instance_name)
-            return
-        # Record success BEFORE unload so a raise from unload_all_models below
-        # still leaves state['saved'] True -> the caller restores the KV (V2/F1).
-        state['saved'] = True
-        state['held'] = {
-            'api_base': api_base,
-            'model': model,
-        }
-        logger.info('[MediaGen] VRAM release: state saved, unloading model %s', model)
+        from agent_cascade.state_ops import (
+            is_state_save_capable, save_instance_state, unload_all_models,
+        )
+        if is_state_save_capable(endpoint_cfg):
+            logger.info('[MediaGen] VRAM release: saving state for %s (model=%s)', instance.instance_name, model)
+            if save_instance_state(instance):
+                # Record success BEFORE unload so a raise from unload_all_models below
+                # still leaves state['saved'] True -> the caller restores the KV (V2/F1).
+                state['saved'] = True
+                state['held'] = {
+                    'api_base': api_base,
+                    'model': model,
+                }
+                logger.info('[MediaGen] VRAM release: state saved, unloading model %s', model)
+            else:
+                logger.warning(
+                    '[MediaGen] VRAM release: state save failed for %s — unloading anyway '
+                    '(next call cold-reloads, KV continuity lost)', instance.instance_name
+                )
+        else:
+            logger.info(
+                '[MediaGen] VRAM release: endpoint not state-save capable — unloading model %s '
+                'anyway (KV continuity lost)', model
+            )
         if not unload_all_models(api_base):
             logger.warning(
                 '[MediaGen] VRAM may be constrained; model was not unloaded before generation'

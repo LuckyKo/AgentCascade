@@ -628,6 +628,10 @@ class TestMediaGenVRAM:
         assert 'ERROR' in result[0].text
 
     def test_save_state_fails_no_restore(self, sdcpp_cfg):
+        # Save failure no longer aborts the release (user directive 2026-12-12:
+        # toggle ON => ALWAYS unload; save is a bonus). The model still gets kicked
+        # out; with nothing saved there is no KV to restore — the next LLM call
+        # cold-reloads via autoloader JIT.
         tool = MediaGen()
         with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
               patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
@@ -636,10 +640,40 @@ class TestMediaGenVRAM:
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
               patch('agent_cascade.state_ops.save_instance_state', return_value=False), \
+              patch('agent_cascade.state_ops.unload_all_models', return_value=True) as m_unload, \
               patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
             result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
 
         assert result[0].image == '/tmp/media/out.png'
+        m_unload.assert_called_once()
+        m_restore.assert_not_called()
+
+    def test_not_capable_still_unloads(self, sdcpp_cfg):
+        # An endpoint WITHOUT state-save capability must not skip the release:
+        # save is skipped, the model is still unloaded, and no restore is attempted
+        # (nothing was saved — JIT cold reload on the next call covers it).
+        tool = MediaGen()
+        inst = MagicMock()
+        inst._last_endpoint_config = {
+            'state_save_enabled': False,
+            'api_base': 'http://localhost:1234',
+            'model': 'test-model',
+        }
+        inst._state_label = None
+        with patch.object(tool, '_get_instance', return_value=inst), \
+              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+              patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
+              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
+              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
+              patch('agent_cascade.state_ops.save_instance_state') as m_save, \
+              patch('agent_cascade.state_ops.unload_all_models', return_value=True) as m_unload, \
+              patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+
+        assert result[0].image == '/tmp/media/out.png'
+        m_save.assert_not_called()
+        m_unload.assert_called_once()
         m_restore.assert_not_called()
 
     def test_media_save_failure_still_restores(self, sdcpp_cfg):
