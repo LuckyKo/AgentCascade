@@ -4,17 +4,19 @@ ACE-Music V1 Flash backend for ``media_gen`` — one-shot text-to-song CLI (WAV)
 Generates a whole song (caption + optional lyrics, up to ~10 min, 48 kHz stereo)
 via ``python -m acemusic.generate`` — a ONE-SHOT process, exactly like the
 chatterbox / audiocpp_tts one-shot TTS backends. The module loads the
-LM + DiT + decoder pipeline for one song, writes ``<out>/music.wav`` and EXITS;
+LM + DiT + decoder pipeline for one song, writes ``<out>/<session_id>/music.wav``
+and EXITS;
 the OS reclaims all VRAM/RAM when the process dies, which is what the VRAM
 release/reload dance needs. The repo's persistent-service form (``acemusic run``)
 is deliberately NOT used: it keeps the models resident after the job, double-
 managing GPU state against AC's release/reload.
 
-Output contract: the CLI writes ``<session_dir>/music.wav`` (WAV only — no
-mp3/flac). ``run()`` reads the file back, validates the RIFF/WAVE magic and
-returns the bytes; the session dir is removed in a ``finally`` (success AND
-error paths). Success requires BOTH exit 0 and a valid WAV on disk — exit 0
-alone is never trusted.
+Output contract: the CLI writes ``<session_dir>/<session_id>/music.wav`` (WAV only — no
+mp3/flac) into a generated per-run session subdir. ``run()`` locates it by globbing
+the session dir, reads the file back, validates the RIFF/WAVE magic and returns
+the bytes; the session dir is removed in a ``finally`` (success AND error paths).
+Success requires BOTH exit 0 and a valid WAV on disk — exit 0 alone is never
+trusted.
 
 argv contract (verified against acemusic/generate.py +
 ``backend/__init__.py::add_model_arguments``)::
@@ -239,7 +241,6 @@ class AcemusicBackend(MediaBackend):
             'timeout': timeout,
             'ext': 'wav',
             'session_dir': str(session_dir),
-            'wav_path': str(session_dir / 'music.wav'),
             'config_name': req.config_name or '',
         }
 
@@ -247,7 +248,7 @@ class AcemusicBackend(MediaBackend):
         prepared = req.prepared
         argv = prepared['argv']
         timeout = prepared['timeout']
-        wav_path = prepared['wav_path']
+        session_dir = Path(prepared['session_dir'])
         try:
             try:
                 # Registered variant: the child is a group-leader Popen keyed in the
@@ -265,19 +266,25 @@ class AcemusicBackend(MediaBackend):
                     f"acemusic generation failed (exit {result.returncode}): "
                     f"{(result.stderr or b'').decode('utf-8', 'replace')[-300:]}"
                 )
-            # Exit 0 is necessary but not sufficient — the WAV must exist and be real.
-            if not Path(wav_path).is_file():
+            # Exit 0 is necessary but not sufficient. The CLI writes
+            # <session_dir>/<session_id>/music.wav (a generated per-run session
+            # subdir), so locate the WAV by globbing the session dir rather than
+            # assuming a fixed path.
+            matches = sorted(session_dir.rglob('music.wav'))
+            if not matches:
                 raise RuntimeError(
-                    f"acemusic produced no audio: {wav_path} was not created "
-                    f"by the generation process."
+                    f"acemusic produced no audio: no music.wav under {session_dir} "
+                    f"after a successful run."
                 )
-            audio = Path(wav_path).read_bytes()
+            wav_path = matches[0]
+            audio = wav_path.read_bytes()
             if not is_wav_bytes(audio):
                 raise RuntimeError(
                     f"acemusic output is not a valid WAV (missing RIFF/WAVE magic): {wav_path}"
                 )
             return MediaResult(data=audio, ext='wav', meta={'bytes': len(audio)})
         finally:
-            # Session dir holds the CLI's music.wav (and any scratch the CLI drops);
-            # remove the whole tree on every path, mirroring the one-shot contract.
-            shutil.rmtree(prepared['session_dir'], ignore_errors=True)
+            # Session dir holds the CLI's <session_id>/music.wav (and any scratch
+            # the CLI drops); remove the whole tree on every path, mirroring the
+            # one-shot contract.
+            shutil.rmtree(session_dir, ignore_errors=True)

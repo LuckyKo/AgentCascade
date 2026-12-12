@@ -123,7 +123,7 @@ class TestAcemusicPreflightArgv:
                      '--lm-backend', '--audio-device', '--staged'):
             assert not any(tok == flag or tok.startswith(flag + '=') for tok in argv)
         assert req.prepared['ext'] == 'wav'
-        assert req.prepared['wav_path'] == str(sessioned / 'music.wav')
+        assert req.prepared['session_dir'] == str(sessioned)
 
     def test_full_argv(self, tmp_path, monkeypatch, sessioned):
         config, python, models = _make_cfg(tmp_path, block_over={
@@ -256,13 +256,17 @@ class TestAcemusicPreflightTimeout:
 def _run_with_stub(tmp_path, monkeypatch, sessioned, *, exit_code=0,
                    write_wav=True, wav_bytes=None, stderr=b'boom', overrides=None):
     """preflight (stubs) + run with run_registered_subprocess patched to emulate
-    the CLI: writes music.wav into the session dir and returns ``exit_code``."""
+    the CLI: writes music.wav into a generated session subdir and returns
+    ``exit_code`` (the real CLI writes <out>/<session_id>/music.wav)."""
     config, _, _ = _make_cfg(tmp_path)
     backend, req = _preflight(config, monkeypatch, sessioned, overrides=overrides)
 
     def fake_run(argv, r, *, timeout, **kwargs):
         if write_wav:
-            Path(r.prepared['wav_path']).write_bytes(wav_bytes or _wav_bytes())
+            session = Path(r.prepared['session_dir'])
+            sess_sub = session / 'sessstub'
+            sess_sub.mkdir(parents=True, exist_ok=True)
+            (sess_sub / 'music.wav').write_bytes(wav_bytes or _wav_bytes())
         return subprocess.CompletedProcess(argv, exit_code, b'{"ok": true}', stderr)
 
     monkeypatch.setattr(_ac, 'run_registered_subprocess', fake_run)
@@ -301,7 +305,7 @@ class TestAcemusicRun:
 
     def test_missing_wav_raises_and_cleans(self, tmp_path, monkeypatch, sessioned):
         sessioned.mkdir()
-        with pytest.raises(RuntimeError, match='was not created'):
+        with pytest.raises(RuntimeError, match='no music\\.wav'):
             _run_with_stub(tmp_path, monkeypatch, sessioned, write_wav=False)
         assert not sessioned.exists()
 
