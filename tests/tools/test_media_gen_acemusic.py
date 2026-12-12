@@ -2,9 +2,10 @@
 
 Contract under test (one-shot file-output, like audiocpp_tts):
   * preflight resolves python + models_dir to absolute and checks existence
-    BEFORE any VRAM touch (invariant I1); models_dir must carry lm/, dit/ and
-    decoder/ each with config.json (drafter/ optional) — the error names what
-    is missing. Builds the argv (single-token --flag=value form) for caption +
+    BEFORE any VRAM touch (invariant I1); models_dir must carry the bits-selected
+    LM folder (lm-int4/lm-int8/lm), dit/ and decoder/ each with config.json
+    (drafter/ optional) — the error names what is missing. Builds the argv
+    (single-token --flag=value form, incl. --target) for caption +
     optional lyrics/duration/seed/bits/backend/lm-backend/audio-device/staged,
     stashes a fresh session dir (music.wav lands there), and resolves the
     timeout with the long backend-specific default (1800 s) when neither the
@@ -30,22 +31,24 @@ from agent_cascade.tools.media_backends.acemusic import AcemusicBackend
 
 # ── fixtures / helpers ───────────────────────────────────────────────────────
 
-def _make_stub_models(models_dir: Path, *, skip=()):
-    """HF-repo layout: each required subfolder gets a config.json. ``skip``
-    omits named subfolders' config.json to simulate an incomplete download."""
-    for sub in ('lm', 'dit', 'decoder'):
+def _make_stub_models(models_dir: Path, *, skip=(), bits=None):
+    """HF-repo layout: each required subfolder gets a config.json. The LM
+    folder depends on ``bits`` (4→lm-int4, 8→lm-int8, else lm); ``skip`` omits
+    named subfolders' config.json to simulate an incomplete download."""
+    lm_subdir = 'lm-int4' if bits == 4 else 'lm-int8' if bits == 8 else 'lm'
+    for sub in (lm_subdir, 'dit', 'decoder'):
         (models_dir / sub).mkdir(parents=True)
         if sub not in skip:
             (models_dir / sub / 'config.json').write_text('{}', encoding='utf-8')
     return models_dir
 
 
-def _make_cfg(tmp_path, *, block_over=None):
+def _make_cfg(tmp_path, *, block_over=None, bits=None):
     """Config with stub interpreter + complete stub models_dir; block_over
-    patches/adds keys on the acemusic block."""
+    patches/adds keys on the acemusic block; bits picks the LM folder."""
     python = tmp_path / 'python.exe'
     python.write_text('', encoding='utf-8')  # existence is all preflight checks
-    models = _make_stub_models(tmp_path / 'models')
+    models = _make_stub_models(tmp_path / 'models', bits=bits)
     block = {'python': str(python), 'models_dir': str(models)}
     block.update(block_over or {})
     return {'acemusic': block}, python, models
@@ -111,6 +114,7 @@ class TestAcemusicPreflightArgv:
         argv = req.prepared['argv']
         assert argv[:3] == [str(python), '-m', 'acemusic.generate']
         assert f'--models={models}' in argv
+        assert f'--target={models / 'lm'}' in argv  # bits unset → BF16 lm/
         assert '--caption=upbeat synthwave with female vocals' in argv
         assert f'--out={sessioned}' in argv
         assert '--quiet' in argv
@@ -125,7 +129,7 @@ class TestAcemusicPreflightArgv:
         config, python, models = _make_cfg(tmp_path, block_over={
             'bits': 8, 'backend': 'pytorch', 'lm_backend': 'vllm',
             'staged': True, 'audio_device': 'speakers',
-        })
+        }, bits=8)
         backend, req = _preflight(
             config, monkeypatch, sessioned,
             overrides={'lyrics': '[verse]\nla la la', 'duration': 120, 'seed': 42},
@@ -133,6 +137,7 @@ class TestAcemusicPreflightArgv:
         argv = req.prepared['argv']
         for expected in (
             f'--models={models}',
+            f'--target={models / 'lm-int8'}',
             '--caption=upbeat synthwave with female vocals',
             '--lyrics=[verse]\nla la la',
             '--duration=120',
@@ -146,6 +151,16 @@ class TestAcemusicPreflightArgv:
             '--quiet',
         ):
             assert expected in argv, f'missing {expected!r} in {argv}'
+
+    def test_string_bits_coerces_to_int8_folder(self, tmp_path, monkeypatch, sessioned):
+        """bits arriving as a string ("8" from LLM overrides) must coerce to the
+        int8 folder, not fall through to BF16 lm/ (which would silently load the
+        wrong weights and fail post-I1)."""
+        config, python, models = _make_cfg(tmp_path, block_over={'bits': '8'}, bits=8)
+        backend, req = _preflight(config, monkeypatch, sessioned)
+        argv = req.prepared['argv']
+        assert f'--target={models / 'lm-int8'}' in argv
+        assert '--bits=8' in argv  # raw value forwarded verbatim
 
     def test_overrides_win_over_block(self, tmp_path, monkeypatch, sessioned):
         config, _, _ = _make_cfg(tmp_path, block_over={'duration': 90, 'seed': 1})

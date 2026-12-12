@@ -19,20 +19,22 @@ alone is never trusted.
 argv contract (verified against acemusic/generate.py +
 ``backend/__init__.py::add_model_arguments``)::
 
-    <python> -m acemusic.generate --models=<models_dir> --caption=<prompt>
-        [--lyrics=<text>] [--duration=<s>] [--seed=<n>] [--bits=<4|8|16>]
-        [--backend=<mlx|pytorch|cpp>] [--lm-backend=<...>] [--staged]
-        [--audio-device=<...>] --out=<session_dir> --quiet
+    <python> -m acemusic.generate --models=<models_dir> --target=<models_dir>/lm-<width>
+        --caption=<prompt> [--lyrics=<text>] [--duration=<s>] [--seed=<n>]
+        [--bits=<4|8|16>] [--backend=<mlx|pytorch|cpp>] [--lm-backend=<...>]
+        [--staged] [--audio-device=<...>] --out=<session_dir> --quiet
 
 All flag values use the single-token ``--flag=value`` form (mirrors chatterbox):
 ``--caption``/``--lyrics`` carry arbitrary text that may start with '-' and must
 not be misparsed as an option. ``--quiet`` keeps the model logs on the child's
 stderr; the JSON summary on stdout is never parsed (the audio comes from the
-file). ``--models`` points at the HF repo layout: ``lm/``, ``dit/`` and
-``decoder/`` each with a ``config.json`` (``drafter/`` optional) — validated in
-``preflight`` BEFORE any VRAM touch (invariant I1). The backend knobs
-(``bits``/``backend``/``lm_backend``/``staged``/``audio_device``) are config-only;
-the CLI auto-selects them when unset, so the minimal config is python + models_dir.
+file). ``--models`` points at the HF repo layout: the quantised LM folder
+(``lm-int4``/``lm-int8``/``lm`` by ``bits``), ``dit/`` and ``decoder/`` each
+with a ``config.json`` (``drafter/`` optional) — the LM folder is selected via
+``--target`` and validated in ``preflight`` BEFORE any VRAM touch (invariant I1).
+The backend knobs (``bits``/``backend``/``lm_backend``/``staged``/``audio_device``)
+are config-only; the CLI auto-selects them when unset, so the minimal config is
+python + models_dir (+ bits, to pick the LM folder).
 
 Generation is SLOW (cold load of a multi-GB pipeline + a full song), so the
 default timeout when nothing else configures one is ``_DEFAULT_TIMEOUT`` (>=1800 s).
@@ -53,9 +55,20 @@ from .base import (
 )
 from .manifest import BackendManifest, FieldSpec
 
-#: Subfolders ``models_dir`` must each contain a ``config.json`` for the
-#: pipeline to load (``drafter/`` is resolved automatically when present).
-_REQUIRED_MODEL_SUBDIRS = ('lm', 'dit', 'decoder')
+#: ``dit/`` and ``decoder/`` are bits-independent; the LM subfolder depends on
+#: the vLLM quantised width (4→lm-int4, 8→lm-int8, 16/unset→lm = BF16).
+#: ``drafter/`` is resolved automatically by the CLI when present.
+def _lm_subdir_for_bits(bits):
+    """Map the LM ``bits`` width to its weight subfolder (vLLM compressed-tensors layout)."""
+    try:
+        bits = int(bits)  # config JSON / LLM overrides may deliver a string ("8")
+    except (TypeError, ValueError):
+        pass
+    if bits == 4:
+        return 'lm-int4'
+    if bits == 8:
+        return 'lm-int8'
+    return 'lm'
 
 #: Config/override key → CLI flag. Presence (not truthiness) gates the flag:
 #: seed=0 and other 0-valued knobs are legitimate values that must still be passed.
@@ -93,13 +106,15 @@ class AcemusicBackend(MediaBackend):
                            '(the CLI runs as python -m acemusic.generate).'),
             FieldSpec(key='models_dir', label='Song Models', kind='path', required=True,
                       placeholder='N:/work/stuff/Beta/audio/ace-music-v1-flash',
-                      help='HF repo layout directory: lm/, dit/, decoder/ each with '
-                           'config.json (drafter/ optional, auto-resolved when present).'),
+                      help='HF repo layout directory: the LM folder (lm-int4/lm-int8/lm '
+                           'by bits), dit/, decoder/ each with config.json '
+                           '(drafter/ optional, auto-resolved when present).'),
         ),
         advanced_fields=(
             FieldSpec(key='bits', label='LM Precision', kind='number',
                       placeholder='8',
-                      help='Quantised LM variant for vLLM: 4, 8 or 16. Unset = CLI default.'),
+                      help='LM width for vLLM: 4→lm-int4, 8→lm-int8, 16/unset→lm (BF16). '
+                           'Selects the LM folder via --target.'),
             FieldSpec(key='backend', label='Inference Backend', kind='text',
                       placeholder='pytorch',
                       help='mlx | pytorch | cpp. Auto-selected when unset.'),
@@ -157,17 +172,6 @@ class AcemusicBackend(MediaBackend):
             models_path = _project_root() / models_path
         if not models_path.is_dir():
             raise RuntimeError(f"ACE-Music models_dir not found: {models_path}")
-        missing = [
-            sub for sub in _REQUIRED_MODEL_SUBDIRS
-            if not (models_path / sub / 'config.json').is_file()
-        ]
-        if missing:
-            raise RuntimeError(
-                f"ACE-Music models_dir '{models_path}' is not a complete pipeline: "
-                f"missing {'/'.join(sub + '/config.json' for sub in missing)}. "
-                f"Required: {', '.join(_REQUIRED_MODEL_SUBDIRS)} (drafter/ optional). "
-                'Download the ACE-Music V1 Flash weights into that layout.'
-            )
 
         # ── Merge values: config block < explicit overrides (presence-gated). ──
         merged: dict = {}
@@ -178,6 +182,22 @@ class AcemusicBackend(MediaBackend):
             for key in _FLAG_KEYS:
                 if key in req.overrides:
                     merged[key] = req.overrides[key]
+
+        # ── Validate the pipeline subfolders (each with a config.json) — the LM
+        #     folder depends on the LM bits width. Checked BEFORE any VRAM touch
+        #     (I1) so a half-installed set fails without unloading the LLM. ──
+        lm_subdir = _lm_subdir_for_bits(merged.get('bits'))
+        missing = [
+            sub for sub in (lm_subdir, 'dit', 'decoder')
+            if not (models_path / sub / 'config.json').is_file()
+        ]
+        if missing:
+            raise RuntimeError(
+                f"ACE-Music models_dir '{models_path}' is not a complete pipeline: "
+                f"missing {'/'.join(sub + '/config.json' for sub in missing)}. "
+                f"Required: {lm_subdir}/, dit/, decoder/ (drafter/ optional). "
+                'Download the ACE-Music V1 Flash weights into that layout.'
+            )
 
         # ── Timeout: unified resolver, with a backend-long default when the
         #     block AND the top-level UI value are both unset (cold load + song). ──
@@ -198,6 +218,7 @@ class AcemusicBackend(MediaBackend):
         #     stderr; stdout (JSON summary) is never parsed. ──
         argv = [str(python_path), '-m', 'acemusic.generate',
                 f'--models={models_path}',
+                f'--target={models_path / lm_subdir}',
                 f'--caption={req.prompt}',
                 f'--out={session_dir}',
                 '--quiet']
