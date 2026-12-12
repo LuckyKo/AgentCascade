@@ -452,6 +452,59 @@ def test_serialize_message_bare_number_content_stringifies():
         assert isinstance(out['content'], str)
 
 
+def test_serialize_message_multimodal_captions_surface():
+    """BUG_0559: audio/video captions must reach the UI like image captions.
+
+    serialize_message normalizes multimodal content lists; the image branch always
+    appended ``Caption:`` when present, but audio/video dropped it. All three
+    modalities must surface their caption.
+    """
+    import agent_cascade.api_integration_pkg.state_builder as state_builder
+    msg = {'role': 'user', 'content': [
+        {'image': 'x.png', 'caption': 'a cat'},
+        {'audio': 'a.mp3', 'caption': 'male vocalist'},
+        {'video': 'v.mp4', 'caption': 'a dog running'},
+    ]}
+    out = state_builder.serialize_message(msg, index=None, use_cache=False, for_ui=True)
+    c = out['content']
+    assert 'a cat' in c and '![image](x.png)' in c
+    assert 'male vocalist' in c and '![audio](a.mp3)' in c
+    assert 'a dog running' in c and '![video](v.mp4)' in c
+
+
+def test_serialize_message_multimodal_no_caption_falls_back():
+    """BUG_0559: media without a caption renders the bare link (no ``Caption:``)."""
+    import agent_cascade.api_integration_pkg.state_builder as state_builder
+    msg = {'role': 'user', 'content': [
+        {'audio': 'a.mp3'},
+        {'video': 'v.mp4'},
+    ]}
+    out = state_builder.serialize_message(msg, index=None, use_cache=False, for_ui=True)
+    c = out['content']
+    assert '![audio](a.mp3)' in c
+    assert '![video](v.mp4)' in c
+    assert 'Caption:' not in c
+
+
+def test_serialize_message_multimodal_object_form_captions():
+    """BUG_0559: object-form (non-dict) media items surface captions via getattr.
+
+    Pins the ``getattr(item, 'caption', None)`` branch (state_builder ~1008-1019)
+    that the dict-form tests do not exercise.
+    """
+    import types
+    import agent_cascade.api_integration_pkg.state_builder as state_builder
+    content = [
+        types.SimpleNamespace(audio='a.mp3', caption='a song', image=None, video=None),
+        types.SimpleNamespace(video='v.mp4', caption='a clip', image=None, audio=None),
+    ]
+    out = state_builder.serialize_message(
+        {'role': 'user', 'content': content}, index=None, use_cache=False, for_ui=True)
+    c = out['content']
+    assert 'a song' in c and '![audio](a.mp3)' in c
+    assert 'a clip' in c and '![video](v.mp4)' in c
+
+
 # ---------------------------------------------------------------------------
 # Invariant: stream_update reports a SESSION-LEVEL "anything generating?" flag.
 # ---------------------------------------------------------------------------

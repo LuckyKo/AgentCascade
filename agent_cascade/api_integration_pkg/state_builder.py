@@ -982,9 +982,17 @@ def serialize_message(
                     else:
                         parts.append(f"![image]({item['image']})")
                 elif 'audio' in item:
-                    parts.append(f"![audio]({item['audio']})")
+                    cap = item.get('caption')
+                    if cap:
+                        parts.append(f"![audio]({item['audio']})\nCaption: {cap}")
+                    else:
+                        parts.append(f"![audio]({item['audio']})")
                 elif 'video' in item:
-                    parts.append(f"![video]({item['video']})")
+                    cap = item.get('caption')
+                    if cap:
+                        parts.append(f"![video]({item['video']})\nCaption: {cap}")
+                    else:
+                        parts.append(f"![video]({item['video']})")
                 elif 'file' in item:
                     parts.append(f"[File: {item['file']}]")
             elif isinstance(item, str):
@@ -998,9 +1006,17 @@ def serialize_message(
                 else:
                     parts.append(f"![image]({item.image})")
             elif hasattr(item, 'audio') and item.audio:
-                parts.append(f"![audio]({item.audio})")
+                cap = getattr(item, 'caption', None)
+                if cap:
+                    parts.append(f"![audio]({item.audio})\nCaption: {cap}")
+                else:
+                    parts.append(f"![audio]({item.audio})")
             elif hasattr(item, 'video') and item.video:
-                parts.append(f"![video]({item.video})")
+                cap = getattr(item, 'caption', None)
+                if cap:
+                    parts.append(f"![video]({item.video})\nCaption: {cap}")
+                else:
+                    parts.append(f"![video]({item.video})")
             elif hasattr(item, 'file') and item.file:
                 parts.append(f"[File: {item.file}]")
         content = '\n'.join(parts)
