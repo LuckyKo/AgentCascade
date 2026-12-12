@@ -70,6 +70,10 @@ _KNOWN_DNA_PAIRS = {
     # "no glob tool" hint no longer claims list_dir has `exclude`. TOOL_METADATA-only
     # edit; PROMPT_HASH unchanged (dict is hash-invisible, same case as 1.4.0–1.4.3).
     ('1.4.4', '0d1dc5638dc6322d'): 'list_dir schema diet: basic args only, complex filters -> shell_cmd (hash-invisible dict; hash unchanged)',
+    # 1.4.5: BUG_0551 — read_logs prose compression (all 11 params kept): shorter
+    # description/param texts for the file-read core and the FTS search block.
+    # TOOL_METADATA-only edit; PROMPT_HASH unchanged (dict is hash-invisible).
+    ('1.4.5', '0d1dc5638dc6322d'): 'read_logs schema prose diet (all params kept; hash-invisible dict; hash unchanged)',
 }
 
 

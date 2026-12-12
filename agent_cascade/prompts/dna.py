@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.4.4'
+DNA_VERSION: str = '1.4.5'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -817,37 +817,39 @@ TOOL_METADATA = {
     },
     'read_logs': {
         'description': (
-            'Read a JSON/JSONL log file (agent logs, JSON arrays, single objects, or files with mixed/malformed lines). '
-            'Large message contents are truncated to prevent context overflow while retaining the beginning and end. '
-            'Handles other text files and nested extra fields as well. '
-            'Use `filter` to jump straight to the entries you care about (e.g. all "--- CONTEXT COMPRESSED" markers) '
-            'instead of paging a huge log. '
-            'Set `search` to run an FTS5 full-text index search across session logs and the memory/skill knowledge '
-            'corpus instead of reading a single file (when `search` is set, `log_file` is optional).'
+            'Read a JSON/JSONL log file (arrays, single objects, mixed/malformed lines). Long values '
+            'are middle-truncated to protect context. Use `filter` to jump to matching entries, or '
+            '`search` for FTS5 across logs and the memory/skill corpus.'
         ),
         'parameters': {
             'log_file':
-                'Path to the log file, absolute or relative to the workspace root. Works with JSON arrays, single objects, and JSONL files. Optional when `search` is set.',
+                'Path to the log file, absolute or relative to the workspace root. Optional when `search` is set.',
             'max_chars_per_message':
-                'Max characters to keep per string value in messages. Default: 1000.',
+                'Max characters kept per message string. Default: 1000.',
             'range':
-                'Entry range to read, 1-based inclusive (e.g., "1:10", "5:", ":20"). Negative indices count from the end (-1 = last entry). Omit to default to the last 20 entries — or, when `filter` is set, to the last 20 MATCHES. Entry index is NOT the physical file line; the output shows both when they differ.',
+                ("1-based inclusive entry range, e.g. '1:10', '5:', ':20', '-1' (last). Default: last 20 "
+                 'entries (or last 20 matches when `filter` is set). Entry index is not the physical line.'),
             'mode':
-                'Display mode. "trim_tools" (default) truncates only tool OUTPUTS, leaving assistant tool-call arguments intact; "trim_all" truncates all string values; "none" no truncation.',
+                "'trim_tools' (default) truncates tool outputs only; 'trim_all' truncates every string; "
+                "'none' disables truncation.",
             'format':
-                'Output format. "simple" (default) = human-readable summary with timestamps, roles, tool info; "raw" = original JSON lines for precise parsing (each prefixed with its file line `L<n>:` or entry index `E<n>:`).',
+                "'simple' (default) human-readable; 'raw' original JSON lines with L<n>/E<n> prefixes.",
             'filter':
-                'Keep only entries containing this text, matched over the WHOLE entry (role, content, tool-call args, reasoning) before truncation. Literal, case-insensitive substring by default; if the text contains regex metacharacters (| ( ) [ ] ^ $ * \\) it is auto-run as a case-insensitive regex (an invalid pattern falls back to literal). While active, `range` counts MATCHES and the header reports `first-last/total`. Omit for no filtering. Example: filter="CONTEXT COMPRESSED|role.*tool".',
+                ('Keep entries containing this text (whole entry, pre-truncation). Literal '
+                 'case-insensitive substring; regex if it contains metacharacters (an invalid pattern '
+                 'falls back to literal). `range` counts matches while active. '
+                 'Example: filter="CONTEXT COMPRESSED|role.*tool".'),
             'search':
-                'FTS5 full-text query that switches the tool to index-search mode (logs + memory/skill knowledge) instead of reading one file; when set, `log_file` is ignored. Runs an incremental index update first (only when the feature is enabled). Supports quoted phrases and boolean AND/OR/NOT. Invalid syntax returns a parse error, not a crash.',
+                ('FTS5 query: switch to index-search mode over logs + memory/skill knowledge; '
+                 '`log_file` is ignored. Supports phrases and AND/OR/NOT.'),
             'source':
-                'Search-mode selector: "log" (session logs only), "memory" (vault notes only), "skill" (SKILL.md only), or omit to search logs plus all knowledge.',
+                "Search source: 'log', 'memory', 'skill'; omit to search all.",
             'instance':
-                'Search-mode filter: restrict log hits to this instance name. Ignored for knowledge-only sources.',
+                'Restrict log hits to this instance.',
             'role':
-                'Search-mode filter: restrict log hits to a message role, e.g. "user"/"assistant"/"tool". Ignored for knowledge-only sources.',
+                'Restrict log hits to a role (user/assistant/tool).',
             'limit':
-                'Search mode: maximum number of hits returned (clamped to [1, 200]; default 20).'
+                'Max search hits (1-200, default 20).'
         }
     },
     'image_gen': {
