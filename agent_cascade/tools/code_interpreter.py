@@ -91,6 +91,17 @@ DOCKER_IMAGE_BASE_NAME = 'code-interpreter'
 # negligible, short enough to keep the tag readable.
 TAG_DIGEST_LENGTH = 12
 
+# Kernel port keys written to / read from the Jupyter connection file, in fixed
+# order. Shared by _start_kernel and _warm_restart_kernel so the order can never drift.
+_KERNEL_PORT_NAMES = ['shell_port', 'iopub_port', 'stdin_port', 'hb_port', 'control_port']
+
+# Drain limits for the timeout-escalation IOPub drain (_drain_iopub): cap wall time,
+# message count, and accumulated output so a runaway IOPub stream can't exhaust memory.
+# Defaults here are also the _drain_iopub signature defaults (single source of truth).
+_DRAIN_TOTAL_TIMEOUT = 5.0  # Max seconds spent draining IOPub messages per drain
+_DRAIN_MAX_MESSAGES = 100  # Max IOPub messages to read per drain cycle
+_DRAIN_MAX_OUTPUT_BYTES = 10 * 1024 * 1024  # 10 MB cap on accumulated output
+
 
 def _compute_docker_image_tag(dockerfile: str = DOCKER_IMAGE_FILE, requirements_file: str = DOCKER_REQUIREMENTS_FILE) -> str:
     """Compute a content-derived Docker image tag for the code interpreter sandbox.
@@ -1311,11 +1322,6 @@ class CodeInterpreter(BaseToolWithFileAccess):
 
             interrupted = False
 
-            # Drain constants: prevent resource exhaustion from runaway IOPub message streams
-            DRAIN_TOTAL_TIMEOUT = 5.0  # Max seconds spent draining IOPub messages per call
-            DRAIN_MAX_MESSAGES = 100  # Max IOPub messages to read per drain cycle
-            DRAIN_MAX_OUTPUT_BYTES = 10 * 1024 * 1024  # 10 MB cap on accumulated output
-
             # Tier 1: Jupyter-level interrupt via control channel + poll for idle status,
             # collecting all remaining output. BlockingKernelClient has no .interrupt() method
             # (that lives on KernelManager), so we send an interrupt_request message directly.
@@ -1334,9 +1340,9 @@ class CodeInterpreter(BaseToolWithFileAccess):
                         kc,
                         kernel_id,
                         msg_timeout=1.0,
-                        drain_total_timeout=DRAIN_TOTAL_TIMEOUT,
-                        drain_max_messages=DRAIN_MAX_MESSAGES,
-                        drain_max_output_bytes=DRAIN_MAX_OUTPUT_BYTES,
+                        drain_total_timeout=_DRAIN_TOTAL_TIMEOUT,
+                        drain_max_messages=_DRAIN_MAX_MESSAGES,
+                        drain_max_output_bytes=_DRAIN_MAX_OUTPUT_BYTES,
                     )
                     if interrupted_flag:
                         interrupted = True
@@ -1363,9 +1369,9 @@ class CodeInterpreter(BaseToolWithFileAccess):
                             kc,
                             kernel_id,
                             msg_timeout=2.0,
-                            drain_total_timeout=DRAIN_TOTAL_TIMEOUT,
-                            drain_max_messages=DRAIN_MAX_MESSAGES,
-                            drain_max_output_bytes=DRAIN_MAX_OUTPUT_BYTES,
+                            drain_total_timeout=_DRAIN_TOTAL_TIMEOUT,
+                            drain_max_messages=_DRAIN_MAX_MESSAGES,
+                            drain_max_output_bytes=_DRAIN_MAX_OUTPUT_BYTES,
                         )
                         if interrupted_flag:
                             interrupted = True
@@ -1410,12 +1416,7 @@ class CodeInterpreter(BaseToolWithFileAccess):
                 if kernel_id in _KERNEL_ACTIVITY and isinstance(_KERNEL_ACTIVITY[kernel_id], dict):
                     _KERNEL_ACTIVITY[kernel_id]['last_active'] = time.time()
                 else:
-                    _KERNEL_ACTIVITY[kernel_id] = {
-                        'last_active': time.time(),
-                        'work_dir': self.work_dir,
-                        'watchdog_timeout': getattr(self, '_wd_timeout', CONTAINER_WATCHDOG_TIMEOUT),
-                        'stale_ttl': getattr(self, '_stale_ttl', STALE_CONTAINER_TTL),
-                    }
+                    _KERNEL_ACTIVITY[kernel_id] = self._make_activity_entry()
 
             # Return timeout message along with any partial output collected
             if exec_timeout and isinstance(e, TimeoutError):
@@ -1425,7 +1426,7 @@ class CodeInterpreter(BaseToolWithFileAccess):
                 base_msg = err.get('message') or (
                     f'Timeout: Code execution exceeded the {exec_timeout}-second wall-clock time limit.'
                     if kind == 'wall_clock' else
-                    f'Code execution stalled: the kernel produced no output and was interrupted.'
+                    'Code execution stalled: the kernel produced no output and was interrupted.'
                 )
                 timeout_msg = base_msg
                 if partial_result.strip():
@@ -1515,9 +1516,9 @@ class CodeInterpreter(BaseToolWithFileAccess):
         kc,
         kernel_id: str,
         msg_timeout: float = 1.0,
-        drain_total_timeout: float = 5.0,
-        drain_max_messages: int = 100,
-        drain_max_output_bytes: int = 10 * 1024 * 1024,
+        drain_total_timeout: float = _DRAIN_TOTAL_TIMEOUT,
+        drain_max_messages: int = _DRAIN_MAX_MESSAGES,
+        drain_max_output_bytes: int = _DRAIN_MAX_OUTPUT_BYTES,
     ) -> tuple[bool, str]:
         """Read all available IOPub messages until queue is empty or timeout.
 
@@ -1653,9 +1654,9 @@ class CodeInterpreter(BaseToolWithFileAccess):
         return len(kernel_ids_to_cleanup)
 
     def __del__(self):
-        # Recycle all kernels matching this instance's ID prefix.
-        # Session-based kernel_ids are "ci_{session_name}_{pid}" but we also match
-        # legacy format "{instance_id}_{pid}" for backward compatibility.
+        # Recycle all kernels owned by this process. Session-scoped kernel_ids are
+        # "ci_{safe_session}_{hash}_{pid}" (and the _execute_code fallback
+        # "ci_default_{pid}"); matching is on the trailing "_{pid}" suffix.
         # NOTE: This is a fallback — explicit cleanup via close() or cleanup_kernels_for_session()
         # is preferred to avoid non-deterministic GC timing causing ZMQ socket leaks.
         pid = os.getpid()
@@ -1950,6 +1951,35 @@ class CodeInterpreter(BaseToolWithFileAccess):
 
         return kc
 
+    @staticmethod
+    def _new_host_conn_data() -> dict:
+        """Fresh host-side connection-file payload (loopback-bound, new session key).
+
+        Pure constructor; deduplicates the byte-identical dict literal previously
+        repeated in _start_kernel and _warm_restart_kernel.
+        """
+        return {
+            'ip': '127.0.0.1',
+            'key': str(uuid.uuid4()),
+            'transport': 'tcp',
+            'signature_scheme': 'hmac-sha256',
+            'kernel_name': ''
+        }
+
+    def _make_activity_entry(self) -> dict:
+        """Build a fresh ``_KERNEL_ACTIVITY`` entry.
+
+        Pure constructor (no lock, no state mutation): single source of truth for
+        the entry shape the watchdog reads, deduplicating four identical literals.
+        Callers must hold ``_KERNEL_LOCK`` when storing the result (they all do).
+        """
+        return {
+            'last_active': time.time(),
+            'work_dir': self.work_dir,
+            'watchdog_timeout': getattr(self, '_wd_timeout', CONTAINER_WATCHDOG_TIMEOUT),
+            'stale_ttl': getattr(self, '_stale_ttl', STALE_CONTAINER_TTL),
+        }
+
     def _start_kernel(self, kernel_id: str):
         self._build_docker_image()
 
@@ -1971,16 +2001,9 @@ class CodeInterpreter(BaseToolWithFileAccess):
             shutil.copy(ALIB_FONT_FILE, work_dir_font)
 
         # prepare host connection file
-        host_conn_data = {
-            'ip': '127.0.0.1',
-            'key': str(uuid.uuid4()),
-            'transport': 'tcp',
-            'signature_scheme': 'hmac-sha256',
-            'kernel_name': ''
-        }
+        host_conn_data = self._new_host_conn_data()
         ports = self._get_free_ports(5)
-        port_names = ['shell_port', 'iopub_port', 'stdin_port', 'hb_port', 'control_port']
-        port_config = dict(zip(port_names, ports))
+        port_config = dict(zip(_KERNEL_PORT_NAMES, ports))
         host_conn_data.update(port_config)
         with open(host_connection_file, 'w') as f:
             json.dump(host_conn_data, f)
@@ -2099,12 +2122,7 @@ class CodeInterpreter(BaseToolWithFileAccess):
 
             # Initialize activity tracking for watchdog (include work_dir + dynamic timeouts)
             with _KERNEL_LOCK:
-                _KERNEL_ACTIVITY[kernel_id] = {
-                    'last_active': time.time(),
-                    'work_dir': self.work_dir,
-                    'watchdog_timeout': getattr(self, '_wd_timeout', CONTAINER_WATCHDOG_TIMEOUT),
-                    'stale_ttl': getattr(self, '_stale_ttl', STALE_CONTAINER_TTL),
-                }
+                _KERNEL_ACTIVITY[kernel_id] = self._make_activity_entry()
         except Exception:
             # The container is live (started above) but was never registered in
             # _DOCKER_CONTAINERS, so call()'s cleanup cannot see it (its container_id
@@ -2150,8 +2168,7 @@ class CodeInterpreter(BaseToolWithFileAccess):
         try:
             with open(host_connection_file, 'r') as f:
                 old_conn_data = json.load(f)
-            port_names = ['shell_port', 'iopub_port', 'stdin_port', 'hb_port', 'control_port']
-            original_ports = [old_conn_data.get(p) for p in port_names]
+            original_ports = [old_conn_data.get(p) for p in _KERNEL_PORT_NAMES]
             if None in original_ports:
                 logger.warning('Warm restart: incomplete port data, falling back to full start')
                 raise RuntimeError('Connection file missing required ports')
@@ -2167,14 +2184,7 @@ class CodeInterpreter(BaseToolWithFileAccess):
                 os.remove(f)
 
         # Prepare host connection file with original ports (or new ones if not available)
-        host_conn_data = {
-            'ip': '127.0.0.1',
-            'key': str(uuid.uuid4()),
-            'transport': 'tcp',
-            'signature_scheme': 'hmac-sha256',
-            'kernel_name': ''
-        }
-        port_names = ['shell_port', 'iopub_port', 'stdin_port', 'hb_port', 'control_port']
+        host_conn_data = self._new_host_conn_data()
         if original_ports:
             ports = original_ports
             logger.info(f"Warm restart: reusing original ports {ports}")
@@ -2182,7 +2192,7 @@ class CodeInterpreter(BaseToolWithFileAccess):
             ports = self._get_free_ports(5)
             logger.info(f"Warm restart: no original ports found, using new ports {ports}")
 
-        port_config = dict(zip(port_names, ports))
+        port_config = dict(zip(_KERNEL_PORT_NAMES, ports))
         host_conn_data.update(port_config)
         with open(host_connection_file, 'w') as f:
             json.dump(host_conn_data, f)
@@ -2224,12 +2234,7 @@ class CodeInterpreter(BaseToolWithFileAccess):
 
         # Initialize activity tracking for watchdog (include dynamic timeouts)
         with _KERNEL_LOCK:
-            _KERNEL_ACTIVITY[kernel_id] = {
-                'last_active': time.time(),
-                'work_dir': self.work_dir,
-                'watchdog_timeout': getattr(self, '_wd_timeout', CONTAINER_WATCHDOG_TIMEOUT),
-                'stale_ttl': getattr(self, '_stale_ttl', STALE_CONTAINER_TTL),
-            }
+            _KERNEL_ACTIVITY[kernel_id] = self._make_activity_entry()
 
         return kc, container_id
 
@@ -2240,10 +2245,10 @@ class CodeInterpreter(BaseToolWithFileAccess):
         Args:
             kc: The kernel client connection.
             code: Python code to execute.
-            timeout: Maximum seconds to wait for each IOPub message (default: CODE_EXECUTION_TIMEOUT).
-                    Set to None to disable timeout (not recommended).
+            timeout: Overall wall-clock budget in seconds for the cell (default: CODE_EXECUTION_TIMEOUT).
+                    None falls back to CODE_EXECUTION_TIMEOUT.
             kernel_id: Kernel identifier for watchdog tracking (passed from caller).
-                      Defaults to self.instance_id_pid if not provided.
+                      Defaults to 'ci_default_<pid>' if not provided.
             iopub_idle_timeout: BUG_0046 — IOPub silence window (seconds) for this call.
                     The kernel may go this long without emitting ANY IOPub message before it is
                     treated as stalled. Default: IOPUB_IDLE_TIMEOUT (30s). The effective per-message
@@ -2367,7 +2372,8 @@ class CodeInterpreter(BaseToolWithFileAccess):
                     text = _escape_ansi('\n'.join(msg['content']['traceback']))
                     if 'M6_CODE_INTERPRETER_TIMEOUT' in text:
                         # Kernel-side SIGALRM timer (redundant backstop with the host wall-clock
-                        # budget). Same condition as the :1890 raise — keep wording consistent.
+                        # budget). Wording kept in sync with the 'wall_clock' TimeoutError raised
+                        # earlier in this loop.
                         text = f'Timeout: Code execution exceeded the {timeout}-second wall-clock time limit.'
                     if text:
                         stderr_buf.append(text)
@@ -2394,12 +2400,7 @@ class CodeInterpreter(BaseToolWithFileAccess):
                 if kernel_id in _KERNEL_ACTIVITY and isinstance(_KERNEL_ACTIVITY[kernel_id], dict):
                     _KERNEL_ACTIVITY[kernel_id]['last_active'] = time.time()
                 else:
-                    _KERNEL_ACTIVITY[kernel_id] = {
-                        'last_active': time.time(),
-                        'work_dir': self.work_dir,
-                        'watchdog_timeout': getattr(self, '_wd_timeout', CONTAINER_WATCHDOG_TIMEOUT),
-                        'stale_ttl': getattr(self, '_stale_ttl', STALE_CONTAINER_TTL),
-                    }
+                    _KERNEL_ACTIVITY[kernel_id] = self._make_activity_entry()
 
             if text:
                 result += f'\n\n{msg_type}:\n\n```\n{text}\n```'
