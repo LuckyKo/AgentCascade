@@ -98,7 +98,7 @@ class TestMcpMediaPersistence:
         self._saved.append(path)
 
     def test_image_persisted_to_path_not_base64(self):
-        """A fake ImageContent yields a real .jpg path; the base64 token is gone."""
+        """A fake ImageContent (image/png) yields a real .png path; the base64 token is gone."""
         b64 = _tiny_png_b64()
         fake = types.SimpleNamespace(type='image', data=b64, mimeType='image/png')
         client = _make_client([fake])
@@ -109,13 +109,14 @@ class TestMcpMediaPersistence:
         assert '![image](' in out, f'Expected ![image]( path ) link, got: {out!r}'
         assert b64 not in out, 'base64 payload must NOT flow through the agent pipe'
 
-        # 2) The link target is a real file under the media images dir, forced to .jpg.
+        # 2) The link target is a real file under the media images dir, with its
+        #    MIME-derived .png extension (image/png -> .png via _ext_from_mime).
         p = _extract_path(out, 'image')
         self._track(p)
         assert os.path.isfile(p), f'Link target is not a real file: {p!r}'
         expected_dir = str(_get_media_root() / 'images').replace('\\', '/')
         assert expected_dir in p.replace('\\', '/'), f'Not under media images dir: {p!r}'
-        assert p.lower().endswith('.jpg'), f'Image must be re-encoded to .jpg: {p!r}'
+        assert p.lower().endswith('.png'), f'Image must be persisted with its MIME-derived .png extension: {p!r}'
 
     def test_audio_persisted_to_path_not_base64(self):
         """A fake AudioContent (audio/wav) yields a real path under audio/ with an
