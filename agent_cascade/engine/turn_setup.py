@@ -131,6 +131,14 @@ class TurnSetupMixin:
                              'keeping warm KV cache', inst_name)
         else:
             self._restore_held_slot_state(instance, inst_name)
+            # BUG_0555: the fallback restore above already reloaded the held slot via the
+            # pending _state_label, so any stale deferred-restore mailbox entry for this
+            # instance is now inert-but-live: a later caption_media() would fire it and issue
+            # a redundant multi-GB state/load. Clear it through the router's public mailbox
+            # API (never reach into _deferred_vram_restores from the engine).
+            router = getattr(self.pool, 'api_router', None)
+            if router is not None and hasattr(router, 'clear_deferred_vram_restore'):
+                router.clear_deferred_vram_restore(inst_name)
 
         with instance._compression_lock:
             conv = list(instance.conversation)

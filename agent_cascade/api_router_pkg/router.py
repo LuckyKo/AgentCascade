@@ -3092,6 +3092,23 @@ class APIRouter:
                              f"'{instance_name}' (cross-turn drop; _restore_turn_state self-heals)")
             self._deferred_vram_restores[instance_name] = restore_fn
 
+    def clear_deferred_vram_restore(self, instance_name: str) -> None:
+        """Mailbox clear (BUG_0555): drop a pending VRAM restore for *instance_name*.
+
+        The next-turn ``_restore_turn_state`` fallback path calls this after it has already
+        restored via the pending ``_state_label`` + held slot, so a stale deferred entry
+        cannot later fire a redundant multi-GB state/load from a ``caption_media`` call.
+        Idempotent: a no-op when no entry is pending. Deliberately does NOT re-gate the
+        deferred closure on ``_state_label`` (that would reintroduce BUG_0554 finding 3 — the
+        held-endpoint route must stay label-independent).
+        """
+        if not instance_name:
+            return
+        with self._lock:
+            if self._deferred_vram_restores.pop(instance_name, None) is not None:
+                logger.debug(f"[APIRouter] Cleared stale deferred VRAM restore for "
+                             f"'{instance_name}' (next-turn fallback restore consumed it)")
+
     def _fire_deferred_vram_restore(self, instance_name: Optional[str]) -> None:
         """Run and clear any restore media_gen deferred for *instance_name* (BUG_0554).
 

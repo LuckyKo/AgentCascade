@@ -414,8 +414,9 @@ class TestDeferredVramRestoreHandoff:
         before the caption pass runs, _ensure_media_captions never fires for the instance and
         the mailbox closure stays INERT — but the pending _state_label that the deferred
         media_gen save left behind makes the EXISTING next-turn gate _restore_turn_state
-        restore the held KV. No new safety net is added (over-fire risk); this gate is the
-        documented fallback (see ticket design notes)."""
+        restore the held KV. BUG_0555: that fallback restore now ALSO clears the stale
+        mailbox entry (via router.clear_deferred_vram_restore), so a later caption_media()
+        cannot fire a redundant multi-GB restore."""
         router = self._audio_capturing_router()
         fired = []
         router.register_deferred_vram_restore('inst1', lambda: fired.append('closure'))
@@ -426,8 +427,7 @@ class TestDeferredVramRestoreHandoff:
         inst._compression_lock = threading.Lock()
         inst.conversation = [Message(role=USER, content='hi')]
 
-        pool = SimpleNamespace(api_router=SimpleNamespace(
-            get_effective_slot_info=lambda cls, instance_name=None: {}))
+        pool = SimpleNamespace(api_router=router)  # real router -> real mailbox
         ts = TurnSetupMixin()
         ts.pool = pool
         restored = []
@@ -438,5 +438,35 @@ class TestDeferredVramRestoreHandoff:
         assert restored == [('inst1', None)], \
             'next-turn net must restore the pending label when the caption pass never ran'
         assert fired == [], 'the stale mailbox closure must stay inert (turn setup never fires it)'
-        assert list(router._deferred_vram_restores) == ['inst1'], \
-            'entry remains until the next register overwrites it (debug-logged, self-heals)'
+        assert not router._deferred_vram_restores, \
+            'BUG_0555: the fallback restore must clear the stale mailbox entry (no redundant re-load later)'
+
+    def test_fallback_clear_prevents_redundant_caption_restore(self):
+        """BUG_0555 pin 2: after the next-turn fallback restore clears the mailbox entry, a
+        LATER caption_media() for the same instance does NOT fire a redundant restore — the
+        entry is gone, so _fire_deferred_vram_restore is a no-op (no multi-GB re-load)."""
+        router = self._audio_capturing_router()
+        fired = []
+        router.register_deferred_vram_restore('inst1', lambda: fired.append('closure'))
+
+        # 1) next-turn fallback restore clears the stale entry
+        inst = MagicMock()
+        inst._state_label = 'test-model'
+        inst._slot_release = object()
+        inst._compression_lock = threading.Lock()
+        inst.conversation = [Message(role=USER, content='hi')]
+        ts = TurnSetupMixin()
+        ts.pool = SimpleNamespace(api_router=router)
+        ts._restore_held_slot_state = lambda i, n, label=None: None
+        ts._restore_turn_state(inst, 'inst1')
+        assert not router._deferred_vram_restores, 'fallback restore must clear the stale entry'
+
+        # 2) a LATER caption_media for the same instance must NOT fire a redundant restore
+        with patch('agent_cascade.llm.get_chat_model') as mock_gcm:
+            def fake_chat(*args, **kwargs):
+                return iter([[{'role': 'assistant', 'content': 'a dog barks'}]])
+            mock_gcm.return_value.chat.side_effect = fake_chat
+            router.caption_media([_msg_with_audio()], modalities={'audio'},
+                                agent_type='generalist', instance_name='inst1')
+        assert fired == [], 'no redundant restore: the cleared entry cannot fire on a later caption'
+        assert not router._deferred_vram_restores, 'mailbox stays empty after the no-op caption'
