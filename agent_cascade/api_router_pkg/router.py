@@ -432,13 +432,11 @@ class APIRouter:
         elif config_dir:
             self._config_dir = Path(config_dir)
         else:
-            # API config lives in the project root config/ dir, not workspace.
-            # This file lives in api_router_pkg/ — one level deeper than the original
-            # monolith (agent_cascade/api_router.py), so it needs an extra .parent to
-            # reach project root (verified: original .parent.parent from the monolith
-            # resolved to N:\work\WD\AgentCascade, where config/ with secrets.json lives).
-            project_root = Path(__file__).resolve().parent.parent.parent
-            self._config_dir = project_root / 'config'
+            # Unified config dir (see agent_cascade.settings.resolve_config_dir): honors the
+            # AGENT_CASCADE_CONFIG_DIR override, defaulting to the project config/ dir (the
+            # config dir lives at project root, not workspace; settings.py reaches the same
+            # dir from its own location).
+            self._config_dir = settings.resolve_config_dir()
         # Instance-scoped like pool_settings: a named instance (and every pytest process,
         # via conftest's test_<pid> ID) gets api_endpoints_<id>.json and can never open the
         # single-instance file the live server uses (BUG_0296).

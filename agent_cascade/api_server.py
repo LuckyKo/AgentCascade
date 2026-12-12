@@ -1337,9 +1337,9 @@ def build_media_gen_router() -> 'APIRouter':
 
     router = APIRouter()
 
-    # Config lives at <AgentCascade_root>/config/media_gen/media_gen.json. api_server.py is
-    # inside agent_cascade/, so the project root is two levels up (parent.parent).
-    _media_gen_config_path = Path(__file__).resolve().parent.parent / 'config' / 'media_gen' / 'media_gen.json'
+    # Config lives at <config dir>/media_gen/media_gen.json; the config dir honors the
+    # AGENT_CASCADE_CONFIG_DIR override, defaulting to the project config/ dir.
+    _media_gen_config_path = settings.resolve_config_dir() / 'media_gen' / 'media_gen.json'
 
     @router.get('/api/media_gen')
     async def get_media_gen_config():
@@ -1353,9 +1353,10 @@ def build_media_gen_router() -> 'APIRouter':
         """
         from agent_cascade.tools.media_gen import _get_media_gen_config
         cfg = dict(_get_media_gen_config())
-        # _media_gen_config_path is <root>/config/media_gen/media_gen.json, so three
-        # parents up is the install root itself (config → media_gen → root).
-        cfg['project_root'] = str(_media_gen_config_path.parent.parent.parent)
+        # project_root is the AC install dir, computed independently of where
+        # media_gen.json lives (the config dir may be relocated via
+        # AGENT_CASCADE_CONFIG_DIR, so deriving it from the config path would go stale).
+        cfg['project_root'] = str(Path(__file__).resolve().parent.parent)
         return cfg
 
     @router.post('/api/media_gen')
@@ -1689,10 +1690,10 @@ def build_mcp_router(agent_pool) -> 'APIRouter':
 
     router = APIRouter()
 
-    # MCP server config lives at <AgentCascade_root>/config/mcp_servers.json — the single
-    # source of truth for MCP. api_server.py is inside agent_cascade/, so the project
-    # root is one level up (parent.parent).
-    _mcp_config_path = Path(__file__).resolve().parent.parent / 'config' / 'mcp_servers.json'
+    # MCP server config lives at <config dir>/mcp_servers.json — the single source of truth
+    # for MCP. The config dir honors the AGENT_CASCADE_CONFIG_DIR override, defaulting to the
+    # project config/ dir.
+    _mcp_config_path = settings.resolve_config_dir() / 'mcp_servers.json'
 
     def _read_mcp_config() -> dict | None:
         """Read config/mcp_servers.json. Returns None if the file is absent or unparseable,

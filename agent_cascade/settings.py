@@ -532,6 +532,31 @@ RATE_LIMIT_SLOWROUTE_PER_MIN: int = int(os.getenv('AGENT_CASCADE_RATE_LIMIT_SLOW
 # re-import. An import-time copy here would be a misleading dead duplicate.)
 
 
+def resolve_config_dir(fallback: 'str | Path | None' = None) -> Path:
+    """Resolve the project config directory that holds shared config files
+    (``mcp_servers.json``, ``media_gen/media_gen.json``, ``api_endpoints*.json``, ...).
+
+    Priority:
+    1. ``AGENT_CASCADE_CONFIG_DIR`` env var — per-run override that relocates the whole
+       ``config/`` dir (e.g. to a per-save workspace). Unset = default behavior.
+    2. The ``fallback`` argument — for call sites whose config dir is relative to a
+       caller-supplied root (e.g. ``shared_init`` passes ``project_root``). Joined with
+       ``'config'``.
+    3. ``<project root>/config`` (this file lives in ``agent_cascade/``, one level below root).
+
+    This is the production counterpart of the test-only ``AGENT_CASCADE_TEST_CONFIG_DIR``
+    redirect; it never reads that var, so tests are unaffected.
+    """
+    env_val = os.getenv('AGENT_CASCADE_CONFIG_DIR')
+    if env_val:
+        # User-facing input — may contain a home-dir tilde, so expand it. The `fallback`
+        # below is a caller-supplied Path (already resolved, never a tilde), so it is not.
+        return Path(env_val).expanduser()
+    if fallback is not None:
+        return Path(fallback) / 'config'
+    return Path(__file__).resolve().parent.parent / 'config'
+
+
 def _resolve_default_workspace() -> str:
     """Resolve DEFAULT_WORKSPACE at import time.
 

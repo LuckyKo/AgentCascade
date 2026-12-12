@@ -98,12 +98,12 @@ _config_lock = threading.Lock()
 def _media_gen_config_path() -> Path:
     """Return the path to media_gen.json under the AgentCascade project root.
 
-    This file lives at agent_cascade/tools/media_gen.py, so the project root is
-    three levels up (tools → agent_cascade → <AgentCascade_root>). The config
-    itself lives one level deeper, in a ``media_gen/`` subdirectory, so it can
-    coexist with the deprecated ``image_gen.json``.
+    Returns the ``media_gen/media_gen.json`` file under the resolved config dir
+    (see :func:`agent_cascade.settings.resolve_config_dir`), which honors the
+    ``AGENT_CASCADE_CONFIG_DIR`` override and otherwise falls back to the project
+    ``config/`` dir.
     """
-    return Path(__file__).resolve().parent.parent.parent / 'config' / 'media_gen' / 'media_gen.json'
+    return settings.resolve_config_dir() / 'media_gen' / 'media_gen.json'
 
 
 def _get_media_gen_config() -> dict:

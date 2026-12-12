@@ -28,9 +28,12 @@ def _help_file_path() -> Path:
 def _mcp_servers_path() -> Path:
     """Return the resolved path to the MCP servers config (config/mcp_servers.json).
 
-    Exposed at module level so tests can monkeypatch it.
+    Exposed at module level so tests can monkeypatch it. Honors the
+    AGENT_CASCADE_CONFIG_DIR override via ``settings.resolve_config_dir()``,
+    defaulting to the project config/ dir.
     """
-    return Path(__file__).resolve().parents[3] / 'config' / 'mcp_servers.json'
+    from agent_cascade.settings import resolve_config_dir
+    return resolve_config_dir() / 'mcp_servers.json'
 
 
 def _mcp_enabled_server_names() -> list:

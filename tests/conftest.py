@@ -527,7 +527,8 @@ def pytest_collection_modifyitems(config, items):
 # pytest.exit only kills that one worker.
 #
 # Override the threshold with AGENT_CASCADE_RAM_GUARD_MB (default 16384).
-# Set to 0 to disable the guard entirely.
+# Do NOT set it to 0 for normal runs: disabling the guard re-risks a host OOM that
+# can kill live agent sessions. For scoped runs keep a floor of at least 2048 MB.
 
 _RAM_GUARD_THRESHOLD_MB = int(os.environ.get('AGENT_CASCADE_RAM_GUARD_MB', '16384'))
 

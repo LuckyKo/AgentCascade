@@ -15,6 +15,9 @@ actionable — it is read by agents with limited context.
   commit: re-stage the auto-fixed files, then commit again. (See skill
   `precommit-hook-commit-retry`.)
 - Do NOT strip `pytest.ini` addopts (`-o addopts=""`) — it drops `--timeout=60`.
+- **Never set `AGENT_CASCADE_RAM_GUARD_MB=0`.** `0` disables the guard and lets a test run
+  OOM the host, which kills live agent sessions. For scoped runs keep a floor of at least
+  **2048** MB (`AGENT_CASCADE_RAM_GUARD_MB=2048`); full/heavy runs keep the default.
 
 ## Code style
 - This project uses **4-space** indentation (PEP 8), not tabs. If you notice code that doesn't follow this rule, log the issue for cleanup.

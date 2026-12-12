@@ -339,8 +339,19 @@ def setup_logger(level=None):
     if not _logger.handlers:
         _logger.addHandler(handler)
 
-        # File handler — instance-specific console log (RotatingFileHandler with max 10MB per file, 5 backups)
-        log_dir = Path(__file__).resolve().parent.parent / 'logs'
+        # File handler — instance-specific console log (RotatingFileHandler with max 10MB per file, 5 backups).
+        # Console log dir resolution (highest priority first):
+        #   1. AGENT_CASCADE_LOG_DIR — explicit override, keeps console_<id>.log in a per-save tree.
+        #   2. <project root>/logs — the historical default (unchanged when the override is unset).
+        # NOTE: there is deliberately NO "follow the workspace" tier. The framework sets
+        # AGENT_CASCADE_DEFAULT_WORKSPACE unconditionally at import time, so a workspace tier would
+        # silently relocate the console log for every deployment and break the "unset = unchanged"
+        # contract. Callers that want co-located logs set AGENT_CASCADE_LOG_DIR explicitly.
+        _log_dir_env = os.getenv('AGENT_CASCADE_LOG_DIR')
+        if _log_dir_env:
+            log_dir = Path(_log_dir_env)
+        else:
+            log_dir = Path(__file__).resolve().parent.parent / 'logs'
         try:
             log_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:

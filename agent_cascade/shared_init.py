@@ -423,7 +423,10 @@ def initialize_mcp_servers(agent_pool, project_root) -> None:
     from agent_cascade.config_handlers import CONFIG_HANDLERS
 
     try:
-        mcp_config_path = Path(project_root) / 'config' / 'mcp_servers.json'
+        # Unified config dir: honors AGENT_CASCADE_CONFIG_DIR, else falls back to the
+        # caller-supplied project_root/config (tests pass arbitrary tmp roots).
+        from agent_cascade.settings import resolve_config_dir
+        mcp_config_path = resolve_config_dir(fallback=project_root) / 'mcp_servers.json'
         if not mcp_config_path.exists():
             logger.warning('[INIT] No MCP config file found (skipping MCP startup): %s', mcp_config_path)
             return

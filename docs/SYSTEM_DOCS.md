@@ -1415,6 +1415,23 @@ Leaving the instance ID empty (the default) preserves legacy behavior:
 - Existing log files, pool settings, and telemetry data continue to work without migration
 - No breaking changes for single-instance deployments
 
+### Per-Run Config & Log Directory Overrides
+
+For multi-tenant or per-run deployments (e.g., one AC instance per game save), three
+environment variables relocate the config and log paths so each run is isolated on
+disk without touching the shared repo tree:
+
+| Env Var | Relocates | Fallback (when unset) |
+|---------|-----------|-----------------------|
+| `AGENT_CASCADE_CONFIG_DIR` | the config dir (`media_gen/media_gen.json`, `mcp_servers.json`, `api_endpoints_<id>.json`) | `<project root>/config` |
+| `AGENT_CASCADE_LOG_DIR` | the console-log dir (`console_log_<id>.log`) | `<project root>/logs` |
+| `AGENT_CASCADE_DEFAULT_WORKSPACE` | the default workspace (session JSONL logs, `pool_settings`) | `workspace/` |
+
+Set all three to a run-scoped tree (e.g. `runs/<id>/`) to fully isolate a run's config
+and logs. When unset, behavior is unchanged (fully backward compatible). The config-dir
+override is resolved by a single shared helper (`settings.resolve_config_dir()`) so the
+media-gen, MCP, and endpoint paths can never drift apart.
+
 ---
 
 ## 7. Agent Templates & DNA

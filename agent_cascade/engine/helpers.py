@@ -594,10 +594,11 @@ def _mcp_servers_path() -> Path:
     """Resolved path to config/mcp_servers.json.
 
     Module-level (mirrors tools/custom/system_info.py::_mcp_servers_path) so tests
-    can monkeypatch it. helpers.py is at <root>/agent_cascade/engine/, so
-    parents[2] is the AgentCascade project root.
+    can monkeypatch it. The path honors the AGENT_CASCADE_CONFIG_DIR override via
+    ``settings.resolve_config_dir()``, defaulting to the project config/ dir.
     """
-    return Path(__file__).resolve().parents[2] / 'config' / 'mcp_servers.json'
+    from agent_cascade.settings import resolve_config_dir
+    return resolve_config_dir() / 'mcp_servers.json'
 
 
 def _tool_names_fallback(mgr, server_name: str) -> list[str]:
