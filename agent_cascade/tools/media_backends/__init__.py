@@ -24,10 +24,11 @@ from .kobold_tts import KoboldTTSBackend  # STUB backend: capabilities + config 
 from .chatterbox import ChatterboxBackend  # one-shot CLI TTS (MP3 to stdout)
 from .voice_to_text import VoiceToTextBackend  # one-shot CLI ASR (audio → text, output_kind='text')
 from .audiocpp_tts import AudiocppTTSBackend  # one-shot CLI TTS + zero-shot voice cloning (WAV)
+from .acemusic import AcemusicBackend  # one-shot CLI text→whole-song (WAV; python -m acemusic.generate)
 from .svg2png import Svg2PngBackend  # in-process cairosvg render (SVG in prompt → PNG, no VRAM/server)
 
 _BACKEND_CLASSES = (SdcppBackend, ComfyUIBackend, KoboldTTSBackend, ChatterboxBackend,
-                    VoiceToTextBackend, AudiocppTTSBackend, Svg2PngBackend)
+                    VoiceToTextBackend, AudiocppTTSBackend, AcemusicBackend, Svg2PngBackend)
 
 BACKENDS: dict = {}  # id -> backend instance
 
