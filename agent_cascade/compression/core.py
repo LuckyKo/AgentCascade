@@ -1,6 +1,7 @@
 """Unified compress_context() function — the single entry point for all compression."""
 import copy
 import json
+import re
 from agent_cascade import settings
 from agent_cascade.log import _AppLoggerProxy
 import os
@@ -29,7 +30,7 @@ from agent_cascade.settings import (CHARS_PER_TOKEN_ESTIMATE,
                                     DEFAULT_MAX_INPUT_TOKENS)
 from agent_cascade.utils.tokenization_qwen import count_tokens as qwen_count
 from agent_cascade.utils.utils import (estimate_functions_tokens, extract_text_from_message, get_message_stats,
-                                       strip_base64_from_images)
+                                       msg_field, strip_base64_from_images)
 
 logger = _AppLoggerProxy()
 
@@ -678,7 +679,7 @@ def _consolidate_markers(
     target_agent_name: str,
     l1_session=None,
     effective_limit: int | None = None,
-) -> None:
+) -> bool:
     """Post-compression hierarchical consolidation.
 
     Called after successful compress_context when marker count >= threshold.
@@ -693,6 +694,11 @@ def _consolidate_markers(
         - The LLM call runs outside the lock (long-running).
 
     Non-fatal: If anything fails, normal compression still succeeded.
+
+    Returns:
+        True when the L2 roll-up was committed to the pool (the unload seam gates on this);
+        False when it aborted before mutating the pool (recursion guard / not enough markers /
+        no valid summaries / token limit / LLM failure / empty result / pool-mutation error).
     """
     from agent_cascade.agent_pool import AgentPool
     from agent_cascade.settings import COMPRESSION_CONSOLIDATION_THRESHOLD
@@ -701,7 +707,7 @@ def _consolidate_markers(
     with _consolidation_lock:
         if target_agent_name in _consolidating_agents:
             logger.debug(f"Consolidation already in progress for '{target_agent_name}' — skipping (recursion guard)")
-            return
+            return False
         _consolidating_agents.add(target_agent_name)
 
     # Get the target instance to access its compression lock
@@ -710,7 +716,7 @@ def _consolidate_markers(
         logger.warning(f"Instance '{target_agent_name}' not found — skipping consolidation")
         with _consolidation_lock:
             _consolidating_agents.discard(target_agent_name)
-        return
+        return False
 
     try:
         # ── Phase 1: Read + validate under lock, extract summaries for LLM call ──
@@ -731,7 +737,7 @@ def _consolidate_markers(
                 logger.debug(f"Consolidation skipped for '{target_agent_name}': "
                              f"only {len(marker_indices)} markers (< {COMPRESSION_CONSOLIDATION_THRESHOLD}) "
                              f"and pile within token budget")
-                return
+                return False
 
             # Use shared marker selection strategy
             consolidate_indices, keep_index = select_markers_for_consolidation(marker_indices)
@@ -755,7 +761,7 @@ def _consolidate_markers(
                 logger.error(
                     f"No valid summaries extracted from {num_to_consolidate} markers for '{target_agent_name}' — "
                     f"aborting consolidation to avoid data loss")
-                return
+                return False
 
             # Token size check before invoking compressor
             try:
@@ -764,7 +770,7 @@ def _consolidate_markers(
                     logger.warning(f"Consolidation input too large for '{target_agent_name}': "
                                    f"{total_summary_tokens} tokens > {COMPRESSION_MAX_CONSOLIDATION_TOKENS} limit. "
                                    f"Aborting to prevent compressor failure.")
-                    return
+                    return False
             except Exception as e:
                 logger.debug(f"Token count check for consolidation skipped (non-fatal): {e}")
 
@@ -806,11 +812,11 @@ def _consolidate_markers(
                 )
             except RuntimeError as e:
                 logger.error(f"Consolidation agent failed for '{target_agent_name}': {e}")
-                return  # Non-fatal; normal compression succeeded
+                return False  # Non-fatal; normal compression succeeded
 
             if not consolidated_summary or not consolidated_summary.strip():
                 logger.error(f"Empty consolidation result for '{target_agent_name}' — aborting")
-                return
+                return False
 
             logger.info(f"Consolidation summary generated for '{target_agent_name}': "
                         f"{len(consolidated_summary)} chars from {len(summaries_to_consolidate)} summaries")
@@ -849,7 +855,7 @@ def _consolidate_markers(
             if not should_run_p3:
                 logger.warning(f"Consolidation aborted for '{target_agent_name}': trigger condition no longer met "
                                f"during LLM call ({len(current_markers)} markers)")
-                return
+                return False
 
             # Re-select markers to consolidate based on current state
             current_consolidate_indices = current_markers[:-1]
@@ -930,7 +936,7 @@ def _consolidate_markers(
                 target_inst.rebuild_conversation(new_history)
             except Exception as e:
                 logger.error(f"Pool mutation during consolidation failed for '{target_agent_name}': {e}")
-                return
+                return False
 
             # BUG_0409: L2 roll-up discards the working set that produced the per-skill hint
             # counts, so _skill_hint_counts ("skill X hinted N times") is now stale and would
@@ -967,7 +973,7 @@ def _consolidate_markers(
         # re-running the in-place consolidation rewrite would defeat the rotation, so skip it
         # (the handler's post-compression sync still reconciles the new head harmlessly).
         if chapter_rotated:
-            return
+            return True
         try:
             log_inst = agent_pool.get_logger(target_agent_name, target_inst.agent_class)
             success = log_inst._consolidate_markers_in_jsonl(new_pool_state=new_history,)
@@ -989,10 +995,124 @@ def _consolidate_markers(
             logger.error(f"Logger sync during consolidation failed for '{target_agent_name}': {e}")
             # Non-fatal: pool is correct
 
+        # Phase 3's rebuild_conversation committed the L2 roll-up to the pool; the logger/JSONL
+        # sync above is best-effort (pool is authoritative). Consolidation SUCCEEDED.
+        return True
+
     finally:
         # Always clear recursion guard
         with _consolidation_lock:
             _consolidating_agents.discard(target_agent_name)
+
+
+def _unload_unused_mcp_tools(instance, target_agent_name: str, summary_text) -> None:
+    """Drop discovered MCP (deferred) tools that went unused through the consolidation window.
+
+    Fires ONLY from the L2 hierarchical-consolidation branch of :func:`compress_context` (step
+    14) — NOT on every routine L1 summarize — so the unload keep-signal stays attached to the
+    marker roll-up rather than to ordinary compression. Keep-set = MCP tool names the instance
+    successfully INVOKED since the last unload (``instance._mcp_tools_used``, written by
+    engine/tool_execution.py on each successful MCP call) ∪ every discovered MCP tool named in
+    the post-compression ``summary_text``. Everything else currently discovered but not already
+    unloaded is appended to ``instance._unloaded_mcp_tools`` (a separate axis — the discovery
+    list is never mutated) and announced via ONE marker notification queued onto the next tool
+    result.
+
+    The consolidation is the window boundary: ``_mcp_tools_used`` is cleared on every call, so the
+    next window starts fresh. After a session reload the set is empty by construction — correct,
+    since "nothing has been invoked since the last consolidation/reload" (aggressive, but any
+    dropped tool is recoverable by re-running ``tool_search``). If the queued notification never
+    drains (no tool call follows), those names simply re-offer on reload — the safe direction.
+    Caller already gated on the live ``pool.settings.unload_unused_tools_post_compression``
+    (env-constant fallback).
+    """
+    # Lazy import: handler owns the marker constant and imports core at module load; importing it
+    # here (and MCPManager) keeps the handler<->core import graph cycle-free.
+    from agent_cascade.compression.handler import MCP_TOOLS_UNLOADED_MARKER
+    from agent_cascade.tools.mcp_manager import MCPManager
+
+    if instance is None:
+        return
+
+    # Window boundary is the consolidation itself: snapshot usage, then clear unconditionally so
+    # the next window starts fresh even if nothing ends up unloaded.
+    used = set(instance._mcp_tools_used)
+    instance._mcp_tools_used.clear()
+
+    discovered = list(getattr(instance, '_discovered_mcp_tools', None) or [])
+    mcp_discovered = [n for n in discovered if MCPManager.is_mcp_tool(n)]
+    if not mcp_discovered:
+        return
+    already_unloaded = set(getattr(instance, '_unloaded_mcp_tools', None) or [])
+
+    summary = summary_text or ''
+    # Summary keep-signal uses a word boundary, not raw substring: a short/common MCP name
+    # (e.g. "log") must not be kept merely because the summary mentions "catalog". Names carry
+    # '-' (a non-word char), so \b at each end correctly delimits the whole name from a longer
+    # adjacent identifier run.
+    def _in_summary(n):
+        return re.search(rf'\b{re.escape(n)}\b', summary) is not None
+    keep = {n for n in mcp_discovered if n in used or _in_summary(n)}
+    # Only fresh names: already-unloaded stay unloaded; never re-announce them.
+    unloaded = [n for n in mcp_discovered if n not in keep and n not in already_unloaded]
+    if not unloaded:
+        return
+
+    instance._unloaded_mcp_tools.extend(unloaded)
+    # Suppression is a SEPARATE axis: _discovered_mcp_tools is never mutated (see
+    # agent_instance.py:365 and engine/helpers.py:144), so re-unlock is just popping a
+    # name out of _unloaded_mcp_tools. tool_search re-offers via that pop, not a re-search.
+    # ONE marker line queued onto the next tool result (zero new conversation messages,
+    # KV-stable, no prompt-template adjacency hazard). session_io re-derives the unloaded
+    # set from this marker when the log is replayed on session reload. MARKER + name list
+    # must match the exact-prefix contract in pool/session_io._rederive_discovered_mcp_tools.
+    # The #<seq> discriminator makes every marker line unique, so re-unloading an identical
+    # set (after a re-unlock popped it in memory) is NOT deduped away by the exact-text guard
+    # (which would silently lose the announcement and over-offer the names on reload).
+    instance._mcp_unload_seq += 1
+    notification_text = (
+        f'{MCP_TOOLS_UNLOADED_MARKER} #{instance._mcp_unload_seq}: {', '.join(unloaded)}')
+    # Mirrors handler._inject_compression_notification: append to the pending queue under the
+    # per-instance lock with a dedup guard (exact line over the conversation, plus the undelivered
+    # pending queue, to avoid a double-queue on rapid back-to-back consolidations).
+    with instance._compression_lock:
+        notification_exists = any(
+            notification_text in str(msg_field(m, 'content', '')).split('\n')
+            for m in instance.conversation)
+        if notification_text in instance._pending_notifications:
+            notification_exists = True
+        if not notification_exists:
+            instance._pending_notifications.append(notification_text)
+    logger.debug(f"[UNLOAD] '{target_agent_name}': unloaded {len(unloaded)} unused MCP "
+                 f"tool(s) post-consolidation: {', '.join(unloaded)}")
+
+
+def _maybe_unload_unused_mcp_tools(agent_pool, target_agent_name: str, summary_text) -> None:
+    """Gate + best-effort wrapper around :func:`_unload_unused_mcp_tools` (L2-consolidation only).
+
+    Called from the consolidation branch of compress_context step 14 so every entry point
+    (forced / tool / /compress) shares one uniform gate. The keep-set comes from
+    ``instance._mcp_tools_used`` (explicit usage tracking), NOT a scan of the dropped messages —
+    so no pre-compression snapshot is taken and there is zero overhead when the knob is off
+    (early return). An unload failure must never turn a successful consolidation into a failure,
+    so all exceptions are swallowed to a debug log.
+    """
+    # UI toggle "Unload Unused MCP After Compression"
+    # (PoolSettings.unload_unused_tools_post_compression). Read pool.settings LIVE so the UI
+    # toggle applies without restart. The double getattr is pool-safe: a pool-less caller (or one
+    # whose settings lacks the field) falls back to the module constant, which keeps env-only
+    # contexts and monkeypatched tests meaningful.
+    _pool_settings = getattr(agent_pool, 'settings', None)
+    if not getattr(_pool_settings, 'unload_unused_tools_post_compression',
+                   settings.UNLOAD_UNUSED_TOOLS_POST_COMPRESSION):
+        return
+    instance = agent_pool.get_instance(target_agent_name) if agent_pool is not None else None
+    if instance is None:
+        return
+    try:
+        _unload_unused_mcp_tools(instance, target_agent_name, summary_text)
+    except Exception as e:
+        logger.debug(f"[UNLOAD] post-consolidation unload failed for '{target_agent_name}': {e}")
 
 
 def compress_context(
@@ -1569,8 +1689,17 @@ def compress_context(
                 if should_run:
                     logger.info(f"Triggering hierarchical consolidation for '{target_agent_name}' "
                                 f"({reason}): will consolidate oldest {marker_count - 1}")
-                    _consolidate_markers(agent_pool, target_agent_name, l1_session=l1_session,
-                                         effective_limit=None)
+                    consolidated = _consolidate_markers(agent_pool, target_agent_name, l1_session=l1_session,
+                                                        effective_limit=None)
+                    # L2-ONLY unload, gated on consolidation SUCCESS: fire only when the marker
+                    # roll-up was actually committed (consolidated True). A consolidation that
+                    # aborted (recursion guard / below threshold / token limit / LLM failure /
+                    # pool-mutation error) rolls nothing up, so it must not unload. Co-located here
+                    # so the unload rides the roll-up, not every routine L1 summarize. Knob-gated +
+                    # best-effort inside the wrapper: off-path does zero work, and a failure never
+                    # turns a successful consolidation into a failure.
+                    if consolidated:
+                        _maybe_unload_unused_mcp_tools(agent_pool, target_agent_name, generated_summary)
             except Exception as e:
                 logger.error(f"Hierarchical consolidation failed for '{target_agent_name}' (non-fatal): {e}. "
                              f"Normal compression succeeded; markers will be consolidated on next cycle.")

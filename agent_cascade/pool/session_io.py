@@ -37,7 +37,8 @@ def _rederive_discovered_mcp_tools(messages, unloaded_out: 'list | None' = None,
        list, add each name to first-seen order and mark it present. The strict filter is the
        discovery contract — never loosen it (arbitrary tool output must not false-match).
 
-    2. UNLOAD — the post-compression unload marker. The compression handler queues it onto the
+    2. UNLOAD — the post-consolidation unload marker. The consolidation hook
+       (compression/core.py) queues it onto the
        NEXT tool result, so it lands inside that tool's FUNCTION content, NOT in a tool_search
        message. Scan every message's content lines for the exact ``MCP_TOOLS_UNLOADED_MARKER``
        prefix and parse the comma-separated names that follow it (after a per-unload ``#<n>:``

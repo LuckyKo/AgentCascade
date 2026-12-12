@@ -17,10 +17,11 @@
 Design under test (usage-tracking keep-set + a single queued marker notification):
   - tracking: the tool-dispatch path records every SUCCESSFUL MCP invocation into
     ``agent_instance._mcp_tools_used`` (engine/tool_execution.py).
-  - hook: ``compression/handler.py:_unload_unused_mcp_tools`` keeps = ``_mcp_tools_used`` ∪
+  - hook: ``compression/core.py:_unload_unused_mcp_tools`` keeps = ``_mcp_tools_used`` ∪
     names in the summary, unloads the rest of discovered MCP, announces ONE
     ``[SYSTEM] MCP_TOOLS_UNLOADED`` marker queued onto the next tool result (zero new
-    conversation messages), and CLEARS ``_mcp_tools_used`` (compression = window boundary).
+    conversation messages), and CLEARS ``_mcp_tools_used`` (consolidation = window boundary).
+    Fires ONLY from the L2 consolidation branch of compress_context, not on every L1 summarize.
   - offer guard: ``engine/helpers.py:order_offered_tool_names`` skips ``_unloaded_mcp_tools``
     names, with ``__all_mcp_tools__`` sentinel precedence and core tools untouched.
   - reload: ``pool/session_io._rederive_discovered_mcp_tools`` re-derives discovery strictly
@@ -31,14 +32,17 @@ Deferred membership is MCPManager.is_mcp_tool, so fake MCP names are registered 
 ``MCPManager._registered_tool_names`` (save/restore) to drive the real code path."""
 
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from agent_cascade import settings
 from agent_cascade.agent_instance import AgentInstance
-from agent_cascade.compression.handler import (MCP_TOOLS_UNLOADED_MARKER,
-                                                CompressionHandler)
+from agent_cascade.compression.handler import MCP_TOOLS_UNLOADED_MARKER
+from agent_cascade.compression.core import (_consolidate_markers,
+                                            _maybe_unload_unused_mcp_tools as _maybe_unload_unused,
+                                            _unload_unused_mcp_tools as _unload_unused)
 from agent_cascade.engine.core import ExecutionEngine
 from agent_cascade.engine.helpers import order_offered_tool_names
 from agent_cascade.engine.tool_execution import ToolExecMixin
@@ -238,19 +242,18 @@ def test_rederive_colocated_marker_and_reunlock_envelope_offers():
 def test_marker_seq_discriminator_makes_identical_reunload_unique():
     # MINOR 3 regression. After an unload and an in-memory re-unlock (as tool_search pops the name),
     # unloading the IDENTICAL set must emit a DISTINCT marker line — otherwise the exact-text dedup
-    # in _inject_compression_notification drops it and the names over-offer on reload.
+    # guard in the unload seam drops it and the names over-offer on reload.
     with _registered_mcp('srv-b'):
         inst = _make_instance()
         inst._discovered_mcp_tools = ['srv-b']
-        h = _handler()
         # Window 1: nothing used -> srv-b unloaded -> marker #1.
         inst._mcp_tools_used = set()
-        h._unload_unused_mcp_tools(inst, inst.instance_name, 'unrelated')
+        _unload_unused(inst, inst.instance_name, 'unrelated')
         # Re-unlock srv-b in memory exactly as the tool_search POP does.
         inst._unloaded_mcp_tools.remove('srv-b')
         # Window 2: nothing used -> the IDENTICAL set {srv-b} unloaded again -> must be a NEW,
         # unique line (#2), not deduped against marker #1.
-        h._unload_unused_mcp_tools(inst, inst.instance_name, 'unrelated')
+        _unload_unused(inst, inst.instance_name, 'unrelated')
         lines = list(inst._pending_notifications)
         assert len(lines) == 2
         assert lines[0] != lines[1]
@@ -276,20 +279,21 @@ def test_rederive_into_real_agentinstance_seeds_both_fields():
         assert inst._unloaded_mcp_tools == ['srv-b']
 
 
-# ── Compression handler keep-set seam + queued marker notification ─────────────
+# ── compression/core unload seam + queued marker notification ──────────────────
 
-def _handler():
-    # No pool is touched by the unload seam anymore (it queues onto instance._pending_notifications).
-    return object.__new__(CompressionHandler)
+def _pool(instance):
+    """Minimal pool double for the L2-only gate. ``.settings`` is the real settings module so a
+    monkeypatched UNLOAD_UNUSED_TOOLS_POST_COMPRESSION drives the pool-safe env fallback;
+    get_instance resolves the target instance (the gate fetches it by name)."""
+    return SimpleNamespace(settings=settings, get_instance=lambda name: instance)
 
 
 def _unload(instance, summary_text, used=None):
-    """Run the real handler seam. Returns the queued notification count delta; asserts the
-    window boundary (used) is cleared after computing."""
+    """Run the real core.py unload seam. Returns the instance; asserts the window boundary
+    (used) is cleared after computing."""
     if used is not None:
         instance._mcp_tools_used = set(used)
-    h = _handler()
-    h._unload_unused_mcp_tools(instance, instance.instance_name, summary_text)
+    _unload_unused(instance, instance.instance_name, summary_text)
     return instance
 
 
@@ -344,25 +348,23 @@ def test_handler_clears_used_even_when_all_kept():
     with _registered_mcp('srv-a'):
         inst = _make_instance()
         inst._discovered_mcp_tools = ['srv-a']
-        h = _handler()
         inst._mcp_tools_used = {'srv-a'}
-        h._unload_unused_mcp_tools(inst, inst.instance_name, 'no mentions')
+        _unload_unused(inst, inst.instance_name, 'no mentions')
         assert inst._unloaded_mcp_tools == []
         assert inst._mcp_tools_used == set()   # cleared regardless of unload outcome
         assert len(inst._pending_notifications) == 0   # nothing announced
 
 
 def test_handler_next_window_starts_fresh():
-    # After the first hook clears _mcp_tools_used, a second compression (nothing used, not
+    # After the first unload clears _mcp_tools_used, a second consolidation (nothing used, not
     # named in summary) unloads the remaining discovered names too.
     with _registered_mcp('srv-a', 'srv-b'):
         inst = _make_instance()
         inst._discovered_mcp_tools = ['srv-a', 'srv-b']
-        h = _handler()
         inst._mcp_tools_used = {'srv-a'}
-        h._unload_unused_mcp_tools(inst, inst.instance_name, 'unrelated')   # unloads srv-b, clears used
+        _unload_unused(inst, inst.instance_name, 'unrelated')   # unloads srv-b, clears used
         assert inst._unloaded_mcp_tools == ['srv-b']
-        h._unload_unused_mcp_tools(inst, inst.instance_name, 'still unrelated')  # used empty -> also srv-a
+        _unload_unused(inst, inst.instance_name, 'still unrelated')  # used empty -> also srv-a
         assert inst._unloaded_mcp_tools == ['srv-b', 'srv-a']
 
 
@@ -386,14 +388,13 @@ def test_handler_does_not_mutate_func_map_or_discovery_history():
 
 def test_maybe_wrapper_noop_when_knob_off(monkeypatch):
     # Off => zero work: no notification queued, _mcp_tools_used untouched (the dispatcher still
-    # tracks cheaply, but consumption never happens).
+    # tracks cheaply, but consumption never happens), and get_instance is never even reached.
     monkeypatch.setattr(settings, 'UNLOAD_UNUSED_TOOLS_POST_COMPRESSION', False)
     with _registered_mcp('srv-a', 'srv-b'):
         inst = _make_instance()
         inst._discovered_mcp_tools = ['srv-a', 'srv-b']
         inst._mcp_tools_used = {'srv-a'}
-        h = _handler()
-        h._maybe_unload_unused_mcp_tools(inst, inst.instance_name, 'unrelated')
+        _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated')
         assert inst._unloaded_mcp_tools == []
         assert inst._mcp_tools_used == {'srv-a'}   # untouched when knob off
         assert len(inst._pending_notifications) == 0
@@ -405,8 +406,7 @@ def test_maybe_wrapper_runs_when_knob_on(monkeypatch):
         inst = _make_instance()
         inst._discovered_mcp_tools = ['srv-a', 'srv-b']
         inst._mcp_tools_used = {'srv-a'}
-        h = _handler()
-        h._maybe_unload_unused_mcp_tools(inst, inst.instance_name, 'unrelated')
+        _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated')
         assert inst._unloaded_mcp_tools == ['srv-b']
 
 
@@ -614,6 +614,44 @@ def test_reunlock_pop_driven_by_real_tool_search():
         assert mcp_name in inst._discovered_mcp_tools
         # And it is offered again.
         assert order_offered_tool_names(_func_map([mcp_name]), set(), instance=inst) == [mcp_name]
+
+
+# ── L2-only placement + consolidation-success gate (regression guards, reviewer Finding 2) ──
+_CORE_SRC = (Path(__file__).resolve().parent.parent / 'agent_cascade' / 'compression' / 'core.py')
+# Exact call-site text. The def line has a different arg list, so this literal matches ONLY the call.
+_UNLOAD_CALL = '_maybe_unload_unused_mcp_tools(agent_pool, target_agent_name, generated_summary)'
+# Indentation-sensitive gated block: the call must sit under `if consolidated:` (the
+# consolidation-SUCCESS gate), which itself lives inside step-14's `if should_run:` branch.
+_GATED_CALL = ('                    if consolidated:\n'
+               '                        ' + _UNLOAD_CALL)
+
+
+def test_mcp_unload_fires_only_on_consolidation_success_gate():
+    """Source-drift guard: the deferred-MCP unload must be called EXACTLY once in core.py and
+    gated by `if consolidated:`, so it can never fire on a routine L1 summarize or on an aborted
+    consolidation. Re-pointing the call outside the consolidation-success branch (the exact
+    regression this change exists to prevent) breaks the indentation-pinned block and fails here.
+    """
+    src = _CORE_SRC.read_text(encoding='utf-8')
+    # Only the L2 step-14 call site invokes the wrapper (the def uses a different arg list).
+    assert src.count(_UNLOAD_CALL) == 1, (
+        'expected exactly one _maybe_unload_unused_mcp_tools call site in core.py, '
+        f"found {src.count(_UNLOAD_CALL)}")
+    # The sole call must be gated on consolidation SUCCESS (`consolidated = _consolidate_markers(...)`).
+    assert 'consolidated = _consolidate_markers(' in src, \
+        "step 14 must capture _consolidate_markers' boolean result"
+    assert _GATED_CALL in src, (
+        "the unload call must sit inside `if consolidated:` within step-14's `if should_run:` block — "
+        'moving it out re-enables unloading on every L1 compression or on aborted consolidations')
+
+
+def test_consolidate_markers_returns_false_on_abort():
+    """Behavioral guard for the success gate: an aborted consolidation (here, target instance not
+    found — no marker roll-up committed) must return False, so step 14 skips the unload rather than
+    treating a no-op consolidation as a successful L2 pass.
+    """
+    pool = SimpleNamespace(get_instance=lambda name: None)
+    assert _consolidate_markers(pool, 'no-such-instance-name') is False
 
 
 if __name__ == '__main__':

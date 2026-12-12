@@ -2,8 +2,8 @@
 
 Mirrors tests/test_allow_parallel_agents_config.py. This knob (off by default; the PoolSettings
 default is seeded from the AGENT_CASCADE_UNLOAD_UNUSED_TOOLS_POST_COMPRESSION env var) controls
-whether the compression handler unloads MCP tools that were not used in the kept context, after a
-successful compression (compression/handler.py: _maybe_unload_unused_mcp_tools).
+whether the compression module unloads MCP tools that went unused in the rolled-up window, after an
+L2 hierarchical consolidation (compression/core.py: _maybe_unload_unused_mcp_tools).
 
 Two things this file pins that go beyond the allow_parallel_agents template:
   * the CONSUMER SEAM must read pool.settings LIVE, not the import-time module constant
@@ -11,9 +11,9 @@ Two things this file pins that go beyond the allow_parallel_agents template:
     but is a silent no-op until a restart;
   * validate_registry() must still pass (the hardcoded POOL_SETTINGS_KEYS count drift-guard).
 
-TRAP (same as the template): the handler guard is ``hasattr(agent_pool, 'settings')`` — a bare
+TRAP (same as the template): the core gate is ``getattr(agent_pool, 'settings', None)`` — a bare
 MagicMock pool would auto-create ``settings`` and make the guard vacuous, so the fake pool is a
-plain SimpleNamespace whose absence of ``settings`` is asserted explicitly.
+plain SimpleNamespace whose presence/absence of ``settings`` is asserted explicitly.
 """
 
 from pathlib import Path
@@ -111,12 +111,12 @@ class TestWiringSeams:
 
     def test_consumer_seam_reads_pool_settings_live(self):
         """REGRESSION GUARD (cheap drift check; the authoritative behavioral coverage is in
-        TestConsumerGateLiveRead below). The compression handler gate must read pool.settings LIVE
-        — pool-safe so a pool-less handler falls back to the env constant — NOT the import-time
+        TestConsumerGateLiveRead below). The compression/core.py gate must read pool.settings LIVE
+        — pool-safe so a pool-less caller falls back to the env constant — NOT the import-time
         module constant. Reverting to ``if not settings.UNLOAD_...`` makes the UI toggle a silent
         no-op until restart while all persistence/broadcast tests still pass."""
-        src = Path('agent_cascade/compression/handler.py').read_text(encoding='utf-8')
-        assert "getattr(getattr(self, 'pool', None), 'settings', None)" in src, \
+        src = Path('agent_cascade/compression/core.py').read_text(encoding='utf-8')
+        assert "getattr(agent_pool, 'settings', None)" in src, \
             'consumer seam must live-read pool.settings (pool-safe) so the UI toggle applies without restart'
         assert "getattr(_pool_settings, 'unload_unused_tools_post_compression'" in src, \
             'consumer seam must read the new key off pool.settings (with env fallback), not env-only'
@@ -177,33 +177,36 @@ class TestHandler:
 
 
 class TestConsumerGateLiveRead:
-    """Behavioral coverage of the compression-handler consumer seam (the no-op-until-restart guard).
+    """Behavioral coverage of the compression/core.py consumer gate (the no-op-until-restart guard).
 
     Drives ``_maybe_unload_unused_mcp_tools`` directly, replacing the gated body with a recorder so
     only the gate decision is observed. Proves the gate reads pool.settings LIVE (UI override wins
-    over env in BOTH directions) and falls back to the env constant for pool-less doubles — the
-    object.__new__ case that a source-text-only check cannot catch (this exact crash broke
-    tests/test_mcp_tool_unload.py before the pool-safe getattr fix).
+    over env in BOTH directions) and falls back to the env constant when pool.settings is unavailable
+    — the pool-safe getattr case that a source-text-only check cannot catch.
     """
 
     KEY = 'unload_unused_tools_post_compression'
 
-    def _patched_handler_class(self, monkeypatch, calls):
-        from agent_cascade.compression.handler import CompressionHandler
+    def _patched_gate(self, monkeypatch, calls):
+        import agent_cascade.compression.core as core
         # Replace the real unload body with a recorder; we observe only whether the gate let it run.
         monkeypatch.setattr(
-            CompressionHandler, '_unload_unused_mcp_tools',
-            lambda self, *a, **k: calls.append(a))
-        return CompressionHandler
+            core, '_unload_unused_mcp_tools',
+            lambda *a, **k: calls.append(a))
+        return core
 
     def _run_wrapper(self, calls, monkeypatch, pool_settings=None):
         """Drive the wrapper for the given pool.settings value; return the recorder list so the
-        caller can assert how many times the gated body ran. pool_settings=None => pool-less."""
-        handler_cls = self._patched_handler_class(monkeypatch, calls)
-        h = object.__new__(handler_cls)
+        caller can assert how many times the gated body ran. pool_settings=None => the pool has no
+        .settings attribute at all, forcing the pool-safe getattr to fall back to the env constant."""
+        core = self._patched_gate(monkeypatch, calls)
         if pool_settings is not None:
-            h.pool = SimpleNamespace(settings=SimpleNamespace(**{self.KEY: pool_settings}))
-        h._maybe_unload_unused_mcp_tools(SimpleNamespace(instance_name='x'), 'x', 'summary')
+            pool = SimpleNamespace(settings=SimpleNamespace(**{self.KEY: pool_settings}),
+                                   get_instance=lambda name: SimpleNamespace(instance_name=name))
+        else:
+            # No .settings -> getattr(pool, 'settings', None) is None -> env-constant fallback.
+            pool = SimpleNamespace(get_instance=lambda name: SimpleNamespace(instance_name=name))
+        core._maybe_unload_unused_mcp_tools(pool, 'x', 'summary')
         return calls
 
     def test_pool_settings_on_overrides_env_off(self, monkeypatch):
@@ -220,14 +223,12 @@ class TestConsumerGateLiveRead:
         self._run_wrapper(calls, monkeypatch, pool_settings=False)
         assert len(calls) == 0, 'live pool.settings=False must skip even when env is ON'
 
-    def test_poolless_falls_back_to_env_constant(self, monkeypatch):
-        """Regression guard for the self.pool AttributeError: a pool-less handler (no .pool) must
-        fall back cleanly to the env constant, not raise AttributeError."""
+    def test_poolless_settings_falls_back_to_env_constant(self, monkeypatch):
+        """Regression guard for the missing-pool-settings AttributeError: a pool whose .settings are
+        absent must fall back cleanly to the env constant (env=True here), run the gated body, and
+        not raise."""
         import agent_cascade.settings as settings
         monkeypatch.setattr(settings, 'UNLOAD_UNUSED_TOOLS_POST_COMPRESSION', True)
         calls = []
-        handler_cls = self._patched_handler_class(monkeypatch, calls)
-        h = object.__new__(handler_cls)  # deliberately no .pool attribute
-        assert not hasattr(h, 'pool')
-        h._maybe_unload_unused_mcp_tools(SimpleNamespace(instance_name='x'), 'x', 'summary')
-        assert len(calls) == 1, 'pool-less handler must fall back to env=True and run, not raise'
+        self._run_wrapper(calls, monkeypatch, pool_settings=None)
+        assert len(calls) == 1, 'pool without .settings must fall back to env=True and run, not raise'
