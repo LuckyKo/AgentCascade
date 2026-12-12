@@ -324,6 +324,12 @@ class APIRouter:
         )  # Agent types with active endpoint priorities (gates Tier 3 last-successful fallback)
         self._lock = threading.Lock()
         self._pool = None  # Set externally by AgentPool when router is attached
+        # BUG_0554: mailbox for VRAM restores deferred by media_gen so the caption pass can
+        # run BEFORE the main model reloads (M -> MG -> Cap -> M). Keyed by instance name;
+        # each entry is a zero-arg callback that replays media_gen's restore decision. Fired
+        # by caption_media() on EVERY exit path (post-caption, skip, or exception) so a
+        # deferred restore can never be stranded — see _fire_deferred_vram_restore.
+        self._deferred_vram_restores: Dict[str, Callable[[], None]] = {}
         # BUG_0291 item 4: process-lifetime memo of sanity-probe skip lines already emitted,
         # keyed by (endpoint, reason) so the redundant per-acquisition DEBUG line logs once per reason.
         self._sanity_probe_logged: Dict[Tuple[str, str], bool] = {}
@@ -3031,6 +3037,84 @@ class APIRouter:
             return mode
         return 'auto'
 
+    # ── BUG_0554: caption-before-restore handoff ──────────────────────────────
+    # media_gen asks caption_restore_deferral_warranted() at tool-call time whether the
+    # router's caption pass will ACTUALLY caption the media it is about to produce. When
+    # yes, media_gen registers its pending restore via register_deferred_vram_restore()
+    # instead of reloading the model, and caption_media() fires it after captioning — so
+    # the caption model runs while VRAM is free and only ONE model reloads afterwards.
+
+    def _active_endpoint_handles_modality(self, instance_name: Optional[str],
+                                          agent_type: str, modality: str) -> bool:
+        """True when the instance's active endpoint natively handles *modality* (auto-skip).
+
+        Single source of the modality→checker mapping shared by caption_media()'s auto-mode
+        gate and caption_restore_deferral_warranted(). Unknown modality → False (caption).
+        """
+        checker = {
+            'image': self._is_active_endpoint_vision,
+            'audio': self._is_active_endpoint_audio,
+            'video': self._is_active_endpoint_video,
+        }.get(modality)
+        if checker is None:
+            return False
+        return bool(checker(instance_name, agent_type=agent_type))
+
+    def caption_restore_deferral_warranted(self, instance_name: Optional[str], modality: str,
+                                           agent_type: str = 'generalist') -> bool:
+        """True when the caption pass will actually caption *modality* (BUG_0554 warrant).
+
+        Mirrors caption_media()'s trigger decision — mode gate, auto-mode native skip, and
+        caption-endpoint resolution — so media_gen defers its VRAM restore ONLY when the
+        caption model would genuinely load (a placeholder-only path loads no model and must
+        NOT defer; restore stays immediate). Returns False (conservative: restore now) when
+        the inputs are absent or unresolvable.
+        """
+        if not instance_name or modality not in _CAPTION_CAPABILITY:
+            return False
+        mode = self._normalized_caption_mode(self._pool)
+        if mode == 'off':
+            return False
+        if mode == 'auto' and self._active_endpoint_handles_modality(instance_name, agent_type, modality):
+            return False
+        cfg = self._get_caption_endpoint_cfg(agent_type, instance_name=instance_name, modality=modality) \
+            or self._get_media_endpoint_for_agent(agent_type, instance_name=instance_name, modality=modality)
+        return cfg is not None
+
+    def register_deferred_vram_restore(self, instance_name: str, restore_fn: Callable[[], None]) -> None:
+        """Mailbox write: media_gen hands a pending VRAM restore to the caption pass."""
+        with self._lock:
+            if self._deferred_vram_restores.get(instance_name) is not None:
+                # Cross-turn drop: the previous deferral was never fired (its media item left
+                # llm_messages before the caption pass ran). Harmless — the next-turn
+                # _restore_turn_state net already restores via the pending _state_label.
+                logger.debug(f"[APIRouter] Overwriting stale deferred VRAM restore for "
+                             f"'{instance_name}' (cross-turn drop; _restore_turn_state self-heals)")
+            self._deferred_vram_restores[instance_name] = restore_fn
+
+    def _fire_deferred_vram_restore(self, instance_name: Optional[str]) -> None:
+        """Run and clear any restore media_gen deferred for *instance_name* (BUG_0554).
+
+        Called from caption_media()'s finally on EVERY exit path — after captioning (the
+        happy path), on skip paths (mode off / native / nothing to caption) and on exception
+        — so a deferred restore is never stranded. A callback failure is logged and swallowed:
+        the restore itself is best-effort (autoloader JIT cold-reload self-heals) and must
+        never break the caption pass or the turn that follows it.
+        """
+        if not instance_name:
+            return
+        with self._lock:
+            restore_fn = self._deferred_vram_restores.pop(instance_name, None)
+        if restore_fn is None:
+            return
+        logger.info(f"[APIRouter] Firing deferred media_gen VRAM restore for '{instance_name}' "
+                    f"(caption pass complete)")
+        try:
+            restore_fn()
+        except Exception as e:
+            logger.warning(f"[APIRouter] Deferred VRAM restore failed for '{instance_name}': {e}",
+                           exc_info=True)
+
     def _matches_global_default(self, cfg: dict) -> bool:
         """True when *cfg* resolves to the Tier-4 global default (same normalized base+model).
 
@@ -3265,6 +3349,26 @@ class APIRouter:
                       modalities=('image',),
                       agent_type: str = 'generalist',
                       instance_name: Optional[str] = None) -> List:
+        """Public entry: run the caption pass, then fire any media_gen-deferred VRAM restore.
+
+        BUG_0554 ordering contract (M -> MG -> Cap -> M): media_gen defers its state/model
+        restore when the caption pass will run, handing the restore to this router. The
+        finally fires it on EVERY exit path — after captioning (happy path), on skip paths
+        (mode off / native modality / nothing uncaptioned) and on exception — so the freed
+        VRAM can never be stranded and the restore timing is unchanged when captioning
+        never defers anything.
+        """
+        try:
+            return self._caption_media_impl(messages, modalities=modalities,
+                                            agent_type=agent_type, instance_name=instance_name)
+        finally:
+            self._fire_deferred_vram_restore(instance_name)
+
+    def _caption_media_impl(self,
+                            messages,
+                            modalities=('image',),
+                            agent_type: str = 'generalist',
+                            instance_name: Optional[str] = None) -> List:
         """Generate captions for uncaptioned image/audio/video items (unified media gate).
 
         Generalizes ``caption_images`` to all media modalities. The caption trigger is
@@ -3321,14 +3425,8 @@ class APIRouter:
         # '[Video]'/'[Image]' items re-caption. mode=='always' keeps today's behavior:
         # it neither skips nor clears, so good captions and failed placeholders stay.
         if mode == 'auto':
-            _active_check = {
-                'image': self._is_active_endpoint_vision,
-                'audio': self._is_active_endpoint_audio,
-                'video': self._is_active_endpoint_video,
-            }
             for m in list(modalities):
-                checker = _active_check.get(m)
-                if checker is not None and checker(instance_name, agent_type=agent_type):
+                if self._active_endpoint_handles_modality(instance_name, agent_type, m):
                     modalities.discard(m)
                     logger.debug(f"[APIRouter] {m} captioning skipped (mode='auto') — active endpoint "
                                  f"for '{instance_name}' handles {m} natively")

@@ -759,6 +759,127 @@ class TestMediaGenVRAM:
             assert inst._state_label == 'test-model'  # deferred marker survives the skipped restore
 
 
+# ── BUG_0554: caption-before-restore handoff (tool side) ──────────────────────
+
+class TestMediaGenCaptionDeferral:
+    """_restore_if_needed(defer_for_caption=...) hands the pending restore to the router's
+    mailbox when the caption pass will actually caption; every other case restores now."""
+
+    @staticmethod
+    def _run_one(tool, inst, pool, cfg, fire=None):
+        """Drive one successful sdcpp image call with a warranted router; return log + mailbox.
+
+        ``fire`` (optional) runs INSIDE the patch context right after tool.call — needed to
+        fire a mailbox entry while the restore side-effect is still patched.
+        """
+        order = []
+        mailbox = {}
+
+        def _save(i, set_label=True):
+            order.append('save'); i._state_label = 'test-model'; return True
+
+        router = pool.api_router
+        router.caption_restore_deferral_warranted.return_value = True
+        router.register_deferred_vram_restore.side_effect = lambda name, fn: mailbox.__setitem__(name, fn)
+        with patch.object(tool, '_get_instance', return_value=inst), \
+              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg), \
+              patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
+              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
+              patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
+              patch('agent_cascade.state_ops.unload_all_models', side_effect=lambda b: order.append('unload') or True), \
+              patch('agent_cascade.state_ops.restore_held_slot_state',
+                    side_effect=lambda *a, **k: order.append('restore')):
+            tool.call({'prompt': 'a cube', 'backend': 'sdcpp'})
+            if fire is not None:
+                fire(mailbox, order)
+        return order, mailbox, router
+
+    def test_warranted_defers_restore_and_mailbox_fires_it(self, sdcpp_cfg):
+        tool = MediaGen()
+        tool.agent_pool = MagicMock()
+        inst = _fake_instance()
+        inst.instance_name = 'inst1'
+        inst.agent_class = 'Generalist'  # mixed casing on purpose: F8 pin below
+        inst._state_label = None
+
+        pre = {}
+
+        def _fire_box(m, o):
+            # Capture the DEFERRED state BEFORE firing — this is what distinguishes
+            # deferred-then-fired from restored-immediately (the unwarranted control).
+            pre['order'] = list(o)
+            pre['mailbox'] = list(m)
+            m['inst1']()
+
+        order, mailbox, router = self._run_one(tool, inst, tool.agent_pool, sdcpp_cfg,
+                                               fire=_fire_box)
+
+        assert pre['order'] == ['save', 'unload'], \
+            'warranted caption pass must NOT restore immediately'
+        assert pre['mailbox'] == ['inst1'], \
+            'the pending restore must be handed to the router mailbox before firing'
+        assert order == ['save', 'unload', 'restore'], \
+            'firing the mailbox must perform the restore'
+        # F8 pin: media_gen must pass the SAME lowercased agent_class as llm_call's
+        # caption gate, or a casing-sensitive checker splits warrant from gate.
+        router.caption_restore_deferral_warranted.assert_called_once_with(
+            'inst1', 'image', agent_type='generalist')
+
+    def test_unwarranted_restores_immediately(self, sdcpp_cfg):
+        tool = MediaGen()
+        tool.agent_pool = MagicMock()
+        inst = _fake_instance()
+        inst.instance_name = 'inst1'
+        inst.agent_class = 'generalist'
+        inst._state_label = None
+        order = []
+
+        def _save(i, set_label=True):
+            order.append('save'); i._state_label = 'test-model'; return True
+
+        with patch.object(tool, '_get_instance', return_value=inst), \
+              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+              patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
+              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
+              patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
+              patch('agent_cascade.state_ops.unload_all_models', side_effect=lambda b: order.append('unload') or True), \
+              patch('agent_cascade.state_ops.restore_held_slot_state',
+                    side_effect=lambda *a, **k: order.append('restore')):
+            tool.agent_pool.api_router.caption_restore_deferral_warranted.return_value = False
+            tool.call({'prompt': 'a cube', 'backend': 'sdcpp'})
+
+        assert order == ['save', 'unload', 'restore'], 'caption off => restore timing unchanged'
+        tool.agent_pool.api_router.register_deferred_vram_restore.assert_not_called()
+
+    def test_router_error_restores_immediately(self, sdcpp_cfg):
+        tool = MediaGen()
+        tool.agent_pool = MagicMock()
+        inst = _fake_instance()
+        inst.instance_name = 'inst1'
+        inst.agent_class = 'generalist'
+        inst._state_label = None
+        order = []
+
+        def _save(i, set_label=True):
+            order.append('save'); i._state_label = 'test-model'; return True
+
+        tool.agent_pool.api_router.caption_restore_deferral_warranted.side_effect = RuntimeError('router gone')
+        with patch.object(tool, '_get_instance', return_value=inst), \
+              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+              patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
+              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
+              patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
+              patch('agent_cascade.state_ops.unload_all_models', side_effect=lambda b: order.append('unload') or True), \
+              patch('agent_cascade.state_ops.restore_held_slot_state',
+                    side_effect=lambda *a, **k: order.append('restore')):
+            tool.call({'prompt': 'a cube', 'backend': 'sdcpp'})
+
+        assert order == ['save', 'unload', 'restore'], 'a router failure must not strand the restore'
+
+
 # ── release_model_around_call opt-out (W2 / T5-T7) ────────────────────────────
 
 class TestReleaseModelFlag:

@@ -15,6 +15,8 @@ All tests are self-contained (no LLM or API server required).
 
 import os
 import tempfile
+import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -22,6 +24,7 @@ import pytest
 from agent_cascade.agent_instance import PoolSettings
 from agent_cascade.api_router import APIRouter
 from agent_cascade.api_router_pkg.endpoints import APIEndpoint
+from agent_cascade.engine.turn_setup import TurnSetupMixin
 from agent_cascade.llm.schema import USER, ContentItem, Message
 
 
@@ -308,3 +311,132 @@ class TestAdapterCaptionInjection:
         audio = [p for p in parts if p['type'] == 'input_audio']
         assert len(audio) == 1
         assert '[Audio]' not in ' '.join(p.get('text', '') for p in parts)
+
+
+# ── BUG_0554: caption-before-restore handoff (router side) ─────────────────────
+
+
+class TestDeferredVramRestoreHandoff:
+    """caption_media fires media_gen's deferred VRAM restore on EVERY exit path — after
+    captioning, on skips, on exception — so freed VRAM is never stranded."""
+
+    @staticmethod
+    def _audio_capturing_router(mode='auto'):
+        """Router: auto + text-only active endpoint + omni caption endpoint => audio IS captioned."""
+        pool = _make_pool(mode=mode, instance=_instance_with_endpoint('http://t:8080/v1', 'text-model'))
+        router = _make_router(pool)
+        _endpoint(router, 'text', 'http://t:8080/v1', 'text-model')  # active, text-only
+        omni = _endpoint(router, 'omni', 'http://o:8080/v1', 'omni-model',
+                         vision=True, audio=True, video=True)
+        router.set_agent_priorities('caption', [omni.id])
+        return router
+
+    def test_caption_completes_before_deferred_restore_fires(self):
+        """(a) ordering evidence: caption chat runs, THEN the deferred restore fires."""
+        router = self._audio_capturing_router()
+        log = []
+        router.register_deferred_vram_restore('inst1', lambda: log.append('restore'))
+        messages = [_msg_with_audio()]
+        with patch('agent_cascade.llm.get_chat_model') as mock_gcm:
+            def fake_chat(*args, **kwargs):
+                log.append('caption')
+                return iter([[{'role': 'assistant', 'content': 'a dog barks'}]])
+            mock_gcm.return_value.chat.side_effect = fake_chat
+            router.caption_media(messages, modalities={'audio'}, agent_type='generalist',
+                                 instance_name='inst1')
+        assert log == ['caption', 'restore'], 'M -> MG -> Cap -> M: restore must follow captioning'
+        assert not router._deferred_vram_restores, 'mailbox must be cleared after firing'
+
+    def test_caption_disabled_fires_deferred_restore_immediately(self):
+        """(b/c) mode off => no caption model, no stranding: restore fires on the skip path."""
+        router = self._audio_capturing_router(mode='off')
+        log = []
+        router.register_deferred_vram_restore('inst1', lambda: log.append('restore'))
+        messages = [_msg_with_audio()]
+        with patch('agent_cascade.llm.get_chat_model') as mock_gcm:
+            router.caption_media(messages, modalities={'audio'}, agent_type='generalist',
+                                 instance_name='inst1')
+        assert not mock_gcm.called, 'mode off must not load a caption model'
+        assert log == ['restore'], 'skip path must still fire the deferred restore (no stranding)'
+
+    def test_native_modality_skip_fires_deferred_restore(self):
+        """(c) auto + audio-capable active endpoint => caption skipped, restore still fires."""
+        pool = _make_pool(mode='auto',
+                          instance=_instance_with_endpoint('http://o:8080/v1', 'omni-model'))
+        router = _make_router(pool)
+        _endpoint(router, 'omni', 'http://o:8080/v1', 'omni-model', audio=True)
+        log = []
+        router.register_deferred_vram_restore('inst1', lambda: log.append('restore'))
+        with patch('agent_cascade.llm.get_chat_model') as mock_gcm:
+            router.caption_media([_msg_with_audio()], modalities={'audio'},
+                                 agent_type='generalist', instance_name='inst1')
+        assert not mock_gcm.called
+        assert log == ['restore']
+
+    def test_caption_failure_still_fires_deferred_restore(self):
+        """(c) caption pass raises => the finally fires the restore, exception propagates."""
+        router = self._audio_capturing_router()
+        log = []
+        router.register_deferred_vram_restore('inst1', lambda: log.append('restore'))
+        with patch.object(router, '_caption_media_group',
+                          side_effect=RuntimeError('sticky slot sync died')):
+            with pytest.raises(RuntimeError):
+                router.caption_media([_msg_with_audio()], modalities={'audio'},
+                                     agent_type='generalist', instance_name='inst1')
+        assert log == ['restore'], 'caption failure must not strand the deferred restore'
+        assert not router._deferred_vram_restores
+
+    def test_warrant_matrix(self):
+        """caption_restore_deferral_warranted mirrors the caption trigger decision."""
+        # auto + text-only active endpoint + omni caption endpoint -> warranted
+        router = self._audio_capturing_router()
+        assert router.caption_restore_deferral_warranted(
+            'inst1', 'audio', agent_type='generalist') is True
+        # mode off -> not warranted
+        off_router = self._audio_capturing_router(mode='off')
+        assert off_router.caption_restore_deferral_warranted(
+            'inst1', 'audio', agent_type='generalist') is False
+        # auto + audio-capable active endpoint -> native, not warranted
+        native = _make_pool(mode='auto',
+                            instance=_instance_with_endpoint('http://o:8080/v1', 'omni-model'))
+        native_router = _make_router(native)
+        _endpoint(native_router, 'omni', 'http://o:8080/v1', 'omni-model', audio=True)
+        assert native_router.caption_restore_deferral_warranted(
+            'inst1', 'audio', agent_type='generalist') is False
+        # no caption endpoint resolvable -> not warranted (placeholder path loads no model)
+        bare = _make_pool(mode='always', instance=_instance_with_endpoint('http://t:8080/v1', 'text-model'))
+        bare_router = _make_router(bare)
+        assert bare_router.caption_restore_deferral_warranted(
+            'inst1', 'audio', agent_type='generalist') is False
+
+    def test_trimmed_media_fallback_next_turn_restore(self):
+        """(c) Ticket's never-strand invariant, proven: if the media item leaves llm_messages
+        before the caption pass runs, _ensure_media_captions never fires for the instance and
+        the mailbox closure stays INERT — but the pending _state_label that the deferred
+        media_gen save left behind makes the EXISTING next-turn gate _restore_turn_state
+        restore the held KV. No new safety net is added (over-fire risk); this gate is the
+        documented fallback (see ticket design notes)."""
+        router = self._audio_capturing_router()
+        fired = []
+        router.register_deferred_vram_restore('inst1', lambda: fired.append('closure'))
+
+        inst = MagicMock()
+        inst._state_label = 'test-model'   # pending label the deferred save left behind
+        inst._slot_release = object()      # holds a slot -> restore is permitted
+        inst._compression_lock = threading.Lock()
+        inst.conversation = [Message(role=USER, content='hi')]
+
+        pool = SimpleNamespace(api_router=SimpleNamespace(
+            get_effective_slot_info=lambda cls, instance_name=None: {}))
+        ts = TurnSetupMixin()
+        ts.pool = pool
+        restored = []
+        ts._restore_held_slot_state = lambda i, n, label=None: restored.append((n, label))
+
+        ts._restore_turn_state(inst, 'inst1')
+
+        assert restored == [('inst1', None)], \
+            'next-turn net must restore the pending label when the caption pass never ran'
+        assert fired == [], 'the stale mailbox closure must stay inert (turn setup never fires it)'
+        assert list(router._deferred_vram_restores) == ['inst1'], \
+            'entry remains until the next register overwrites it (debug-logged, self-heals)'

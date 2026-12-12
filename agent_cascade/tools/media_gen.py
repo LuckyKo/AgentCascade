@@ -374,7 +374,8 @@ class MediaGen(BaseTool):
                         '[MediaGen] State restore FAILED after generation — model may not be loaded: %s', e
                     )
 
-    def _restore_if_needed(self, instance, state: dict, is_last_vram: bool) -> None:
+    def _restore_if_needed(self, instance, state: dict, is_last_vram: bool,
+                           defer_for_caption: Optional[str] = None) -> None:
         """Decide whether THIS call owns the end-of-batch KV restore, then perform it.
 
         Replaces the four inline ``if state['saved'] and instance is not None: _restore_vram_state(...)``
@@ -383,6 +384,11 @@ class MediaGen(BaseTool):
           • instance is None OR not is_last_vram → no-op. A non-last call DEFERS: the last call
             (or the dispatch-loop safety net) owns the restore, so the model stays unloaded across the
             batch and only one swap-in happens.
+          • ``defer_for_caption`` (BUG_0554; set only at the last media-save site) and the router's
+            caption pass will actually caption THAT media type → hand the restore to the router's
+            deferred-restore mailbox instead of reloading now, so the caption model runs while VRAM
+            is free and the reload happens AFTER captioning (M -> MG -> Cap -> M). The router fires
+            the restore on every caption-pass exit path, so it can never be stranded.
           • state['saved'] and state['held'] → this call did its own save/unload (single call, or first==last).
             Restore via the held endpoint we recorded — byte-identical to today.
           • otherwise, but the instance still has a pending _state_label → batch path: a PRIOR call in this
@@ -394,10 +400,58 @@ class MediaGen(BaseTool):
         """
         if instance is None or not is_last_vram:
             return
+        if defer_for_caption and self._defer_restore_for_caption(instance, state, defer_for_caption):
+            return
         if state['saved'] and state['held']:
             self._restore_vram_state(instance, state['held'])
         elif getattr(instance, '_state_label', None) is not None:
             self._restore_vram_from_label(instance)
+
+    def _defer_restore_for_caption(self, instance, state: dict, media_type: str) -> bool:
+        """Hand this pending restore to the router's caption pass (BUG_0554). True when deferred.
+
+        Only defers when there is something to restore AND the router's caption pass will actually
+        caption *media_type* (``caption_restore_deferral_warranted`` — the router owns the trigger
+        decision, single source of truth). The registered callback replays the SAME restore decision
+        as ``_restore_if_needed``, gated on the pending ``_state_label``: if another seam (e.g. the
+        caption pass's own KV guard) consumed the label inside the window, the model swap-in already
+        happened and the deferred restore correctly no-ops instead of double-loading. Any failure
+        (no pool/router, unresolvable instance, router error) returns False → the caller restores
+        immediately, byte-identical to pre-BUG_0554 behavior.
+        """
+        pool = getattr(self, 'agent_pool', None)
+        router = getattr(pool, 'api_router', None) if pool is not None else None
+        inst_name = getattr(instance, 'instance_name', None)
+        if router is None or not inst_name:
+            return False
+        if not (state['saved'] and state['held']) and getattr(instance, '_state_label', None) is None:
+            return False  # nothing to restore -> nothing to defer
+        try:
+            # Mirror llm_call's gate input exactly (instance.agent_class.lower()) so the
+            # warrant and the caption gate see the SAME casing-sensitive agent_class.
+            agent_type = (getattr(instance, 'agent_class', None) or 'generalist').lower()
+            # Strict `is True`: a mocked/absent helper must NOT trigger deferral (restore now).
+            if router.caption_restore_deferral_warranted(inst_name, media_type,
+                                                         agent_type=agent_type) is not True:
+                return False
+
+            def _restore():
+                # Replay _restore_if_needed's decision at fire time with the SAME structure:
+                # the saved+held branch is deliberately label-INDEPENDENT — it restores via
+                # the stable kv_save_label, so a system agent clearing _state_label inside
+                # the deferral window (e.g. _clear_orphaned_state_label) cannot kill it.
+                # Only the batch label branch is gated on the pending label.
+                if state['saved'] and state['held']:
+                    self._restore_vram_state(instance, state['held'])
+                elif getattr(instance, '_state_label', None) is not None:
+                    self._restore_vram_from_label(instance)
+
+            router.register_deferred_vram_restore(inst_name, _restore)
+            logger.info('[MediaGen] VRAM restore deferred for caption pass (BUG_0554): %s', inst_name)
+            return True
+        except Exception as e:
+            logger.debug('[MediaGen] caption-restore deferral unavailable, restoring now: %s', e)
+            return False
 
     def _restore_vram_from_label(self, instance) -> None:
         """Restore KV via the instance's pending _state_label (set by a prior save in the batch).
@@ -816,9 +870,12 @@ class MediaGen(BaseTool):
             self._restore_if_needed(instance, state, is_last_vram)
             return [ContentItem(text=f"ERROR: Failed to save generated media: {e}")]
 
-        # Primary restore now that all LLM-side work is done (V4/V5: not in finally,
-        # no eager captioning ahead of it, so this is the actual state-restore).
-        self._restore_if_needed(instance, state, is_last_vram)
+        # Primary restore now that all LLM-side work is done (V4/V5: not in finally).
+        # BUG_0554: when the router's caption pass will actually caption this media, the
+        # restore is handed to the router (fires after captioning, M -> MG -> Cap -> M);
+        # otherwise it lands here exactly as before.
+        self._restore_if_needed(instance, state, is_last_vram,
+                                defer_for_caption=req.media_type)
 
         feedback = self._build_feedback(req.media_type, media_path, backend.id, req.prepared, _gen_elapsed)
         return [self._typed_content_item(req.media_type, media_path),
