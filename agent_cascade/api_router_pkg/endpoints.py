@@ -159,7 +159,7 @@ class APIEndpoint:
     api_base: str = ''                 # e.g. "http://localhost:1234/v1"
     api_key: str = 'EMPTY'             # API key (may be "EMPTY" for local)
     model: str = ''                    # Model name/ID
-    model_type: str = 'qwenvl_oai'     # "qwenvl_oai", "openai", etc.
+    model_type: str = 'auto'           # 'auto' = backend auto-deduces client; else an LLM_REGISTRY key
     enabled: bool = True               # Toggle on/off without deleting
     max_retries: int = 1               # Per-endpoint retry count before moving to next
     concurrency_limit: int = -1        # -1 = unlimited, 0 = sequential delegation, 1+ = max parallel requests
@@ -219,13 +219,35 @@ class APIEndpoint:
 
         When use_custom_sampling is True, per-endpoint sampler parameters are included.
         Only non-zero values override — zero/empty sentinel values mean "use global/default".
+
+        A ``model_type`` of ``'auto'`` is resolved here to a concrete ``LLM_REGISTRY``
+        key from ``model`` + ``api_base`` before emission. Consumers (compression vision
+        check, capability routing) read this PRE-instantiation cfg, so they must never see
+        the ``'auto'`` sentinel. Resolution must not raise — this runs on routing/display
+        paths without per-endpoint error handling — so an un-deducible endpoint falls back
+        to the historical OpenAI-compatible default and only logs. ``self`` is not mutated.
         """
+        # Resolve the 'auto' sentinel to a concrete backend (see docstring). Lazy import
+        # mirrors the existing style and keeps llm's heavy class imports off module load.
+        model_type = self.model_type
+        if model_type == 'auto':
+            from agent_cascade.llm import deduce_model_type
+            try:
+                model_type = deduce_model_type(
+                    {'model': self.model, 'model_server': self.api_base})
+            except ValueError as e:
+                logger.warning(
+                    f"[endpoints] endpoint '{self.name}': model_type 'auto' is "
+                    f"undeducible from model='{self.model}' / api_base='{self.api_base}' "
+                    f"({e}); falling back to 'qwenvl_oai'")
+                model_type = 'qwenvl_oai'
+
         cfg = {
             'model': self.model,
             'model_server': self.api_base,
             'api_base': self.api_base,
             'api_key': self.api_key,
-            'model_type': self.model_type,
+            'model_type': model_type,
             'max_input_tokens': self.max_input_tokens,
             # NOTE: max_retries intentionally excluded — endpoint retry config controls L2 (API router) only.
             # L1 retries are disabled (see llm/base.py). Including this here was the source of coupling.

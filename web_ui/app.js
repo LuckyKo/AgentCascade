@@ -7883,10 +7883,12 @@ document.querySelectorAll('.settings-tab').forEach(tab => {
 
 let apiEndpointsListenersAttached = false; // Guard against accumulating listeners on listEl
 
-// model_type values = LLM_REGISTRY keys (agent_cascade/llm/__init__.py raises on unknown).
+// First entry 'auto' is a sentinel: the backend auto-deduces the LLM client from
+// model + api_base (see agent_cascade/llm/__init__.py deduce_model_type). The remaining
+// entries are LLM_REGISTRY keys (agent_cascade/llm/__init__.py raises on unknown).
 // Drift risk: a new @register_llm backend is not selectable in the UI until this array is updated.
 const LLM_MODEL_TYPES = [
-  'qwenvl_oai', 'oai', 'qwen_dashscope', 'qwenvl_dashscope', 'qwenvlo_dashscope',
+  'auto', 'qwenvl_oai', 'oai', 'qwen_dashscope', 'qwenvl_dashscope', 'qwenvlo_dashscope',
   'qwenomni_oai', 'qwenaudio_dashscope', 'azure', 'openvino', 'transformers',
 ];
 
@@ -8037,10 +8039,10 @@ function renderApiEndpoints() {
 
               <!-- Per-endpoint model_type (LLM backend) pulldown -->
               <div style="display:flex;gap:8px;margin-top:6px;">
-                <label class="setting-field" style="flex:1;" title="Which LLM client the API router uses to talk to this endpoint (api_base). Must match the backend that serves the endpoint. Default qwenvl_oai = OpenAI-compatible (LM Studio, llama.cpp server, vLLM, etc.).">
+                <label class="setting-field" style="flex:1;" title="Which LLM client the API router uses to talk to this endpoint (api_base). Default auto = backend auto-deduces the client from the model name and api_base; pick an explicit value to force one (e.g. qwenvl_oai = OpenAI-compatible for LM Studio, llama.cpp server, vLLM, etc.).">
                   <span>Model Type</span>
                   <select class="ep-input-model-type" style="width:100%;">
-                    ${LLM_MODEL_TYPES.map(mt => `<option value="${mt}" ${ep.model_type === mt ? 'selected' : ''}>${mt}</option>`).join('')}
+                    ${LLM_MODEL_TYPES.map(mt => `<option value="${mt}" ${(ep.model_type || 'auto') === mt ? 'selected' : ''}>${mt}</option>`).join('')}
                   </select>
                 </label>
               </div>
@@ -8364,7 +8366,7 @@ function handleApiEndpointBlur(e) {
   const reasoningEffortSel = card.querySelector('.ep-input-reasoning-effort');
   if (reasoningEffortSel) ep.reasoning_effort = reasoningEffortSel.value || 'none';
   const modelTypeSel = card.querySelector('.ep-input-model-type');
-  if (modelTypeSel) ep.model_type = modelTypeSel.value || 'qwenvl_oai';
+  if (modelTypeSel) ep.model_type = modelTypeSel.value || 'auto';
 
   // Sampler parameters (blank means "leave as stored"; a parsed 0 means "use default")
   _epSet(ep, card, 'temperature', '.ep-input-temperature', parseFloat);
@@ -9008,7 +9010,7 @@ if (btnAddEndpoint) {
         api_base: 'http://localhost:1234/v1',
         api_key: 'EMPTY',
         model: '',
-        model_type: 'qwenvl_oai',
+        model_type: 'auto',
         enabled: true,
         max_retries: 2,
         concurrency_limit: -1, // -1 = unlimited (backend default)

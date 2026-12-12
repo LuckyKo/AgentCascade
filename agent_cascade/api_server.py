@@ -4039,7 +4039,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 api_base=data.get('api_base', ''),
                 api_key=data.get('api_key', 'EMPTY'),
                 model=data.get('model', ''),
-                model_type=data.get('model_type', 'qwenvl_oai'),
+                model_type=data.get('model_type', 'auto'),
                 enabled=data.get('enabled', True),
                 max_retries=data.get('max_retries', 2),
                 extra_body=data.get('extra_body') or {},

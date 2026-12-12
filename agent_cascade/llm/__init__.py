@@ -28,6 +28,40 @@ from .qwenvlo_dashscope import QwenVLoChatAtDS
 from .transformers_llm import Transformers
 
 
+def deduce_model_type(cfg: dict) -> str:
+    """Deduce an LLM model_type from a model config, independent of instantiation.
+
+    Reads the same keys ``get_chat_model`` reads when ``model_type`` is absent
+    (``azure_endpoint``, ``model_server``, ``model``) and returns the concrete
+    ``LLM_REGISTRY`` key it would select. Raises ``ValueError`` if nothing matches.
+    Single source of truth for deduction: also used by the endpoint config to
+    resolve its ``'auto'`` sentinel to a concrete backend before handing the cfg to
+    downstream consumers (vision detection, capability routing).
+    """
+    if 'azure_endpoint' in cfg:
+        return 'azure'
+
+    if 'model_server' in cfg:
+        if cfg['model_server'].strip().startswith('http'):
+            model = cfg.get('model', '').lower()
+            if '-vl' in model or 'qvq' in model or 'vision' in model:
+                return 'qwenvl_oai'
+            return 'oai'
+
+    model = cfg.get('model', '')
+
+    if '-vl' in model.lower():
+        return 'qwenvl_dashscope'
+
+    if '-audio' in model.lower():
+        return 'qwenaudio_dashscope'
+
+    if 'qwen' in model.lower():
+        return 'qwen_dashscope'
+
+    raise ValueError(f'Invalid model cfg: {cfg}')
+
+
 def get_chat_model(cfg: Union[dict, str] = 'qwen-plus') -> BaseChatModel:
     """The interface of instantiating LLM objects.
 
@@ -68,40 +102,9 @@ def get_chat_model(cfg: Union[dict, str] = 'qwen-plus') -> BaseChatModel:
             raise ValueError(f'Please set model_type from {str(LLM_REGISTRY.keys())}')
 
     # Deduce model_type from model and model_server if model_type is not provided:
-
-    if 'azure_endpoint' in cfg:
-        model_type = 'azure'
-        cfg['model_type'] = model_type
-        return LLM_REGISTRY[model_type](cfg)
-
-    if 'model_server' in cfg:
-        if cfg['model_server'].strip().startswith('http'):
-            model = cfg.get('model', '').lower()
-            if '-vl' in model or 'qvq' in model or 'vision' in model:
-                model_type = 'qwenvl_oai'
-            else:
-                model_type = 'oai'
-            cfg['model_type'] = model_type
-            return LLM_REGISTRY[model_type](cfg)
-
-    model = cfg.get('model', '')
-
-    if '-vl' in model.lower():
-        model_type = 'qwenvl_dashscope'
-        cfg['model_type'] = model_type
-        return LLM_REGISTRY[model_type](cfg)
-
-    if '-audio' in model.lower():
-        model_type = 'qwenaudio_dashscope'
-        cfg['model_type'] = model_type
-        return LLM_REGISTRY[model_type](cfg)
-
-    if 'qwen' in model.lower():
-        model_type = 'qwen_dashscope'
-        cfg['model_type'] = model_type
-        return LLM_REGISTRY[model_type](cfg)
-
-    raise ValueError(f'Invalid model cfg: {cfg}')
+    model_type = deduce_model_type(cfg)
+    cfg['model_type'] = model_type
+    return LLM_REGISTRY[model_type](cfg)
 
 
 __all__ = [
@@ -117,5 +120,6 @@ __all__ = [
     'OpenVINO',
     'Transformers',
     'get_chat_model',
+    'deduce_model_type',
     'ModelServiceError',
 ]
