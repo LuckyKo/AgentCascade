@@ -160,12 +160,8 @@ class MCPManager:
             exception = context.get('exception')
             if exception:
                 # Silently handle cross-task exceptions from MCP SSE connections
-                if (isinstance(exception, RuntimeError) and
+                if (isinstance(exception, (RuntimeError, BaseExceptionGroup)) and
                         'Attempted to exit cancel scope in a different task' in str(exception)):
-                    logger.debug('Silently ignoring MCP cross-task exception: %s', str(exception))
-                    return  # Silently ignore this type of exception
-                if (isinstance(exception, BaseExceptionGroup) and  # noqa
-                        'Attempted to exit cancel scope in a different task' in str(exception)):  # noqa
                     logger.debug('Silently ignoring MCP cross-task exception: %s', str(exception))
                     return  # Silently ignore this type of exception
 
@@ -283,10 +279,7 @@ class MCPManager:
             # Strip 'enabled' — it is a UI concern, not a connection parameter.
             # The fingerprint must match what connect_server computes so toggles
             # do not produce duplicate connections.
-            conn_config = {k: v for k, v in server.items() if k != 'enabled'}
-            _cfg_fingerprint = hashlib.md5(
-                json.dumps(conn_config, sort_keys=True, default=str).encode()
-            ).hexdigest()[:8]
+            conn_config, _cfg_fingerprint = self._conn_config_and_hash(server)
             _guard_key = f"{server_name}:{_cfg_fingerprint}"
 
             # Idempotency guard: return cached tools for already-connected servers
@@ -333,9 +326,7 @@ class MCPManager:
             client_id = register_client_id
 
             def call(self, params: Union[str, dict], **kwargs) -> str:
-                if isinstance(params, (str, bytes)):
-                    tool_args = json.loads(params)
-                elif isinstance(params, dict):
+                if isinstance(params, dict):
                     tool_args = params
                 else:
                     tool_args = json.loads(params)
@@ -641,7 +632,8 @@ class MCPManager:
     @staticmethod
     def _conn_config_and_hash(server: dict) -> tuple:
         """(conn_config, 8-char fingerprint) — strips 'enabled' so the hash is stable across
-        UI toggles. Mirrors the hashing already done in init_config_async / connect_server."""
+        UI toggles. Single source of truth for the config fingerprint used by
+        init_config_async and connect_server."""
         conn_config = {k: v for k, v in server.items() if k != 'enabled'}
         h = hashlib.md5(
             json.dumps(conn_config, sort_keys=True, default=str).encode()
@@ -994,11 +986,9 @@ class MCPManager:
             logger.debug('[MCP-lazy] could not spawn pre-warm thread: %s', e)
 
     def shutdown(self):
-        futures = []
         for client_id in list(self.clients.keys()):
             client: MCPClient = self.clients[client_id]
-            future = asyncio.run_coroutine_threadsafe(client.cleanup(), self.loop)
-            futures.append(future)
+            asyncio.run_coroutine_threadsafe(client.cleanup(), self.loop)
             del self.clients[client_id]
         with self._mcp_lock:
             self._connected_servers.clear()
@@ -1083,11 +1073,11 @@ class MCPClient:
         self.client_id = None  # For replacing in MCPManager.clients
 
     async def connection_server(self, mcp_server_name, mcp_server):
+        """Connect to an MCP server and retrieve the available tools."""
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.sse import sse_client
         from mcp.client.stdio import stdio_client
         from mcp.client.streamable_http import streamablehttp_client
-        """Connect to an MCP server and retrieve the available tools."""
         # Save parameters
         self._last_mcp_server_name = mcp_server_name
         self._last_mcp_server = mcp_server
