@@ -389,8 +389,8 @@ class TestAudioContainerNormalization:
         return b[:3] == b'ID3' or (len(b) >= 2 and b[0] == 0xFF and (b[1] & 0xE0) == 0xE0)
 
     @staticmethod
-    def _write_wav(path) -> None:
-        """Write a small valid 16 kHz mono WAV so ffmpeg has a decodable source."""
+    def _write_wav(path, seconds: float = 0.3) -> None:
+        """Write a valid 16 kHz mono WAV so ffmpeg has a decodable source."""
         import math
         import struct
         import wave
@@ -398,7 +398,7 @@ class TestAudioContainerNormalization:
             w.setnchannels(1)
             w.setsampwidth(2)
             w.setframerate(16000)
-            for i in range(16000 * 3):  # 0.3 s of a 440 Hz tone
+            for i in range(int(16000 * seconds)):
                 w.writeframesraw(struct.pack('<h', int(2000 * math.sin(2 * math.pi * 440 * i / 16000))))
 
     def _real_container(self, tmp_path, ext: str):
@@ -435,6 +435,33 @@ class TestAudioContainerNormalization:
         part = self._emit_audio(str(flac))
         assert part['format'] == 'flac'
         assert base64.b64decode(part['data']) == flac_raw
+
+    # --- Oversized decodable payload is re-encoded, not forwarded verbatim (BUG_0557). ---
+    @pytest.mark.skipif(not _HAS_FFMPEG, reason='ffmpeg required to transcode large wav')
+    def test_large_wav_transcodes_instead_of_passing_through(self, tmp_path):
+        # 40 s of 16 kHz mono 16-bit PCM ~= 1.28 MB raw -> over _AUDIO_PASSTHROUGH_MAX_BYTES,
+        # so the wav must come out as MP3, not the verbatim bytes.
+        import agent_cascade.utils.utils as _acutils
+        wav = tmp_path / 'big.wav'
+        self._write_wav(wav, seconds=40.0)
+        raw = wav.read_bytes()
+        assert len(raw) > _acutils._AUDIO_PASSTHROUGH_MAX_BYTES
+        part = self._emit_audio(str(wav))
+        assert part['format'] == 'mp3'
+        decoded = base64.b64decode(part['data'])
+        assert self._is_mp3_bytes(decoded)
+        assert len(decoded) < len(raw)  # downsampled, not the verbatim wav
+
+    def test_small_wav_passes_through_verbatim(self, tmp_path):
+        # Just under the threshold: unchanged verbatim forward (no ffmpeg involved).
+        import agent_cascade.utils.utils as _acutils
+        wav = tmp_path / 'small.wav'
+        self._write_wav(wav, seconds=1.0)  # ~32 kB
+        raw = wav.read_bytes()
+        assert len(raw) <= _acutils._AUDIO_PASSTHROUGH_MAX_BYTES
+        part = self._emit_audio(str(wav))
+        assert part['format'] == 'wav'
+        assert base64.b64decode(part['data']) == raw
 
     # --- Transcode to mono MP3 (ffmpeg-gated). ---
     @pytest.mark.skipif(not _HAS_FFMPEG, reason='ffmpeg required to transcode m4a')

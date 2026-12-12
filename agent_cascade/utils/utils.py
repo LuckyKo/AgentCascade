@@ -1140,6 +1140,11 @@ def encode_audio_as_base64(path: str) -> str:
 # accept/transcode decision and the byte-magic sniff below.
 _DECODABLE_AUDIO_EXTS = frozenset({'wav', 'mp3', 'flac'})
 
+# Decodable payloads at or below this size are forwarded verbatim; larger ones are
+# re-encoded to 16 kHz mono MP3 because full-fidelity containers (e.g. acemusic WAVs,
+# tens of MB) bloat the request body enough to stall the request forwarder.
+_AUDIO_PASSTHROUGH_MAX_BYTES = 1024 * 1024
+
 
 def _sniff_audio_container(raw: bytes) -> Optional[str]:
     """Sniff raw audio bytes for a MiniAudio-decodable container, or None.
@@ -1169,7 +1174,9 @@ def normalize_audio_to_mp3(raw: bytes, fmt: Optional[str]) -> Tuple[str, str]:
     it sniffs the raw bytes. AC's accepted audio vocabulary also contains ogg/m4a/opus,
     whose bytes the server cannot decode, so the model silently receives no usable
     audio. Decodable containers (declared in :data:`_DECODABLE_AUDIO_EXTS`, or sniffed
-    from the bytes) are returned unchanged to avoid a lossy re-encode. Anything else
+    from the bytes) are returned unchanged as long as they fit within
+    :data:`_AUDIO_PASSTHROUGH_MAX_BYTES`; larger ones are re-encoded to 16 kHz mono MP3
+    so full-fidelity payloads cannot bloat the request body. Anything else
     that carries a *known* container name is transcoded to 16 kHz mono MP3 via system
     ``ffmpeg``. When no container can be identified at all (no format and no decodable
     byte magic) the bytes are forwarded unchanged — the best-effort shape today's
@@ -1192,11 +1199,15 @@ def normalize_audio_to_mp3(raw: bytes, fmt: Optional[str]) -> Tuple[str, str]:
             undecodable bytes.
     """
     norm_fmt = (fmt or '').strip().lower().lstrip('.')
-    if norm_fmt in _DECODABLE_AUDIO_EXTS:
-        return base64.b64encode(raw).decode('utf-8'), norm_fmt
     sniffed = _sniff_audio_container(raw)
-    if sniffed in _DECODABLE_AUDIO_EXTS:
-        return base64.b64encode(raw).decode('utf-8'), sniffed
+    if norm_fmt in _DECODABLE_AUDIO_EXTS or sniffed in _DECODABLE_AUDIO_EXTS:
+        # Declared ext wins only when itself decodable; otherwise the sniffed container
+        # labels the payload (matches the pre-merge two-branch semantics).
+        decodable_fmt = norm_fmt if norm_fmt in _DECODABLE_AUDIO_EXTS else sniffed
+        if len(raw) <= _AUDIO_PASSTHROUGH_MAX_BYTES:
+            return base64.b64encode(raw).decode('utf-8'), decodable_fmt
+        # Oversized decodable payload -> re-encode below instead of forwarding verbatim.
+        norm_fmt = decodable_fmt
     if not norm_fmt:
         # No container identity at all -> forward verbatim (preserves the untagged /
         # extensionless shape; we cannot safely pick a transcode for unknown bytes).
