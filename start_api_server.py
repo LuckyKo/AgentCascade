@@ -186,7 +186,19 @@ def _ac_asyncio_exception_handler(loop, context):
             prev(loop, context)
         return
     try:
-        from agent_cascade.log import logger  # live logger (instance-safe)
+        from agent_cascade.log import logger, is_benign_proactor_teardown
+    except Exception:
+        return  # logging unavailable (e.g. mid-shutdown); nothing safe to do
+    try:
+        # BUG_0556: the benign Windows proactor connection-lost noise (WinError 10054)
+        # fires when a client socket drops — most often a browser tab reload, an idle
+        # keep-alive, or a ≥2 min silent tool call letting the stream time out. It only
+        # means "the peer went away", not a fault. Downgrade to one DEBUG line (parity
+        # with the BUG_0146 _ProactorTeardownFilter on the asyncio-logger path) instead
+        # of a CRITICAL [FATAL].
+        if is_benign_proactor_teardown(exc):
+            logger.debug('Benign asyncio proactor connection-lost (peer closed the socket; e.g. a long silent tool call): %s', exc)
+            return
         logger.critical('[FATAL] unhandled asyncio exception: %s', exc, exc_info=exc)
     except Exception:
         pass  # never let the handler itself raise (would mask asyncio's default routing)

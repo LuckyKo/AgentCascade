@@ -218,6 +218,38 @@ class _ProactorTeardownFilter(logging.Filter):
         return False
 
 
+# Single source of truth: the benign connection-error classes, shared with
+# _ProactorTeardownFilter (the asyncio-logger path, BUG_0146) so the two downgrade
+# paths can't drift.
+_BENIGN_CONNECTION_EXC = _ProactorTeardownFilter._BENIGN
+
+
+def is_benign_proactor_teardown(exc) -> bool:
+    """BUG_0556: True if ``exc`` is the benign Windows proactor connection-lost noise —
+    a :class:`ConnectionResetError` / :class:`ConnectionAbortedError` /
+    :class:`BrokenPipeError` raised out of
+    ``_ProactorBasePipeTransport._call_connection_lost`` (the unguarded ``SHUT_RDWR`` on a
+    socket the peer already reset, e.g. a browser tab reload, an idle keep-alive, or a
+    ≥2 min silent tool call letting the client stream time out).
+
+    This is the traceback-based twin of :class:`_ProactorTeardownFilter` (the
+    asyncio-logger path, BUG_0146), for the *app-logger* path where the custom
+    fatal-exception hook (``start_api_server._ac_asyncio_exception_handler``) has the
+    exception object but no log record to inspect. It is deliberately narrow: a benign
+    connection error that was NOT raised from the proactor teardown (i.e. a reset in our
+    own code) returns False, so a genuine asyncio failure is never downgraded.
+    """
+    if not isinstance(exc, _BENIGN_CONNECTION_EXC):
+        return False
+    tb = getattr(exc, '__traceback__', None)
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        if code.co_name == '_call_connection_lost' and code.co_filename.endswith('proactor_events.py'):
+            return True
+        tb = tb.tb_next
+    return False
+
+
 _asyncio_bridge_installed = False
 
 

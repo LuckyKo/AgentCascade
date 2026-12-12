@@ -114,6 +114,77 @@ def test_asyncio_handler_logs_unhandled_task_exception(capture_logger):
     assert all(r.levelno == logging.CRITICAL for r in fatal)
 
 
+def _fabricate_proactor_reset(tmp_path):
+    """Build a ConnectionResetError whose traceback points at a frame named
+    ``_call_connection_lost`` in a file ending ``proactor_events.py`` — the exact
+    signature ``is_benign_proactor_teardown`` looks for (mirrors asyncio's real
+    proactor teardown without importing the stdlib module)."""
+    import importlib.util
+    p = tmp_path / 'proactor_events.py'
+    p.write_text(
+        'def _call_connection_lost():\n'
+        '    raise ConnectionResetError(10054, "An existing connection was forcibly closed")\n',
+        encoding='utf-8')
+    spec = importlib.util.spec_from_file_location('proactor_events', str(p))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    try:
+        mod._call_connection_lost()
+    except ConnectionResetError as e:
+        return e
+
+
+def _debug_capturing_logger(monkeypatch, name):
+    """A temp AC-logger stand-in that captures ALL levels (DEBUG+), for the BUG_0556
+    downgrade tests (the ``capture_logger`` fixture only captures CRITICAL)."""
+    cap = logging.getLogger(name)
+    cap.setLevel(logging.DEBUG)
+    cap.propagate = False
+    handler = _CaptureHandler()
+    handler.setLevel(logging.DEBUG)
+    cap.addHandler(handler)
+    monkeypatch.setattr(ac_log, 'logger', cap)
+    return handler
+
+
+def test_asyncio_handler_downgrades_benign_proactor_teardown(tmp_path, monkeypatch):
+    """BUG_0556: a benign proactor connection-lost (WinError 10054) routed to the
+    fatal hook is downgraded to a single DEBUG line, NOT a CRITICAL [FATAL]."""
+    handler = _debug_capturing_logger(monkeypatch, 'bug0556_debug_capture')
+    exc = _fabricate_proactor_reset(tmp_path)
+    assert ac_log.is_benign_proactor_teardown(exc), 'sanity: the fabricated exc must match the helper'
+
+    sas._ac_asyncio_exception_handler(
+        None, {'exception': exc, 'message': 'exception calling an asyncio callback'})
+
+    debug = [r for r in handler.records if r.levelno == logging.DEBUG]
+    critical = [r for r in handler.records if r.levelno == logging.CRITICAL]
+    assert debug, 'expected a DEBUG downgrade record for the benign proactor teardown'
+    assert not critical, 'the benign teardown must NOT be logged at CRITICAL [FATAL]'
+
+
+def test_asyncio_handler_stays_critical_for_real_exceptions(monkeypatch):
+    """BUG_0556: a genuine unhandled asyncio exception (NOT the proactor teardown) is
+    STILL logged at CRITICAL — the downgrade is scoped to the benign reset only."""
+    handler = _debug_capturing_logger(monkeypatch, 'bug0556_critical_capture')
+    sas._ac_asyncio_exception_handler(
+        None, {'exception': RuntimeError('real boom'), 'message': 'x'})
+    critical = [r for r in handler.records if r.levelno == logging.CRITICAL]
+    assert critical, 'a genuine unhandled asyncio exception must still be CRITICAL [FATAL]'
+    assert any('[FATAL] unhandled asyncio exception' in r.getMessage() for r in critical)
+
+
+def test_is_benign_proactor_teardown_rejects_non_proactor_reset():
+    """A ConnectionResetError NOT raised from the proactor teardown (and any
+    non-connection exception) is NOT classified benign — so a real reset is never masked."""
+    try:
+        raise ConnectionResetError(104, 'reset')
+    except ConnectionResetError as e:
+        assert not ac_log.is_benign_proactor_teardown(e), 'a non-proactor reset must not be downgraded'
+    assert not ac_log.is_benign_proactor_teardown(ValueError('x'))
+    assert not ac_log.is_benign_proactor_teardown(None)
+
+
 def test_stderr_tee_writes_to_log_and_keeps_console(tmp_path, monkeypatch):
     """(c) After _install_stderr_tee(), a write to sys.stderr lands in BOTH the
     original stream AND logs/server_stderr.log — the capture tees, never replaces."""
