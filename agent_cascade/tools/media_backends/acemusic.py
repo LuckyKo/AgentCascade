@@ -1,5 +1,5 @@
 """
-ACE-Music V1 Flash backend for ``media_gen`` — one-shot text-to-song CLI (WAV).
+ACE-Music V1 Flash backend for ``media_gen`` — one-shot text-to-song CLI (mp3/wav/flac; default mp3).
 
 Generates a whole song (caption + optional lyrics, up to ~10 min, 48 kHz stereo)
 via ``python -m acemusic.generate`` — a ONE-SHOT process, exactly like the
@@ -11,18 +11,22 @@ release/reload dance needs. The repo's persistent-service form (``acemusic run``
 is deliberately NOT used: it keeps the models resident after the job, double-
 managing GPU state against AC's release/reload.
 
-Output contract: the CLI writes ``<session_dir>/<session_id>/music.wav`` (WAV only — no
-mp3/flac) into a generated per-run session subdir. ``run()`` locates it by globbing
-the session dir, reads the file back, validates the RIFF/WAVE magic and returns
-the bytes; the session dir is removed in a ``finally`` (success AND error paths).
-Success requires BOTH exit 0 and a valid WAV on disk — exit 0 alone is never
-trusted.
+Output contract: the CLI writes ``<session_dir>/<session_id>/music.<format>`` into a
+generated per-run session subdir. The backend DEFAULTS to mp3 (``overrides.format``
+selects wav/mp3/flac; the CLI itself still defaults to wav, so ``--format`` is always
+passed). ``run()`` locates the artifact by globbing ``music.<fmt>``, reads it back,
+validates the container magic (RIFF/WAVE, ID3/frame-sync, fLaC) and returns the
+bytes; the session dir is removed in a ``finally`` (success AND error paths).
+Older CLIs without ``--format`` (argparse "unrecognized arguments") or a failed
+native write fall back to WAV + an ffmpeg boundary transcode; the path taken is
+logged. Success requires BOTH exit 0 and a valid artifact on disk — exit 0 alone
+is never trusted.
 
 argv contract (verified against acemusic/generate.py +
 ``backend/__init__.py::add_model_arguments``)::
 
     <python> -m acemusic.generate --models=<models_dir> --target=<models_dir>/lm-<width>
-        --caption=<prompt> [--lyrics=<text>] [--duration=<s>] [--seed=<n>]
+        --caption=<prompt> [--format=<wav|mp3|flac>] [--lyrics=<text>] [--duration=<s>] [--seed=<n>]
         [--bits=<4|8|16>] [--backend=<mlx|pytorch|cpp>] [--lm-backend=<...>]
         [--staged] [--audio-device=<...>] --out=<session_dir> --quiet
 
@@ -46,6 +50,7 @@ mirrors the comfyui/YuE2 music path — ``prompt`` = the song description,
 ``overrides.lyrics`` = lyric text with [verse]/[chorus] tags.
 """
 
+import logging
 import shutil
 import subprocess
 import tempfile
@@ -72,10 +77,42 @@ def _lm_subdir_for_bits(bits):
         return 'lm-int8'
     return 'lm'
 
+log = logging.getLogger(__name__)
+
+#: Supported containers (mirrors the acemusic CLI --format choices) and the
+#: backend default: Maine directive — default the generator to mp3.
+_FORMATS = ('wav', 'mp3', 'flac')
+_DEFAULT_FORMAT = 'mp3'
+
+
+def is_mp3_bytes(data: bytes) -> bool:
+    """True if ``data`` looks like a real MP3 (ID3v2 tag or MPEG frame sync)."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 2:
+        return False
+    if len(data) >= 3 and bytes(data[:3]) == b'ID3':
+        return True
+    return data[0] == 0xFF and (data[1] & 0xE0) == 0xE0  # frame sync: 0xFF Ex/Fx
+
+
+def _is_audio_bytes(data: bytes, fmt: str) -> bool:
+    """Container-magic gate for the chosen output format."""
+    if fmt == 'wav':
+        return is_wav_bytes(data)
+    if fmt == 'mp3':
+        return is_mp3_bytes(data)
+    return (isinstance(data, (bytes, bytearray)) and len(data) >= 4
+            and bytes(data[:4]) == b'fLaC')
+
+
+def _magic_hint(fmt: str) -> str:
+    return {'wav': 'RIFF/WAVE magic', 'mp3': 'ID3/MPEG frame-sync magic',
+            'flac': "'fLaC' magic"}.get(fmt, 'container magic')
+
 #: Config/override key → CLI flag. Presence (not truthiness) gates the flag:
 #: seed=0 and other 0-valued knobs are legitimate values that must still be passed.
 #: (lyrics is the exception — an empty lyric string carries no content, see _build_argv.)
 _FLAG_KEYS = {
+    'format': '--format',
     'lyrics': '--lyrics',
     'duration': '--duration',
     'seed': '--seed',
@@ -100,7 +137,7 @@ class AcemusicBackend(MediaBackend):
 
     manifest = BackendManifest(
         label='ACE Music (one-shot)',
-        note='ACE-Music V1 Flash one-shot CLI — text→whole-song (WAV). Local subprocess.',
+        note='ACE-Music V1 Flash one-shot CLI — text→whole-song (mp3 default; wav/flac on request). Local subprocess.',
         connection_fields=(
             FieldSpec(key='python', label='Python Interpreter', kind='path', required=True,
                       placeholder='.../acemusic_env/Scripts/python.exe',
@@ -134,14 +171,14 @@ class AcemusicBackend(MediaBackend):
         ),
         availability='none',
         agent_args=('prompt', 'overrides'),
-        overrides_keys=('lyrics', 'duration', 'seed'),
+        overrides_keys=('lyrics', 'duration', 'seed', 'format'),
         usage_hints=(('audio', 'prompt="<song description>", '
                                'overrides={"lyrics": "[verse]\\n<lyrics>", "duration": 120}'),),
         defaults={'release_model_around_call': True},
     )
 
     def describe(self) -> str:
-        return 'ACE-Music V1 Flash (one-shot CLI, text→song, WAV)'
+        return 'ACE-Music V1 Flash (one-shot CLI, text→song, default mp3)'
 
     def preflight(self, req: MediaRequest) -> None:
         block = (req.config or {}).get('acemusic') or {}
@@ -184,6 +221,16 @@ class AcemusicBackend(MediaBackend):
             for key in _FLAG_KEYS:
                 if key in req.overrides:
                     merged[key] = req.overrides[key]
+
+        # ── Format: block < overrides, backend default mp3. The CLI's own
+        #     default stays wav, so --format=<fmt> is ALWAYS passed. ──
+        fmt = str(merged.get('format') or _DEFAULT_FORMAT).lower()
+        if fmt not in _FORMATS:
+            raise RuntimeError(
+                f"acemusic format '{fmt}' unsupported; choose one of "
+                + '/'.join(_FORMATS) + '.'
+            )
+        merged['format'] = fmt
 
         # ── Validate the pipeline subfolders (each with a config.json) — the LM
         #     folder depends on the LM bits width. Checked BEFORE any VRAM touch
@@ -239,7 +286,7 @@ class AcemusicBackend(MediaBackend):
         req.prepared = {
             'argv': argv,
             'timeout': timeout,
-            'ext': 'wav',
+            'ext': fmt,
             'session_dir': str(session_dir),
             'config_name': req.config_name or '',
         }
@@ -249,6 +296,7 @@ class AcemusicBackend(MediaBackend):
         argv = prepared['argv']
         timeout = prepared['timeout']
         session_dir = Path(prepared['session_dir'])
+        fmt = prepared['ext']
         try:
             try:
                 # Registered variant: the child is a group-leader Popen keyed in the
@@ -260,31 +308,85 @@ class AcemusicBackend(MediaBackend):
             except subprocess.TimeoutExpired:
                 raise TimeoutError(f"ACE-Music generation timed out after {timeout}s")
             if result.returncode != 0:
+                stderr = (result.stderr or b'').decode('utf-8', 'replace')
+                if fmt != 'wav' and '--format' in stderr and 'unrecognized arguments' in stderr:
+                    # Older CLI without --format: re-run WAV-only and transcode
+                    # at the boundary instead of failing the whole generation.
+                    log.info('acemusic CLI rejects --format; retrying WAV and transcoding to %s', fmt)
+                    wav_argv = [t for t in argv if not t.startswith('--format=')]
+                    return self._run_fallback(wav_argv, req, timeout, session_dir, fmt)
                 # Tail, not head: with --quiet the child's model-load logs stream to
                 # stderr first, so the actual traceback lands at the END.
                 raise RuntimeError(
-                    f"acemusic generation failed (exit {result.returncode}): "
-                    f"{(result.stderr or b'').decode('utf-8', 'replace')[-300:]}"
+                    f"acemusic generation failed (exit {result.returncode}): {stderr[-300:]}"
                 )
             # Exit 0 is necessary but not sufficient. The CLI writes
-            # <session_dir>/<session_id>/music.wav (a generated per-run session
-            # subdir), so locate the WAV by globbing the session dir rather than
+            # <session_dir>/<session_id>/music.<fmt> (a generated per-run session
+            # subdir), so locate it by globbing the session dir rather than
             # assuming a fixed path.
-            matches = sorted(session_dir.rglob('music.wav'))
+            matches = sorted(session_dir.rglob(f'music.{fmt}'))
             if not matches:
+                wav_matches = sorted(session_dir.rglob('music.wav'))
+                if fmt != 'wav' and wav_matches:
+                    # Native write produced no artifact for the chosen format but
+                    # a WAV exists — transcode at the boundary instead of failing.
+                    log.info('acemusic wrote no music.%s; transcoding %s to %s via ffmpeg',
+                             fmt, wav_matches[0].name, fmt)
+                    return self._transcode(wav_matches[0], fmt)
                 raise RuntimeError(
-                    f"acemusic produced no audio: no music.wav under {session_dir} "
+                    f"acemusic produced no audio: no music.{fmt} under {session_dir} "
                     f"after a successful run."
                 )
-            wav_path = matches[0]
-            audio = wav_path.read_bytes()
-            if not is_wav_bytes(audio):
+            audio_path = matches[0]
+            audio = audio_path.read_bytes()
+            if not _is_audio_bytes(audio, fmt):
                 raise RuntimeError(
-                    f"acemusic output is not a valid WAV (missing RIFF/WAVE magic): {wav_path}"
+                    f"acemusic output is not a valid {fmt.upper()} "
+                    f"(missing {_magic_hint(fmt)}): {audio_path}"
                 )
-            return MediaResult(data=audio, ext='wav', meta={'bytes': len(audio)})
+            return MediaResult(data=audio, ext=fmt, meta={'bytes': len(audio)})
         finally:
-            # Session dir holds the CLI's <session_id>/music.wav (and any scratch
+            # Session dir holds the CLI's <session_id>/music.<fmt> (and any scratch
             # the CLI drops); remove the whole tree on every path, mirroring the
             # one-shot contract.
             shutil.rmtree(session_dir, ignore_errors=True)
+
+    def _run_fallback(self, argv, req, timeout, session_dir, fmt) -> MediaResult:
+        """Re-run an older (no --format) CLI WAV-only, then transcode at the boundary."""
+        result = run_registered_subprocess(argv, req, timeout=timeout,
+                                           shell=False, capture_output=True)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"acemusic fallback generation failed (exit {result.returncode}): "
+                f"{(result.stderr or b'').decode('utf-8', 'replace')[-300:]}"
+            )
+        matches = sorted(session_dir.rglob('music.wav'))
+        if not matches:
+            raise RuntimeError(
+                f"acemusic produced no audio: no music.wav under {session_dir} "
+                f"after a successful fallback run."
+            )
+        return self._transcode(matches[0], fmt)
+
+    @staticmethod
+    def _transcode(wav_path: Path, fmt: str) -> MediaResult:
+        """Boundary transcode of the ARTIFACT: keep the source sample rate;
+        mp3 at 320 kbps CBR (matches the CLI's native FORMATS setting)."""
+        dest = wav_path.with_suffix('.' + fmt)
+        cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-i', str(wav_path)]
+        if fmt == 'mp3':
+            cmd += ['-c:a', 'libmp3lame', '-b:a', '320k']
+        cmd.append(str(dest))
+        proc = subprocess.run(cmd, capture_output=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg transcode to {fmt} failed: "
+                f"{(proc.stderr or b'').decode('utf-8', 'replace')[-300:]}"
+            )
+        audio = dest.read_bytes()
+        if not _is_audio_bytes(audio, fmt):
+            raise RuntimeError(
+                f"transcoded output is not a valid {fmt.upper()}: {dest}"
+            )
+        return MediaResult(data=audio, ext=fmt,
+                           meta={'bytes': len(audio), 'transcoded': True})
