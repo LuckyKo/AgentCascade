@@ -233,27 +233,24 @@ class TestAdvisorAcquireBound:
 
 
 class TestNoDoubleKvSave:
-    """Fix (b) invariant: the sync-child yield saves the parent KV exactly once. The initial
-    save happens in ``_save_parent_state_before_delegation`` (is_first_ca only); the yield
-    passes that result to the swap gate plus a bounded retry closure that fires ONLY on a
-    transient failure — never as an initial save (a None save_result => save_fn=None)."""
+    """Invariant: the parent KV is saved exactly once, best-effort, upstream in
+    ``_save_parent_state_before_delegation`` (is_first_ca only). The sync-child yield
+    passes NO save_fn (a save_fn there would double-save), and the swap proceeds
+    regardless of that save's outcome — a failed save never blocks the child (the KV
+    swap-save gate was removed)."""
 
-    def test_run_child_sync_passes_guarded_save_fn(self):
+    def test_run_child_sync_no_save_fn_on_yield(self):
         from agent_cascade.tool_dispatcher import ToolDispatcher
         src = inspect.getsource(ToolDispatcher._run_child_sync)
         assert 'yield_caller_slot(' in src, 'sync child must route through the shared helper'
-        assert 'save_fn=_retry_parent_save if parent_save_result is not None else None' in src, (
-            'sync-child yield must hand the gate a bounded retry closure ONLY when a save '
-            'happened (is_first_ca) — a None save_result must not trigger an initial save, '
-            'which would double-save the parent KV already saved by '
-            '_save_parent_state_before_delegation')
-        assert 'save_result=parent_save_result' in src, (
-            'the pre-computed save result must be passed to the swap gate')
+        assert 'save_fn=' not in src, (
+            'the sync-child yield must not pass a save_fn — the parent KV save already '
+            'happened best-effort upstream, so a save_fn would double-save')
         assert 'save_before_slot_yield' not in src
 
     def test_parent_save_helper_is_the_single_save(self):
         """The delegation-side save still exists and is wired into the dispatch path, so
-        dropping save_fn on the yield does not remove the parent-KV save entirely."""
+        the parent-KV save is not removed entirely by the gate strip."""
         from agent_cascade.tool_dispatcher import ToolDispatcher
         assert hasattr(ToolDispatcher, '_save_parent_state_before_delegation')
         dispatch_src = inspect.getsource(ToolDispatcher.handle_call_agent)

@@ -573,11 +573,11 @@ autoloader saves whatever is currently loaded under that label.
 Instances without a KV block still get their conversation log (always captured) and restore with
 `kv: null`, i.e. cold-start for the LLM but complete conversation state.
 
-**Swap gate (BUG_0481):** The save returns a classified `KvSaveResult`
-(`saved`/`skipped`/`failed`+kind), and AC-initiated slot swaps gate the release on it via
-`KV_SWAP_SAVE_GATE` (default `transient`: retry a transient failure once, refuse the swap if it
-persists; a permanent failure proceeds cold so a lost session can't deadlock the caller; `strict`
-blocks on any failed save; `off` is legacy).
+**Best-effort save (BUG_0481, gate removed):** The save returns a classified `KvSaveResult`
+(`saved`/`skipped`/`failed`+kind), but AC-initiated slot swaps are NO LONGER gated on it —
+the swap proceeds regardless of the save outcome, since KV state is a warm-context
+optimization, not a requirement. A failed save just means the child starts cold. The
+former `KV_SWAP_SAVE_GATE` setting (transient/strict/off) was removed.
 
 **Single-state model (BUG_0478):** each stack keeps only its newest frozen state — a save **overwrites**
 the root session file's `stack_state`; there is no retention rotation and no per-stack history

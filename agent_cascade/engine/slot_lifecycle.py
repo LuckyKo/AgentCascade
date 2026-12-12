@@ -139,9 +139,10 @@ class SlotLifecycleMixin:
         """Persist KV state before a slot yield and classify the outcome (BUG_0481).
 
         Same side effects as :meth:`save_before_slot_yield`, but returns a
-        :class:`state_ops.KvSaveResult` so a swap-gating caller can tell ``skipped``
-        (toggle off / not applicable — never blocks) from ``failed`` (attempted and
-        refused — a transient 503/transport failure, retryable).
+        :class:`state_ops.KvSaveResult` so a caller can tell ``skipped``
+        (toggle off / not applicable) from ``failed`` (attempted and refused — a
+        transient 503/transport failure). The caller logs a WARNING on ``failed``
+        (best-effort observability for a cold child); it never blocks the swap.
 
         Delegates to ``state_ops.save_instance_state_result`` under the instance's
         ``_state_lock``, matching the lock discipline of the compression-halt save
@@ -180,8 +181,8 @@ class SlotLifecycleMixin:
             True if a label was saved (a restore is pending), False otherwise.
 
         This is the legacy bool wrapper over :meth:`save_before_slot_yield_result`;
-        callers that need to distinguish ``skipped`` from ``failed`` (the BUG_0481 swap
-        gate) use the result form directly.
+        callers that need to distinguish ``skipped`` from ``failed`` (to log a WARNING
+        on a genuine failure) use the result form directly.
         """
         return self.save_before_slot_yield_result(instance, inst_name, reason).saved
 

@@ -244,7 +244,7 @@ def kv_save_label(instance: 'AgentInstance') -> str:
 class KvSaveResult:
     """Outcome of one KV state save attempt (BUG_0481).
 
-    ``status`` is the gate-facing classification:
+    ``status`` is the outcome classification:
       - ``saved``   — the endpoint took the save (a restore is armed when set_label).
       - ``skipped`` — not applicable (no capable endpoint, toggle off, or a missing
                       api_base/model). Never a reason to block a swap.
@@ -275,8 +275,9 @@ def save_instance_state_result(instance: 'AgentInstance', set_label: bool = True
     """Save KV cache state for an instance and classify the outcome.
 
     Same side effects as :func:`save_instance_state`, but returns a
-    :class:`KvSaveResult` so a swap-gating caller can tell ``skipped`` (not applicable)
-    from ``failed`` (attempted and refused/transport-failed).
+    :class:`KvSaveResult` so a caller can tell ``skipped`` (not applicable) from
+    ``failed`` (attempted and refused/transport-failed) and log a WARNING on a genuine
+    failure.
     """
     try:
         with instance._state_lock:

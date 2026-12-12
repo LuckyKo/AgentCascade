@@ -15,24 +15,8 @@ every yield caller eviction-safe by construction.
 """
 from agent_cascade.log import _AppLoggerProxy
 from typing import Any, Callable, Optional
-import time
 
 logger = _AppLoggerProxy()
-
-
-def _classify_save_result(ret: Any) -> tuple:
-    """Return ``(status, failure_kind)`` for a save callback's return value.
-
-    A result-aware callback (``engine.save_before_slot_yield_result``) returns a
-    ``state_ops.KvSaveResult`` whose ``status`` is ``saved`` / ``skipped`` / ``failed``.
-    Legacy bool/None callbacks are mapped to ``saved`` / ``skipped``: a bare ``False``
-    cannot distinguish "not applicable" from "failed", so it must NEVER block a swap
-    (byte-identical legacy behavior for callers that have not opted into the contract).
-    """
-    status = getattr(ret, 'status', None)
-    if status in ('saved', 'skipped', 'failed'):
-        return status, getattr(ret, 'failure_kind', None)
-    return ('saved' if ret else 'skipped'), None
 
 
 def _invoke_save(save_fn, caller_inst, release_reason, log_prefix, caller_name):
@@ -44,58 +28,6 @@ def _invoke_save(save_fn, caller_inst, release_reason, log_prefix, caller_name):
     except Exception as e:  # noqa: BLE001 — a missed save degrades to legacy behavior
         logger.debug(f"[{log_prefix}] KV save before yield failed for '{caller_name}': {e}")
         return None
-
-
-def _gate_permits_swap(result, gate, save_fn, caller_inst, release_reason,
-                       log_prefix, caller_name, retry_wait_s) -> bool:
-    """Decide whether a slot swap may proceed given the save outcome (BUG_0481).
-
-    ``off``      — legacy: always proceed.
-    ``transient``— retry a transient failure once; if it still fails, refuse the swap.
-                   A permanent failure proceeds with an explicit ``[KV_SWAP_UNSAVED]`` log
-                   (defensive — no current code path emits a permanent failure; blocking
-                   cannot recover it).
-    ``strict``   — never proceed on any ``failed`` save.
-
-    ``skipped`` / ``saved`` never block, in any mode.
-    """
-    if result is None or gate == 'off':
-        return True
-    status, failure_kind = _classify_save_result(result)
-    if status != 'failed':
-        return True
-
-    if failure_kind == 'permanent':
-        if gate == 'strict':
-            logger.warning('[KV_SWAP_BLOCKED] %s — session no longer retained (permanent '
-                           'failure); strict gate refuses the slot swap', caller_name)
-            return False
-        logger.warning('[KV_SWAP_UNSAVED] %s — session no longer retained (permanent '
-                       'failure); proceeding cold', caller_name)
-        return True
-
-    # Transient failure: one bounded retry, then refuse (strict and transient both).
-    if save_fn is not None:
-        if retry_wait_s > 0:
-            time.sleep(retry_wait_s)
-        retry = _invoke_save(save_fn, caller_inst, release_reason, log_prefix, caller_name)
-        if retry is not None:
-            retry_status, retry_kind = _classify_save_result(retry)
-            if retry_status != 'failed':
-                return True
-            if retry_kind == 'permanent':
-                if gate == 'strict':
-                    logger.warning('[KV_SWAP_BLOCKED] %s — session no longer retained '
-                                   '(permanent failure); strict gate refuses the slot '
-                                   'swap', caller_name)
-                    return False
-                logger.warning('[KV_SWAP_UNSAVED] %s — session no longer retained (permanent '
-                               'failure); proceeding cold', caller_name)
-                return True
-
-    logger.warning('[KV_SWAP_BLOCKED] %s — KV save failed transiently; refusing the slot swap '
-                   '(the caller keeps its warm KV; retry the action)', caller_name)
-    return False
 
 
 def describe_pool_holders(agent_pool: Any, caller_name: str) -> str:
@@ -137,9 +69,6 @@ def yield_caller_slot(
     release_reason: str,
     before_action: str,
     save_fn: Optional[Callable[[Any, str], Any]] = None,
-    save_gate: Optional[str] = None,
-    save_result: Any = None,
-    gate_outcome: Optional[dict] = None,
 ) -> bool:
     """Yield the caller's endpoint slot before running a system-launched agent.
 
@@ -168,17 +97,9 @@ def yield_caller_slot(
             (eviction-safety). Called once, before any release decision, so it covers all
             three paths. Production callers pass ``engine.save_before_slot_yield`` (bool)
             or ``engine.save_before_slot_yield_result`` (classified). When None (default)
-            no save is performed — preserving legacy behavior.
-        save_gate: BUG_0481 swap gate: ``off`` | ``transient`` | ``strict``. None (default)
-            resolves to the ``KV_SWAP_SAVE_GATE`` setting. Only an explicit
-            ``failed`` result (from a result-aware save_fn or ``save_result``) can block;
-            legacy bool ``False`` is classified ``skipped`` and never blocks.
-        save_result: Pre-computed save outcome to gate on when the save already happened
-            upstream (the call_agent delegation path saves the parent before dispatch).
-            Ignored when ``save_fn`` is provided.
-        gate_outcome: Optional out-dict; set to ``{'blocked': bool, 'reason': str}`` so a
-            caller can distinguish "gate refused the swap" from "nothing to yield" (both
-            return False).
+            no save is performed — preserving legacy behavior. The swap proceeds
+            regardless of the save outcome (KV state is a best-effort warm-context
+            optimization, not a requirement).
 
     Returns:
         True if a slot was yielded (so the caller knows to reacquire in its finally
@@ -188,28 +109,12 @@ def yield_caller_slot(
     if not caller_inst:
         return False
 
-    from agent_cascade.settings import KV_SWAP_SAVE_GATE, KV_SWAP_SAVE_GATE_RETRY_WAIT_S
-
-    gate = save_gate if save_gate is not None else KV_SWAP_SAVE_GATE
-
     # Persist KV state once, BEFORE any release decision: at this instant the caller still
     # owns the endpoint, so the save lands on its held endpoint and the label survives any
-    # model swap that happens while it is slotless. Best-effort; never raises.
-    raw_result = save_result if save_result is not None else _invoke_save(
-        save_fn, caller_inst, release_reason, log_prefix, caller_name)
-
-    # BUG_0481: gate the swap on a *classified* save failure. A transient failure is
-    # retried once; a persistent one refuses the release so the caller can abort/retry
-    # instead of evicting a model whose state we failed to capture. A permanent 409
-    # fails open (the session is already gone — blocking cannot recover it).
-    if not _gate_permits_swap(raw_result, gate, save_fn, caller_inst, release_reason,
-                              log_prefix, caller_name, KV_SWAP_SAVE_GATE_RETRY_WAIT_S):
-        if gate_outcome is not None:
-            gate_outcome['blocked'] = True
-            gate_outcome['reason'] = getattr(raw_result, 'reason', '') or 'transient save failure'
-        return False
-    if gate_outcome is not None:
-        gate_outcome['blocked'] = False
+    # model swap that happens while it is slotless. Best-effort; never raises. The swap
+    # proceeds regardless of the save outcome — KV state is a warm-context optimization,
+    # not a requirement, so a failed save never blocks the child (it just starts cold).
+    save_outcome = _invoke_save(save_fn, caller_inst, release_reason, log_prefix, caller_name)
 
     if getattr(caller_inst, '_slot_release', None) is not None:
         # Path 1 — normal yield via the live release callback.
@@ -267,7 +172,10 @@ def yield_caller_slot(
     # whenever the caller is already slotless. The success is logged at INFO (unlike
     # Paths 1/2) because this skip path used to be invisible — operators need to see
     # that a save actually happened here.
-    if raw_result is not None and _classify_save_result(raw_result)[0] == 'saved':
+    _saved = save_outcome
+    if _saved is not None:
+        _saved = _saved.saved if hasattr(_saved, 'saved') else bool(_saved)
+    if _saved:
         logger.info(f"[{log_prefix}] KV saved on skip-path for '{caller_name}' (no slot to yield)")
     logger.debug(
         f"[{log_prefix}_SKIPPED] No slot to yield for "

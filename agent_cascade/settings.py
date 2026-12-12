@@ -852,21 +852,10 @@ POST_YIELD_REACQUIRE_TIMEOUT: float = 120.0
 # for rigs with slower cold-starts.
 STATE_HTTP_TIMEOUT: float = float(os.getenv('AGENT_CASCADE_STATE_HTTP_TIMEOUT', 120.0))
 
-# BUG_0481 layer 3: gate an AC-initiated slot-yield/delegation swap on the parent KV
-# save result. 'off' = legacy (release regardless); 'transient' (default) = retry a
-# transient save failure once, then refuse the swap; a permanent failure proceeds with an
-# explicit loss log (the save cannot land, blocking cannot recover it);
-# 'strict' = never release on any failed save (dedicated cards only; can stall a
-# churned shared endpoint). Env AGENT_CASCADE_KV_SWAP_SAVE_GATE.
-KV_SWAP_SAVE_GATE: str = os.getenv('AGENT_CASCADE_KV_SWAP_SAVE_GATE', 'transient').strip().lower()
-if KV_SWAP_SAVE_GATE not in ('off', 'transient', 'strict'):
-    KV_SWAP_SAVE_GATE = 'transient'
-
-# Seconds to wait before the one transient save retry under KV_SWAP_SAVE_GATE
-# ('transient'/'strict'). 0 = retry immediately.
-# Env AGENT_CASCADE_KV_SWAP_SAVE_GATE_RETRY_WAIT_S.
-KV_SWAP_SAVE_GATE_RETRY_WAIT_S: float = max(0.0, float(
-    os.getenv('AGENT_CASCADE_KV_SWAP_SAVE_GATE_RETRY_WAIT_S', 2.0)))
+# KV state save before a slot-yield/delegation swap is BEST-EFFORT (a warm-context
+# optimization, not a requirement): a failed save never blocks the child — it just
+# starts cold. The former BUG_0481 swap-save gate (KV_SWAP_SAVE_GATE) was removed
+# because a warm-context bonus must not hard-block a sub-agent spawn.
 
 
 # Crash-forensics capture layer (agent_cascade.crash_forensics). Kill switch:
