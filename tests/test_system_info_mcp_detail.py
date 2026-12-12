@@ -4,8 +4,9 @@ Covers the per-server MCP rendering that queries the MCPManager singleton:
   - per-server connection state (connected / parked / suppressed / disconnected)
   - per-server tool names and counts (stub union from _tool_server_map ∪ live
     cached schemas from _server_tools), shown with the '{server}-' register prefix
-    stripped
-  - a 0-tool server, truncation of long tool lists with an ellipsis
+    stripped, in full (no truncation)
+  - membership = config enable toggle only: a config-disabled server present in
+    the runtime sets does not appear
   - hyphenated server names (e.g. chrome-devtools)
   - fail-soft degrade when the manager or its state is unreadable
   - the default (no-help) MCP section stays the static name+description block and
@@ -147,6 +148,31 @@ class TestSystemInfoMcpDetail:
         out = self._canonical(monkeypatch, tmp_path).call({'help': 'mcp'})
         assert _state_for(out, 'disabled') is None
 
+    def test_config_disabled_server_in_runtime_sets_excluded(self, monkeypatch, tmp_path):
+        """Membership is the config toggle only: a server with enabled:False that
+        still appears in the runtime state sets (parked AND suppressed) is dropped
+        from the detail view."""
+        tool = self._tool(
+            monkeypatch, tmp_path,
+            connected={'liveoff:h': 'c'},
+            parked={'parkedoff': {'command': 'p'}, 'parkedon': {'command': 'q'}},
+            suppressed={'supoff'},
+            tool_server_map={'liveoff-x': 'liveoff', 'parkedoff-y': 'parkedoff',
+                             'supoff-z': 'supoff'},
+            server_tools={},
+            config={
+                'parkedon': {'command': 'a', 'enabled': True},
+                'liveoff': {'command': 'b', 'enabled': False},
+                'parkedoff': {'command': 'c', 'enabled': False},
+                'supoff': {'command': 'd', 'enabled': False},
+            },
+        )
+        out = tool.call({'help': 'mcp'})
+        assert _state_for(out, 'parkedon') == 'parked'
+        for dropped in ('liveoff', 'parkedoff', 'supoff'):
+            assert _state_for(out, dropped) is None
+            assert f'  {dropped}:' not in out
+
     def test_no_help_output_unchanged(self, monkeypatch, tmp_path):
         """Case 5: regression — the default (no-help) MCP section is the static
         name+description block and does not leak the detail header."""
@@ -158,10 +184,10 @@ class TestSystemInfoMcpDetail:
         topics_line = next(ln for ln in out.splitlines() if 'Help Topics:' in ln)
         assert 'mcp' in topics_line
 
-    def test_long_tool_list_truncated(self, monkeypatch, tmp_path):
-        """Case 6: a server with many tools shows the full count but truncates the
-        name list with an ellipsis after 8 names."""
-        names = [f'big-tool{i:02d}' for i in range(1, 13)]  # 12 tools -> truncate after 8
+    def test_long_tool_list_full_no_truncation(self, monkeypatch, tmp_path):
+        """Case 6: a server with many tools shows the COMPLETE tool list — full
+        count, every name, no ellipsis (BUG_0553)."""
+        names = [f'big-tool{i:02d}' for i in range(1, 13)]  # 12 tools -> all shown
         tool = self._tool(
             monkeypatch, tmp_path,
             connected={'big:h': 'c'},
@@ -171,10 +197,10 @@ class TestSystemInfoMcpDetail:
             config={'big': {'command': 'b', 'enabled': True}},
         )
         out = tool.call({'help': 'mcp'})
-        assert 'tools (12):' in out  # full count always shown
-        assert '…' in out
-        assert 'tool08' in out       # 8th stripped name shown
-        assert 'tool09' not in out   # 9th onward cut
+        assert 'tools (12):' in out
+        assert '…' not in out
+        for i in range(1, 13):
+            assert f'tool{i:02d}' in out  # 'big-' register prefix stripped
 
     def test_fail_soft_state_unavailable(self, monkeypatch, tmp_path):
         """The renderer never raises: a manager whose state attrs are missing degrades

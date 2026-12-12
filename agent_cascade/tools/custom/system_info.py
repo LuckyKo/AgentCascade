@@ -41,9 +41,11 @@ def _mcp_enabled_server_names() -> list:
 
     A server counts as enabled when its ``enabled`` flag is True or absent (absent
     defaults to enabled, matching the MCP config validator). Fail-soft: returns an
-    empty list when the config is missing, empty, unreadable, or malformed. Used by
-    the help="mcp" detail view to cover config-known servers that MCPManager has no
-    live record of (those render as ``disconnected``).
+    empty list when the config is missing, empty, unreadable, or malformed. Used as
+    the membership source for the help="mcp" detail view — only config-enabled
+    servers are listed (config-known servers with no live MCPManager record render
+    as ``disconnected``); config-disabled servers are excluded even if a runtime
+    state set still carries them.
     """
     path = _mcp_servers_path()
     if not path.exists():
@@ -846,21 +848,24 @@ class SystemInfo(BaseTool):
     def _render_mcp_detail(self) -> str:
         """Render per-server MCP connection state and tool inventory (help="mcp").
 
+        Membership is the config enable toggle: ``_mcp_enabled_server_names()`` is
+        the sole source, so config-disabled servers are excluded even if a runtime
+        state set still carries them, and parked/lazy servers stay listed.
+
         Reads the live ``MCPManager`` singleton in one snapshot under its
         ``_mcp_lock`` (the same lock the connect/disconnect paths hold; this is a
         short read-only critical section that acquires no other lock, so it cannot
-        deadlock). For each server it reports a state — suppressed (turned off) >
-        connected (live client) > parked (config known, no client) > disconnected
-        (config-known only) — and the union of tool names attributed to it: stub
-        registrations (``_tool_server_map``) ∪ live cached schemas
-        (``_server_tools``). Register names (``'{server}-{tool}'``) are shown with
-        the server prefix stripped, since it is already the block header. This
-        complements the default no-help ``--- MCP Servers
+        deadlock). For each listed server it reports a state — suppressed (turned
+        off) > connected (live client) > parked (config known, no client) >
+        disconnected (config-known only) — and the union of tool names attributed
+        to it: stub registrations (``_tool_server_map``) ∪ live cached schemas
+        (``_server_tools``), shown in full. Register names (``'{server}-{tool}'``)
+        are shown with the server prefix stripped, since it is already the block
+        header. This complements the default no-help ``--- MCP Servers
         ---`` view (static name + description); it does not reuse that method.
         Never raises; degrades to a clear message if the manager is unavailable or
         its state cannot be read.
         """
-        max_tools = 8  # tool names shown before truncating with an ellipsis
         header = '--- MCP Servers (detail) ---'
         try:
             from agent_cascade.tools.mcp_manager import MCPManager
@@ -885,9 +890,9 @@ class SystemInfo(BaseTool):
             logger.debug(f"system_info mcp detail: state read failed: {e}")
             return f'{header}\n  (MCP state unavailable)'
 
-        # Union config-known servers so ones with no live MCPManager record render as
-        # 'disconnected' rather than vanishing from the detail view.
-        servers = sorted(set(_mcp_enabled_server_names()) | connected | parked | suppressed)
+        # Membership = config enable toggle only: config-disabled servers drop out
+        # even if runtime sets still carry them; parked/lazy enabled servers stay.
+        servers = sorted(_mcp_enabled_server_names())
         if not servers:
             return f'{header}\n  (no MCP servers known)'
 
@@ -909,10 +914,8 @@ class SystemInfo(BaseTool):
             count = len(names)
             if not names:
                 tools_part = 'tools (0): (none)'
-            elif count > max_tools:
-                tools_part = f'tools ({count}): {', '.join(names[:max_tools])}, …'
             else:
-                tools_part = f'tools ({count}): {', '.join(names)}'
+                tools_part = f'tools ({count}): ' + ', '.join(names)
             lines.append(f'  {srv}:')
             lines.append(f'    state: {state}')
             lines.append(f'    {tools_part}')
