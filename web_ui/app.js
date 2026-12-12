@@ -7883,6 +7883,13 @@ document.querySelectorAll('.settings-tab').forEach(tab => {
 
 let apiEndpointsListenersAttached = false; // Guard against accumulating listeners on listEl
 
+// model_type values = LLM_REGISTRY keys (agent_cascade/llm/__init__.py raises on unknown).
+// Drift risk: a new @register_llm backend is not selectable in the UI until this array is updated.
+const LLM_MODEL_TYPES = [
+  'qwenvl_oai', 'oai', 'qwen_dashscope', 'qwenvl_dashscope', 'qwenvlo_dashscope',
+  'qwenomni_oai', 'qwenaudio_dashscope', 'azure', 'openvino', 'transformers',
+];
+
 function renderApiEndpoints() {
   const listEl = document.getElementById('api-endpoints-list');
   if (!listEl) return;
@@ -8024,6 +8031,16 @@ function renderApiEndpoints() {
                     <option value="medium" ${ep.reasoning_effort === 'medium' ? 'selected' : ''}>Medium</option>
                     <option value="high" ${ep.reasoning_effort === 'high' ? 'selected' : ''}>High</option>
                     <option value="xhigh" ${ep.reasoning_effort === 'xhigh' ? 'selected' : ''}>X-High</option>
+                  </select>
+                </label>
+              </div>
+
+              <!-- Per-endpoint model_type (LLM backend) pulldown -->
+              <div style="display:flex;gap:8px;margin-top:6px;">
+                <label class="setting-field" style="flex:1;" title="Which LLM client the API router uses to talk to this endpoint (api_base). Must match the backend that serves the endpoint. Default qwenvl_oai = OpenAI-compatible (LM Studio, llama.cpp server, vLLM, etc.).">
+                  <span>Model Type</span>
+                  <select class="ep-input-model-type" style="width:100%;">
+                    ${LLM_MODEL_TYPES.map(mt => `<option value="${mt}" ${ep.model_type === mt ? 'selected' : ''}>${mt}</option>`).join('')}
                   </select>
                 </label>
               </div>
@@ -8252,6 +8269,18 @@ function handleApiEndpointToggle(e) {
       updateEndpointRest(ep);
     }
   }
+
+  // Model type pulldown — save state immediately on change (mirrors reasoning_effort)
+  const modelTypeSel = e.target.closest('.ep-input-model-type');
+  if (modelTypeSel) {
+    const card = modelTypeSel.closest('.api-endpoint-card');
+    const endpoints = state.api_router?.endpoints || [];
+    const ep = endpoints.find(ep => ep.id === card.dataset.id);
+    if (ep) {
+      ep.model_type = e.target.value;
+      updateEndpointRest(ep);
+    }
+  }
 }
 
 // Sentinel meaning "the user supplied nothing for this field" — the input element was
@@ -8334,6 +8363,8 @@ function handleApiEndpointBlur(e) {
   if (videoCb && ('video_enabled' in ep)) ep.video_enabled = videoCb.checked;
   const reasoningEffortSel = card.querySelector('.ep-input-reasoning-effort');
   if (reasoningEffortSel) ep.reasoning_effort = reasoningEffortSel.value || 'none';
+  const modelTypeSel = card.querySelector('.ep-input-model-type');
+  if (modelTypeSel) ep.model_type = modelTypeSel.value || 'qwenvl_oai';
 
   // Sampler parameters (blank means "leave as stored"; a parsed 0 means "use default")
   _epSet(ep, card, 'temperature', '.ep-input-temperature', parseFloat);
