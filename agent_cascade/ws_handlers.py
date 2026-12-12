@@ -159,6 +159,21 @@ def _msg_slot_key(msg) -> tuple:
     return ('content', '' if content is None else str(content))
 
 
+def _apply_message_content(msg, new_content) -> None:
+    """Apply new content to a message (dict or Message-object shape), dropping any stale
+    '_ui_cache'. Dict messages get CONTENT set + '_ui_cache' popped (safe when absent);
+    Message objects get their .content attribute set. Single source of truth for
+    "apply content" — used by both the pool-edit and full-history-edit paths in
+    handle_edit_message.
+    """
+    from agent_cascade.llm.schema import CONTENT
+    if isinstance(msg, dict):
+        msg[CONTENT] = new_content
+        msg.pop('_ui_cache', None)
+    elif hasattr(msg, 'content'):
+        msg.content = new_content
+
+
 def _validate_session_display_name(name: Optional[str]) -> str:
     """Sanitize and validate session display name."""
     if not name or not isinstance(name, str):
@@ -2717,13 +2732,7 @@ class WsMessageHandler:
                 if match and self.agent_pool:
                     self.agent_pool.instance_summaries[target_name] = match.group(1).strip()
 
-            # Apply edit to the pool message — handle both dict and Message object types
-            if isinstance(msg, dict):
-                msg[CONTENT] = new_parsed_content
-                if '_ui_cache' in msg:
-                    del msg['_ui_cache']
-            elif hasattr(msg, 'content'):
-                msg.content = new_parsed_content
+            _apply_message_content(msg, new_parsed_content)
 
             if self.agent_pool:
                 inst = self.agent_pool.get_instance(target_name)
@@ -2740,11 +2749,7 @@ class WsMessageHandler:
                     applied = False
                     for fmsg in full_history:
                         if not applied and _msg_slot_key(fmsg) == edit_key:
-                            if isinstance(fmsg, dict):
-                                fmsg[CONTENT] = new_parsed_content
-                                fmsg.pop('_ui_cache', None)
-                            elif hasattr(fmsg, 'content'):
-                                fmsg.content = new_parsed_content
+                            _apply_message_content(fmsg, new_parsed_content)
                             applied = True
                         edited_full.append(fmsg)
 
