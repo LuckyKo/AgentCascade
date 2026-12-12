@@ -7923,6 +7923,7 @@ function renderApiEndpoints() {
       const epStateSave = !!ep.state_save_enabled;        // default False
       const epAudio = !!ep.audio_enabled;                 // default False (Phase-1 flag)
       const epVideo = !!ep.video_enabled;                 // default False (Phase-1 flag)
+      const epThoughtSig = !!ep.supports_thought_signature; // default False (Gemini echo gate, BUG_0543)
 
       return `
          <div class="api-endpoint-card ${ep.enabled ? '' : 'disabled'}" data-id="${escapeHtml(ep.id)}">
@@ -8022,6 +8023,10 @@ function renderApiEndpoints() {
              <label class="setting-field toggle-field" style="margin:4px 0 0 0;font-size:12px;cursor:pointer;" title="Whether this endpoint accepts video input">
                <span>🎬 Video Enabled</span>
                <input type="checkbox" class="ep-input-video" ${epVideo ? 'checked' : ''}>
+             </label>
+             <label class="setting-field toggle-field" style="margin:4px 0 0 0;font-size:12px;cursor:pointer;" title="Echo Gemini thought_signature on request-build (BUG_0543). Enable only for Gemini-style endpoints that require it; falsy = off.">
+               <span>🧠 Thought Signature</span>
+               <input type="checkbox" class="ep-input-thought-sig" ${epThoughtSig ? 'checked' : ''}>
              </label>
               <!-- Per-endpoint reasoning effort pulldown -->
               <div style="display:flex;gap:8px;margin-top:6px;">
@@ -8260,6 +8265,18 @@ function handleApiEndpointToggle(e) {
     }
   }
 
+  // Thought signature toggle — save state immediately (mirror of vision/state save)
+  const thoughtSigToggle = e.target.closest('.ep-input-thought-sig');
+  if (thoughtSigToggle) {
+    const card = thoughtSigToggle.closest('.api-endpoint-card');
+    const endpoints = state.api_router?.endpoints || [];
+    const ep = endpoints.find(ep => ep.id === card.dataset.id);
+    if (ep) {
+      ep.supports_thought_signature = e.target.checked;
+      updateEndpointRest(ep);
+    }
+  }
+
   // Reasoning effort pulldown — save state immediately on change
   const reasoningEffortSel = e.target.closest('.ep-input-reasoning-effort');
   if (reasoningEffortSel) {
@@ -8363,6 +8380,10 @@ function handleApiEndpointBlur(e) {
   if (audioCb && ('audio_enabled' in ep)) ep.audio_enabled = audioCb.checked;
   const videoCb = card.querySelector('.ep-input-video');
   if (videoCb && ('video_enabled' in ep)) ep.video_enabled = videoCb.checked;
+  // Unconditional readback (like vision/state_save): supports_thought_signature is falsy=off
+  // with no absent-vs-False semantic difference, so stamping False on commit is harmless.
+  const thoughtSigCb = card.querySelector('.ep-input-thought-sig');
+  if (thoughtSigCb) ep.supports_thought_signature = thoughtSigCb.checked;
   const reasoningEffortSel = card.querySelector('.ep-input-reasoning-effort');
   if (reasoningEffortSel) ep.reasoning_effort = reasoningEffortSel.value || 'none';
   const modelTypeSel = card.querySelector('.ep-input-model-type');
@@ -9030,6 +9051,7 @@ if (btnAddEndpoint) {
         state_save_enabled: false,
         audio_enabled: false,
         video_enabled: false,
+        supports_thought_signature: false,
         reasoning_effort: 'none',
         extra_body: {}
       });

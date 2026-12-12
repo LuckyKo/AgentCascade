@@ -186,6 +186,10 @@ class APIEndpoint:
     # (router._get_caption_endpoint_cfg, which keys off the per-modality capability map).
     audio_enabled: bool = False        # Whether this endpoint accepts audio input
     video_enabled: bool = False        # Whether this endpoint accepts video input
+    # Gates echoing of Gemini `thought_signature` on request-build (BUG_0543). Read at runtime
+    # by the LLM clients via cfg/generate_cfg['supports_thought_signature']. Defaults False so
+    # every existing endpoint behaves exactly as today.
+    supports_thought_signature: bool = False
     use_custom_sampling: bool = False  # Master toggle — if False, all sampler params above are ignored
     state_save_enabled: bool = False   # Enable KV cache state save/restore (autoloader only)
 
@@ -255,6 +259,7 @@ class APIEndpoint:
             'audio_enabled': self.audio_enabled,    # consumed at runtime by QwenVLChatAtOAI._audio_input_enabled
             'video_enabled': self.video_enabled,    # consumed at runtime by QwenVLChatAtOAI._video_input_enabled
             'state_save_enabled': self.state_save_enabled,  # KV cache state save/restore toggle (autoloader only)
+            'supports_thought_signature': self.supports_thought_signature,  # gates Gemini thought_signature echo (BUG_0543); falsy = off
         }
 
         # Signal to _build_merged_cfg whether custom sampling is enabled for this endpoint.

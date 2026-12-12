@@ -72,6 +72,41 @@ class TestModalityFlags:
         assert cfg['vision_enabled'] is True
 
 
+class TestThoughtSignatureFlag:
+    """Guard the BUG_0543 persistence mechanism: supports_thought_signature MUST be a real
+    dataclass field so it survives the UI's asdict save + from_dict load. A plain (non-field)
+    attribute would be dropped by to_dict()/from_dict() silently — this is exactly the failure
+    that left the Gemini echo OFF with zero errors. Clients treat falsy as off, so to_llm_cfg
+    emits it unconditionally."""
+
+    def test_default_is_false(self):
+        ep = APIEndpoint(name='x', api_base='http://x/v1', model='m')
+        assert ep.supports_thought_signature is False
+
+    def test_from_dict_defaults_when_absent(self):
+        ep = APIEndpoint.from_dict({'name': 'x', 'api_base': 'http://x/v1', 'model': 'm'})
+        assert ep.supports_thought_signature is False
+
+    def test_asdict_and_from_dict_round_trip(self):
+        """The drop mechanism: the value must survive to_dict (asdict) and from_dict."""
+        ep = APIEndpoint(name='x', api_base='http://x/v1', model='m',
+                         supports_thought_signature=True)
+        out = ep.to_dict()
+        assert 'supports_thought_signature' in out
+        assert out['supports_thought_signature'] is True
+        # Reload through the known-field filter (what the save/load path does):
+        back = APIEndpoint.from_dict(out)
+        assert back.supports_thought_signature is True
+
+    def test_to_llm_cfg_emits_flag(self):
+        """Emitted unconditionally (False and True) so clients read it from cfg."""
+        ep_off = APIEndpoint(name='x', api_base='http://x/v1', model='m')
+        assert ep_off.to_llm_cfg()['supports_thought_signature'] is False
+        ep_on = APIEndpoint(name='x', api_base='http://x/v1', model='m',
+                            supports_thought_signature=True)
+        assert ep_on.to_llm_cfg()['supports_thought_signature'] is True
+
+
 class TestAdapterGateInvariant:
     """Phase-2 gate invariant for the shared ``qwenvl_oai`` adapter.
 
