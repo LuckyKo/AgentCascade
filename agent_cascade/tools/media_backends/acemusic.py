@@ -28,7 +28,7 @@ argv contract (verified against acemusic/generate.py +
     <python> -m acemusic.generate --models=<models_dir> --target=<models_dir>/lm-<width>
         --caption=<prompt> [--format=<wav|mp3|flac>] [--lyrics=<text>] [--duration=<s>] [--seed=<n>]
         [--bits=<4|8|16>] [--backend=<mlx|pytorch|cpp>] [--lm-backend=<...>]
-        [--staged] [--audio-device=<...>] --out=<session_dir> --quiet
+        [--staged] --out=<session_dir> --quiet
 
 All flag values use the single-token ``--flag=value`` form (mirrors chatterbox):
 ``--caption``/``--lyrics`` carry arbitrary text that may start with '-' and must
@@ -38,9 +38,11 @@ file). ``--models`` points at the HF repo layout: the quantised LM folder
 (``lm-int4``/``lm-int8``/``lm`` by ``bits``), ``dit/`` and ``decoder/`` each
 with a ``config.json`` (``drafter/`` optional) — the LM folder is selected via
 ``--target`` and validated in ``preflight`` BEFORE any VRAM touch (invariant I1).
-The backend knobs (``bits``/``backend``/``lm_backend``/``staged``/``audio_device``)
-are config-only; the CLI auto-selects them when unset, so the minimal config is
-python + models_dir (+ bits, to pick the LM folder).
+The backend knobs (``bits``/``backend``/``lm_backend``/``staged``) are
+config-only; the CLI auto-selects them when unset, so the minimal config is
+python + models_dir (+ bits, to pick the LM folder). ``device`` is a GPU
+select: it is NOT a CLI flag — it reaches the generation subprocess as
+``CUDA_VISIBLE_DEVICES`` on its environment.
 
 Generation is SLOW (cold load of a multi-GB pipeline + a full song), so the
 default timeout when nothing else configures one is ``_DEFAULT_TIMEOUT`` (>=1800 s).
@@ -51,6 +53,7 @@ mirrors the comfyui/YuE2 music path — ``prompt`` = the song description,
 """
 
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
@@ -119,7 +122,6 @@ _FLAG_KEYS = {
     'bits': '--bits',
     'backend': '--backend',
     'lm_backend': '--lm-backend',
-    'audio_device': '--audio-device',
 }
 
 #: Bare (store-true) flag, emitted only when truthy — never ``--staged=value``.
@@ -162,8 +164,10 @@ class AcemusicBackend(MediaBackend):
                       help='mlx | vllm | transformers | cpp | nanovllm. Auto-selected when unset.'),
             FieldSpec(key='staged', label='Staged generation', kind='checkbox',
                       help='Pass --staged to the CLI. Unset = CLI default.'),
-            FieldSpec(key='audio_device', label='Audio Device', kind='text',
-                      help='Output audio device passed to the CLI.'),
+            FieldSpec(key='device', label='GPU Device', kind='number',
+                      placeholder='0', min=0, max=8, step=1,
+                      help='CUDA device index for the generation subprocess '
+                           '(sets CUDA_VISIBLE_DEVICES). 0/unset = GPU 0.'),
             FieldSpec(key='timeout', label='Timeout (s)', kind='number',
                       min=60, max=7200, step=60),
             FieldSpec(key='release_model_around_call',
@@ -283,12 +287,26 @@ class AcemusicBackend(MediaBackend):
         if block.get('staged'):
             argv.append(_STAGED_FLAG)
 
+        # ── GPU device (int, default 0); a per-call override wins. The CLI has
+        #     no --device flag, so the resolved device reaches the generation
+        #     subprocess as CUDA_VISIBLE_DEVICES (see run()/_run_fallback). ──
+        try:
+            device = int(block.get('device', 0))
+        except (TypeError, ValueError):
+            device = 0
+        if isinstance(req.overrides, dict) and 'device' in req.overrides:
+            try:
+                device = int(req.overrides['device'])
+            except (TypeError, ValueError):
+                pass
+
         req.prepared = {
             'argv': argv,
             'timeout': timeout,
             'ext': fmt,
             'session_dir': str(session_dir),
             'config_name': req.config_name or '',
+            'device': device,
         }
 
     def run(self, req: MediaRequest) -> MediaResult:
@@ -297,6 +315,7 @@ class AcemusicBackend(MediaBackend):
         timeout = prepared['timeout']
         session_dir = Path(prepared['session_dir'])
         fmt = prepared['ext']
+        env = {**os.environ, 'CUDA_VISIBLE_DEVICES': str(prepared['device'])}
         try:
             try:
                 # Registered variant: the child is a group-leader Popen keyed in the
@@ -304,7 +323,8 @@ class AcemusicBackend(MediaBackend):
                 # mid-generation (same contract as the TTS one-shot backends).
                 result = run_registered_subprocess(argv, req,
                                                    timeout=timeout,
-                                                   shell=False, capture_output=True)
+                                                   shell=False, capture_output=True,
+                                                   env=env)
             except subprocess.TimeoutExpired:
                 raise TimeoutError(f"ACE-Music generation timed out after {timeout}s")
             if result.returncode != 0:
@@ -353,8 +373,10 @@ class AcemusicBackend(MediaBackend):
 
     def _run_fallback(self, argv, req, timeout, session_dir, fmt) -> MediaResult:
         """Re-run an older (no --format) CLI WAV-only, then transcode at the boundary."""
+        env = {**os.environ, 'CUDA_VISIBLE_DEVICES': str(req.prepared['device'])}
         result = run_registered_subprocess(argv, req, timeout=timeout,
-                                           shell=False, capture_output=True)
+                                           shell=False, capture_output=True,
+                                           env=env)
         if result.returncode != 0:
             raise RuntimeError(
                 f"acemusic fallback generation failed (exit {result.returncode}): "

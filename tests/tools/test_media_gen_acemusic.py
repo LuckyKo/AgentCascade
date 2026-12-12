@@ -6,8 +6,10 @@ Contract under test (one-shot file-output, like audiocpp_tts):
     LM folder (lm-int4/lm-int8/lm), dit/ and decoder/ each with config.json
     (drafter/ optional) — the error names what is missing. Builds the argv
     (single-token --flag=value form, incl. --target) for caption +
-    optional lyrics/duration/seed/bits/backend/lm-backend/audio-device/staged,
-    stashes a fresh session dir (music.<fmt> lands there), and resolves the
+    optional lyrics/duration/seed/bits/backend/lm-backend/staged,
+    stashes a fresh session dir (music.<fmt> lands there), resolves the GPU
+    ``device`` knob (NOT a CLI flag — it reaches the subprocess as
+    CUDA_VISIBLE_DEVICES), and resolves the
     timeout with the long backend-specific default (1800 s) when neither the
     block nor the top-level UI value is set.
   * run() executes via the registered-subprocess helper, trusts BOTH exit 0
@@ -127,7 +129,7 @@ class TestAcemusicPreflightArgv:
         assert '--quiet' in argv
         # Optional flags are absent when unset.
         for flag in ('--lyrics', '--duration', '--seed', '--bits', '--backend',
-                     '--lm-backend', '--audio-device', '--staged'):
+                     '--lm-backend', '--device', '--staged'):
             assert not any(tok == flag or tok.startswith(flag + '=') for tok in argv)
         # Backend default format is mp3 (the CLI's own default stays wav).
         assert '--format=mp3' in argv
@@ -137,7 +139,7 @@ class TestAcemusicPreflightArgv:
     def test_full_argv(self, tmp_path, monkeypatch, sessioned):
         config, python, models = _make_cfg(tmp_path, block_over={
             'bits': 8, 'backend': 'pytorch', 'lm_backend': 'vllm',
-            'staged': True, 'audio_device': 'speakers',
+            'staged': True, 'device': 1,
         }, bits=8)
         backend, req = _preflight(
             config, monkeypatch, sessioned,
@@ -155,12 +157,14 @@ class TestAcemusicPreflightArgv:
             '--bits=8',
             '--backend=pytorch',
             '--lm-backend=vllm',
-            '--audio-device=speakers',
             '--staged',
             f'--out={sessioned}',
             '--quiet',
         ):
             assert expected in argv, f'missing {expected!r} in {argv}'
+        # device is NOT a CLI flag: resolved into prepared, never into argv.
+        assert req.prepared['device'] == 1
+        assert not any(t.startswith('--device') for t in argv)
 
     def test_string_bits_coerces_to_int8_folder(self, tmp_path, monkeypatch, sessioned):
         """bits arriving as a string ("8" from LLM overrides) must coerce to the
@@ -272,6 +276,89 @@ class TestAcemusicPreflightTimeout:
         config['acemusic']['timeout'] = 900
         backend, req = _preflight(config, monkeypatch, sessioned)
         assert req.prepared['timeout'] == 900.0
+
+
+# ── preflight/run: GPU device knob ───────────────────────────────────────────
+
+class TestAcemusicGpuDevice:
+    """``device`` is NOT a CLI flag — it must reach the generation subprocess
+    as CUDA_VISIBLE_DEVICES on the child's environment."""
+
+    def test_device_one_reaches_subprocess_env(self, tmp_path, monkeypatch,
+                                               sessioned):
+        sessioned.mkdir()
+        config, _, _ = _make_cfg(tmp_path, block_over={'device': 1})
+        backend, req = _preflight(config, monkeypatch, sessioned)
+        envs = []
+
+        def fake_run(argv, r, *, timeout, **kwargs):
+            envs.append(kwargs.get('env', {}))
+            fmt = r.prepared['ext']
+            sess_sub = Path(r.prepared['session_dir']) / 'sessstub'
+            sess_sub.mkdir(parents=True, exist_ok=True)
+            (sess_sub / f'music.{fmt}').write_bytes(_mp3_bytes())
+            return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+        monkeypatch.setattr(_ac, 'run_registered_subprocess', fake_run)
+        backend.run(req)
+        assert len(envs) == 1
+        assert envs[0]['CUDA_VISIBLE_DEVICES'] == '1'
+
+    def test_device_unset_defaults_to_zero(self, tmp_path, monkeypatch,
+                                           sessioned):
+        sessioned.mkdir()
+        config, _, _ = _make_cfg(tmp_path)  # no device key at all
+        backend, req = _preflight(config, monkeypatch, sessioned)
+        envs = []
+
+        def fake_run(argv, r, *, timeout, **kwargs):
+            envs.append(kwargs.get('env', {}))
+            fmt = r.prepared['ext']
+            sess_sub = Path(r.prepared['session_dir']) / 'sessstub'
+            sess_sub.mkdir(parents=True, exist_ok=True)
+            (sess_sub / f'music.{fmt}').write_bytes(_mp3_bytes())
+            return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+        monkeypatch.setattr(_ac, 'run_registered_subprocess', fake_run)
+        backend.run(req)
+        assert envs[0]['CUDA_VISIBLE_DEVICES'] == '0'
+
+    def test_device_override_wins_over_block(self, tmp_path, monkeypatch,
+                                             sessioned):
+        config, _, _ = _make_cfg(tmp_path, block_over={'device': 1})
+        backend, req = _preflight(config, monkeypatch, sessioned,
+                                  overrides={'device': 2})
+        assert req.prepared['device'] == 2
+
+    def test_fallback_path_also_gets_device_env(self, tmp_path, monkeypatch,
+                                                sessioned):
+        """The WAV-only fallback re-run must carry the same CUDA_VISIBLE_DEVICES."""
+        sessioned.mkdir()
+        config, _, _ = _make_cfg(tmp_path, block_over={'device': 1})
+        backend, req = _preflight(config, monkeypatch, sessioned)
+        envs = []
+
+        def fake_run(argv, r, *, timeout, **kwargs):
+            envs.append(kwargs.get('env', {}))
+            if any(t.startswith('--format=') for t in argv):
+                return subprocess.CompletedProcess(
+                    argv, 2, b'', b'error: unrecognized arguments: --format=mp3')
+            sess_sub = Path(r.prepared['session_dir']) / 'sessstub'
+            sess_sub.mkdir(parents=True, exist_ok=True)
+            (sess_sub / 'music.wav').write_bytes(_wav_bytes())
+            return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+        class _Proc:
+            returncode = 0
+            stderr = b''
+
+        monkeypatch.setattr(_ac, 'run_registered_subprocess', fake_run)
+        monkeypatch.setattr(_ac.subprocess, 'run',
+                            lambda cmd, capture_output: (_Proc(),
+                                                         Path(cmd[-1]).write_bytes(_mp3_bytes()))[0])
+        backend.run(req)
+        assert len(envs) == 2
+        assert all(e['CUDA_VISIBLE_DEVICES'] == '1' for e in envs)
 
 
 # ── run() ────────────────────────────────────────────────────────────────────
