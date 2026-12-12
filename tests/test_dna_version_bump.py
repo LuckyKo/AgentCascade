@@ -60,6 +60,11 @@ _KNOWN_DNA_PAIRS = {
     # PROMPT_HASH is UNCHANGED because TOOL_METADATA is hash-invisible (only uppercase
     # str constants + AVAILABLE_TOOLS names are hashed).
     ('1.4.2', '0d1dc5638dc6322d'): 'system_info help-param: advertise the mcp help topic (hash-invisible dict; hash unchanged)',
+    # 1.4.3: BUG_0548 — grep description now names the ignore_vcs=false escape hatch for
+    # gitignored files, and the param description says it toggles ALL ignore rules (not just
+    # VCS/build dirs). Wording-only TOOL_METADATA edit; PROMPT_HASH unchanged (dict is
+    # hash-invisible, same case as 1.4.0/1.4.1/1.4.2).
+    ('1.4.3', '0d1dc5638dc6322d'): 'grep: document the ignore_vcs=false gitignored-file escape hatch (hash-invisible dict; hash unchanged)',
 }
 
 

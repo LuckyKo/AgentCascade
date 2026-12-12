@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.4.2'
+DNA_VERSION: str = '1.4.3'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -706,7 +706,8 @@ TOOL_METADATA = {
     'grep': {
         'description': ('Search for a text pattern in files. Supports Python regex syntax. '
                         'Smart case by default (case-insensitive unless the pattern contains uppercase letters); '
-                        'respects .gitignore/.rgignore by default (ignore_vcs). '
+                        'respects .gitignore/.ignore/.rgignore and skips VCS/build dirs by default; '
+                        'set ignore_vcs=false to also search gitignored files. '
                         'Each result line is "path:LINE: content", where content is the raw file text — never '
                         'indented or padded. With context>0 the matching line additionally carries a ">>>" marker '
                         'directly before the content. When copying lines into edit_file (exact match), strip the '
@@ -727,7 +728,8 @@ TOOL_METADATA = {
             'exclude':
                 'File glob pattern to exclude (e.g., "*_test.py", "docs/*"). Default: ""',
             'ignore_vcs':
-                'When True (default), skip .git/ and other VCS/build directories. Set False to search everything.',
+                'When True (default), honour .gitignore/.ignore/.rgignore and skip .git/ and other '
+                'VCS/build directories. Set False to search everything, including gitignored files.',
             'context':
                 'Number of lines to show before/after each match (like -C N). Default: 0',
             'smart_case':
