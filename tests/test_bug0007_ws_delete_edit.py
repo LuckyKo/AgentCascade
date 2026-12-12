@@ -73,12 +73,15 @@ class _FakeInstance:
 
 class _FakePool:
 
-    def __init__(self, instance, logger_inst, halted=False, paused=False):
+    def __init__(self, instance, logger_inst, halted=False, paused=False, slicer=None):
         self._inst = instance
         self._logger = logger_inst
         # Halted/paused state drives _instance_is_generating (mirrors the real pool API).
         self._halted = halted
         self._paused = paused
+        # slicer drives _display_working_set. Default identity means "the pool's conversation IS
+        # the display list" (what most fixtures assume); BUG_0560 tests inject a culling slicer.
+        self._slicer = slicer if callable(slicer) else (lambda h: list(h))
         # Pre-populate so handlers can write instance_state[name]['messages'] (mirrors real pool).
         self.instance_state = {'Maine': {'messages': []}}
 
@@ -93,6 +96,38 @@ class _FakePool:
 
     def is_paused(self):
         return self._paused
+
+    def slice_history_for_llm(self, history):
+        # Mirrors the real slicer's [SYS][U0][markers][tail] reduction; the injected _slicer decides
+        # whether this fixture culls (BUG_0560 drift) or stays identity (stacked / trimmed fixtures).
+        return self._slicer(list(history))
+
+
+def _culled_slicer(history):
+    """Faithful stand-in for pool.slice_history_for_llm's unculled-gap branch.
+
+    Returns [SYS][U0][markers][tail] — culled raw entries before the last marker. For a stacked
+    conversation this equals the input; for one with raw entries before the last marker (the
+    BUG_0560 loaded / not-yet-stacked case) it is shorter than the raw list.
+    """
+    if not history:
+        return []
+    marker_idx = [
+        i
+        for i, m in enumerate(history)
+        if isinstance(m.get('content'), str) and m['content'].startswith(COMPRESSION_MARKER)
+    ]
+    if not marker_idx:
+        return list(history)
+    last_marker = marker_idx[-1]
+    has_sys = history[0].get('role') == 'system'
+    prefix = [history[0]] if has_sys else []
+    u0 = next((m for m in history[:last_marker]
+               if m.get('role') == 'user' and not (isinstance(m.get('content'), str)
+                                                    and m['content'].startswith(COMPRESSION_MARKER))), None)
+    markers = [history[i] for i in marker_idx]
+    tail = history[last_marker + 1:]
+    return prefix + ([u0] if u0 else []) + markers + tail
 
 
 def _make_handler(tmp_path: Path) -> tuple:
@@ -453,13 +488,14 @@ def test_bug0501_edit_content_drift_same_timestamp(tmp_path):
 # ──────────────────────────────────────────────
 
 
-def _capture_handler(tmp_path, log_file, full_on_disk, pool, *, state=None, halted=False, paused=False):
+def _capture_handler(tmp_path, log_file, full_on_disk, pool, *, state=None, halted=False, paused=False, slicer=None):
     """Wire a handler with a RECORDING broadcast_fn so delete_result acks can be asserted.
 
     Returns (handler, logger_inst, fake_inst, sent). The on-disk file holds FULL history;
     ``pool`` is the trimmed working set. If ``state`` is given it is set on the instance so
     _instance_is_generating sees a RUNNING agent. ``halted``/``paused`` drive the pool's halt/
     pause API (default False) so a RUNNING-but-parked instance is correctly treated as safe.
+    ``slicer`` drives the display view (index-resolution); default identity == pool-as-display.
     """
     lines = [json.dumps({'metadata': {'agent_class': 'orchestrator'}})]
     for m in full_on_disk:
@@ -474,7 +510,7 @@ def _capture_handler(tmp_path, log_file, full_on_disk, pool, *, state=None, halt
     fake_inst = _FakeInstance(pool)
     if state is not None:
         fake_inst.state = state
-    fake_pool = _FakePool(fake_inst, logger_inst, halted=halted, paused=paused)
+    fake_pool = _FakePool(fake_inst, logger_inst, halted=halted, paused=paused, slicer=slicer)
 
     sent = []
 
@@ -686,3 +722,111 @@ def test_bug0502_none_index_acks(tmp_path):
     assert frames and frames[-1]['applied'] is False and frames[-1]['reason'] == 'no index provided', \
         'None-index edit must yield a loud ack, not a silent no-op'
     assert _read_msgs(log_file) == before, 'file must be untouched on None-index ack'
+
+
+# ──────────────────────────────────────────────
+# BUG_0560 — path C index drift: client indices are positions in the CULLED display list
+# (slice_history_for_llm of inst.conversation), not the raw conversation the handler prunes.
+# They diverge whenever raw entries sit before the last compression marker — the common
+# "some I can trash, some I can't" discriminator.
+# ──────────────────────────────────────────────
+
+
+def _drift_raw():
+    """RAW conversation with raw entries BEFORE the last marker (loaded / not-yet-stacked).
+
+    Display (culled) view = [SYS][U0][L2][TAIL X][TAIL Y] (5 entries);
+    raw view = [SYS][U0][RAW A][RAW B][L2][TAIL X][TAIL Y] (7 entries).
+    The first message carries role='system' so the slicer's U0 scan does not mistake it for U0.
+    """
+    return [
+        {'role': 'system', 'content': 'system', 'timestamp': _ts(0)},          # display 0
+        _user('u0', _ts(1)),                                                   # display 1
+        _user('RAW A', _ts(2)),                                                # culled (raw-only)
+        _assistant('RAW B', _ts(3)),                                           # culled (raw-only)
+        _marker('L2 consolidated', _ts(4), kind='l2'),                         # display 2
+        _assistant('TAIL X', _ts(5)),                                          # display 3  <-- trashed
+        _user('TAIL Y', _ts(6)),                                               # display 4
+    ]
+
+
+def test_bug0560_display_index_maps_to_culled_view(tmp_path):
+    """A trash click on display index 3 must remove 'TAIL X' (culled index 3), NOT 'RAW B'
+    (raw position 3). Before the fix the handler resolved indices against the raw list and
+    deleted the wrong message, leaving the intended bubble on screen."""
+    raw = _drift_raw()
+    log_file = tmp_path / 'bug0560_drift.jsonl'
+    handler, _lg, fake_inst, sent = _capture_handler(
+        tmp_path, log_file, full_on_disk=list(raw), pool=list(raw), slicer=_culled_slicer)
+
+    # The mapping the handler actually uses: display view is shorter than raw and the same
+    # position names different messages in each.
+    display = handler._display_working_set(raw)
+    assert len(display) == 5 and display[3]['content'] == 'TAIL X', \
+        'display index 3 must be the visible TAIL X bubble'
+    assert raw[3]['content'] == 'RAW B', \
+        'raw position 3 is a different message — this is the drift BUG_0560 fixes'
+
+    _run(handler.handle_delete_messages({'indices': [3], 'instance_name': 'Maine'}))
+
+    disk_contents = {m['content'] for m in _read_msgs(log_file)}
+    assert 'TAIL X' not in disk_contents, 'the clicked bubble must be gone from the file'
+    assert 'RAW B' in disk_contents, 'the wrong message must NOT be removed'
+
+    rebuilt = {m['content'] for m in fake_inst.rebuilt}
+    assert 'TAIL X' not in rebuilt, 'pool must drop the clicked bubble too (no resurface)'
+    assert 'RAW B' in rebuilt, 'pool must keep the non-selected raw message'
+
+    # Clean delete: no refused ack (the target was found on disk).
+    assert not [f for f in sent if f.get('type') == 'delete_result' and f.get('refused')], \
+        'a resolved display delete must not emit a refused ack'
+
+
+def test_bug0560_index_bounded_by_display_view(tmp_path):
+    """An index that exists in the raw list but is beyond the CULLED display view is out of the
+    client's range: it must be refused (loud ack), never silently delete a raw-only message."""
+    raw = _drift_raw()
+    log_file = tmp_path / 'bug0560_oob.jsonl'
+    handler, _lg, _fake_inst, sent = _capture_handler(
+        tmp_path, log_file, full_on_disk=list(raw), pool=list(raw), slicer=_culled_slicer)
+
+    # Index 6 is valid in raw (TAIL Y) but beyond the 5-entry display view.
+    assert len(handler._display_working_set(raw)) == 5
+    _run(handler.handle_delete_messages({'indices': [6], 'instance_name': 'Maine'}))
+
+    disk_contents = {m['content'] for m in _read_msgs(log_file)}
+    assert 'TAIL Y' in disk_contents, 'an index past the display view must not delete a raw message'
+    frames = _result_frames(sent)
+    assert frames and frames[-1]['refused'] >= 1, 'out-of-display-range must emit a refused ack'
+
+
+def test_bug0560_edit_display_index_maps_to_culled_view(tmp_path):
+    """Mirror of test_bug0560_display_index_maps_to_culled_view for handle_edit_message.
+
+    In a drifted session (culled view shorter than the raw list), an edit at display index 3
+    must rewrite 'TAIL X' (culled index 3) — NOT 'RAW B' (raw position 3). Before the fix the
+    edit resolved indices against the raw list, so the wrong slot got the new content on disk.
+    """
+    raw = _drift_raw()
+    log_file = tmp_path / 'bug0560_edit_drift.jsonl'
+    handler, _lg, fake_inst, _sent = _capture_handler(
+        tmp_path, log_file, full_on_disk=list(raw), pool=list(raw), slicer=_culled_slicer)
+
+    display = handler._display_working_set(raw)
+    assert len(display) == 5 and display[3]['content'] == 'TAIL X', \
+        'display index 3 must be the visible TAIL X bubble'
+    assert raw[3]['content'] == 'RAW B', \
+        'raw position 3 is a different message — this is the drift BUG_0560 fixes for edit'
+
+    _run(handler.handle_edit_message({'index': 3, 'content': 'EDITED X', 'instance_name': 'Maine'}))
+
+    after = _read_msgs(log_file)
+    edited = [m for m in after if m['content'] == 'EDITED X']
+    assert len(edited) == 1 and edited[0]['timestamp'] == _ts(5), \
+        "the edit must land on the record at the CULLED index's slot (_ts(5) = TAIL X)"
+    raw_b = [m for m in after if m['content'] == 'RAW B']
+    assert len(raw_b) == 1, 'the raw-only message (RAW B) must keep its original content (not edited)'
+
+    rebuilt = {m['content'] for m in fake_inst.rebuilt}
+    assert 'EDITED X' in rebuilt, 'pool must reflect the edited bubble too'
+    assert 'RAW B' in rebuilt, 'pool must keep the non-selected raw message unchanged'

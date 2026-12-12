@@ -559,6 +559,36 @@ class WsMessageHandler:
         with inst._compression_lock:
             return list(inst.conversation)
 
+    def _display_working_set(self, history: list) -> list:
+        """Return the SAME list the UI renders, given the raw pool ``history``.
+
+        The frontend's ``subAgents[name].messages`` is populated directly from the broadcast
+        ``messages`` field, which ``state_builder._serialize_instance`` builds from
+        ``pool.slice_history_for_llm(list(inst.conversation))`` — the culled ``[SYS][U0][markers][tail]``
+        working set, NOT the raw ``inst.conversation``. Compression preserves raw segments between
+        markers (``compression/core.py``) and the loader rebuilds the raw log in full without culling
+        (``pool/conversation.py``), so whenever raw entries sit before the last marker the culled list
+        is SHORTER than the raw list. The UI's delete/edit ``indices`` are positions in that SHORTER
+        culled list; resolving them against the raw list picks the wrong message (BUG_0560). Map
+        index -> slot key through this view so the client's position selects the message the user saw.
+
+        Mirrors the display path exactly (no ``spine_toc`` — the display frame is built the same way).
+        Falls back to the raw list when the pool has no slicer (e.g. a test double), preserving the
+        prior behavior there.
+        """
+        slicer = getattr(self.agent_pool, 'slice_history_for_llm', None) if self.agent_pool else None
+        if not callable(slicer):
+            return history
+        try:
+            return list(slicer(history))
+        except Exception:
+            # A slicing failure must degrade to the previous (raw) mapping, never hard-fail a
+            # delete/edit. Logged (not silent) so a slicer regression is observable — the index
+            # mapping would otherwise be wrong with no trace (BUG_0560 reviewer finding).
+            from agent_cascade.log import logger as _disp_logger
+            _disp_logger.warning('[ws_display] slicer failed; falling back to raw index mapping')
+            return history
+
     def _get_instance_logger(self, target_name: str):
         """Per-instance logger: ``Orchestrator`` for the main session, ``SubAgent`` otherwise."""
         role = 'Orchestrator' if target_name == self.session['session_name'] else 'SubAgent'
@@ -2653,12 +2683,19 @@ class WsMessageHandler:
         # Get the conversation from pool instance
         history = self._pool_conversation(target_name)
 
+        # The client's index is a position in the CULLED display list the UI renders
+        # (slice_history_for_llm of inst.conversation), NOT the raw inst.conversation this handler
+        # prunes. Resolve through the display view so the edit lands on the message the user
+        # selected — mirrors handle_delete_messages (BUG_0560). The slicer returns the SAME message
+        # objects (it filters, it does not copy), so the in-place edit and rebuild below stay correct.
+        display_view = self._display_working_set(history)
+
         from agent_cascade.api_server import _CONTEXT_SUMMARY_RE, COMPRESSION_MARKER, _parse_multimodal_content
         from agent_cascade.llm.schema import CONTENT
         from agent_cascade.utils.utils import msg_field
 
-        if idx is not None and 0 <= idx < len(history):
-            msg = history[idx]
+        if idx is not None and 0 <= idx < len(display_view):
+            msg = display_view[idx]
             # Identity of the message being edited — the logger's PRIMARY key, the timestamp,
             # falling back to content only when no timestamp is present (mirrors
             # handle_delete_messages / _msg_slot_key). Keying on timestamp alone keeps the
@@ -2778,14 +2815,18 @@ class WsMessageHandler:
 
         indices = data.get('indices', [])
 
-        # Resolve displayed indices → slot keys (timestamp). The file may hold many more
-        # messages than the trimmed pool, so positional mapping is wrong; match by the stable
-        # timestamp key so pool and file agree even when content has drifted.
+        # Resolve displayed indices → slot keys (timestamp). The client's indices are positions in
+        # the CULLED display list it renders (slice_history_for_llm of inst.conversation), NOT in the
+        # raw inst.conversation this handler prunes — the two diverge whenever raw entries sit before
+        # the last compression marker (a loaded / not-yet-stacked session). Resolve through the display
+        # view so a click removes the bubble the user saw, then prune both file and pool by that stable
+        # slot key (timestamp) so pool and file stay in sync and the bubble never resurfaces.
+        display_view = self._display_working_set(history)
         target_keys = set()
         out_of_range = 0
         for idx in indices:
-            if isinstance(idx, int) and 0 <= idx < len(history):
-                target_keys.add(_msg_slot_key(history[idx]))
+            if isinstance(idx, int) and 0 <= idx < len(display_view):
+                target_keys.add(_msg_slot_key(display_view[idx]))
             else:
                 out_of_range += 1
 
