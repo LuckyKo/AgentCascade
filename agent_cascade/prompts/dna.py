@@ -85,7 +85,7 @@ AVAILABLE_TOOLS: List[str] = [
     # Mutating file ops
     'write_file',  # Create or overwrite files
     'edit_file',  # Surgical text replacement in existing files
-    # 're_indent',  # Re-indent code blocks - low usage with good models, might be good for small ones that error often but for now keep it off
+    're_indent',  # Re-indent code blocks - low usage with good models, might be good for small ones that error often but for now keep it off
     'delete_file',  # Delete files (with backup)
     'copy_file',  # Copy files or directories
 
@@ -128,9 +128,10 @@ AVAILABLE_TOOLS: List[str] = [
 DEFERRED_TOOLS: List[str] = [
     'call_cli_agent',  # External AI CLI one-shot — heavy schema, rarely used
     'media_gen',       # Media generation backend registry — large __help surface
-    'view_media',      # Media viewing — only needed when a media file is in play
+    # 'view_media',      # Media viewing — only needed when a media file is in play
     'calculate',       # Arithmetic helper — cheap but niche for most agents
     'compress_context',  # Context summarization — reserved for compression flow
+    're_indent',       # Re-indent code blocks
 ]
 
 # Tools NOT in AVAILABLE_TOOLS (hidden from agents, used internally only):
@@ -826,7 +827,7 @@ TOOL_METADATA = {
         'description': (
             'Returns a live summary of the host and AgentCascade: OS / time / timezone, '
             'host resources (CPU, RAM, per-GPU VRAM), the AC server version + address, '
-            'the LLM endpoint + model, enabled MCP servers, workspace mount paths '
+            'the LLM endpoint + model, available MCP servers and tools, workspace mount paths '
             '(host → Docker), and per-session stats (context usage, turn, budget/cost, cache pool). '
             'Use it when a path works on the host but fails inside a Docker container — '
             'the output shows exactly where each folder is mounted.'),
