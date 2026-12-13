@@ -788,10 +788,10 @@ class ConfigPersistMixin:
         if template is None:
             return None
 
-        # Get active functions using the same logic as agents use at runtime
-        # This respects disabled_tools configuration from UI settings
-        # Defensive guard: fallback to empty list if method doesn't exist
-        active_functions = getattr(template, '_get_active_functions', lambda: [])()
+        # Pass the pool (self) so the live per-agent UI disabled map (pool._ui_disabled_tools)
+        # is applied — matching the runtime builders that read it only when pool is not None.
+        # Without it the display would over-report UI-disabled tools as active.
+        active_functions = getattr(template, '_get_active_functions', lambda pool=None: [])(pool=self)
         active_tool_names = [f['name'] for f in active_functions]
 
         return {

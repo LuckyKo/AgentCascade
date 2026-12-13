@@ -16,7 +16,11 @@ from types import SimpleNamespace
 
 import yaml
 
+from agent_cascade.agent import Agent
 from agent_cascade.agent_instance import AgentState
+from agent_cascade.constants import RUNTIME_REGISTERED_TOOLS
+from agent_cascade.pool.config_persist import ConfigPersistMixin
+from agent_cascade.tools.base import TOOL_REGISTRY
 from agent_cascade.tools.custom import system_info as system_info_module
 from agent_cascade.tools.custom.system_info import SystemInfo
 
@@ -724,6 +728,112 @@ class TestSystemInfoAgentsSection:
         pool = _FakeAgentsPool(self._AGENTS, instances={'good': _inst('coder', AgentState.RUNNING), 'bad': boom})
         out = SystemInfo(agent_pool=pool).call('{"help": "agents"}')
         assert 'good' in out and '(coder)' in out
+
+
+class _RealGetInfoStubAgent(Agent):
+    """Minimal Agent template carrying only what the REAL ``Agent._get_active_functions``
+    reads (name/agent_type/llm.generate_cfg/function_map). ``Agent.__init__`` is
+    deliberately skipped so no provider client or on-disk soul is built; the inherited
+    ``_get_active_functions(pool=...)`` (the production code) is exercised unchanged.
+    """
+
+    def __init__(self, name, agent_type, function_map):
+        self.name = name
+        self.agent_type = agent_type
+        self.llm = SimpleNamespace(generate_cfg={})
+        self.function_map = function_map
+
+    def _run(self, messages, lang='en', **kwargs):
+        yield []
+
+
+class _RealGetInfoPool(ConfigPersistMixin):
+    """Pool double whose ``get_agent_info`` is the REAL ``ConfigPersistMixin`` method
+    (the code path under test). Only the pool-internal bookkeeping that method touches is
+    provided: ``templates`` + empty ``_template_source`` (so ``get_template`` returns the
+    cached template as a synthetic/inline template, no disk reload) and ``_ui_disabled_tools``
+    (the live per-agent UI map). ``list_agents``/``instances``/``api_router`` back the
+    ``_render_agents`` read surface.
+    """
+
+    def __init__(self, function_maps, ui_disabled=None):
+        self.templates = {
+            name: _RealGetInfoStubAgent(name, name, fmap)
+            for name, fmap in function_maps.items()
+        }
+        self._template_source = {}   # synthetic -> get_template returns cached template as-is
+        self._template_mtime = {}
+        self._ui_disabled_tools = ui_disabled or {}
+        self.instances = {}
+        self.api_router = None
+
+    def list_agents(self):
+        return list(self.templates)
+
+
+class TestSystemInfoAgentsRespectUIDisabled:
+    """BUG_0569: ``system_info(help='agents')`` must not list a tool that is disabled for the
+    class via the live per-agent UI map (``pool._ui_disabled_tools``).
+
+    Drives the REAL ``ConfigPersistMixin.get_agent_info`` (via a real ``Agent`` template's
+    ``_get_active_functions``) through the real ``SystemInfo`` render path, and cross-checks
+    it against the runtime schema the same pool produces — so display and runtime are asserted
+    to agree, not just that the fake render shows what it was handed.
+    """
+
+    _AGENT = 'generalist'
+    _DISABLE = 'call_agent'
+    _OTHER = ('read_file', 'grep')
+    _FUNCTION_MAP = {_AGENT: ['call_agent', 'read_file', 'grep']}
+
+    def _pool(self):
+        fmap = {
+            name: {t: SimpleNamespace(function={'name': t, 'description': '', 'parameters': {}})
+                   for t in tools}
+            for name, tools in self._FUNCTION_MAP.items()
+        }
+        return _RealGetInfoPool(fmap)
+
+    def test_disabled_tool_is_registered(self):
+        """Non-vacuity guard: the tool we disable must be a real known tool, else the
+        resolver's use-time registry filter would drop it from the disabled set and the
+        'display omits it' assertion below would pass for the wrong reason.
+        """
+        known = set(TOOL_REGISTRY.keys()) | set(RUNTIME_REGISTERED_TOOLS)
+        assert self._DISABLE in known, (
+            f'{self._DISABLE} is not a registered tool; the regression below would be vacuous.'
+        )
+
+    def test_display_matches_runtime_when_tool_ui_disabled(self):
+        pool = self._pool()
+
+        # Non-vacuity precondition: with no UI disable, the tool is genuinely offered and
+        # shown, so its later absence proves filtering — not that it was never present.
+        baseline = SystemInfo(agent_pool=pool, agent_name='orchestrator').call('{"help": "agents"}')
+        assert self._DISABLE in baseline, (
+            'precondition failed: disabled tool should be present before disabling it '
+            f'(got: {pool.get_agent_info(self._AGENT)['tools']})'
+        )
+
+        # Apply the live per-agent UI disable (the exact map the runtime reads).
+        pool._ui_disabled_tools = {self._AGENT: [self._DISABLE]}
+
+        # Runtime schema already omits it (the correct behavior the display must match).
+        runtime = [f['name'] for f in pool.templates[self._AGENT]._get_active_functions(pool=pool)]
+        assert self._DISABLE not in runtime, 'runtime schema unexpectedly offers the disabled tool'
+
+        # Display now omits it too and agrees with the runtime schema on the full set.
+        out = SystemInfo(agent_pool=pool, agent_name='orchestrator').call('{"help": "agents"}')
+        assert self._DISABLE not in out, (
+            f'display still offers UI-disabled {self._DISABLE!r}; display/runtime diverged'
+        )
+        # ...and the other tools survive, so the omission is specific (not a blanked list).
+        for tool in self._OTHER:
+            assert tool in out, f'unexpectedly lost non-disabled tool {tool!r}'
+        display = pool.get_agent_info(self._AGENT)['tools']
+        assert display == runtime, (
+            f'display {display} must equal runtime schema {runtime}'
+        )
 
 
 class TestListAgentsDeprecationStub:
