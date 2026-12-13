@@ -38,15 +38,19 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, Optional, Set
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+if TYPE_CHECKING:
+    # Builder functions annotate '-> "APIRouter"' (quoted: the concrete router type is
+    # only needed for static checkers; fastapi.APIRouter is imported function-locally).
+    from fastapi import APIRouter
+
 from agent_cascade import settings
 from agent_cascade.agent_identity import strip_birth_stamp
-from agent_cascade.constants import LLM_CONFIG_KEYS
 from agent_cascade.llm.schema import CONTENT, ROLE, SYSTEM, Message
 from agent_cascade.prompts.dna import COMPRESSION_MARKER  # noqa: F401 (re-export)
 from agent_cascade.session_state_store import DEFAULT_SESSION_NAME
@@ -74,8 +78,6 @@ from agent_cascade.path_security import _get_allowed_file_roots, _is_path_allowe
 # Module-level lock shared by session helper functions and create_app() internals.
 # Protects session state mutations (generation_id, generating, stop_requested).
 session_lock = threading.Lock()
-
-# LLM_CONFIG_KEYS is imported from agent_cascade.constants (single source of truth).
 
 # Per-client WebSocket send timeout (seconds). Bounds each client's send in
 # broadcast() so one slow/wedged client (e.g. a backgrounded tab or a full TCP
@@ -117,6 +119,7 @@ WS_IDLE_STATUS_QUIET_SECS = 20.0   # required gap since the last broadcast
 # Standard 500 body when the agent pool is unavailable to a REST handler.
 # Single source of truth (stacks + jobs routers + api_trigger_job share it).
 NO_AGENT_POOL_MSG = 'No agent pool'
+_SKILL_SYSTEM_UNAVAILABLE_MSG = 'Skill system unavailable'
 
 
 def should_push_idle_status(*, now: float, last_broadcast: float, connection_count: int) -> bool:
@@ -149,8 +152,6 @@ def _minimal_state(instance_name: Optional[str] = None,
     fallback, so the two can never drift on required keys (revisions, pool_settings,
     session/instance name).
     """
-    from agent_cascade.session_state_store import DEFAULT_SESSION_NAME
-
     name = instance_name or DEFAULT_SESSION_NAME
     return {
         'messages': [],
@@ -410,11 +411,13 @@ def _ensure_session_file_for_log(log_path: str, log_dir: Path) -> None:
 # ── AFK idle auto-reply (server-side; replaces the browser's checkAfkAutoReply) ──
 
 AFK_NUDGE_COOLDOWN = 5 * 60  # seconds — server is now the single source of truth for the AFK nudge cooldown
-AFK_ADMIN_LEASE_TTL = 600.0  # seconds — a _afk_admin_nudge in-flight lease self-expires after this long, so a
-                             # force-killed/crashed daemon thread cannot wedge the idle-nudge gate forever.
-                             # Trade-off: the lease is set once at dispatch and never refreshed, so a legit
-                             # Admin review running >TTL can outlive it and allow one stacked dispatch; that
-                             # bounded edge is accepted over a permanent wedge (no heartbeat/refresh added).
+
+# AFK_ADMIN_LEASE_TTL: a _afk_admin_nudge in-flight lease self-expires after this long, so a
+# force-killed/crashed daemon thread cannot wedge the idle-nudge gate forever.
+# Trade-off: the lease is set once at dispatch and never refreshed, so a legit
+# Admin review running >TTL can outlive it and allow one stacked dispatch; that
+# bounded edge is accepted over a permanent wedge (no heartbeat/refresh added).
+AFK_ADMIN_LEASE_TTL = 600.0  # seconds
 AFK_NUDGE_TICK_SECS = 5.0    # background re-check cadence for the idle AFK nudge loop
 AFK_DEFAULT_MESSAGE = ('User is AFK, continue working on given task or polish/verify '
                        'your work if there are things to improve...')  # server-side default AFK nudge message
@@ -599,6 +602,7 @@ def _empty_skill_evolution_slice() -> dict:
                       'pruned_total': 0, 'acceptance_rate': None},
         'table': [],
     }
+
 
 # BUG_0528 — compact per-DNA-version telemetry aggregation.
 # Pure (no network / no agent state): takes the prompt_hash-labeled records from
@@ -986,7 +990,7 @@ def build_skills_router(agent_pool) -> 'APIRouter':
         """List all skills with their active/inactive status (schema 1.3)."""
         sm = getattr(agent_pool, 'skill_manager', None) if agent_pool else None
         if not sm:
-            return JSONResponse(status_code=503, content={'message': 'Skill system unavailable'})
+            return JSONResponse(status_code=503, content={'message': _SKILL_SYSTEM_UNAVAILABLE_MSG})
         return {'skills': sm.list_skills_with_status()}
 
     @router.get('/api/skills/threshold')
@@ -1001,7 +1005,7 @@ def build_skills_router(agent_pool) -> 'APIRouter':
         """
         sm = getattr(agent_pool, 'skill_manager', None) if agent_pool else None
         if not sm:
-            return JSONResponse(status_code=503, content={'message': 'Skill system unavailable'})
+            return JSONResponse(status_code=503, content={'message': _SKILL_SYSTEM_UNAVAILABLE_MSG})
         cfg = (agent_pool.llm_cfg or {}) if hasattr(agent_pool, 'llm_cfg') else {}
         qp = request.query_params
 
@@ -1022,7 +1026,7 @@ def build_skills_router(agent_pool) -> 'APIRouter':
         """Toggle one skill's status. Body: {"name": str, "status": "active"|"inactive"}."""
         sm = getattr(agent_pool, 'skill_manager', None) if agent_pool else None
         if not sm:
-            return JSONResponse(status_code=503, content={'message': 'Skill system unavailable'})
+            return JSONResponse(status_code=503, content={'message': _SKILL_SYSTEM_UNAVAILABLE_MSG})
         name = (data or {}).get('name')
         status = (data or {}).get('status')          # "active" | "inactive"
         if not name or status not in ('active', 'inactive'):
@@ -1036,7 +1040,7 @@ def build_skills_router(agent_pool) -> 'APIRouter':
         """Manually (re)run the one-time metrics migration to schema 1.3 (idempotent)."""
         sm = getattr(agent_pool, 'skill_manager', None) if agent_pool else None
         if not sm:
-            return JSONResponse(status_code=503, content={'message': 'Skill system unavailable'})
+            return JSONResponse(status_code=503, content={'message': _SKILL_SYSTEM_UNAVAILABLE_MSG})
         try:
             sm._migrate_metrics_to_v13()
             return {'ok': True, 'message': 'metrics migrated to schema 1.3 (idempotent)'}
@@ -1540,8 +1544,8 @@ def build_parse_media_router() -> 'APIRouter':
     (`DEFAULT_WORKSPACE`, `MAX_MEDIA_UPLOAD_BYTES`, plus `Path`/`logger`); the
     `_classify_upload` helper is kept nested here because it is only used by
     the upload route and closes over no `create_app` state. `File`,
-    `UploadFile`, and `JSONResponse` are `create_app` factory-locals, so they
-    are lazily imported. No `session` / `agent_pool` / event-loop / send-queue
+    `UploadFile`, and `JSONResponse` are imported function-locally in this
+    builder, so they are lazily imported. No `session` / `agent_pool` / event-loop / send-queue
     / `broadcast` closure.
 
     Routes (behavior-identical to the removed inline definitions):
@@ -1655,6 +1659,7 @@ def build_parse_media_router() -> 'APIRouter':
             return JSONResponse(status_code=500, content={'message': str(e)})
 
     return router
+
 
 def _norm_root(x):
     # Normalize a root to the same canonical form path_security matches against
@@ -2032,6 +2037,7 @@ def build_files_router(agent_pool) -> 'APIRouter':
 
     return router
 
+
 def _cors_kwargs() -> dict:
     """SEC-11: CORS config for the management API.
 
@@ -2181,7 +2187,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     """
     from agent_cascade.log import install_uvicorn_log_bridge, logger
 
-    from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
+    from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import FileResponse, JSONResponse
 
@@ -2715,7 +2721,6 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     logger.debug(f"API router state serialization failed (using empty): {e}")
 
             # Get default workspace
-            from agent_cascade.settings import DEFAULT_WORKSPACE
             default_workspace = str(DEFAULT_WORKSPACE)
             if agent_pool and hasattr(agent_pool, 'operation_manager') and agent_pool.operation_manager:
                 default_workspace = str(agent_pool.operation_manager.base_dir)
@@ -3128,7 +3133,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                         # "Context: This is a message from AFK_Admin." prefix survives
                         # compression (the is_supervisor_task_message convention).
                         text = (f'Context: This is a message from {AFK_ADMIN_INSTANCE_NAME}.\n\n'
-                               f'Task: {candidate}\n\nPlease help with this task.')
+                                f'Task: {candidate}\n\nPlease help with this task.')
                 except Exception as e:
                     logger.warning('[AFK-ADMIN] direct run failed for %s: %s', instance_name, e)
                     text = afk_idle_nudge_text(getattr(agent_pool, 'operation_manager', None))
