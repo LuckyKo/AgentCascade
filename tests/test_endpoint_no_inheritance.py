@@ -230,5 +230,68 @@ class TestCallWithFallbackNoInheritance:
         assert 'http://default-api' in call_bases
 
 
+# ============================================================================
+# BUG_0570: Tier-3 "Skipping" debug note must be edge-triggered, not per-call
+# ============================================================================
+
+
+class TestTier3SkipLogEdgeTrigger:
+    """The 'Skipping Tier 3 fallback' DEBUG note describes a stable config fact, not a
+    per-call event. get_endpoint_chain runs on every LLM call, so a level-triggered
+    debug there floods the stream (~20-30/sec). It must log once per agent-type state
+    and re-arm when that state changes (priorities (re)configured)."""
+
+    @staticmethod
+    def _count_skip_logs(router, agent_type, n_calls):
+        """Run get_endpoint_chain n_calls times under a patched router.logger and return
+        only the debug records that mention the Tier-3 skip note (the mock absorbs every
+        other log line emitted during the same calls)."""
+        with patch('agent_cascade.api_router_pkg.router.logger') as mock_logger:
+            for _ in range(n_calls):
+                router.get_endpoint_chain(agent_type)
+        return [c.args[0] for c in mock_logger.debug.call_args_list
+                if c.args and 'Skipping Tier 3 fallback' in c.args[0]]
+
+    def test_skip_note_logs_once_across_repeated_calls(self, router):
+        # Precondition that makes the test non-vacuous: 'security' has no priorities and a
+        # last-successful cfg exists, so the Tier-3 SKIP branch is the live path — the
+        # first call MUST produce a skip note, otherwise we are counting nothing.
+        with router._lock:
+            router._last_successful_endpoint_cfg = {
+                'api_base': 'http://recovery-api',
+                'model': 'recovery-model',
+            }
+
+        msgs = self._count_skip_logs(router, 'security', 3)
+        assert len(msgs) == 1, \
+            f"Tier-3 skip note should fire at most once across 3 calls, got {len(msgs)}: {msgs}"
+
+        # Behavior unchanged: an unconfigured agent still resolves to default-only — the
+        # skip branch deliberately withholds the last-successful endpoint from the chain.
+        chain = router.get_endpoint_chain('security')
+        assert [cfg.get('api_base') for cfg in chain] == ['http://default-api']
+
+    def test_skip_note_relogs_after_priority_reconfig(self, router):
+        with router._lock:
+            router._last_successful_endpoint_cfg = {
+                'api_base': 'http://recovery-api',
+                'model': 'recovery-model',
+            }
+
+        # Entering the skip state logs once, then stays silent.
+        assert len(self._count_skip_logs(router, 'security', 2)) == 1
+
+        # Configure real priorities (agent becomes Tier-3 eligible → different branch),
+        # then remove them. Re-entering the skip state must re-log exactly once: the
+        # priority setters clear the already-logged tracking set.
+        _add_endpoint(router, 'sec_ep', 'http://sec-api')
+        router.set_agent_priorities('security', ['ep_sec_ep'])
+        router.set_agent_priorities('security', [])
+
+        msgs = self._count_skip_logs(router, 'security', 1)
+        assert len(msgs) == 1, \
+            f"skip note should re-log after priorities changed, got {len(msgs)}: {msgs}"
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

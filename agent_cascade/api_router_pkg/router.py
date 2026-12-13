@@ -322,6 +322,12 @@ class APIRouter:
         self._dirty_llm_cfg = False
         self._agent_types_with_priorities: set = set(
         )  # Agent types with active endpoint priorities (gates Tier 3 last-successful fallback)
+        # BUG_0570: agent types whose "Skipping Tier 3 fallback" debug note has already been
+        # emitted this process. get_endpoint_chain is a hot path (runs on every LLM call), and
+        # for a no-priorities agent with a last-successful endpoint the skip branch is a stable
+        # config fact — so this set makes that log edge-triggered (once per state) instead of
+        # level-triggered (every call, ~20-30/sec). Cleared whenever priorities change.
+        self._tier3_skip_logged: set = set()
         self._lock = threading.Lock()
         self._pool = None  # Set externally by AgentPool when router is attached
         # BUG_0554: mailbox for VRAM restores deferred by media_gen so the caption pass can
@@ -491,6 +497,9 @@ class APIRouter:
                     # not-Tier-3-eligible rule as set_agent_priorities/_load — applied at this
                     # mutation site so the invariant holds without waiting for a save/reload.
                     self._agent_types_with_priorities.discard(agent_type)
+            # BUG_0570: endpoint removal can leave an agent without real priorities, pushing it
+            # into the Tier-3 skip branch — re-arm so its once-per-state note can re-fire.
+            self._clear_tier3_skip_logging()
             self._dirty_endpoints = True
             self._save()
             return True
@@ -557,6 +566,18 @@ class APIRouter:
 
     # ── Agent Priority Management ────────────────────────────────────────
 
+    def _clear_tier3_skip_logging(self) -> None:
+        """Re-arm the edge-triggered Tier-3 skip debug log (BUG_0570).
+
+        Clears the set of agent types whose "Skipping Tier 3 fallback" note has already
+        been emitted, so a later re-entry into the skip branch of get_endpoint_chain logs
+        once more. Whole-set clear is deliberate and self-cleaning: any priority-config
+        change is a reasonable point to re-surface a once-per-state config note.
+
+        Caller MUST already hold self._lock — this helper does not take it.
+        """
+        self._tier3_skip_logged.clear()
+
     def set_agent_priorities(self, agent_type: str, endpoint_ids: List[str]):
         """
         Set the priority-ordered endpoint list for an agent type.
@@ -614,6 +635,10 @@ class APIRouter:
             # the new chain is shorter). Reset ALL instance cursors under the lock so a live
             # reorder never leaves a dangling rotation behind (mirrors the from_dict FIX-2a reset).
             self._reset_instance_cursors(f"[APIRouter.set_agent_priorities] Priorities changed for '{canonical}'")
+
+            # BUG_0570: priorities just changed — re-arm the edge-triggered Tier-3 skip log
+            # so a no-priorities agent that re-enters the skip branch logs the note once more.
+            self._clear_tier3_skip_logging()
 
             self._dirty_endpoints = True
             self._save()
@@ -1390,9 +1415,15 @@ class APIRouter:
             # Tier 3: Last successful endpoint fallback — only for agents that ever had priorities configured
             if not endpoint_configs and self._last_successful_endpoint_cfg is not None:
                 if normalized_agent_type not in self._agent_types_with_priorities:
-                    logger.debug(
-                        f"[APIRouter] Skipping Tier 3 fallback for '{normalized_agent_type}' (no priorities configured)"
-                    )
+                    # Edge-triggered (BUG_0570): get_endpoint_chain runs on every LLM call and
+                    # this skip is a stable config fact, not a per-call event — log it once per
+                    # agent-type state instead of flooding the debug stream. Re-armed by
+                    # _clear_tier3_skip_logging whenever priorities change.
+                    if normalized_agent_type not in self._tier3_skip_logged:
+                        logger.debug(
+                            f"[APIRouter] Skipping Tier 3 fallback for '{normalized_agent_type}' (no priorities configured)"
+                        )
+                        self._tier3_skip_logged.add(normalized_agent_type)
                 else:
                     last_success_cfg = self._last_successful_endpoint_cfg
                     # Validate last successful endpoint still exists and is enabled
@@ -3990,6 +4021,10 @@ class APIRouter:
             raw_priorities = data.get('agent_priorities', {})
             self.agent_priorities = self._normalize_agent_priorities(raw_priorities)
             self._agent_types_with_priorities = set(self.agent_priorities.keys())
+
+            # BUG_0570: the whole priority map was just replaced by a bulk config reload —
+            # re-arm the edge-triggered Tier-3 skip log for all agent types.
+            self._clear_tier3_skip_logging()
 
             ep_ids = list(self.endpoints.keys())
 
