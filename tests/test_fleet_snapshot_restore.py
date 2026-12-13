@@ -1038,6 +1038,74 @@ def _capture_and_embed(pool, tmp_path, monkeypatch):
     return env, sessions_dir / 'maine.session.json'
 
 
+def test_manifest_stack_state_has_no_compression_summary(pool, tmp_path, monkeypatch):
+    """BUG_0567 B: _write_stack_state strips compression_summary from the manifest copy ONLY.
+
+    Two independent assertions (each ALONE turns this RED):
+      (a) disk copy — the persisted stack_state.instances[*].compression carries NO
+          compression_summary key;
+      (b) non-mutation / shared-reference guard — the in-memory envelope the caller retains
+          STILL carries compression_summary. InstanceSnapshot.to_dict hands back the live
+          snapshot's compression dict BY REFERENCE, so a strip that popped in place would
+          also corrupt the envelope (and thus the in-process park/activate swap path).
+    """
+    make_fleet(pool, tmp_path, monkeypatch, streaming_names=())
+    pool.instances[ROOT].compression_summary = 'cumulative summary text'
+    env = capture_fleet_snapshot(pool)
+    # Belt: capture actually carried the summary into the envelope's compression block.
+    assert env.instances[ROOT].compression['compression_summary'] == 'cumulative summary text'
+    sessions_dir = point_sessions_dir(monkeypatch, tmp_path / 'sessions')
+    seed_root_manifest(sessions_dir, session_id='maine', instance_name=ROOT,
+                       active_log_path=tmp_path / 'maine.jsonl', stack_state={})
+
+    assert snapshot._write_stack_state(pool, env), \
+        '_write_stack_state should have persisted to the seeded root manifest'
+
+    embedded = load_session_file(sessions_dir / 'maine.session.json').stack_state
+    assert 'compression_summary' not in embedded['instances'][ROOT]['compression'], \
+        'manifest-embedded compression must not carry compression_summary'
+    # (b) the caller's envelope is untouched — this is the shared-reference bug catcher.
+    assert env.instances[ROOT].compression['compression_summary'] == 'cumulative summary text', \
+        'the strip leaked into the caller-retained envelope (shared-reference bug)'
+
+
+def test_restore_from_manifest_with_legacy_compression_summary(pool):
+    """BUG_0567 B fail-soft (old shape): an embedded envelope still carrying the summary
+    loads without KeyError and restores the value (B.3 .get read is not a behavior change
+    for manifests that still have the key)."""
+    inst = make_instance(ROOT, agent_class='orchestrator', cfg=None)
+    inst.compression_summary = 'legacy summary text'
+    snap = snapshot._capture_instance(
+        inst, now_wall=1000.0, now_mono=500.0,
+        log_ref={'path': 'x.jsonl', 'message_count': 0}, kv_block=None,
+        display_name='Maine', birth_stamp='20260101_000000')
+    payload = json.loads(json.dumps(snap.to_dict()))
+    assert payload['compression']['compression_summary'] == 'legacy summary text'  # non-vacuity
+    loaded = snapshot.InstanceSnapshot.from_dict(payload)
+    restored = snapshot._instantiate_instance(loaded, pool, 1000.0, 500.0)
+    assert restored.compression_summary == 'legacy summary text'
+
+
+def test_restore_from_stripped_manifest(pool):
+    """BUG_0567 B fail-soft (new shape): a manifest written through _manifest_stack_state
+    (no compression_summary) loads fine and restores compression_summary is None. Pre-B.3
+    this was a KeyError at snapshot.py read-back. Drives the real _instantiate_instance."""
+    inst = make_instance(ROOT, agent_class='orchestrator', cfg=None)
+    inst.compression_summary = 'to be stripped'
+    snap = snapshot._capture_instance(
+        inst, now_wall=1000.0, now_mono=500.0,
+        log_ref={'path': 'x.jsonl', 'message_count': 0}, kv_block=None,
+        display_name='Maine', birth_stamp='20260101_000000')
+    stripped = snapshot._manifest_stack_state({'instances': {ROOT: snap.to_dict()}})
+    assert 'compression_summary' not in stripped['instances'][ROOT]['compression']  # B.1 proof
+    # The helper left the source payload's nested block intact (non-mutation).
+    assert snap.compression['compression_summary'] == 'to be stripped'
+    loaded = snapshot.InstanceSnapshot.from_dict(stripped['instances'][ROOT])
+    restored = snapshot._instantiate_instance(loaded, pool, 1000.0, 500.0)
+    assert restored.compression_summary is None, \
+        'stripped manifest must restore compression_summary=None, not raise'
+
+
 def test_compaction_log_rewrite_retires_embedded_state(pool, tmp_path, monkeypatch, caplog):
     """BUG_0402 (BUG_0478 semantics): an in-place compaction rewrite makes the captured
     prefix stale BY DESIGN, so retirement must CLEAR the embedded ``stack_state`` —

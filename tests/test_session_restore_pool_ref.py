@@ -22,6 +22,7 @@ import pytest
 
 from agent_cascade.api_router_pkg.normalization import normalize_api_base
 from agent_cascade.pool.session_io import SessionIOMixin
+from agent_cascade.session_file import SessionFile, load_session_file, write_session_file
 from agent_cascade.slot_queue import release_slot_permit
 # Reuse the shared isolated router fixture + helper from conftest (no real endpoints, FAST policy).
 from tests.conftest import _add_endpoint  # noqa: E402
@@ -113,6 +114,9 @@ class _PoolDouble(SessionIOMixin):
         self.instances = {}
         self._instances_version = 0
         self.instance_summaries = {}
+        # BUG_0567 A: refresh_session_endpoint_snapshot resolves each live root's log
+        # path from the logger registry, so the double must expose a real dict here.
+        self.instance_loggers = {}
         # [BUG_0467] The real AgentPool always carries these (pool/core.py:274);
         # load_session_from_log now discards the loaded root from terminated_instances
         # under _pool_lock, so this double must expose both to stay pool-faithful.
@@ -461,4 +465,162 @@ class TestEndpointPrioritiesRestore:
 
         assert all(at != 'coder' for at, _ in calls)         # strict no-op
         assert router.get_agent_priorities('coder') == [e1]  # unchanged
-        assert pool.instances['Maine']._saved_agent_priorities is None
+        assert pool.instances['Maine']._saved_agent_priorities is None  # legacy log → no stash
+
+
+# ── BUG_0567 Part A helpers ──────────────────────────────────────────────────
+
+
+def _write_manifest(sessions_dir, session_id, *, active_log_path, snapshot=None,
+                    agent_class='orchestrator', parent_instance='', last_update=''):
+    """Write a ROOT (or subagent, if parent_instance set) manifest via the real writer.
+
+    active_log_path must reference the log filename so resolve_session_file can find the
+    manifest from that log (its own dir / 'sessions')."""
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    sf = SessionFile(
+        session_id=session_id,
+        agent_class=agent_class,
+        instance_name=session_id,
+        active_log_path=str(active_log_path),
+        parent_instance=parent_instance,
+        last_update=last_update,
+        agent_priorities_snapshot=dict(snapshot) if snapshot else {},
+    )
+    return write_session_file(sf, sessions_dir)
+
+
+def _root_instance(name, parent=None):
+    """Minimal live-instance double: refresh only reads parent_instance off it."""
+    return SimpleNamespace(instance_name=name, parent_instance=parent)
+
+
+def _logger(path):
+    """Minimal logger double: refresh resolves log paths only via .log_path."""
+    return SimpleNamespace(log_path=str(path))
+
+
+class TestEndpointSnapshotManifest:
+    """BUG_0567 Part A: the session-file manifest is the authoritative source of truth for
+    the per-class endpoint fallback map, and a reassignment refreshes every LIVE root's
+    manifest. Drives the real pool helper (router._save() early-returns under pytest, so the
+    manifest side effect is proven through refresh_session_endpoint_snapshot + load, never _save)."""
+
+    def test_manifest_wins_over_line1_metadata(self, router, tmp_path):
+        """A.1: when a manifest carries the snapshot it beats line-1 metadata. Fails pre-fix
+        (restore reads line-1 {coder:[e1]}); passes post-fix ({coder:[e2]} from manifest)."""
+        e1 = _add_endpoint(router, 'e1', 'http://127.0.0.1:5161/v1')
+        e2 = _add_endpoint(router, 'e2', 'http://127.0.0.1:5162/v1')
+        log_path = tmp_path / 'Maine.jsonl'
+        log_path.write_text(_log_with_priorities('Maine', {'coder': [e1]}), encoding='utf-8')
+        _write_manifest(tmp_path / 'sessions', 'Maine',
+                        active_log_path=log_path, snapshot={'coder': [e2]})
+
+        pool = _make_pool(router)
+        status = pool.load_session_from_log(str(log_path), target_instance='Maine',
+                                            clear_sub_agents_before_load=False)
+        assert not str(status).startswith('Error'), status
+        inst = pool.instances.get('Maine')
+        assert inst is not None, 'load did not install the instance'
+        assert inst._saved_agent_priorities == {'coder': [e2]}, \
+            'manifest must win over line-1 metadata for the endpoint snapshot'
+
+    def test_reassign_refreshes_live_root_manifest(self, router, tmp_path):
+        """A.2/A.3: a reassignment (here driven via the pool helper, which is exactly what
+        the 4 handlers call) writes the live router map into the live root manifest."""
+        e1 = _add_endpoint(router, 'e1', 'http://127.0.0.1:5171/v1')
+        e2 = _add_endpoint(router, 'e2', 'http://127.0.0.1:5172/v1')
+        router.set_agent_priorities('coder', [e1])
+        log_path = tmp_path / 'Maine.jsonl'
+        pool = _make_pool(router)
+        pool.instances['Maine'] = _root_instance('Maine')
+        pool.instance_loggers['Maine'] = _logger(log_path)
+        manifest = _write_manifest(tmp_path / 'sessions', 'Maine',
+                                   active_log_path=log_path, snapshot={'coder': []})
+
+        assert pool.refresh_session_endpoint_snapshot() == 1
+        # router.agent_priorities stores the canonical capitalized class key — the manifest
+        # mirror must carry exactly that (same source as the line-1 logger mirror).
+        assert load_session_file(manifest).agent_priorities_snapshot == {'Coder': [e1]}
+
+        router.set_agent_priorities('coder', [e1, e2])   # reassign again
+        assert pool.refresh_session_endpoint_snapshot() == 1
+        assert load_session_file(manifest).agent_priorities_snapshot == {'Coder': [e1, e2]}
+
+    def test_refresh_skips_parked_and_subagent(self, router, tmp_path):
+        """A.2: only LIVE roots refresh. A parked root (absent from pool.instances after park)
+        keeps its saved config, and a live SUBAGENT manifest is never overwritten."""
+        e1 = _add_endpoint(router, 'e1', 'http://127.0.0.1:5181/v1')
+        e2 = _add_endpoint(router, 'e2', 'http://127.0.0.1:5182/v1')
+        router.set_agent_priorities('coder', [e2])
+        pool = _make_pool(router)
+        root_log = tmp_path / 'live_root.jsonl'
+        sub_log = tmp_path / 'live_sub.jsonl'
+        parked_log = tmp_path / 'parked_root.jsonl'
+        pool.instances['live_root'] = _root_instance('live_root')                       # live → refresh
+        pool.instances['live_sub'] = _root_instance('live_sub', parent='live_root')      # subagent → skip
+        pool.instance_loggers.update({
+            'live_root': _logger(root_log), 'live_sub': _logger(sub_log),
+            'parked_root': _logger(parked_log),
+        })
+        root_m = _write_manifest(tmp_path / 'sessions', 'live_root', active_log_path=root_log)
+        sub_m = _write_manifest(tmp_path / 'sessions', 'live_sub', active_log_path=sub_log,
+                                parent_instance='live_root')
+        parked_m = _write_manifest(tmp_path / 'sessions', 'parked_root', active_log_path=parked_log,
+                                   snapshot={'coder': [e1]})
+        # non-vacuity: the parked manifest genuinely starts with its own saved config.
+        assert load_session_file(parked_m).agent_priorities_snapshot == {'coder': [e1]}
+
+        assert pool.refresh_session_endpoint_snapshot() == 1   # only the live root
+        assert load_session_file(root_m).agent_priorities_snapshot == {'Coder': [e2]}
+        assert load_session_file(sub_m).agent_priorities_snapshot == {}, 'subagent must stay untouched'
+        assert load_session_file(parked_m).agent_priorities_snapshot == {'coder': [e1]}, \
+            'a parked (absent) root must keep the config it saved'
+
+    def test_refresh_writer_failure_is_best_effort(self, router, tmp_path, monkeypatch):
+        """A.2: a manifest write failure must never propagate into the handler — the refresh
+        swallows it; router state stays correct."""
+        e1 = _add_endpoint(router, 'e1', 'http://127.0.0.1:5191/v1')
+        router.set_agent_priorities('coder', [e1])
+        log_path = tmp_path / 'Maine.jsonl'
+        pool = _make_pool(router)
+        pool.instances['Maine'] = _root_instance('Maine')
+        pool.instance_loggers['Maine'] = _logger(log_path)
+        _write_manifest(tmp_path / 'sessions', 'Maine', active_log_path=log_path)
+
+        import agent_cascade.session_file as sf_mod
+        monkeypatch.setattr(sf_mod, 'write_session_file',
+                            lambda *a, **k: (_ for _ in ()).throw(OSError('disk on fire')))
+        count = pool.refresh_session_endpoint_snapshot()   # must NOT raise
+        assert count == 0, 'a failed write must not count toward the refresh'
+        assert router.get_agent_priorities('coder') == [e1]  # router state intact
+
+    def test_restore_does_not_self_trigger_manifest_write(self, router):
+        """A.4: the restore-time set_agent_priorities calls run with the endpoint-snapshot
+        refresh MUTED, so a restore never writes a manifest into the file being hydrated.
+        Pre-fix there is no mute counter, so the spy records 0 → RED."""
+        e1 = _add_endpoint(router, 'e1', 'http://127.0.0.1:5199/v1')
+        router.set_agent_priorities('coder', [e1])
+        snap = {'coder': [e1]}   # trimmed == current → the restore branch runs set_agent_priorities
+        pool = _make_pool(router)
+        observed = []
+        orig = router.set_agent_priorities
+
+        def _spy(agent_type, endpoint_ids):
+            observed.append(getattr(pool, '_endpoint_snapshot_muted', 0))
+            return orig(agent_type, endpoint_ids)
+
+        router.set_agent_priorities = _spy   # install AFTER setup
+        status = pool.load_session_from_log(
+            _log_with_priorities('Maine', snap), target_instance='Maine',
+            clear_sub_agents_before_load=False)
+        assert not str(status).startswith('Error'), status
+        assert observed, 'restore branch did not run set_agent_priorities (test proves nothing)'
+        assert any(m >= 1 for m in observed), \
+            'set_agent_priorities during restore must run while refresh is muted'
+        assert getattr(pool, '_endpoint_snapshot_muted', 0) == 0, \
+            'mute depth must be fully unwound after load'
+        # Belt: while muted, the refresh itself is a strict no-op.
+        pool._endpoint_snapshot_muted = 1
+        assert pool.refresh_session_endpoint_snapshot() == 0
+        pool._endpoint_snapshot_muted = 0

@@ -4088,6 +4088,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         priorities = data.get('agent_priorities', {})
         for agent_type, endpoint_ids in priorities.items():
             router.set_agent_priorities(agent_type, endpoint_ids)
+        agent_pool.refresh_session_endpoint_snapshot()  # BUG_0567 A.3: live-root manifest refresh
         await _broadcast_state()
         return {'status': 'ok'}
 
@@ -4107,6 +4108,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         base_revision = data.get('base_revision')
         log_stale_revision(base_revision, _runtime_state.endpoints_revision, 'endpoints/bulk')
         router.from_dict(data)
+        agent_pool.refresh_session_endpoint_snapshot()  # BUG_0567 A.3: live-root manifest refresh
         await _broadcast_state()
         return {'status': 'ok', 'endpoints_revision': _runtime_state.endpoints_revision}
 

@@ -2523,6 +2523,7 @@ class WsMessageHandler:
             ap_count = len(data.get('agent_priorities', {}))
             logger.info(f"[update_endpoints] Received: {ep_count} endpoints, {ap_count} agent priority mappings")
             self.agent_pool.api_router.from_dict(data)
+            self.agent_pool.refresh_session_endpoint_snapshot()  # BUG_0567 A.3
         await self._broadcast()
 
     async def handle_update_api_priorities(self, data: dict) -> None:
@@ -2534,6 +2535,7 @@ class WsMessageHandler:
                         f"{list(priorities.keys())}")
             for agent_type, endpoint_ids in priorities.items():
                 self.agent_pool.api_router.set_agent_priorities(agent_type, endpoint_ids)
+            self.agent_pool.refresh_session_endpoint_snapshot()  # BUG_0567 A.3
         await self._broadcast()
 
     async def handle_approve(self, data: dict) -> None:

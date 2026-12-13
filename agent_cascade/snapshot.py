@@ -1551,7 +1551,7 @@ def _instantiate_instance(
         display_name=snap.identity['display_name'],
         created_at=created,
         last_activity=last_act,
-        compression_summary=cm['compression_summary'],
+        compression_summary=cm.get('compression_summary'),  # BUG_0567 B.3: fail-soft — stripped manifests load as None
         latest_marker_index=-1,                              # not captured; matches load_session default
     )
     inst._pool_ref = pool
@@ -1965,6 +1965,36 @@ def _envelope_from_stack_state(raw: Any, *, source: str = 'stack_state') -> Snap
         raise ValueError(f'{source} does not match the snapshot schema: {exc}') from exc
 
 
+def _manifest_stack_state(payload: dict) -> dict:
+    """BUG_0567 B.1: drop ``compression_summary`` from the *manifest-embedded* snapshot only.
+
+    The cumulative summary text already lives in the conversation as the
+    ``--- CONTEXT COMPRESSED`` marker, so persisting it inside every ``stack_state``
+    is pure redundancy. We strip it ONLY here, at the manifest-embed boundary — never
+    at ``_capture_instance`` — so the in-memory envelope, the in-process park/activate
+    swap, and the ``_CAPTURED_SCHEMA`` pins all stay intact.
+
+    COPY BEFORE POPPING (bug trap): ``InstanceSnapshot.to_dict`` returns nested block
+    dicts SHARED BY REFERENCE with the live ``InstanceSnapshot`` the caller retains for
+    an in-process rollback. An in-place pop on the ``to_dict()`` output would corrupt
+    that envelope and silently strip the summary from the swap path. So the payload,
+    the ``instances`` map, each snapshot dict, and each ``compression`` dict are copied
+    before the pop; the caller's payload is left untouched.
+    """
+    out = dict(payload)
+    instances = out.get('instances')
+    if isinstance(instances, dict):
+        scrubbed = {}
+        for name, snap in instances.items():
+            if isinstance(snap, dict) and isinstance(snap.get('compression'), dict):
+                snap = dict(snap)                                   # don't mutate the live snapshot dict
+                snap['compression'] = dict(snap['compression'])     # don't mutate the shared compression block
+                snap['compression'].pop('compression_summary', None)
+            scrubbed[name] = snap
+        out['instances'] = scrubbed
+    return out
+
+
 def _write_stack_state(pool, envelope: SnapshotEnvelope, *,
                        only_if_current: bool = False) -> bool:
     """Embed ``envelope`` as the root session file's ``stack_state`` (BUG_0478 Phase 2).
@@ -2013,7 +2043,9 @@ def _write_stack_state(pool, envelope: SnapshotEnvelope, *,
                             'superseded by a newer capture', envelope.stack_id)
                 return False
         try:
-            sf.stack_state = envelope.to_dict()
+            # BUG_0567 B.2: strip compression_summary from the manifest copy only; the
+            # envelope the caller retains (in-process rollback / swap) keeps it intact.
+            sf.stack_state = _manifest_stack_state(envelope.to_dict())
             sf.schema_version = SCHEMA_VERSION
             sf.last_update = datetime.now().isoformat()
             write_session_file(sf, _sessions_dir(pool))

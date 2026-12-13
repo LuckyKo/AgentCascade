@@ -756,6 +756,7 @@ class SessionIOMixin:
                 restore_display_name=restore_display_name,
                 cleaned=cleaned,
                 metadata=metadata,
+                restored_log_path=log_input,
             )
             self._self_heal_restored_metadata(new_inst, cleaned, instance_name)
 
@@ -873,6 +874,7 @@ class SessionIOMixin:
         restore_display_name: Optional[str],
         cleaned: list,
         metadata: dict,
+        restored_log_path: Optional[str] = None,
     ) -> AgentInstance:
         """Pop any stale instance and install a fresh AgentInstance from the restored history.
 
@@ -977,12 +979,34 @@ class SessionIOMixin:
         # concurrent sessions holding a different snapshot would clobber each other; per-instance
         # overrides are the multi-session-safe future, noted here not hidden.
         saved_priorities = (metadata or {}).get('agent_priorities_snapshot')
+        # BUG_0567 A.1: when a session-file manifest exists for THIS load, it is the
+        # authoritative source for the per-class endpoint fallback map; the line-1 metadata
+        # above becomes the legacy mirror, read only when no (or an empty) manifest carries
+        # it. Mirrors _hydrate_metadata_from_session_file. A non-path input (a raw JSON
+        # string fed to load_session_from_log) or any resolution failure falls through to
+        # line-1, so the legacy no-manifest contract is untouched.
+        if restored_log_path and Path(restored_log_path).is_file():
+            try:
+                from agent_cascade.session_file import resolve_session_file
+                sf = resolve_session_file(restored_log_path)
+                manifest_priorities = (
+                    getattr(sf, 'agent_priorities_snapshot', None) if sf is not None else None)
+                if isinstance(manifest_priorities, dict) and manifest_priorities:
+                    saved_priorities = manifest_priorities
+            except Exception as e:  # never let manifest hydrate break a load; keep line-1
+                logger.debug(f'[ENDPOINT PRIORITIES] manifest hydrate failed, keeping line-1: {e}')
         # isinstance(dict) guard: fresh logs carry no key (None) and MagicMock test doubles
         # auto-create a truthy NON-dict attribute; both must fall through to a strict no-op.
         if isinstance(saved_priorities, dict) and saved_priorities:
             new_inst._saved_agent_priorities = dict(saved_priorities)  # stash plane
             api_router = getattr(self, 'api_router', None)
             if api_router is not None:
+                # BUG_0567 A.4: mute endpoint-snapshot refresh for the duration of the
+                # restore-time set_agent_priorities calls — these LOAD the config, they do
+                # not change it, so they must never trigger a manifest write back into the
+                # very file being hydrated. Depth counter so a nested refresh is also gated.
+                prev_muted = getattr(self, '_endpoint_snapshot_muted', 0)
+                self._endpoint_snapshot_muted = prev_muted + 1
                 try:
                     from agent_cascade.api_router_pkg.router import USE_LAST_ENDPOINT
                     live_eps = getattr(api_router, 'endpoints', None)
@@ -1002,6 +1026,8 @@ class SessionIOMixin:
                 except Exception as e:  # must never abort a load
                     logger.warning(
                         f'[ENDPOINT PRIORITIES] snapshot restore on load failed for {instance_name}: {e}')
+                finally:
+                    self._endpoint_snapshot_muted = prev_muted
         # BUG_0568: re-stash a bespoke root's caller-authored base so the single builder
         # keeps it (instead of re-deriving from the template) on any later soul refresh.
         # isinstance(str) guard: fresh logs carry no key (None) and MagicMock doubles
@@ -1253,6 +1279,61 @@ class SessionIOMixin:
             instance._mcp_unload_seq = int(mcp_block.get('mcp_unload_seq') or 0)
 
         return len(msg_objects)
+
+    def refresh_session_endpoint_snapshot(self) -> int:
+        """BUG_0567 A.2: write the live endpoint fallback map to every live ROOT manifest.
+
+        ``api_router.agent_priorities`` is one global map; after a UI-driven reassignment the
+        currently-live root sessions' session-file manifests must carry the new map so a
+        reload sees it (the manifest is authoritative on restore — see the A.1 read site).
+        Only live roots (in ``self.instances`` with no ``parent_instance``) are refreshed:
+        parked stacks are absent from the pool and must keep whatever they saved, and
+        subagent manifests never carry endpoint config. A manifest that does not yet exist
+        is skipped (the lazy mint owns first creation), so this only ever updates state the
+        pool already loaded. Best-effort and leaf-locked — the manifest lock is a LEAF, so
+        the 4 handler call sites must (and do) invoke this WITHOUT holding the router lock.
+        Never raises into a handler. Returns the number of manifests refreshed.
+        """
+        if getattr(self, '_endpoint_snapshot_muted', 0):
+            return 0
+        api_router = getattr(self, 'api_router', None)
+        priorities = getattr(api_router, 'agent_priorities', None) if api_router is not None else None
+        if not isinstance(priorities, dict):
+            return 0
+        snapshot_map = {k: list(v) for k, v in priorities.items()}
+        now_iso = datetime.datetime.now().isoformat()
+        try:
+            from agent_cascade.session_file import (locked_session_rmw,
+                                                    resolve_session_file,
+                                                    session_files_dir_for_log_dir,
+                                                    write_session_file)
+            from agent_cascade.snapshot import _resolve_instance_log_path
+            roots = [name for name, inst in getattr(self, 'instances', {}).items()
+                     if inst is not None and not getattr(inst, 'parent_instance', None)]
+        except Exception as e:  # setup must never raise into the handler
+            logger.debug(f'[ENDPOINT PRIORITIES] refresh setup failed: {e}')
+            return 0
+        count = 0
+        for name in roots:
+            try:
+                log_path = _resolve_instance_log_path(self, name)
+                if not log_path:
+                    continue  # no logger registered → nothing to refresh
+                sessions_dir = session_files_dir_for_log_dir(Path(log_path).parent)
+
+                def _rmw(_lp=log_path, _sd=sessions_dir):  # bind loop vars; snapshot_map/now_iso are stable
+                    sf = resolve_session_file(_lp)
+                    if sf is None:
+                        return 0
+                    sf.agent_priorities_snapshot = snapshot_map
+                    sf.last_update = now_iso
+                    write_session_file(sf, _sd)
+                    return 1
+
+                count += locked_session_rmw(sessions_dir, _rmw) or 0
+            except Exception as e:  # best-effort: one failed root never aborts the refresh
+                logger.debug(f'[ENDPOINT PRIORITIES] manifest refresh failed for {name}: {e}')
+        return count
 
     def _hydrate_metadata_from_session_file(self, metadata, log_path):
         """Hydrate ``l2_spine`` / ``caption`` / ``display_name`` from the session-file manifest.
