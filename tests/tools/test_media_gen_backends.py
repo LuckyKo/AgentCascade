@@ -105,10 +105,10 @@ class TestSaveMediaByteIdentical:
         p2 = save_media_to_media(src, 'image')
 
         assert Path(p1).read_bytes() == Path(p2).read_bytes()
-        # Both land in the images dir with the img_*.jpg naming.
+        # Both land in the images dir with the img_*.png naming.
         assert Path(p1).parent == Path(p2).parent == Path(get_images_dir())
-        assert Path(p1).name.startswith('img_') and Path(p1).name.endswith('.jpg')
-        assert Path(p2).name.startswith('img_') and Path(p2).name.endswith('.jpg')
+        assert Path(p1).name.startswith('img_') and Path(p1).name.endswith('.png')
+        assert Path(p2).name.startswith('img_') and Path(p2).name.endswith('.png')
 
     def test_audio_writes_raw_bytes_to_audio_dir(self):
         data = b'FAKE-MP3-BYTES'
