@@ -104,6 +104,27 @@ def apply_identity(content: str, instance_name: str) -> str:
     return '\n'.join(lines)
 
 
+def stamp_bespoke_identity(content: str, instance_name: str) -> str:
+    """Stamp a caller-authored base to ``You are {instance_name}.`` only when it already
+    carries a ``You are <word>.`` identity line; otherwise return it verbatim.
+
+    A bespoke base is caller text stashed by ``runner.create_main_agent_instance`` — either an
+    explicit prompt whose head must survive untouched, or a class soul whose placeholder identity
+    should become the instance name. It mirrors the legacy ``LifecycleManager._stamp_identity_to_instance_name``
+    regex (``You are\\s+\\w+\\.``), replacing the first match. Unlike :func:`apply_identity` (which
+    rewrites the whole first line for a template-derived soul), this guard never invents an
+    identity line where none exists — so an arbitrary explicit prompt keeps its head byte-for-byte.
+    """
+    if not isinstance(content, str) or not content.strip():
+        return ''
+    # A callable (not a regex replacement template) so instance_name can never inject
+    # backslash/\group refs into the replacement.
+
+    def _repl(_m):
+        return f'You are {instance_name}.'
+    return re.sub(r'(?i)You are\s+\w+\.', _repl, content, count=1)
+
+
 def soul_base_content(template, instance_name: str) -> str:
     """Return the identity-stamped soul base for ``template``.
 
@@ -118,6 +139,34 @@ def soul_base_content(template, instance_name: str) -> str:
     if not sys_content:
         sys_content = getattr(template, 'base_system_message', '')
     return apply_identity(sys_content or '', instance_name)
+
+
+def _existing_base_from_conv(instance) -> str:
+    """Identity base already present in the instance's live conv[0] (everything before the
+    first section heading). Fallback for :func:`build_instance_system_prompt` when the template
+    carries no soul: a rotation / refresh must not collapse the prompt to empty and thereby lose
+    the Session Metadata log-path line. Returns '' when there is no existing SYS content.
+    """
+    conv = getattr(instance, 'conversation', None)
+    if not conv:
+        return ''
+    sys_msg = conv[0] if isinstance(conv, (list, tuple)) and len(conv) else None
+    content = (sys_msg.get('content') if isinstance(sys_msg, dict)
+               else getattr(sys_msg, 'content', None))
+    if not isinstance(content, str) or not content.strip():
+        return ''
+    # The base is the identity portion: everything BEFORE the first known section heading. A
+    # conv[0] that already carries a skills/resources block must not drag that block into the
+    # base — the builder re-adds those sections itself, so including them here would duplicate
+    # them (e.g. a second '## Active Skills' heading).
+    first_start = None
+    for heading in KNOWN_SECTIONS:
+        m = _heading_re(heading).search(content)
+        if m is not None and (first_start is None or m.start() < first_start):
+            first_start = m.start()
+    if first_start is not None:
+        return content[:first_start].rstrip()
+    return content.strip()
 
 
 # ── Section locate / extract ─────────────────────────────────────────────────
@@ -358,10 +407,13 @@ def build_instance_system_prompt(
     its live owner and assembles them in the canonical order via :func:`compose_system_prompt`:
 
       1. **Base + identity** — ``instance._bespoke_base_override`` (a caller-authored base
-         for a bespoke root/job) when set, otherwise ``soul_base_content(template, ...)``;
-         identity is stamped to ``instance.instance_name``.
+         for a bespoke root/job) when set, stamped via ``stamp_bespoke_identity`` (only an
+         existing ``You are X.`` line is rewritten; an arbitrary head stays verbatim),
+         otherwise ``soul_base_content(template, ...)``; when the template carries no soul the
+         instance's existing identity base (``_existing_base_from_conv``) is preserved.
       2. **Session Metadata** — ``_build_session_metadata(pool, instance)`` (honours
-         ``_saved_work_folders`` and ``STABLE_SYSTEM_PROMPT_CLASSES``).
+         ``_saved_work_folders`` and ``STABLE_SYSTEM_PROMPT_CLASSES``); omitted when there is
+         no identity base (a base-less conv[0] is turn_setup's default-prompt safety net).
       3. **AVAILABLE AGENTS** — ``_build_resources_block(pool, template, instance)``.
       4. **Active Skills** — see below.
       5. **Trust Boundary** — present iff ``include_trust`` (defaulting to
@@ -384,7 +436,7 @@ def build_instance_system_prompt(
     from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
     from agent_cascade.settings import MAX_ACTIVE_SKILLS_PER_SESSION
 
-    instance_name = instance.instance_name
+    instance_name = getattr(instance, 'instance_name', '')
     if template is None:
         template = getattr(pool, 'get_template', lambda _c: None)(instance.agent_class)
 
@@ -392,12 +444,22 @@ def build_instance_system_prompt(
     #    by a template re-derivation on a later refresh). getattr so a missing value is inert.
     bespoke = getattr(instance, '_bespoke_base_override', None)
     if bespoke:
-        base = apply_identity(bespoke, instance_name)
+        # stamp only an existing identity line; an arbitrary explicit prompt head stays verbatim.
+        base = stamp_bespoke_identity(bespoke, instance_name)
     else:
         base = soul_base_content(template, instance_name)
+        if not base:
+            # Template carries no soul (a class with no system_message): preserve the
+            # instance's existing identity base so a rotation/refresh does not collapse the
+            # prompt to empty and lose the Session Metadata log-path line (chapter rotation).
+            base = _existing_base_from_conv(instance)
 
-    # 2. Session Metadata (empty on failure → compose omits it).
-    metadata = _build_session_metadata(pool, instance)
+    # 2. Session Metadata. When there is no identity base (no caller prompt and no soul) we emit
+    #    an EMPTY section: a base-less conv[0] is turn_setup's signal to fill the default-prompt
+    #    safety net (BUG_0377), and a bare Session Metadata block would defeat that. Trust /
+    #    resources / skills below stay gated on their own conditions (e.g. the trust boundary is
+    #    still emitted when the wrapper flag is on, regardless of the base).
+    metadata = _build_session_metadata(pool, instance) if base else ''
 
     # 3. Available agents (empty when the template has no call_agent → compose omits it).
     resources = _build_resources_block(pool, template, instance)

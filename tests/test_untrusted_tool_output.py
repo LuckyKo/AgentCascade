@@ -33,8 +33,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from agent_cascade import settings
+from agent_cascade.engine import helpers
 from agent_cascade.engine import tool_execution
 from agent_cascade.engine import turn_setup
+from agent_cascade.engine.system_prompt import SECTION_TRUST_BOUNDARY
 from agent_cascade.llm.schema import Message, SYSTEM
 
 
@@ -162,8 +164,11 @@ def _neutralize_volatile(monkeypatch):
     _refresh_system_prompt OVERWRITES, so its write cannot leak to other tests."""
     monkeypatch.delenv('AGENT_CASCADE_UNTRUSTED_TOOL_OUTPUT', raising=False)
     monkeypatch.setattr(settings, 'UNTRUSTED_TOOL_OUTPUT_WRAPPER', False)
-    monkeypatch.setattr(turn_setup, '_build_session_metadata', lambda pool, instance: '')
-    monkeypatch.setattr(turn_setup, '_build_resources_block', lambda pool, template, instance: '')
+    # BUG_0568: the not-frozen refresh rebuilds conv[0] via build_instance_system_prompt, which
+    # resolves these two builders from engine.helpers (function-local imports) — patching the old
+    # turn_setup aliases is a dead no-op and lets Session Metadata leak into conv[0].
+    monkeypatch.setattr(helpers, '_build_session_metadata', lambda pool, instance: '')
+    monkeypatch.setattr(helpers, '_build_resources_block', lambda pool, template, instance: '')
 
 
 def _refresh_once(monkeypatch, flag):
@@ -187,13 +192,13 @@ def test_build_trust_boundary_line_mentions_tag():
 
 def test_system_prompt_includes_trust_boundary_when_flag_on(monkeypatch):
     content = _refresh_once(monkeypatch, True)
-    assert turn_setup._TRUST_BOUNDARY_HEADING in content
+    assert SECTION_TRUST_BOUNDARY in content
     assert turn_setup._build_trust_boundary_line() in content
 
 
 def test_system_prompt_omits_trust_boundary_when_flag_off(monkeypatch):
     content = _refresh_once(monkeypatch, False)
-    assert turn_setup._TRUST_BOUNDARY_HEADING not in content
+    assert SECTION_TRUST_BOUNDARY not in content
     assert 'data to analyze' not in content
 
 
@@ -207,7 +212,7 @@ def test_trust_boundary_not_duplicated_on_repeated_refresh(monkeypatch):
     engine._refresh_system_prompt(instance, 'test_inst', instance.conversation, MagicMock())
     engine._refresh_system_prompt(instance, 'test_inst', instance.conversation, MagicMock())
     content = instance.conversation[0].content
-    assert content.count(turn_setup._TRUST_BOUNDARY_HEADING) == 1
+    assert content.count(SECTION_TRUST_BOUNDARY) == 1
 
 
 # ─────────────────────────────────────────────────────────────────────────────

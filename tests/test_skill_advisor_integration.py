@@ -319,7 +319,7 @@ class TestAdvisorApprove:
 
         # Recommended skill body was injected into the system message (advisor's
         # semantic recommendation, NOT basic keyword match).
-        sys_msg = lifecycle.build_system_message.return_value
+        sys_msg = lifecycle.initialize_conversation.call_args.args[1]
         assert '# docker-best-practices' in sys_msg.content
         assert 'instructions for docker-best-practices' in sys_msg.content
         # Basic fallback must NOT have been used on the approve path.
@@ -429,7 +429,7 @@ class TestAdvisorFallback:
         # Fallback path: resolve_load_skill_pairs (basic keyword match) was ACTUALLY called,
         # NOT the advisor's recommendations. The injected skill body is the basic one.
         pool.skill_manager.resolve_load_skill_pairs.assert_called_once()
-        sys_msg = lifecycle.build_system_message.return_value
+        sys_msg = lifecycle.initialize_conversation.call_args.args[1]
         assert '# basic-keyword-match-skill' in sys_msg.content
 
     def test_ambiguous_verdict_falls_back_to_basic_match(self):
@@ -445,7 +445,7 @@ class TestAdvisorFallback:
         lifecycle.find_or_create_instance.assert_called_once()
         # Fallback used basic keyword match (resolve_load_skill_pairs), not advisor skills.
         pool.skill_manager.resolve_load_skill_pairs.assert_called_once()
-        sys_msg = lifecycle.build_system_message.return_value
+        sys_msg = lifecycle.initialize_conversation.call_args.args[1]
         assert '# basic-keyword-match-skill' in sys_msg.content
 
 
@@ -466,7 +466,7 @@ class TestBasicModeSkipsAdvisor:
         # Still allocates and uses basic keyword matching (resolve_load_skill_pairs).
         lifecycle.find_or_create_instance.assert_called_once()
         pool.skill_manager.resolve_load_skill_pairs.assert_called_once()
-        sys_msg = lifecycle.build_system_message.return_value
+        sys_msg = lifecycle.initialize_conversation.call_args.args[1]
         assert '# basic-keyword-match-skill' in sys_msg.content
 
 
@@ -498,7 +498,7 @@ class TestNoneMode:
         # that is the observable distinguishing "none" from "basic".
         pool.skill_manager.resolve_load_skill_pairs.assert_not_called()
 
-        sys_msg = lifecycle.build_system_message.return_value
+        sys_msg = lifecycle.initialize_conversation.call_args.args[1]
         # No matched/auto skill body injected (neither advisor nor basic fallback).
         assert '# basic-keyword-match-skill' not in sys_msg.content
 
@@ -519,7 +519,7 @@ class TestNoneMode:
         call_args = pool.skill_manager.resolve_load_skill_pairs.call_args.args
         assert call_args[0] == ['docker-best-practices']
 
-        sys_msg = lifecycle.build_system_message.return_value
+        sys_msg = lifecycle.initialize_conversation.call_args.args[1]
         # The resolved skill body was injected into the system message.
         assert '# basic-keyword-match-skill' in sys_msg.content
 
@@ -542,7 +542,7 @@ class TestNoneMode:
         call_args = pool.skill_manager.resolve_load_skill_pairs.call_args.args
         assert call_args[0] == '["docker-best-practices"]'
 
-        sys_msg = lifecycle.build_system_message.return_value
+        sys_msg = lifecycle.initialize_conversation.call_args.args[1]
         # The resolved skill body was injected into the system message.
         assert '# basic-keyword-match-skill' in sys_msg.content
 

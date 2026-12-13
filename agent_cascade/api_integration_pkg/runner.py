@@ -81,10 +81,10 @@ def create_main_agent_instance(
         )
     """
     # BUG_0568: capture the CALLER-authored base before the empty-prompt soul resolution
-    # below replaces it. A non-empty caller base is a bespoke root/job; it is stashed on the
-    # instance so the single builder (and every later soul refresh) preserves it rather than
-    # re-deriving it from the template (which for a generic mint is the default class soul).
-    bespoke_base = (system_message_content or '').strip() or None
+    # below replaces it. A non-empty caller base is a bespoke root/job whose head must stay
+    # verbatim; it is stashed on the instance (directly, as `explicit_base`) so the single
+    # builder and every later soul refresh preserve it rather than re-deriving it from the template.
+    explicit_base = (system_message_content or '').strip() or None
     # True when we compose conv[0] ourselves below; False on restore (caller supplied
     # history), where the stored conv[0] must stay byte-identical.
     build_fresh_conv = not conversation
@@ -96,6 +96,13 @@ def create_main_agent_instance(
         # empty-prompt job-mint path (and for an orchestrator session it loads the
         # orchestrator soul — a strict improvement over the turn_setup default).
         system_message_content = _resolve_class_soul_prompt(pool, agent_class)
+
+    # BUG_0568: resolve the base that seeds conv[0]. Precedence: the caller's explicit prompt
+    # (kept verbatim as the head) > the assigned class's soul (filled above when content was
+    # empty) > empty (a class with no soul keeps turn_setup's default-prompt safety net). A
+    # non-empty base is threaded onto the instance below so the single builder does not
+    # re-derive it from the template; an empty base leaves conv[0] empty.
+    resolved_base = explicit_base or (system_message_content or '').strip() or None
 
     if not conversation:  # Changed from "is None" to catch empty list edge case too
         # Fresh root/job: seed a single EMPTY system message so create_instance and the
@@ -120,12 +127,21 @@ def create_main_agent_instance(
     instance_name = instance.instance_name
 
     # ── BUG_0568: preserve a caller-authored base on a fresh root/job ──
-    # Stash the bespoke base BEFORE composing so the fresh build AND every later soul
-    # refresh keep the caller's identity instead of re-deriving it from the template (which
-    # for a generic mint is the default class soul). Restored sessions restore this stash via
-    # session_io and keep their stored conv[0], so the stash is only written on the fresh path.
-    if bespoke_base and build_fresh_conv:
-        instance._bespoke_base_override = bespoke_base
+    # A caller's explicit prompt is ALWAYS bespoke (kept verbatim as the head). A class soul is
+    # stashed ONLY when the template has no soul to derive live: the common real-pool case has a
+    # registered template (soul + user_approval_system_notice, with mtime invalidation), so the
+    # builder derives it live and a soul-file edit propagates; stashing the raw soul here would
+    # freeze it (dropping the approval notice and the reload). Restored sessions restore this
+    # stash via session_io and keep their stored conv[0], so the stash is only written on the
+    # fresh path.
+    if build_fresh_conv:
+        if explicit_base:
+            instance._bespoke_base_override = explicit_base
+        elif resolved_base:
+            from agent_cascade.engine.system_prompt import soul_base_content
+            _tmpl = pool.get_template(agent_class) if hasattr(pool, 'get_template') else None
+            if not soul_base_content(_tmpl, instance_name):
+                instance._bespoke_base_override = resolved_base
 
     # ── Skills System: seed self-augmentation so the single builder resolves it ──
     # Self-augmentation is the foundational root skill that teaches agents how to discover
@@ -161,6 +177,36 @@ def create_main_agent_instance(
                         m0.content = built
         except Exception as e:
             logger.warning(f"[PROMPT] system prompt build failed for main agent '{instance_name}': {e}")
+    elif conversation and isinstance(conversation[0], Message):
+        # BUG_0568 regression guard: a restored conv[0] is never rebuilt from the template
+        # (byte-identity), but a legacy session predating the metadata fix carries no
+        # '## Session Metadata' block, so without a heal the omission re-persists on every
+        # reload. Inject ONLY the metadata section, and ONLY when the anchored section is
+        # absent — checked with the same heading-anchored primitive the writer uses, so a
+        # mid-line mention of the heading can't skip the heal. A valid restored prompt (which
+        # already has it) is left byte-for-byte untouched. A non-str (multimodal) conv[0] is
+        # left alone — the heal is a string operation.
+        _c0 = conversation[0].content
+        if isinstance(_c0, str):
+            from agent_cascade.engine.system_prompt import (
+                SECTION_SESSION_METADATA, has_section,
+                insert_after_identity, upsert_section)
+            if not has_section(_c0, SECTION_SESSION_METADATA):
+                try:
+                    from agent_cascade.engine.helpers import _build_session_metadata
+                    section = _build_session_metadata(pool, instance)
+                    if section:
+                        with instance._compression_lock:
+                            m0 = instance.conversation[0]
+                            content_key = m0.get('content', '') if isinstance(m0, dict) else m0.content
+                            healed = upsert_section(content_key, SECTION_SESSION_METADATA, section,
+                                                    insert=insert_after_identity)
+                            if isinstance(m0, dict):
+                                m0['content'] = healed
+                            else:
+                                m0.content = healed
+                except Exception as e:
+                    logger.warning(f"[PROMPT] restore metadata self-heal failed for main agent '{instance_name}': {e}")
 
     # FIX: Log initial messages to JSONL so index-based sync in _log_messages_to_jsonl() works correctly.
     # Load existing history from file first (for session restore) so we don't double-log.

@@ -19,8 +19,12 @@ from agent_cascade.tools import tool_deferral
 from agent_cascade.tools.tool_deferral import (PROTECTED_DEFERRED_TOOLS, agent_identity,
                                                deferred_core_tools, is_deferred_tool)
 
-ALL_DEFERRED = frozenset({'call_cli_agent', 'media_gen', 'view_media', 'calculate',
-                          'compress_context'})
+# Pinned set must mirror dna.DEFERRED_TOOLS exactly (test_deferred_tools_constant_matches_ticket).
+# NOTE: this mirrors the COMMITTED dna.DEFERRED_TOOLS. The in-flight dna.py WIP (adds re_indent,
+# comments out view_media) is NOT part of this change set; once that WIP is committed, re-sync
+# this set to match (same class as the test_dna_version_bump hash pin).
+ALL_DEFERRED = frozenset({'call_cli_agent', 'media_gen', 'view_media',
+                          'calculate', 'compress_context'})
 
 
 @pytest.fixture(autouse=True)
