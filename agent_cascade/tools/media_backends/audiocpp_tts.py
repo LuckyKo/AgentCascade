@@ -30,6 +30,7 @@ magic (NOT the exit code, which the CLI can leave non-zero even on success — t
 discipline as the other one-shot backends).
 """
 
+import logging
 import os
 import subprocess
 import tempfile
@@ -38,11 +39,13 @@ from pathlib import Path
 from .base import (
     MediaBackend, MediaRequest, MediaResult, resolve_media_timeout,
     _project_root, resolve_block_dir, list_voice_samples, is_wav_bytes,
-    run_registered_subprocess,
+    transcode_wav_bytes, run_registered_subprocess,
 )
 from .manifest import BackendManifest, FieldSpec
 
 from agent_cascade.utils.tool_path_resolver import resolve_tool_path
+
+log = logging.getLogger(__name__)
 
 # Config/override key → CLI flag. Presence (not truthiness) gates the flag: seed=0 and
 # guidance_scale=0.0 are legitimate values that MUST be passed. The audio.cpp CLI only
@@ -69,6 +72,12 @@ _CLONE_NEEDS_REFERENCE_TEXT = frozenset({'omnivoice'})
 # A valid WAV is at least a few KB; this floor only guards against a stray stderr leak
 # masquerading as the output file (the RIFF/WAVE magic check in run() is the real gate).
 _MIN_AUDIO_BYTES = 128
+
+#: Supported output containers. The audio.cpp CLI is WAV-only (no --format flag), so
+#: mp3 is produced by an ffmpeg boundary transcode in run() (shared base helper).
+#: Default mp3 matches acemusic + chatterbox (BUG_0558 R2).
+_FORMATS = ('wav', 'mp3')
+_DEFAULT_FORMAT = 'mp3'
 
 
 class AudiocppTTSBackend(MediaBackend):
@@ -117,9 +126,10 @@ class AudiocppTTSBackend(MediaBackend):
         overrides_keys=('device', 'language', 'instruct', 'seed', 'num_inference_steps',
                         'guidance_scale', 'speaking_rate', 'pitch_shift', 'energy_scale',
                         'emotion', 'voice_id', 'style_tag', 'duration_seconds',
-                        'reference_text'),
+                        'reference_text', 'format'),
         usage_hints=(('audio', 'prompt="<text to speak>", '
-                              'reference_file="<voice-clip.wav>"'),),
+                              'reference_file="<voice-clip.wav>", '
+                              'overrides={"format": "mp3|wav"}'),),
         defaults={'release_model_around_call': True},
     )
 
@@ -228,6 +238,20 @@ class AudiocppTTSBackend(MediaBackend):
                 if key in req.overrides:
                     merged[key] = req.overrides[key]
 
+        # ── Output container (BUG_0558): config block < per-call override, default mp3.
+        #     The CLI is WAV-only (no --format flag), so 'format' is NOT a _FLAG_KEYS
+        #     member — read it directly with the same presence-gated precedence. 'mp3' is
+        #     produced by an ffmpeg boundary transcode in run(); 'wav' returns the CLI's
+        #     bytes untouched. Rejected here (pre-VRAM), before any subprocess. ──
+        fmt = block.get('format')
+        if isinstance(req.overrides, dict) and 'format' in req.overrides:
+            fmt = req.overrides['format']
+        fmt = str(fmt or _DEFAULT_FORMAT).lower()
+        if fmt not in _FORMATS:
+            raise RuntimeError(
+                f"audiocpp_tts format '{fmt}' unsupported; choose one of "
+                f"{', '.join(_FORMATS)}.")
+
         # ── Timeout: unified resolver (audiocpp_tts.timeout > top-level > 900). ──
         timeout = resolve_media_timeout(req.config, block)
 
@@ -256,6 +280,7 @@ class AudiocppTTSBackend(MediaBackend):
             'argv': argv,
             'wav_out_path': wav_out_path,
             'out_path': wav_out_path,          # media_gen's finally unlinks this on every path.
+            'fmt': fmt,                         # 'wav' returned as-is; 'mp3' transcoded in run().
             'timeout': timeout,
             'family': family,
             'model': str(model_path),
@@ -308,13 +333,23 @@ class AudiocppTTSBackend(MediaBackend):
                     f"audiocpp_tts output is not a valid WAV (missing RIFF/WAVE magic; "
                     f"exit {rc}) (log: {log_path})"
                 )
-            return MediaResult(data=audio, ext='wav', meta={
+            base_meta = {
                 'model': prepared.get('model', ''),
                 'family': prepared.get('family', ''),
                 'device': prepared.get('device', 0),
                 'reference': prepared.get('reference', ''),
-                'bytes': len(audio),
-            })
+            }
+            fmt = prepared.get('fmt', 'wav')  # preflight always sets it; 'wav' is the safe legacy fallback.
+            if fmt == 'wav':
+                return MediaResult(data=audio, ext='wav',
+                                   meta={**base_meta, 'bytes': len(audio)})
+            # The CLI is WAV-only: ffmpeg-transcode the WAV at the boundary to mp3 (shared
+            # base helper, which self-cleans its dest beside wav_out — media_gen only unlinks
+            # prepared['out_path'], the source WAV).
+            mp3 = transcode_wav_bytes(wav_out, fmt)
+            log.info('audiocpp_tts transcoded WAV -> %s (%d bytes)', fmt, len(mp3))
+            return MediaResult(data=mp3, ext=fmt,
+                               meta={**base_meta, 'bytes': len(mp3), 'transcoded': True})
         finally:
             try:
                 os.remove(log_path)

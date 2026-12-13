@@ -917,7 +917,7 @@ TOOL_METADATA = {
             'negative_prompt': 'Negative prompt to exclude elements (image backends).',
             'reference_file': 'Reference/edit image for image-edit & i2v video first-frame; reference audio for TTS voice-cloning (optional for Chatterbox — defaults to the configured default_voice). NOT supported by the sdcpp backend (image-only, no LoadImage) — use comfyui for edits.',
             'media_size': 'Generalized size. Backend picks the fields it uses: image→width/height; video→width/height/duration/fps; audio→duration.',
-            'overrides': 'Scalar overrides merged over the loaded config (e.g. seed, steps, guidance). For MUSIC (YuE2 audio) pass overrides.style and overrides.lyrics — the prompt alone only sets style; lyrics is dropped if omitted.',
+            'overrides': 'Scalar overrides merged over the loaded config (e.g. seed, steps, guidance). For MUSIC (YuE2 audio) pass overrides.style and overrides.lyrics — the prompt alone only sets style; lyrics is dropped if omitted. For AUDIO output format pass overrides.format ("mp3" | "wav"; acemusic also accepts "flac") — TTS backends default to mp3, set format="wav" for lossless.',
         }
     },
     'web_search': {

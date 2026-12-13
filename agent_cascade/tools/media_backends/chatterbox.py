@@ -120,9 +120,10 @@ class ChatterboxBackend(MediaBackend):
         availability='config_dir',
         agent_args=('config', 'reference_file', 'overrides'),
         overrides_keys=('device', 'temperature', 'exaggeration', 'cfg_weight',
-                        'seed', 'target_sample_rate', 'output_format'),
+                        'seed', 'target_sample_rate', 'output_format', 'format'),
         usage_hints=(('audio', 'prompt="<text to speak>", '
-                              'reference_file="<voice-clip.wav>"'),),
+                              'reference_file="<voice-clip.wav>", '
+                              'overrides={"format": "mp3|wav"}'),),
         defaults={'release_model_around_call': True},
     )
 
@@ -199,14 +200,23 @@ class ChatterboxBackend(MediaBackend):
                 if key in req.overrides:
                     merged[key] = req.overrides[key]
 
-        # ── Output container → returned ext (default mp3). ──
-        out_fmt = merged.get('output_format', 'mp3')
+        # ── Output container → CLI --output-format AND returned ext (default mp3). ──
+        # 'format' is the cross-backend override key (BUG_0558); it wins over the legacy
+        # 'output_format' name. Resolution mirrors the merged precedence above (voice
+        # config < per-call overrides) per key, then the whole 'format' key beats
+        # 'output_format'. The resolved value is written back into merged['output_format']
+        # so the argv loop emits the matching --output-format — otherwise ext could say wav
+        # while the CLI still encodes its default (mp3) and run() would reject the bytes.
+        _fmt_alias = ((req.overrides.get('format') if isinstance(req.overrides, dict)
+                       else None) or tts_cfg.get('format') or merged.get('output_format'))
+        out_fmt = _fmt_alias or 'mp3'
         if out_fmt not in _OUTPUT_FORMATS:
             raise RuntimeError(
                 f"Unsupported output-format '{out_fmt}'. "
                 f"Use one of {', '.join(_OUTPUT_FORMATS)}."
             )
         ext = out_fmt
+        merged['output_format'] = out_fmt  # drive the CLI to match the reported ext
 
         # ── reference_file → voice-cloning reference audio (SECURITY seam). ──
         # Voice cloning always needs a reference. If the agent did not pass one,

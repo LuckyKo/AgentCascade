@@ -61,7 +61,8 @@ from pathlib import Path
 
 from .base import (
     MediaBackend, MediaRequest, MediaResult, resolve_media_timeout,
-    _project_root, is_wav_bytes, run_registered_subprocess,
+    _project_root, _is_container_bytes, transcode_wav_bytes,
+    run_registered_subprocess,
 )
 from .manifest import BackendManifest, FieldSpec
 
@@ -88,23 +89,9 @@ _FORMATS = ('wav', 'mp3', 'flac')
 _DEFAULT_FORMAT = 'mp3'
 
 
-def is_mp3_bytes(data: bytes) -> bool:
-    """True if ``data`` looks like a real MP3 (ID3v2 tag or MPEG frame sync)."""
-    if not isinstance(data, (bytes, bytearray)) or len(data) < 2:
-        return False
-    if len(data) >= 3 and bytes(data[:3]) == b'ID3':
-        return True
-    return data[0] == 0xFF and (data[1] & 0xE0) == 0xE0  # frame sync: 0xFF Ex/Fx
-
-
 def _is_audio_bytes(data: bytes, fmt: str) -> bool:
-    """Container-magic gate for the chosen output format."""
-    if fmt == 'wav':
-        return is_wav_bytes(data)
-    if fmt == 'mp3':
-        return is_mp3_bytes(data)
-    return (isinstance(data, (bytes, bytearray)) and len(data) >= 4
-            and bytes(data[:4]) == b'fLaC')
+    """Container-magic gate for the chosen output format (delegates to base)."""
+    return _is_container_bytes(data, fmt)
 
 
 def _magic_hint(fmt: str) -> str:
@@ -392,23 +379,10 @@ class AcemusicBackend(MediaBackend):
 
     @staticmethod
     def _transcode(wav_path: Path, fmt: str) -> MediaResult:
-        """Boundary transcode of the ARTIFACT: keep the source sample rate;
-        mp3 at 320 kbps CBR (matches the CLI's native FORMATS setting)."""
-        dest = wav_path.with_suffix('.' + fmt)
-        cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-i', str(wav_path)]
-        if fmt == 'mp3':
-            cmd += ['-c:a', 'libmp3lame', '-b:a', '320k']
-        cmd.append(str(dest))
-        proc = subprocess.run(cmd, capture_output=True)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"ffmpeg transcode to {fmt} failed: "
-                f"{(proc.stderr or b'').decode('utf-8', 'replace')[-300:]}"
-            )
-        audio = dest.read_bytes()
-        if not _is_audio_bytes(audio, fmt):
-            raise RuntimeError(
-                f"transcoded output is not a valid {fmt.upper()}: {dest}"
-            )
+        """Boundary transcode of the ARTIFACT via the shared ``base.transcode_wav_bytes``
+        helper (ffmpeg WAV -> ``fmt`` at 320k CBR, source sample rate preserved). Kept as
+        a thin wrapper so acemusic's old-CLI fallback path + ``meta['transcoded']`` flag
+        stay intact while the encoder itself lives once in base."""
+        audio = transcode_wav_bytes(wav_path, fmt)
         return MediaResult(data=audio, ext=fmt,
                            meta={'bytes': len(audio), 'transcoded': True})

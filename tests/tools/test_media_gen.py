@@ -569,8 +569,40 @@ class TestChatterboxBackendWiring:
                 ChatterboxBackend().preflight(req)
         assert 'Unsupported output-format' in str(e.value)
 
+    def test_format_override_aliases_to_ext(self, chatterbox_cfg):
+        # BUG_0558: the cross-backend 'format' override must drive prepared['ext']
+        # (and the CLI's --output-format) even though chatterbox historically only
+        # knew the legacy 'output_format' key. A config baseline naming mp3 proves
+        # the per-call 'format' wins.
+        cfg, py, cli, ref = chatterbox_cfg
+        for fmt in ('wav', 'mp3'):
+            req = MediaRequest(media_type='', backend_id='chatterbox', config_name=None,
+                              prompt='x', negative_prompt='', config=cfg, agent_pool=None,
+                              reference_file=str(ref), overrides={'format': fmt})
+            with patch('agent_cascade.tools.media_backends.chatterbox._resolve_tts_config',
+                       return_value={'output_format': 'mp3'}), \
+                  patch('agent_cascade.tools.media_backends.chatterbox.resolve_tool_path',
+                        return_value=ref):
+                ChatterboxBackend().preflight(req)
+            assert req.prepared['ext'] == fmt
+            # argv must encode the SAME container, else run() rejects the bytes.
+            assert f'--output-format={fmt}' in req.prepared['argv']
 
-# ── VRAM ordering invariants V1-V9 ───────────────────────────────────────────
+    def test_format_override_rejects_unsupported(self, chatterbox_cfg):
+        # An unsupported container handed to the 'format' alias is rejected in
+        # preflight (before any subprocess), same contract as the legacy key.
+        cfg, py, cli, ref = chatterbox_cfg
+        req = MediaRequest(media_type='', backend_id='chatterbox', config_name=None,
+                          prompt='x', negative_prompt='', config=cfg, agent_pool=None,
+                          reference_file=str(ref), overrides={'format': 'flac'})
+        with patch('agent_cascade.tools.media_backends.chatterbox._resolve_tts_config',
+                   return_value={'output_format': 'mp3'}), \
+              patch('agent_cascade.tools.media_backends.chatterbox.resolve_tool_path',
+                    return_value=ref):
+            with pytest.raises(RuntimeError) as e:
+                ChatterboxBackend().preflight(req)
+        assert 'Unsupported output-format' in str(e.value) and 'flac' in str(e.value)
+
 
 class TestMediaGenVRAM:
     def test_vram_order_save_unload_run_restore(self, sdcpp_cfg):

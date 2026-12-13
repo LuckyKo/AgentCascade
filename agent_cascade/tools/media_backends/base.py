@@ -204,6 +204,77 @@ def is_wav_bytes(data: bytes) -> bool:
             and bytes(data[:4]) == RIFF_MAGIC and bytes(data[8:12]) == WAVE_MAGIC)
 
 
+def is_mp3_bytes(data: bytes) -> bool:
+    """True if ``data`` looks like a real MP3 (ID3v2 tag or MPEG frame sync)."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 2:
+        return False
+    if len(data) >= 3 and bytes(data[:3]) == b'ID3':
+        return True
+    return data[0] == 0xFF and (data[1] & 0xE0) == 0xE0  # frame sync: 0xFF Ex/Fx
+
+
+def _is_container_bytes(data: bytes, fmt: str) -> bool:
+    """Container-magic gate for an audio output format (wav / mp3 / flac).
+
+    Single source of truth for the three audio containers the backends can emit,
+    so the native writers and the ffmpeg transcode never disagree on what "valid"
+    means (BUG_0558).
+    """
+    if fmt == 'wav':
+        return is_wav_bytes(data)
+    if fmt == 'mp3':
+        return is_mp3_bytes(data)
+    if fmt == 'flac':
+        return (isinstance(data, (bytes, bytearray)) and len(data) >= 4
+                and bytes(data[:4]) == b'fLaC')
+    return False
+
+
+def transcode_wav_bytes(wav_path, dest_suffix: str) -> bytes:
+    """ffmpeg WAV -> ``.<dest_suffix>`` at 320k CBR; return the transcoded bytes.
+
+    Mirrors acemusic's boundary transcode exactly: ``-y -loglevel error -i <src>
+    [-c:a libmp3lame -b:a 320k] <dest>`` (the bit-rate guard is the acemusic CBR
+    parity, R5). Writes ``dest`` next to ``wav_path``, reads it back, validates the
+    container magic via ``_is_container_bytes``, then unlinks ``dest`` (best-effort):
+    ``media_gen`` only unlinks ``prepared['out_path']`` (the source WAV), so a
+    sibling ``.mp3`` left here would leak.
+
+    A missing ffmpeg raises a friendly ``RuntimeError`` (BUG_0558 R1) rather than
+    propagating ``FileNotFoundError`` — acemusic inherits this via ``_transcode``.
+    """
+    wav_path = Path(wav_path)
+    dest = wav_path.with_suffix('.' + dest_suffix)
+    cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-i', str(wav_path)]
+    if dest_suffix == 'mp3':
+        cmd += ['-c:a', 'libmp3lame', '-b:a', '320k']
+    cmd.append(str(dest))
+    try:
+        proc = subprocess.run(cmd, capture_output=True)
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f'{dest_suffix} output requires ffmpeg on PATH') from exc
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg transcode to {dest_suffix} failed: "
+            f"{(proc.stderr or b'').decode('utf-8', 'replace')[-300:]}"
+        )
+    try:
+        audio = dest.read_bytes()
+        if not _is_container_bytes(audio, dest_suffix):
+            raise RuntimeError(
+                f"transcoded output is not a valid {dest_suffix.upper()}: {dest}"
+            )
+    finally:
+        # Best-effort self-clean on EVERY path (valid, invalid, read-error): media_gen
+        # only unlinks the source WAV (prepared['out_path']), never this sibling dest.
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+    return audio
+
+
 @dataclass
 class MediaRequest:
     """A normalised, backend-agnostic generation request.
