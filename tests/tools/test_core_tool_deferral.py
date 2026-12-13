@@ -77,22 +77,21 @@ def test_deferred_tools_constant_matches_ticket():
     assert set(dna.DEFERRED_TOOLS) <= set(dna.AVAILABLE_TOOLS)
 
 
-def test_resolver_disabled_filter_and_ui_union():
-    assert deferred_core_tools('t', 'coder', None, disabled={'calculate'}) == ALL_DEFERRED - {'calculate'}
-    pool = _Pool(ui={('t', 'coder'): {'media_gen'}})
-    # No explicit disabled -> resolver falls back to the live UI union.
-    assert deferred_core_tools('t', 'coder', pool) == ALL_DEFERRED - {'media_gen'}
+def test_resolver_disabled_filter():
+    assert deferred_core_tools('t', 'coder', disabled={'calculate'}) == ALL_DEFERRED - {'calculate'}
+    # The caller-resolved disabled set is used verbatim (no pool/UI fallback exists).
+    assert deferred_core_tools('t', 'coder', disabled={'media_gen'}) == ALL_DEFERRED - {'media_gen'}
 
 
 def test_resolver_protected_and_hidden_never_deferred(monkeypatch):
     monkeypatch.setattr(dna, 'DEFERRED_TOOLS', ['tool_search', 'list_agents', 'calculate'])
-    assert deferred_core_tools('t', 'coder', None, disabled=set()) == frozenset({'calculate'})
+    assert deferred_core_tools('t', 'coder', disabled=set()) == frozenset({'calculate'})
 
 
 def test_resolver_kill_switch_env_off(monkeypatch):
     monkeypatch.setenv('AGENT_CASCADE_DEFERRED_CORE_TOOLS', '0')
     tool_deferral._reset_env_cache()
-    assert deferred_core_tools('t', 'coder', None, disabled=set()) == frozenset()
+    assert deferred_core_tools('t', 'coder', disabled=set()) == frozenset()
 
 
 def test_is_deferred_tool_union():

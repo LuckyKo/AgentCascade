@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Optional
 from agent_cascade.log import logger
 from agent_cascade.prompts.dna import TOOL_METADATA
 from agent_cascade.tools.base import BaseTool, register_tool
+from agent_cascade.tools.tool_deferral import CATALOG_DESC_LEN
 
 # ── JSON result envelope (F2: AC tools return a str; the re-derivation parse target) ──
 # ``call()`` returns human text followed by one trailing line that is valid JSON.
@@ -61,7 +62,9 @@ TRUNCATED_KEY = 'truncated'
 # Total tools shown in a catalog listing before it is marked truncated.
 _CATALOG_MAX = 50
 # Max chars of each tool's one-line (first-line) description in the catalog listing.
-_CATALOG_DESC_LEN = 120
+# SSoT lives in tool_deferral alongside truncate_catalog_desc; alias kept for the
+# test/session imports that reference this module's name.
+_CATALOG_DESC_LEN = CATALOG_DESC_LEN
 
 # ── BM25 parameters (port of pi durable/src/search.ts) ──
 _K1 = 1.2
@@ -246,16 +249,14 @@ class ToolSearch(BaseTool):
         tools group under the synthetic ``core`` key. ``desc`` is the description's first line
         truncated to ``_CATALOG_DESC_LEN`` chars (``…`` appended when cut); empty desc → empty
         string, and the message formatter omits the ``: desc`` suffix."""
-        from agent_cascade.tools.tool_deferral import is_deferred_tool
+        from agent_cascade.tools.tool_deferral import is_deferred_tool, truncate_catalog_desc
         entries = []
         for name, tool in func_map.items():
             if not is_deferred_tool(name, deferred_core=deferred_core):
                 continue
             function = getattr(tool, 'function', None) or {}
             description = function.get('description', '') or ''
-            first_line = description.splitlines()[0].strip() if description else ''
-            desc = (first_line if len(first_line) <= _CATALOG_DESC_LEN
-                    else first_line[:_CATALOG_DESC_LEN] + '…')
+            desc = truncate_catalog_desc(description)
             group = 'core' if name in deferred_core else name.split(_NAME_SEP)[0]
             entries.append({'name': name, 'server': group, 'desc': desc})
         return entries
@@ -315,7 +316,7 @@ class ToolSearch(BaseTool):
         _ts_name, _ts_type = agent_identity(template, instance)
         _ts_pool = getattr(kwargs.get('agent_obj'), 'pool', None)
         deferred_core = deferred_core_tools(
-            _ts_name, _ts_type, _ts_pool,
+            _ts_name, _ts_type,
             disabled=_resolve_effective_disabled_tools(template, instance, _ts_pool))
 
         if not query.strip():

@@ -77,8 +77,8 @@ def agent_identity(template, instance=None) -> tuple[str, str]:
     return agent_name, agent_type
 
 
-def deferred_core_tools(agent_name: str = '', agent_type: str = '', pool=None, *,
-                        disabled=None) -> frozenset[str]:
+def deferred_core_tools(agent_name: str = '', agent_type: str = '', *,
+                        disabled) -> frozenset[str]:
     """Effective per-agent set of deferred core tools.
 
     ``dna.DEFERRED_TOOLS`` minus this agent's disabled tools minus the PROTECTED set
@@ -88,12 +88,9 @@ def deferred_core_tools(agent_name: str = '', agent_type: str = '', pool=None, *
     Args:
         agent_name: Template/display name of the agent.
         agent_type: Agent type/class token.
-        pool: Optional AgentPool — used only as the disabled source when ``disabled``
-              is not supplied (reads the live UI per-agent map).
-        disabled: Optional already-resolved disabled set for the agent. When given, it
-              is used verbatim so the three consumers stay in lockstep with the
-              enforcement gate (the offer path passes its own resolved set). When None,
-              falls back to the pool's live UI-disabled map (for lightweight UI callers).
+        disabled: REQUIRED already-resolved disabled set for the agent, used verbatim so
+              the three consumers stay in lockstep with the enforcement gate (each caller
+              resolves it via its own path and passes it explicitly).
 
     Returns:
         A frozenset of core tool names eligible for deferral (before func_map scoping —
@@ -108,9 +105,6 @@ def deferred_core_tools(agent_name: str = '', agent_type: str = '', pool=None, *
         return frozenset()
 
     from agent_cascade.constants import HIDDEN_OFFERED_TOOLS
-
-    if disabled is None:
-        disabled = _disabled_from_pool_ui(agent_name, agent_type, pool)
 
     for name in DEFERRED_TOOLS:
         if name in PROTECTED_DEFERRED_TOOLS or name in HIDDEN_OFFERED_TOOLS:
@@ -133,15 +127,18 @@ def deferred_core_tools(agent_name: str = '', agent_type: str = '', pool=None, *
     )
 
 
-def _disabled_from_pool_ui(agent_name: str, agent_type: str, pool) -> set:
-    """Live per-class UI-disabled set (the ``pool._ui_disabled_tools`` view).
+CATALOG_DESC_LEN = 120
 
-    Used only when ``deferred_core_tools`` is called without a pre-resolved ``disabled``
-    (UI/legacy views). The three load-bearing consumers pass their own resolved set.
+
+def truncate_catalog_desc(desc: str, limit: int = CATALOG_DESC_LEN) -> str:
+    """First line of ``desc``, truncated to ``limit`` chars with ``…`` appended when cut.
+
+    Single boundary convention for both catalog renderers (tool_search's catalog mode and
+    the resources-block deferred-core listing): keep ``desc[:limit]`` and append ``…`` —
+    a cut description is ``limit + 1`` chars total.
     """
-    if pool is None or not hasattr(pool, 'get_ui_disabled_tools_for_agent'):
-        return set()
-    return set(pool.get_ui_disabled_tools_for_agent(agent_name, agent_type) or [])
+    first_line = desc.splitlines()[0].strip() if desc else ''
+    return first_line if len(first_line) <= limit else first_line[:limit] + '…'
 
 
 def is_deferred_tool(name: str, *, deferred_core) -> bool:

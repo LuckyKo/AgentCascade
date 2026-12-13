@@ -280,7 +280,7 @@ def _get_active_functions_from_template(template, instance=None, pool=None) -> l
     if 'tool_search' in func_map and 'tool_search' not in disabled:
         from agent_cascade.tools.tool_deferral import deferred_core_tools, agent_identity
         agent_name, agent_type = agent_identity(template, instance)
-        deferred_core = deferred_core_tools(agent_name, agent_type, pool, disabled=disabled)
+        deferred_core = deferred_core_tools(agent_name, agent_type, disabled=disabled)
 
     # Deferral-aware assembly (single source of truth for the offered set): sorted core
     # first (unchanged -> stable prefix) + this instance's discovered tail in discovery
@@ -749,21 +749,17 @@ def _build_resources_block(pool, template, instance=None) -> str:
     # disabled set the offer path uses, intersected with this template's function_map.
     # Stable across turns — derived from DEFERRED_TOOLS minus disabled, never from
     # per-instance unlock state (a mid-session unlock must not re-shrink the list).
-    from agent_cascade.tools.tool_deferral import agent_identity, deferred_core_tools
+    from agent_cascade.tools.tool_deferral import agent_identity, deferred_core_tools, truncate_catalog_desc
     _dc_name, _dc_type = agent_identity(template, instance)
     _deferred_names = sorted(
         set(template.function_map) & deferred_core_tools(
-            _dc_name, _dc_type, pool,
+            _dc_name, _dc_type,
             disabled=_resolve_effective_disabled_tools(template, instance, pool)))
     if _deferred_names and can_use_tool_search:
-        from agent_cascade.tools.search_tools.tool_search import _CATALOG_DESC_LEN
         content_parts.append(available_deferred_core_header)
         for name in _deferred_names:
             desc = (template.function_map[name].function.get('description', '') or '').strip()
-            first_line = desc.splitlines()[0] if desc else ''
-            if len(first_line) > _CATALOG_DESC_LEN:
-                first_line = first_line[:_CATALOG_DESC_LEN - 1] + '…'
-            content_parts.append(f"- **{name}**: {first_line}\n")
+            content_parts.append(f"- **{name}**: {truncate_catalog_desc(desc)}\n")
 
     # The '## AVAILABLE AGENTS' header is not decoration — it is the SECTION ANCHOR the
     # placement engine (turn_setup.upsert_section / has_section) uses to find and update
