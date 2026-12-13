@@ -67,6 +67,18 @@ CONTAINER_WATCHDOG_TIMEOUT = int(os.getenv('M6_CODE_INTERPRETER_WATCHDOG_TIMEOUT
 # silence kill as a 120s wall-clock timeout.
 IOPUB_IDLE_TIMEOUT = int(os.getenv('M6_CODE_INTERPRETER_IOPUB_IDLE_TIMEOUT', '30'))
 
+
+def _inactivity_kill_error() -> str:
+    """Canonical inactivity-kill ERROR surfaced when the kernel watchdog reaps a kernel
+    (BUG_0562). Single-sourced so the two `_execute_code` kill branches stay in sync.
+    NOTE: `call()`'s user-facing variant (adds a "Please try again." CTA and says
+    "code_interpreter call") is kept separate on purpose — merging it here would change
+    its wording, so it is intentionally NOT routed through this helper.
+    """
+    return (f'ERROR: The code interpreter kernel was terminated due to '
+            f'inactivity (no response for {CONTAINER_WATCHDOG_TIMEOUT} seconds). '
+            f'The next call will start a fresh kernel.')
+
 # Resource limits for Docker containers (configurable via env vars)
 CONTAINER_MEMORY_LIMIT = os.getenv('M6_CODE_INTERPRETER_CONTAINER_MEMORY', '2g')
 CONTAINER_CPU_LIMIT = float(os.getenv('M6_CODE_INTERPRETER_CONTAINER_CPUS', '2.0'))
@@ -1447,6 +1459,9 @@ class CodeInterpreter(BaseToolWithFileAccess):
                 logger.warning(f"Code interpreter execution failed because the kernel was killed "
                                f"by the watchdog (inactive for {CONTAINER_WATCHDOG_TIMEOUT}s). "
                                f"Original error: {e}")
+                # Deliberate user-facing variant of `_inactivity_kill_error()` (adds a
+                # "Please try again." CTA and says "code_interpreter call"). Kept separate
+                # on purpose — routing it through the helper would change its wording.
                 return (f'ERROR: Code interpreter kernel was terminated due to inactivity '
                         f'(no response for {CONTAINER_WATCHDOG_TIMEOUT} seconds). '
                         f'The next code_interpreter call will start a fresh kernel. '
@@ -2309,10 +2324,7 @@ class CodeInterpreter(BaseToolWithFileAccess):
                 # accumulator) so the caller sees it. A dead `text` store here was
                 # silently dropped by the break (skipping the `if text: result += …`
                 # below), masking the kill as an empty 'Finished execution.' — BUG_0562.
-                result = (f'ERROR: The code interpreter kernel was terminated due to '
-                          f'inactivity (no response for {CONTAINER_WATCHDOG_TIMEOUT} seconds). '
-                          f'The next call will start a fresh kernel.')
-                finished = True
+                result = _inactivity_kill_error()
                 break
 
             # Check overall wall-clock budget at the top of each iteration
@@ -2340,10 +2352,7 @@ class CodeInterpreter(BaseToolWithFileAccess):
                     # Surface the inactivity ERROR in `result` (overwriting the partial
                     # accumulator) — a dead `text` store here was dropped by the break
                     # (BUG_0562).
-                    result = (f'ERROR: The code interpreter kernel was terminated due to '
-                              f'inactivity (no response for {CONTAINER_WATCHDOG_TIMEOUT} seconds). '
-                              f'The next call will start a fresh kernel.')
-                    finished = True
+                    result = _inactivity_kill_error()
                     break
 
                 msg_type = msg['msg_type']
