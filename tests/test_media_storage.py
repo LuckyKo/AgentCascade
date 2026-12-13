@@ -56,8 +56,8 @@ class TestSaveImageToMedia:
             result = save_image_to_media(tmp_path, source_name='test_file')
             self._track(result)
 
-            # Verify output is a valid .jpg file
-            assert result.endswith('.jpg'), f"Expected .jpg extension, got: {result}"
+            # Verify output is a valid .png file
+            assert result.endswith('.png'), f"Expected .png extension, got: {result}"
             assert Path(result).exists(), f"Saved file does not exist: {result}"
 
             # Verify it's in the instance-aware media/images/ directory
@@ -71,9 +71,9 @@ class TestSaveImageToMedia:
             assert '\\' not in result, f"Path should not contain backslashes: {result}"
             assert os.path.isabs(result), f"Path should be absolute: {result}"
 
-            # Verify it's a valid JPEG
+            # Verify it's a valid PNG
             with Image.open(result) as loaded:
-                assert loaded.format == 'JPEG', f"Not a valid JPEG: {loaded.format}"
+                assert loaded.format == 'PNG', f"Not a valid PNG: {loaded.format}"
         finally:
             Path(tmp_path).unlink(missing_ok=True)
 
@@ -90,10 +90,10 @@ class TestSaveImageToMedia:
         result = save_image_to_media(img_bytes, source_name='test_bytes')
         self._track(result)
 
-        assert result.endswith('.jpg')
+        assert result.endswith('.png')
         assert Path(result).exists()
         with Image.open(result) as loaded:
-            assert loaded.format == 'JPEG'
+            assert loaded.format == 'PNG'
 
     def test_save_from_bytesio(self):
         """save_image_to_media() with BytesIO input."""
@@ -107,7 +107,7 @@ class TestSaveImageToMedia:
         result = save_image_to_media(buf, source_name='test_bytesio')
         self._track(result)
 
-        assert result.endswith('.jpg')
+        assert result.endswith('.png')
         assert Path(result).exists()
 
     def test_resize_large_image(self):
@@ -158,7 +158,7 @@ class TestSaveImageToMedia:
         self._track(result)
 
         with Image.open(result) as loaded:
-            assert loaded.mode == 'RGB', f"Expected RGB mode, got {loaded.mode}"
+            assert loaded.mode in ('RGB', 'RGBA'), f"Expected RGB/RGBA mode, got {loaded.mode}"
 
     def test_invalid_corrupt_image_bytes(self):
         """Invalid/corrupt image bytes should raise MediaStorageError."""
@@ -178,21 +178,10 @@ class TestSaveImageToMedia:
         """Image exceeding max_file_size_mb limit should raise MediaStorageError."""
         from agent_cascade.utils.media_utils import MediaStorageError, save_image_to_media
 
-        # Create a moderately sized image with noise pattern that doesn't compress well.
-        # Using PIL's ImageDraw to create a checkerboard-like pattern is much faster
-        # than generating millions of random pixels.
-        width, height = 2000, 2000
-        img = Image.new('RGB', (width, height))
-
-        # Draw alternating colored pixels (noise) - creates poor JPEG compression
-        from PIL import ImageDraw
-        draw = ImageDraw.Draw(img)
-        for y in range(0, height, 2):
-            color1 = (255, 0, 0) if y // 4 % 2 == 0 else (0, 255, 0)
-            color2 = (0, 0, 255) if y // 4 % 2 == 0 else (255, 255, 0)
-            draw.rectangle([0, y, width - 1, y + 1], fill=color1)
-            draw.rectangle([0, y + 1, width - 1, y + 2], fill=color2)
-
+        # Random-noise pixels are incompressible, so the PNG encoding stays large
+        # enough to trip the size limit regardless of the resize step.
+        width, height = 512, 512
+        img = Image.frombytes('RGB', (width, height), os.urandom(width * height * 3))
         buf = io.BytesIO()
         img.save(buf, format='PNG')
         img_bytes = buf.getvalue()
@@ -232,10 +221,10 @@ class TestSaveImageFromDataUri:
         result = save_image_from_data_uri(data_uri)
         self._track(result)
 
-        assert result.endswith('.jpg')
+        assert result.endswith('.png')
         assert Path(result).exists()
         with Image.open(result) as loaded:
-            assert loaded.format == 'JPEG'
+            assert loaded.format == 'PNG'
 
     def test_valid_jpeg_data_uri(self):
         """save_image_from_data_uri() with valid JPEG data URI."""
@@ -250,7 +239,7 @@ class TestSaveImageFromDataUri:
         result = save_image_from_data_uri(data_uri)
         self._track(result)
 
-        assert result.endswith('.jpg')
+        assert result.endswith('.png')
         assert Path(result).exists()
 
     def test_invalid_data_uri_no_data_prefix(self):
@@ -612,7 +601,7 @@ class TestParseMultimodalContent:
         # Verify it's a path, not the original data URL
         assert not image_value.startswith('data:'), \
             f"Image should be a path, not data URI: {image_value[:50]}"
-        assert image_value.endswith('.jpg'), f"Expected .jpg path: {image_value}"
+        assert image_value.endswith('.png'), f"Expected .png path: {image_value}"
         assert Path(image_value).exists(), f"Media file should exist on disk: {image_value}"
 
         self._track(image_value)
@@ -704,7 +693,7 @@ class TestParseMultimodalContent:
             img_val = item['image']
             assert not img_val.startswith('data:'), \
                 f"Image {i+1} should be a path, got data URI: {img_val[:50]}"
-            assert img_val.endswith('.jpg'), f"Image {i+1} should be .jpg path: {img_val}"
+            assert img_val.endswith('.png'), f"Image {i+1} should be .png path: {img_val}"
             assert Path(img_val).exists(), f"Image {i+1} media file should exist: {img_val}"
             self._track(img_val)
 
@@ -864,7 +853,7 @@ class TestViewImageIntegration:
             # Verify it's a path, not base64 data URL
             assert not image_value.startswith('data:'), \
                 f"Image should be a path, not base64 data URL: {image_value[:50]}"
-            assert image_value.endswith('.jpg'), f"Expected .jpg path: {image_value}"
+            assert image_value.endswith('.png'), f"Expected .png path: {image_value}"
 
             # Verify the media file actually exists on disk
             assert Path(image_value).exists(), f"Media file should exist on disk: {image_value}"
