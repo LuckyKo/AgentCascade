@@ -301,12 +301,16 @@ def _drive_member(pool, name: str, snap, *, ui_cfg=None,
             # FRESH verdict (the server-side approval loop drives it — A2 popped
             # the stale one at capture).
             if op.get('name') and op.get('function_id'):
-                _redispatch_pending_tool(pool, inst, {
+                # BUG_0566: honour _redispatch_pending_tool's documented bool contract
+                # (False on failure so the caller falls back to the re-drive-only path).
+                # A re-dispatch failure must NOT force a kick: captured-IDLE members fall
+                # through to the idle guard below (stay parked), while genuine
+                # mid-turn members still kick via that state leg.
+                kicked = _redispatch_pending_tool(pool, inst, {
                     'name': op.get('name'),
                     'function_id': op.get('function_id'),
                     'arguments': op.get('arguments'),
                 })
-                kicked = True
             else:
                 # Malformed op: consumed below (resolved_on_restore) but never
                 # re-dispatched — log it so the op loss is not silent.

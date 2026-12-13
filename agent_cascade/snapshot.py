@@ -951,11 +951,36 @@ def _capture_instance(
             if not state.get('is_terminated'):
                 state['state'] = 'IDLE'
         else:
-            park_state = (ParkState.REISSUE.value
-                          if pending_op_ledger
-                          or _conversation_ends_dangling(instance)
-                          or getattr(instance, '_park_state_before', None) is not None
-                          else ParkState.IDLE_PARKED.value)
+            # BUG_0566: REISSUE must be gated on a mid-turn-at-capture signal — the mere
+            # presence of a pending-op ledger is NOT a resume signal. _find_open_tool_calls
+            # scans the WHOLE conversation, so a quiescent IDLE member carrying one stale
+            # orphan tool-call (a lost FUNCTION-result record) yielded a single async_tool
+            # op and was misclassified REISSUE — then re-driven on boot-restore, violating
+            # the design (only RUNNING members auto-continue; an IDLE member stays idle).
+            # A genuine mid-turn signal is: the park barrier stamp (_park_state_before), a
+            # dangling conversation tail (a committed-but-unfinished turn), OR a pending op
+            # on a member whose captured state was itself mid-turn. The stamp and dangling
+            # legs stay unconditional, so stamped leaves / blocked parents keep deriving
+            # REISSUE byte-for-byte (running->auto-continue preserved). A pinned running
+            # member whose in-flight call_agent was trimmed (skill-advisor) has a clean
+            # tail + empty ledger + no stamp, so it stays IDLE_PARKED as before.
+            _mid_state = state['state'] in ('RUNNING', 'SLEEPING', 'COMPLETING')
+            _stamped = getattr(instance, '_park_state_before', None) is not None
+            if _stamped or _conversation_ends_dangling(instance) or (
+                    pending_op_ledger and _mid_state):
+                park_state = ParkState.REISSUE.value
+            else:
+                park_state = ParkState.IDLE_PARKED.value
+                if pending_op_ledger:
+                    # Demoted to quiescent: drop the stale async_tool ops left by the
+                    # whole-conversation scan. Phase 5f's killed-close (restore side) is
+                    # SKIPPED whenever an async_tool op survives — so a leftover op would
+                    # keep the orphan open and 400 the next LLM call. Clearing it lets the
+                    # orphan close normally with a standard killed-result on restore.
+                    pending_op_ledger = [
+                        op for op in pending_op_ledger
+                        if not (isinstance(op, dict) and op.get('kind') == 'async_tool')
+                    ]
 
     return InstanceSnapshot(
         identity=identity,
