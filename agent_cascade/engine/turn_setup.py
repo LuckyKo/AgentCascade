@@ -14,15 +14,12 @@ import hashlib
 from typing import List, Optional
 
 from agent_cascade.agent_instance import AgentInstance
-from agent_cascade.engine.helpers import (_build_resources_block, _build_session_metadata,
+from agent_cascade.engine.helpers import (_build_resources_block,
                                           _collect_enabled_mcp_lines)
 from agent_cascade.engine.system_prompt import (SECTION_ACTIVE_SKILLS, SECTION_AVAILABLE_AGENTS,
-                                                SECTION_SESSION_METADATA,
-                                                SECTION_TRUST_BOUNDARY as _TRUST_BOUNDARY_HEADING,
+                                                build_instance_system_prompt,
                                                 build_trust_boundary_line as _build_trust_boundary_line,  # noqa: F401
-                                                build_trust_boundary_section, has_section,
-                                                insert_after_identity, insert_before_section,
-                                                upsert_section)
+                                                has_section, insert_before_section, upsert_section)
 from agent_cascade.llm.schema import SYSTEM, USER, Message
 from agent_cascade.log import logger
 from agent_cascade import settings
@@ -259,11 +256,13 @@ class TurnSetupMixin:
     def _refresh_system_prompt(self, instance: AgentInstance, inst_name: str,
                                conv: List[Message], template) -> None:
         """Refresh identity, session metadata, resources, and skills in conv[0]."""
-        # BUG_0450: refresh the runtime wrapper flag (SOLE writer via the helper above) and
-        # use the resolved value to gate the conv[0] trust-boundary line. The caller also
-        # calls the helper above the working-set cache gate so warm-cache turns still update
-        # the flag that _wrap_untrusted reads.
-        _effective_untrusted = self._refresh_untrusted_wrapper_runtime()
+        # BUG_0450: refresh the runtime wrapper flag (SOLE writer via the helper below). The
+        # conv[0] trust-boundary section is gated by build_instance_system_prompt (which
+        # resolves the same env-override-then-pool-setting flag), so the value is no longer
+        # bound here — only the flag that _wrap_untrusted reads on user messages needs the
+        # explicit refresh. The caller also calls the helper above the working-set cache gate
+        # so warm-cache turns still update it.
+        self._refresh_untrusted_wrapper_runtime()
 
         # P7: System prompt injection for ALL agents (not just root)
         # Inject identity, session metadata, available resources, and argument
@@ -330,67 +329,39 @@ class TurnSetupMixin:
                     if re.search(pattern, m0_content):
                         m0_content = re.sub(pattern, f"You are {inst_name}.", m0_content, count=1)
 
-                    # 3. Inject/update available resources (the agent-class registry
-                    # plus the cache-pool note). The "## AVAILABLE AGENTS" registry is
-                    # a STABLE section (the class list rarely changes), not a volatile
-                    # one, so its FIRST-injection runs unconditionally — the same
-                    # idempotent self-heal as the identity rewrite above. A restored or
-                    # swapped-in prompt that predates the block would otherwise never
-                    # receive it, leaving the agent with no class registry from which to
-                    # delegate. _build_resources_block is a pure function, so the block
-                    # is computed once here regardless of freeze state, and presence is
-                    # captured BEFORE any injection so the gated refresh below can tell a
-                    # just-injected block from a pre-existing one.
-                    resources_block = _build_resources_block(self.pool, template, instance)
-                    had_resources_block = has_section(m0_content, SECTION_AVAILABLE_AGENTS)
-                    if resources_block and not had_resources_block:
-                        # Legacy migration: strip the old "--- CURRENT AVAILABLE
-                        # RESOURCES" block from sessions that predate the
-                        # "## AVAILABLE AGENTS" format.
-                        if '--- CURRENT AVAILABLE RESOURCES' in m0_content:
-                            escaped_old = re.escape('--- CURRENT AVAILABLE RESOURCES')
-                            old_pattern = escaped_old + r'.*?(?=\n\n(?:#{1,6}|---)|\Z)'
-                            m0_content = re.sub(old_pattern, '', m0_content, count=1, flags=re.DOTALL)
+                    # 2, 3b, 4. Rebuild or self-heal. On a NOT-frozen prompt we rebuild the
+                    # FULL conv[0] from live sources via the single builder so creation, soul
+                    # refresh, chapter rotation and this per-turn refresh are byte-identical
+                    # (identity, Session Metadata, AVAILABLE AGENTS, Active Skills and the
+                    # trust boundary all re-derived live; rebuilding from scratch also drops
+                    # any legacy injected junk). On a FROZEN prompt only the idempotent
+                    # identity rewrite (step 1) and the one-time AVAILABLE AGENTS
+                    # first-injection run — regenerating the volatile sections would change the
+                    # KV cache prefix and force a full re-prefill of the restored context.
+                    if sys_prompt_frozen:
+                        # Frozen self-heal: the "## AVAILABLE AGENTS" registry is a STABLE
+                        # section (the class list rarely changes), so its FIRST-injection runs
+                        # on a frozen prompt too — a restored or swapped-in prompt that predates
+                        # the block would otherwise never receive it, leaving the agent with no
+                        # class registry from which to delegate.
+                        resources_block = _build_resources_block(self.pool, template, instance)
+                        if resources_block and not has_section(m0_content, SECTION_AVAILABLE_AGENTS):
+                            # Legacy migration: strip the old "--- CURRENT AVAILABLE
+                            # RESOURCES" block from sessions that predate the
+                            # "## AVAILABLE AGENTS" format.
+                            if '--- CURRENT AVAILABLE RESOURCES' in m0_content:
+                                escaped_old = re.escape('--- CURRENT AVAILABLE RESOURCES')
+                                old_pattern = escaped_old + r'.*?(?=\n\n(?:#{1,6}|---)|\Z)'
+                                m0_content = re.sub(old_pattern, '', m0_content, count=1, flags=re.DOTALL)
 
-                        # First injection: resources precede ## Active Skills in the
-                        # canonical order. insert_before_section falls back to appending
-                        # when no skills block exists yet.
-                        m0_content = upsert_section(
-                            m0_content, SECTION_AVAILABLE_AGENTS, resources_block,
-                            insert=lambda c, s: insert_before_section(c, s, SECTION_ACTIVE_SKILLS))
-
-                    # 2, 4 + refresh. VOLATILE operations - gated by freeze for
-                    # KV-prefix preservation. Skip entirely on a frozen prompt:
-                    # regenerating session metadata / refreshing the resource block /
-                    # the trust boundary would change the KV cache prefix and force a
-                    # full re-prefill of the restored context.
-                    if not sys_prompt_frozen:
-                        # 2. Upsert Session Metadata. Upsert (not replace-only) so a prompt
-                        # that lost the block (legacy soul refresh, restored prompt) heals;
-                        # the byte-identical early-out preserves the KV-cache prefix.
-                        meta_block = _build_session_metadata(self.pool, instance)
-                        if meta_block:
+                            # First injection: resources precede ## Active Skills in the
+                            # canonical order. insert_before_section falls back to appending
+                            # when no skills block exists yet.
                             m0_content = upsert_section(
-                                m0_content, SECTION_SESSION_METADATA, meta_block,
-                                insert=insert_after_identity)
-
-                        # 3b. Refresh an EXISTING resource block with fresh data (handles
-                        # dynamic tool changes). Only when the block was already present
-                        # BEFORE the first-injection above; re-stamping a just-injected
-                        # block would be a redundant no-op. The section boundary is the
-                        # next KNOWN section, so the block's own "### Advanced Feature"
-                        # sub-heading is preserved instead of duplicated.
-                        if resources_block and had_resources_block:
-                            m0_content = upsert_section(
-                                m0_content, SECTION_AVAILABLE_AGENTS, resources_block)
-
-                        # 4. Inject/update the standing trust-boundary instruction (OWASP
-                        # LLM01). Present only when the resolved wrapper flag is ON
-                        # (_effective_untrusted: env override else per-pool setting); absent
-                        # otherwise. upsert is idempotent and byte-identical (KV-cache-safe).
-                        if _effective_untrusted:
-                            m0_content = upsert_section(
-                                m0_content, _TRUST_BOUNDARY_HEADING, build_trust_boundary_section())
+                                m0_content, SECTION_AVAILABLE_AGENTS, resources_block,
+                                insert=lambda c, s: insert_before_section(c, s, SECTION_ACTIVE_SKILLS))
+                    else:
+                        m0_content = build_instance_system_prompt(self.pool, instance, template=template)
 
                     # Update the message ONLY if content actually changed
                     # (preserves LLM prefix caching)

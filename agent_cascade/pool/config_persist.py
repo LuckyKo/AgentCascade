@@ -11,11 +11,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent_cascade.agents import Assistant
-from agent_cascade.engine.system_prompt import (SECTION_ACTIVE_SKILLS,
-                                                SECTION_AVAILABLE_AGENTS,
-                                                SECTION_SESSION_METADATA,
-                                                SECTION_TRUST_BOUNDARY, apply_identity,
-                                                compose_system_prompt, extract_section,
+from agent_cascade.engine.system_prompt import (SECTION_SESSION_METADATA,
+                                                build_instance_system_prompt, extract_section,
                                                 parse_work_folders)
 from agent_cascade.log import logger
 from agent_cascade.settings_registry import LLM_CFG_PERSIST_KEYS
@@ -932,15 +929,21 @@ class ConfigPersistMixin:
         up-to-date and is left byte-identical (a no-op refresh touches nothing); when it
         differs (None for restored instances, or an older hash) conv[0] is rewritten.
 
-        The rewrite goes through the single system-prompt assembler
-        (:func:`agent_cascade.engine.system_prompt.compose_system_prompt`): the fresh soul
-        base is re-composed WITH the sections that only exist in conv[0] — Session Metadata,
-        AVAILABLE AGENTS, Active Skills and the trust boundary — copied across verbatim.
-        Writing a raw soul body instead wiped them, and the per-turn refresh could not
-        reproduce the skill bodies (it never re-injects `## Active Skills`) or re-insert a
-        missing Session Metadata block (the old replace-only primitive). The session's work
-        folders are also re-stashed on the instance so the next refresh rebuilds Session
-        Metadata from THIS session's paths, not the (possibly narrowed) live OperationManager.
+        The rewrite rebuilds the FULL conv[0] from live sources via the single builder
+        (:func:`agent_cascade.engine.system_prompt.build_instance_system_prompt`): the soul
+        base (a bespoke base is preserved) plus every injected section — Session Metadata,
+        AVAILABLE AGENTS, Active Skills and the trust boundary — are re-derived live, so a
+        refresh also propagates base-portion changes, live skill bodies and registry changes
+        to existing instances. Writing a raw soul body instead wiped the sections, and the
+        per-turn refresh could not reproduce skill bodies (it never re-injects
+        `## Active Skills`) or re-insert a missing Session Metadata block. The session's work
+        folders are re-stashed on the instance BEFORE the rebuild so the next refresh rebuilds
+        Session Metadata from THIS session's paths, not the (possibly narrowed) live
+        OperationManager.
+
+        The builder runs OUTSIDE each instance's `_compression_lock` so skill_manager's write
+        lock never nests inside it; only the in-place conv[0] write and the marker/freeze
+        updates are held under the lock (conv[1:] is never touched).
 
         The caller pairs every rewrite with a config bump (see refresh_agents), forcing a
         cache-miss rebuild on the next turn; the volatile sections are then refreshed with
@@ -975,23 +978,28 @@ class ConfigPersistMixin:
                 m0 = instance.conversation[0]
                 old_content = (m0.get('content', '') if isinstance(m0, dict)
                                else (m0.content or ''))
-                # Sections that live only in conv[0]; the fresh soul base cannot supply them.
-                metadata = extract_section(old_content, SECTION_SESSION_METADATA)
-                resources = extract_section(old_content, SECTION_AVAILABLE_AGENTS)
-                skills = extract_section(old_content, SECTION_ACTIVE_SKILLS)
-                trust = extract_section(old_content, SECTION_TRUST_BOUNDARY)
-                # Carry THIS session's work folders forward: the next per-turn refresh
-                # rebuilds Session Metadata, and must not narrow to the live OperationManager.
-                folders = parse_work_folders(metadata)
-                if folders:
-                    instance._saved_work_folders = folders
-                new_content = compose_system_prompt(
-                    apply_identity(new_soul, inst_name),
-                    metadata=metadata,
-                    resources=resources,
-                    skills=skills,
-                    trust=trust,
-                )
+            # Carry THIS session's work folders forward BEFORE the live rebuild so the next
+            # refresh rebuilds Session Metadata from THIS session's paths, not a narrowed live
+            # OperationManager. The Session Metadata block is the only source of those paths.
+            folders = parse_work_folders(extract_section(old_content, SECTION_SESSION_METADATA))
+            if folders:
+                instance._saved_work_folders = folders
+            # Rebuild the FULL conv[0] from live sources via the single builder, OUTSIDE the
+            # compression lock so on this (refresh) path skill_manager's _write_lock never nests
+            # inside it (BUG_0568; the chapter-rotation path in compression/core.py is the
+            # documented bounded _compression_lock -> _write_lock nesting exception).
+            # Every section is re-derived live (base — incl. a bespoke base — metadata,
+            # resources, skills, trust), so a soul refresh propagates base-portion changes,
+            # live skill bodies and registry changes to existing instances.
+            new_content = build_instance_system_prompt(self, instance, template=template)
+            if not new_content:
+                # Empty rebuild (soul-less template with no bespoke base): leave conv[0] and its
+                # marker untouched so the next refresh retries rather than blanking it out.
+                continue
+            with instance._compression_lock:
+                if not instance.conversation:
+                    continue
+                m0 = instance.conversation[0]
                 if isinstance(m0, dict):
                     m0['content'] = new_content
                 else:

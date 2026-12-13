@@ -16,8 +16,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 from agent_cascade import __version__ as AC_VERSION
-from agent_cascade.engine.system_prompt import (SECTION_ACTIVE_SKILLS, SECTION_AVAILABLE_AGENTS,
-                                                SESSION_METADATA_TRAILER, replace_section,
+from agent_cascade.engine.system_prompt import (SECTION_ACTIVE_SKILLS, SESSION_METADATA_TRAILER,
                                                 upsert_section)
 from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER, Message
 from agent_cascade.log import logger
@@ -1163,43 +1162,3 @@ def _build_session_metadata(pool, instance) -> str:
     meta_lines.append(SESSION_METADATA_TRAILER)
 
     return '\n'.join(meta_lines)
-
-
-def _replace_section(m0_content: str, heading_prefix: str, new_section: str) -> str:
-    """Replace an existing section in ``m0_content``.
-
-    Thin backward-compatible wrapper over
-    :func:`agent_cascade.engine.system_prompt.replace_section`, which owns the
-    section-boundary logic (single source of truth). Replace-only: a missing
-    section is left untouched. Returns ``m0_content`` byte-identically when the
-    section is absent or logically unchanged (KV-cache prefix preservation).
-
-    Args:
-        m0_content: The current system message content.
-        heading_prefix: The raw heading text to search for (e.g., "## Session Metadata").
-            This is NOT a regex — it gets escaped internally.
-        new_section: The freshly built section to insert.
-
-    Returns:
-        The updated m0_content with the section replaced.
-    """
-    return replace_section(m0_content, heading_prefix, new_section)
-
-
-def _replace_resources_block(m0_content: str, new_block: str) -> str:
-    """Replace the existing '## AVAILABLE AGENTS' block in m0 content.
-
-    Delegates to :func:`_replace_section` (single source of truth for section
-    boundaries). The boundary is the next KNOWN top-level section, so the
-    resources block's own ``### Advanced Feature`` sub-heading is no longer
-    mistaken for the end of the block (which used to duplicate that tail on
-    every refresh).
-
-    Args:
-        m0_content: The current system message content.
-        new_block: The freshly built resources block to insert.
-
-    Returns:
-        The updated m0_content with the resources block replaced.
-    """
-    return _replace_section(m0_content, SECTION_AVAILABLE_AGENTS, new_block)

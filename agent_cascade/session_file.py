@@ -46,6 +46,16 @@ def _coerce_str(raw: Dict[str, Any], key: str, default: str = '') -> str:
     return v if isinstance(v, str) else default
 
 
+def _coerce_optional_str(raw: Dict[str, Any], key: str) -> Optional[str]:
+    """Return the value when it is a non-empty str, else None.
+
+    Used for ``bespoke_base_override``: a missing, empty or malformed value degrades to
+    None (= 'derive the base from the template'), never to a spurious empty-string base.
+    """
+    v = raw.get(key)
+    return v if isinstance(v, str) and v else None
+
+
 def _coerce_list(raw: Dict[str, Any], key: str) -> List[Any]:
     v = raw.get(key)
     return list(v) if isinstance(v, list) else []
@@ -82,6 +92,7 @@ _SESSION_FILE_FIELDS: Tuple[Tuple[str, Any], ...] = (
     ('extra_work_folders_ro', _coerce_list),
     ('extra_work_folders_rw', _coerce_list),
     ('agent_priorities_snapshot', _coerce_dict),
+    ('bespoke_base_override', _coerce_optional_str),
     ('l2_spine', _coerce_list),
 )
 
@@ -127,6 +138,12 @@ class SessionFile:
     extra_work_folders_ro: List[str] = field(default_factory=list)
     extra_work_folders_rw: List[str] = field(default_factory=list)
     agent_priorities_snapshot: Dict[str, Any] = field(default_factory=dict)
+    # BUG_0568: a caller-authored base for a bespoke root/job, stashed on the live instance
+    # as _bespoke_base_override and persisted here so a save→restore cycle keeps it (the
+    # single builder then composes conv[0] from it instead of re-deriving from the template).
+    # None = derive from template (the normal case). Mirrors the agent_priorities_snapshot
+    # save/restore flow (written to line-1 metadata, read back via from_metadata).
+    bespoke_base_override: Optional[str] = None
     l2_spine: List[Any] = field(default_factory=list)
 
     @classmethod
@@ -155,6 +172,7 @@ class SessionFile:
             extra_work_folders_ro=list(meta.get('extra_work_folders_ro', [])),
             extra_work_folders_rw=list(meta.get('extra_work_folders_rw', [])),
             agent_priorities_snapshot=dict(meta.get('agent_priorities_snapshot', {})),
+            bespoke_base_override=(meta.get('bespoke_base_override') or None),
             l2_spine=list(meta.get('l2_spine', [])),
         )
 

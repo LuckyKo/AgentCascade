@@ -107,13 +107,16 @@ def apply_identity(content: str, instance_name: str) -> str:
 def soul_base_content(template, instance_name: str) -> str:
     """Return the identity-stamped soul base for ``template``.
 
-    ``base_system_message`` is preferred (it is what
-    ``LifecycleManager.build_system_message`` reads), falling back to
-    ``system_message`` for templates that only carry the latter.
+    ``system_message`` is the canonical base (BUG_0568): ``agent_factory`` appends
+    ``user_approval_system_notice`` to ``system_message`` and ``_compute_template_hash``
+    hashes it, so aligning creation here to ``system_message`` makes creation, soul
+    refresh and the staleness hash share one canonical base (which INCLUDES the notice)
+    with zero hash change. ``base_system_message`` (no notice) is kept only as a fallback
+    for templates that carry no ``system_message``.
     """
-    sys_content = getattr(template, 'base_system_message', None)
+    sys_content = getattr(template, 'system_message', None)
     if not sys_content:
-        sys_content = getattr(template, 'system_message', '')
+        sys_content = getattr(template, 'base_system_message', '')
     return apply_identity(sys_content or '', instance_name)
 
 
@@ -316,3 +319,151 @@ def build_trust_boundary_line() -> str:
 
 def build_trust_boundary_section() -> str:
     return SECTION_TRUST_BOUNDARY + '\n' + build_trust_boundary_line()
+
+
+# ── Single live-source builder (BUG_0568) ────────────────────────────────────
+
+# A ``### Skill <name>`` entry emitted by ``_build_skills_block`` — used to re-derive
+# active skill names from an existing ``## Active Skills`` block when an instance has
+# no ``_loaded_skill_names`` (restored/root instances).
+_SKILL_ENTRY_RE = re.compile(r'^### Skill (.+)$', re.MULTILINE)
+
+
+def parse_active_skill_names(skills_section: Optional[str]) -> list:
+    """Extract the skill names from an existing ``## Active Skills`` block.
+
+    Fallback for root/restored instances where ``instance._loaded_skill_names`` is unset
+    but ``conv[0]`` already carries an injected block. Returns the names captured from the
+    ``### Skill <name>`` labels (in emission order); positional integer labels are returned
+    as-is (they simply fail the re-fetch lookup later). Returns ``[]`` for an empty/absent
+    section.
+    """
+    if not skills_section:
+        return []
+    return [name.strip() for name in _SKILL_ENTRY_RE.findall(skills_section)]
+
+
+def build_instance_system_prompt(
+    pool,
+    instance,
+    *,
+    template=None,
+    skills: Optional[list] = None,
+    include_trust: Optional[bool] = None,
+) -> str:
+    """Build the canonical ``conv[0]`` system prompt for ``instance`` from live sources.
+
+    The single system-prompt builder shared by creation, soul refresh, per-turn refresh,
+    chapter rotation and (byte-identity of) session restore. It resolves every section from
+    its live owner and assembles them in the canonical order via :func:`compose_system_prompt`:
+
+      1. **Base + identity** — ``instance._bespoke_base_override`` (a caller-authored base
+         for a bespoke root/job) when set, otherwise ``soul_base_content(template, ...)``;
+         identity is stamped to ``instance.instance_name``.
+      2. **Session Metadata** — ``_build_session_metadata(pool, instance)`` (honours
+         ``_saved_work_folders`` and ``STABLE_SYSTEM_PROMPT_CLASSES``).
+      3. **AVAILABLE AGENTS** — ``_build_resources_block(pool, template, instance)``.
+      4. **Active Skills** — see below.
+      5. **Trust Boundary** — present iff ``include_trust`` (defaulting to
+         ``_resolve_untrusted_wrapper_flag(pool)``).
+
+    ``template`` defaults to ``pool.get_template(instance.agent_class)``. ``skills`` is an
+    explicit list of ``(name, body)`` pairs (child spawn); when omitted the builder resolves
+    active skill names from ``instance._loaded_skill_names`` (falling back to parsing an
+    existing ``## Active Skills`` block in ``conv[0]``) and **re-fetches live bodies** via
+    ``skill_manager.load_full_instructions(name, count_load=False)`` — an internal rebuild
+    must not inflate ``total_loads`` / the skill-hint bandit. Deleted skills (``None`` body)
+    are skipped. A stable class (``Security`` / ``Compressor``) is hard-filtered to ``None``
+    skills before resolve/order/cap. Skills are capped to ``MAX_ACTIVE_SKILLS_PER_SESSION``
+    ORDER-BEFORE-CAP (``self-augmentation`` promoted first, then ``[:max]``) to match the
+    creation path (``helpers._inject_skills_to_system_message``).
+    """
+    from agent_cascade.engine.helpers import (_build_resources_block, _build_session_metadata,
+                                              _build_skills_block, _order_self_augmentation_first)
+    from agent_cascade.engine.turn_setup import _resolve_untrusted_wrapper_flag
+    from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
+    from agent_cascade.settings import MAX_ACTIVE_SKILLS_PER_SESSION
+
+    instance_name = instance.instance_name
+    if template is None:
+        template = getattr(pool, 'get_template', lambda _c: None)(instance.agent_class)
+
+    # 1. Base + identity — a bespoke root/job keeps its caller-authored base (never clobbered
+    #    by a template re-derivation on a later refresh). getattr so a missing value is inert.
+    bespoke = getattr(instance, '_bespoke_base_override', None)
+    if bespoke:
+        base = apply_identity(bespoke, instance_name)
+    else:
+        base = soul_base_content(template, instance_name)
+
+    # 2. Session Metadata (empty on failure → compose omits it).
+    metadata = _build_session_metadata(pool, instance)
+
+    # 3. Available agents (empty when the template has no call_agent → compose omits it).
+    resources = _build_resources_block(pool, template, instance)
+
+    # 4. Active skills. Stable oversight classes carry no skills (their conv[0] must stay
+    #    byte-identical across reuse); hard-filter before the resolve/order/cap path so a
+    #    seeded skill never flows through.
+    stable = (getattr(instance, 'agent_class', '') or '').lower() in STABLE_SYSTEM_PROMPT_CLASSES
+    skills_block = ''
+    if not stable:
+        skill_pairs = None
+        if skills is not None:
+            skill_pairs = list(skills)
+        else:
+            skill_pairs = _resolve_instance_skill_bodies(pool, instance)
+        if skill_pairs:
+            # ORDER-BEFORE-CAP: promote self-augmentation to the front first so truncating
+            # to the leading entries can never drop it (matches the creation path).
+            max_skills = int(MAX_ACTIVE_SKILLS_PER_SESSION or 0)  # 0 = count cap disabled
+            if max_skills > 0 and len(skill_pairs) > max_skills:
+                skill_pairs = _order_self_augmentation_first(skill_pairs)[:max_skills]
+            skills_block = _build_skills_block(skill_pairs)
+
+    # 5. Trust boundary — gated on the resolved wrapper flag (env override → pool setting → OFF).
+    trust = ''
+    if include_trust if include_trust is not None else _resolve_untrusted_wrapper_flag(pool):
+        trust = build_trust_boundary_section()
+
+    return compose_system_prompt(
+        base, metadata=metadata, resources=resources, skills=skills_block, trust=trust)
+
+
+def _resolve_instance_skill_bodies(pool, instance) -> list:
+    """Resolve ``(name, body)`` pairs for an instance's active skills from live sources.
+
+    Names come from ``instance._loaded_skill_names``; for root/restored instances where that
+    is unset, they are re-derived by parsing the existing ``## Active Skills`` block in
+    ``conv[0]``. Each name is re-fetched live (``count_load=False`` — an internal rebuild must
+    not inflate the load counters); deleted skills (``None``) and the global skills-off state
+    yield an empty list.
+    """
+    skill_manager = getattr(pool, 'skill_manager', None)
+    if skill_manager is None:
+        return []
+    global_skills_enabled = getattr(getattr(pool, 'settings', None), 'default_load_skill_mode',
+                                   None) != 'NONE'
+    if not global_skills_enabled:
+        return []
+
+    names = getattr(instance, '_loaded_skill_names', None)
+    if not names:
+        conv = getattr(instance, 'conversation', None) or []
+        if conv:
+            m0 = conv[0]
+            m0_content = m0.get('content', '') if isinstance(m0, dict) else getattr(m0, 'content', '')
+            skills_section = extract_section(m0_content, SECTION_ACTIVE_SKILLS)
+            names = parse_active_skill_names(skills_section)
+
+    pairs = []
+    for name in names or []:
+        try:
+            body = skill_manager.load_full_instructions(name, count_load=False)
+        except Exception:  # best-effort rebuild: a fetch failure skips the skill, never raises.
+            body = None
+        if body is None:
+            continue  # skill deleted from the registry since it was loaded — skip silently.
+        if (name, body) not in pairs:
+            pairs.append((name, body))
+    return pairs

@@ -80,6 +80,15 @@ def create_main_agent_instance(
             conversation=[sys_msg],
         )
     """
+    # BUG_0568: capture the CALLER-authored base before the empty-prompt soul resolution
+    # below replaces it. A non-empty caller base is a bespoke root/job; it is stashed on the
+    # instance so the single builder (and every later soul refresh) preserves it rather than
+    # re-deriving it from the template (which for a generic mint is the default class soul).
+    bespoke_base = (system_message_content or '').strip() or None
+    # True when we compose conv[0] ourselves below; False on restore (caller supplied
+    # history), where the stored conv[0] must stay byte-identical.
+    build_fresh_conv = not conversation
+
     if not system_message_content:
         # BUG_0497: an empty-prompt mint with an assigned (non-default) agent class
         # should run with that class's soul, not the default orchestrator prompt.
@@ -89,20 +98,14 @@ def create_main_agent_instance(
         system_message_content = _resolve_class_soul_prompt(pool, agent_class)
 
     if not conversation:  # Changed from "is None" to catch empty list edge case too
-        # Build the initial conversation. A non-empty system prompt is prepended as
-        # the system message; an empty/absent one seeds a single EMPTY system message
-        # instead of leaving the conversation empty. A default-orchestrator job (no
-        # bespoke prompt) still needs the self-augmentation skill block and Session
-        # Metadata, and both are written onto conv[0] by the helpers below — those
-        # helpers early-return on an empty conversation, so an empty list here would
-        # silently drop them (BUG_0377 follow-up). The empty SYSTEM message also gives
-        # turn_setup._refresh_system_prompt an existing conv[0] to build the default
-        # orchestrator resources/skills onto.
-        if system_message_content:
-            sys_msg = Message(role=SYSTEM, content=system_message_content)
-            conversation = [sys_msg]
-        else:
-            conversation = [Message(role=SYSTEM, content='')]
+        # Fresh root/job: seed a single EMPTY system message so create_instance and the
+        # self-augmentation seed have an existing conv[0]. The real system prompt is composed
+        # after creation via build_instance_system_prompt (BUG_0568) — that single builder owns
+        # identity, Session Metadata, available agents, active skills and the trust boundary,
+        # replacing the earlier prepend-content + identity-stamp + metadata-inject trio. An
+        # empty conv[0] is also what lets turn_setup._refresh_system_prompt fill the default
+        # orchestrator resources/skills on the first turn if composition fails (BUG_0377).
+        conversation = [Message(role=SYSTEM, content='')]
 
     instance = pool.create_instance(
         instance_name=instance_name,
@@ -116,10 +119,18 @@ def create_main_agent_instance(
     # the proposed display name.
     instance_name = instance.instance_name
 
-    # ── Skills System: Inject self-augmentation skill into main agent's system message ──
-    # Self-augmentation is the foundational root skill that teaches agents how to
-    # discover and load specialized skills at runtime. Every main agent instance must
-    # receive it so they can bootstrap their own capability expansion. This mirrors
+    # ── BUG_0568: preserve a caller-authored base on a fresh root/job ──
+    # Stash the bespoke base BEFORE composing so the fresh build AND every later soul
+    # refresh keep the caller's identity instead of re-deriving it from the template (which
+    # for a generic mint is the default class soul). Restored sessions restore this stash via
+    # session_io and keep their stored conv[0], so the stash is only written on the fresh path.
+    if bespoke_base and build_fresh_conv:
+        instance._bespoke_base_override = bespoke_base
+
+    # ── Skills System: seed self-augmentation so the single builder resolves it ──
+    # Self-augmentation is the foundational root skill that teaches agents how to discover
+    # and load specialized skills at runtime; seeding _loaded_skill_names makes it present
+    # in the composed prompt on every path (the builder re-fetches its live body). Mirrors
     # the injection in load_session_from_log for consistency between new/restored sessions.
     try:
         from agent_cascade.execution_engine import _inject_self_augmentation_skill
@@ -127,41 +138,43 @@ def create_main_agent_instance(
     except Exception as e:
         logger.warning(f"[SKILLS] Skill injection failed for main agent instance '{instance_name}': {e}")
 
-    # Stamp identity before logging so the first system message on disk carries the
-    # canonical instance name, not the soul name. Mirrors the metadata pre-log writer
-    # below and turn_setup's in-memory rewrite. Safe on restore: the logging loop is
-    # gated on empty history (see below), so an existing log's line 2 is never rewritten.
-    try:
-        from agent_cascade.lifecycle_manager import _stamp_identity_to_instance_name
-        # The fresh path always has a conversation[0] system message (the empty-prompt
-        # branch now seeds one), so this guard only protects a caller-supplied empty list.
-        if conversation and isinstance(conversation[0], Message):
-            _stamp_identity_to_instance_name(conversation[0], instance_name)
-    except Exception as e:
-        logger.warning(f"[IDENTITY] system message identity stamp failed for '{instance_name}': {e}")
-
-    # FIX (todo.md:155): Inject the Session Metadata block into the root's system message
-    # BEFORE it is logged to JSONL. The sub-agent path does this via lifecycle_manager, but the
-    # root bypasses that path — so without this, the block never reaches disk (fresh or restored).
-    # conversation[0] is the system Message; injection is idempotent and safe. The
-    # `conversation and isinstance(...)` guard only protects a caller-supplied empty list.
-    # ORDERING COUPLING: skills are injected in the block above, so on the empty-prompt
-    # path conv[0].content is non-empty by now — which is exactly what lets
-    # _inject_metadata_into_message (it returns early on empty content, see
-    # lifecycle_manager) actually write the block. Do not reorder these blocks.
-    try:
-        from agent_cascade.lifecycle_manager import _inject_metadata_into_message
-        if conversation and isinstance(conversation[0], Message):
-            _inject_metadata_into_message(conversation[0], pool, instance)
-    except Exception as e:
-        logger.warning(f"[METADATA] Session metadata injection failed for main agent '{instance_name}': {e}")
+    # ── BUG_0568: compose conv[0] from live sources via the single builder ──
+    # Identity stamping, Session Metadata, available agents, active skills and the trust
+    # boundary are all re-derived live inside build_instance_system_prompt, so the earlier
+    # manual _stamp_identity_to_instance_name + _inject_metadata_into_message blocks are
+    # retired here (the builder owns them, including a bespoke base from _bespoke_base_override).
+    # Fresh path only: a restored session's conv[0] must stay byte-identical. instance.conversation[0]
+    # is the shared Message object the local `conversation` list also references (create_instance
+    # does not copy message objects), so the composed content reaches the initial JSONL logging.
+    # On build failure conv[0] stays empty and turn_setup._refresh_system_prompt fills the
+    # default orchestrator prompt on the first turn (BUG_0377 safety net preserved).
+    if build_fresh_conv and conversation and isinstance(conversation[0], Message):
+        try:
+            from agent_cascade.engine.system_prompt import build_instance_system_prompt
+            built = build_instance_system_prompt(pool, instance)
+            if built:
+                with instance._compression_lock:
+                    m0 = instance.conversation[0]
+                    if isinstance(m0, dict):
+                        m0['content'] = built
+                    else:
+                        m0.content = built
+        except Exception as e:
+            logger.warning(f"[PROMPT] system prompt build failed for main agent '{instance_name}': {e}")
 
     # FIX: Log initial messages to JSONL so index-based sync in _log_messages_to_jsonl() works correctly.
     # Load existing history from file first (for session restore) so we don't double-log.
     # Only log initial messages if the history was empty (new session).
     try:
         # FIX (todo.md:117): Root agent's supervisor is "User", not "System"
-        log_inst = pool.get_logger(instance_name, 'orchestrator', base_metadata={'supervisor': 'User', 'parent_instance': None})
+        # BUG_0568: carry a bespoke root's caller-authored base into line-1 metadata so it
+        # round-trips through SessionFile.from_metadata and re-stashes on restore. None for a
+        # template-derived root (the logger default already holds the key).
+        log_inst = pool.get_logger(instance_name, 'orchestrator', base_metadata={
+            'supervisor': 'User',
+            'parent_instance': None,
+            'bespoke_base_override': getattr(instance, '_bespoke_base_override', None),
+        })
         # Load existing history from file so in-memory count matches disk state
         log_inst.load_history_from_file()
         # Only log initial messages for new sessions (no existing history loaded)

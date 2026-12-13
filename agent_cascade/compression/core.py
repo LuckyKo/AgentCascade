@@ -451,16 +451,19 @@ def _l2_caption_fallback(summary: str, seq: int) -> str:
 
 
 def _refresh_rotated_sys_log_path(agent_pool, target_inst, log_inst, working_set) -> bool:
-    """Rewrite the SYS ``- Your log Path:`` bullet to the freshly rotated head (BUG_0472 P4).
+    """Rewrite the SYS SYSTEM message to the canonical single-builder output (BUG_0568).
 
     Only non-stable classes carry the per-run log-path line (stable classes never run L2
-    consolidation). The metadata block is rebuilt from the live pool — by the time this runs
-    ``log_inst.log_path`` already points at the new head — then spliced into the working-set
-    SYSTEM message and persisted with one rewrite of the (small) fresh log. Returns True when
-    the head's SYS line changed. Best-effort: the caller wraps this; a failure leaves the old
-    path in SYS (cosmetic) and never aborts the rotation.
+    consolidation). conv[0] is rebuilt from the live pool via
+    :func:`agent_cascade.engine.system_prompt.build_instance_system_prompt` — by the time
+    this runs ``log_inst.log_path`` already points at the new head, so the rebuilt Session
+    Metadata carries the rotated path. Splicing the whole prompt (not just the metadata
+    section) is what makes the rotated conv[0] byte-identical to the prompt the single
+    builder produces on the next turn. Returns True when the head's SYS content changed.
+    Best-effort: the caller wraps this; a failure leaves the old path in SYS (cosmetic) and
+    never aborts the rotation.
     """
-    from agent_cascade.engine.helpers import _build_session_metadata, _replace_section
+    from agent_cascade.engine.system_prompt import build_instance_system_prompt
     from agent_cascade.llm.schema import SYSTEM
     from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
 
@@ -474,14 +477,13 @@ def _refresh_rotated_sys_log_path(agent_pool, target_inst, log_inst, working_set
     if sys_msg is None:
         return False
     content = sys_msg.get('content') if isinstance(sys_msg, dict) else getattr(sys_msg, 'content', None)
-    if not isinstance(content, str) or '## Session Metadata' not in content:
+    if not isinstance(content, str):
         return False
 
-    block = _build_session_metadata(agent_pool, target_inst)
-    if not block:
-        return False
-    new_content = _replace_section(content, '## Session Metadata', block)
-    if new_content == content:
+    # Runs under the caller's target_inst._compression_lock (rotation path): bounded
+    # _compression_lock -> skill _write_lock nesting; no reverse-order holder exists, so no deadlock.
+    new_content = build_instance_system_prompt(agent_pool, target_inst)
+    if not new_content or new_content == content:
         return False
 
     if isinstance(sys_msg, dict):

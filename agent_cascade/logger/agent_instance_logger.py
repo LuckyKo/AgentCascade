@@ -156,6 +156,11 @@ class AgentInstanceLogger:
                 'extra_work_folders_ro': [str(p) for p in (getattr(_om, 'extra_work_folders_ro', []) if _om is not None else [])],
                 'extra_work_folders_rw': [str(p) for p in (getattr(_om, 'extra_work_folders_rw', []) if _om is not None else [])],
                 'agent_priorities_snapshot': _priorities_snapshot,  # BUG_0456: normalized class -> [endpoint ids]
+                # BUG_0568: caller-authored base for a bespoke root/job. None here; a bespoke
+                # root's get_logger passes it via base_metadata below, which round-trips back
+                # through SessionFile.from_metadata so a save→restore cycle keeps the base.
+                # Key is always present so chapter rotations (compression) carry it forward.
+                'bespoke_base_override': None,
             },
             'history': []
         }

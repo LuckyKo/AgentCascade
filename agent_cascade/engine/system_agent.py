@@ -14,8 +14,8 @@ from typing import Any, List, Optional, Tuple
 from agent_cascade.agent_identity import display_label
 from agent_cascade.agent_instance import AgentInstance, AgentState
 from agent_cascade.exceptions import LogFileNotFoundError
-from agent_cascade.engine.helpers import (_inject_skills_to_system_message, _merge_loaded_skill_names,
-                                          _with_run_identity)
+from agent_cascade.engine.helpers import _merge_loaded_skill_names, _with_run_identity
+from agent_cascade.engine.system_prompt import build_instance_system_prompt
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, SYSTEM, Message
 from agent_cascade.log import logger
 from agent_cascade.settings import (AUTO_SKILL_MODE_NONE, DEFAULT_LOAD_SKILL_MODE, LOAD_SKILL_AUTO,
@@ -254,7 +254,7 @@ class SystemAgentMixin:
             # LLM prefix cache so a recall is a cheap cache-hit, not a full reprocess.
             # Skill updates are picked up only on a rebuild: a NEW instance or an external
             # load (reload-from-file after termination) - both handled in the else branch
-            # below, which does a full build_system_message + skill injection.
+            # below, which rebuilds conv[0] via the single system-prompt builder.
             # The per-call load_skill arg is still ignored on recall.
             sys_msg = inst.conversation[0]
             logger.debug(
@@ -268,10 +268,9 @@ class SystemAgentMixin:
             # Build a fresh system message and resolve/inject skills.
             # Use inst.agent_class (may differ from caller's agent_class if session
             # was loaded from log file)
-            sys_msg = self.lifecycle.build_system_message(inst.agent_class, instance_name)
-
-            # -- Skills System: Resolve load_skill and inject into sys_msg -----
-            # (task_text / context_text / skill_manager hoisted above the branch)
+            # conv[0] is built by the single builder AFTER skills are resolved below, so the
+            # full canonical prompt (base + metadata + resources + skills + trust) is produced
+            # in one pass and is byte-identical to the soul-refresh / rotation / turn-1 rebuild.
 
             # GLOBAL "Enable skills" setting (UI toggle -> pool.settings.
             # default_load_skill_mode: 'AUTO'=ON, 'NONE'=OFF). This is the single
@@ -340,8 +339,8 @@ class SystemAgentMixin:
                 #     (global_skills_enabled), INDEPENDENT of the per-call load_skill arg.
                 #     It is the meta-skill that enables runtime discovery and must be
                 #     present whenever skills are globally ON, even if this call passed
-                #     load_skill="NONE". _inject_skills_to_system_message is idempotent
-                #     (skips when '## Active Skills' already exists).
+                #     load_skill="NONE". Dedup is handled by the membership check below and
+                #     the single builder renders the '## Active Skills' section exactly once.
                 self_augmentation_instructions = skill_manager.load_full_instructions('self-augmentation')
                 if (self_augmentation_instructions and
                     ('self-augmentation', self_augmentation_instructions) not in loaded_skills):
@@ -353,10 +352,14 @@ class SystemAgentMixin:
                     if _tel is not None:
                         _tel.record_skills_loaded(inst.agent_class, ['self-augmentation'], 'self-augmentation')
 
-            # Inject skills into system message using general-purpose helper.
-            # When the global toggle is OFF (global_skills_enabled False),
-            # loaded_skills stays empty -> nothing is injected.
-            _inject_skills_to_system_message(self.pool, sys_msg, loaded_skills if loaded_skills else None)
+            # Build the full canonical conv[0] via the single builder, passing this run's
+            # resolved (name, body) pairs so the skill section is ordered/capped identically
+            # to the reference path. No skills -> the builder resolves from live sources (None
+            # here for a fresh child), matching the creation-vs-refresh byte-identity contract.
+            sys_msg = Message(
+                role=SYSTEM,
+                content=build_instance_system_prompt(
+                    self.pool, inst, skills=loaded_skills if loaded_skills else None))
 
             # Record this run's resolved skill names on the instance so the
             # in-loop auto-skill trigger can render them in the reflection prompt
@@ -758,9 +761,12 @@ class SystemAgentMixin:
                                                                                     nest_depth=0,
                                                                                     force_fresh=True)
 
-        # Build system message using lifecycle manager (use inst.agent_class
-        # for consistency)
-        sys_msg = self.lifecycle.build_system_message(inst.agent_class, instance_name)
+        # Build the full canonical conv[0] via the single builder (base + metadata + resources
+        # + trust; skills hard-filtered for these stable oversight classes) so it is
+        # byte-identical to the turn-1 rebuild.
+        sys_msg = Message(
+            role=SYSTEM,
+            content=build_instance_system_prompt(self.pool, inst))
 
         # Build the task message via the shared lifecycle builder (H1 — no image scanning; it
         # does not forward caller images). For Security only, inline the supervisor's full log path

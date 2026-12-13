@@ -39,10 +39,51 @@ def _make_instance(name: str, agent_class: str = 'orchestrator') -> AgentInstanc
     )
 
 
-def _make_pool_mock(instance: AgentInstance, log_dir: str, existing_history: bool = False) -> MagicMock:
-    """Build a MagicMock pool sufficient for create_main_agent_instance."""
+def _make_pool_mock(instance: AgentInstance, log_dir: str, existing_history: bool = False,
+                    soul_text: str = 'You are Orchestrator.\n\n# Role\nYou coordinate agents.') -> MagicMock:
+    """Build a MagicMock pool realistic enough for create_main_agent_instance + the single
+    system-prompt builder (BUG_0568).
+
+    The builder re-derives every conv[0] section from live pool sources, so the mock must
+    expose them as concrete values rather than relying on MagicMock's auto-attributes:
+      - ``create_instance`` mirrors the real signature by wiring the ``conversation`` kwarg
+        onto the returned instance (``conversation or []``), so ``instance.conversation[0]``
+        exists when the builder composes conv[0] (the real one does this at lifecycle.py:120).
+      - ``get_template`` returns a template carrying the class soul body as a real ``str``
+        (the canonical base), so ``soul_base_content`` never sees a truthy MagicMock.
+      - ``skill_manager`` / ``operation_manager`` / ``settings`` back the skills, session-metadata
+        and trust-boundary sections with concrete values.
+    """
     pool = MagicMock()
-    pool.create_instance.return_value = instance
+
+    # Wire the caller-supplied conversation onto the instance, exactly like the real
+    # create_instance (conversation=conversation or []); a thin MagicMock that ignores the
+    # kwarg would leave instance.conversation empty and make the builder's conv[0] write fail.
+    def _create(*_args, conversation=None, **_kwargs):
+        instance.conversation = conversation if conversation else []
+        return instance
+    pool.create_instance.side_effect = _create
+
+    template = MagicMock()
+    template.system_message = soul_text
+    template.base_system_message = soul_text
+    pool.get_template.return_value = template
+
+    skill_manager = MagicMock()
+    skill_manager.load_full_instructions.return_value = 'SELF-AUG'
+    skill_manager.resolve_load_skill.return_value = []
+    pool.skill_manager = skill_manager
+
+    # Explicit bool flags so a MagicMock auto-attribute can never silently turn the
+    # trust boundary on/off or gate skills non-deterministically.
+    pool.settings.default_load_skill_mode = 'AUTO'
+    pool.settings.untrusted_tool_output_wrapper = False
+
+    pool.operation_manager = MagicMock()
+    pool.operation_manager.base_dir = log_dir
+    pool.operation_manager.extra_work_folders_ro = []
+    pool.operation_manager.extra_work_folders_rw = []
+
     # Create a real logger in the temp dir so JSONL is written to disk.
     log_inst = AgentInstanceLogger(
         agent_class='orchestrator',
@@ -121,6 +162,9 @@ class TestSubAgentPath:
 
         pool = MagicMock()
         template = MagicMock()
+        # soul_base_content (BUG_0568) reads system_message FIRST; pin it to the real
+        # soul body so the canonical base is a str, not a truthy MagicMock ('' guard).
+        template.system_message = 'You are Researcher.\n\n# Role\nYou investigate.'
         template.base_system_message = 'You are Researcher.\n\n# Role\nYou investigate.'
         pool.get_template.return_value = template
         pool.operation_manager = MagicMock()

@@ -62,10 +62,10 @@ def _make_engine(inst, is_reuse=False, session_was_loaded=False, global_mode='AU
 
     engine.lifecycle = MagicMock()
     engine.lifecycle.find_or_create_instance = MagicMock(return_value=(inst, is_reuse, session_was_loaded))
-    # build_system_message returns a FRESH message so we can detect whether the
-    # recall path (which must NOT call it) was taken.
-    fresh_sys = Message(role=SYSTEM, content='FRESH SYSTEM MESSAGE')
-    engine.lifecycle.build_system_message = MagicMock(return_value=fresh_sys)
+    # BUG_0568: the build path no longer calls lifecycle.build_system_message — it builds
+    # conv[0] via the single builder (engine.system_prompt.build_instance_system_prompt),
+    # which _run() patches and exposes as engine._system_prompt_builder for the routing
+    # assertions (recall must NOT call it; new/external-load must).
     engine.lifecycle.build_task_message = MagicMock(return_value=Message(role=USER, content='task'))
     engine.lifecycle.initialize_conversation = MagicMock(return_value=list(inst.conversation))
     engine.lifecycle.propagate_settings = MagicMock(return_value=None)
@@ -90,7 +90,11 @@ def _run(engine, load_skill):
     # loop effects zero turns, and the in-loop trigger gate (_current_turn >
     # AUTO_SKILL_MIN_TURNS=50) can never fire. (The old post-run helper patch was
     # removed with agent_cascade/auto_skill_helpers.py.)
-    with patch.object(engine, 'run', side_effect=fake_run):
+    # Patch the single builder used by the rebuild path so the routing assertions can
+    # distinguish a real rebuild (builder called) from a recall verbatim keep (not called).
+    with patch.object(engine, 'run', side_effect=fake_run), \
+         patch('agent_cascade.engine.system_agent.build_instance_system_prompt') as builder:
+        engine._system_prompt_builder = builder
         engine._create_and_run_agent(
             agent_class='test_agent',
             instance_name='worker1',
@@ -117,7 +121,7 @@ class TestRecallPreservesSystemPrompt:
         _run(engine, load_skill='NONE')
 
         # The recall path must not rebuild the system message at all.
-        engine.lifecycle.build_system_message.assert_not_called()
+        engine._system_prompt_builder.assert_not_called()
         # initialize_conversation must receive the EXISTING system message object.
         # Signature: (inst, sys_msg, task_msg, is_reuse, ...) -> sys_msg is arg index 1.
         init_positional = engine.lifecycle.initialize_conversation.call_args[0]
@@ -148,7 +152,7 @@ class TestRecallPreservesSystemPrompt:
         # No skill lookup of any kind on recall — not even the self-augmentation refresh.
         mock_pool.skill_manager.resolve_load_skill.assert_not_called()
         mock_pool.skill_manager.load_full_instructions.assert_not_called()
-        engine.lifecycle.build_system_message.assert_not_called()
+        engine._system_prompt_builder.assert_not_called()
         # conversation[0] is byte-for-byte UNCHANGED (prefix cache preserved) and is the
         # SAME object — any mutation (even whitespace) fails this test.
         assert inst.conversation[0].content == original_content
@@ -171,7 +175,7 @@ class TestRecallPreservesSystemPrompt:
         # Global OFF → no refresh at all: neither resolve nor self-aug lookup.
         mock_pool.skill_manager.resolve_load_skill.assert_not_called()
         mock_pool.skill_manager.load_full_instructions.assert_not_called()
-        engine.lifecycle.build_system_message.assert_not_called()
+        engine._system_prompt_builder.assert_not_called()
         # System content unchanged byte-for-byte (KV cache preserved).
         assert inst.conversation[0].content == 'ORIGINAL SYSTEM PROMPT'
 
@@ -188,7 +192,7 @@ class TestRecallPreservesSystemPrompt:
         _run(engine, load_skill='NONE')
 
         # Empty conversation → not a recall → build path taken.
-        engine.lifecycle.build_system_message.assert_called_once()
+        engine._system_prompt_builder.assert_called_once()
 
 
 # ──────────────────────────────────────────────
@@ -212,7 +216,7 @@ class TestRecallFallbacks:
         _run(engine, load_skill='NONE')
 
         # conversation[0] is not SYSTEM → not a recall → build path taken.
-        engine.lifecycle.build_system_message.assert_called_once()
+        engine._system_prompt_builder.assert_called_once()
 
     def test_external_load_with_existing_idle_instance_not_treated_as_recall(self):
         """FIX 1: when an idle instance exists AND a log_file restore happened,
@@ -231,7 +235,7 @@ class TestRecallFallbacks:
         _run(engine, load_skill='NONE')
 
         # NOT a recall → fresh system message built...
-        engine.lifecycle.build_system_message.assert_called_once()
+        engine._system_prompt_builder.assert_called_once()
         # ...and Self-Augmentation injected (global ON), despite per-call NONE.
         assert 'self-augmentation' in [c.args[0] for c in mock_pool.skill_manager.load_full_instructions.call_args_list]
 
@@ -259,7 +263,7 @@ class TestNewInstanceAutoInjectsSkills:
         mock_pool.skill_manager.resolve_load_skill_pairs.assert_called_once()
         assert 'self-augmentation' in [c.args[0] for c in mock_pool.skill_manager.load_full_instructions.call_args_list]
         # A fresh system message was built (new-instance path).
-        engine.lifecycle.build_system_message.assert_called_once()
+        engine._system_prompt_builder.assert_called_once()
 
 
 # ──────────────────────────────────────────────
@@ -287,7 +291,7 @@ class TestNewInstancePerCallNone:
         mock_pool.skill_manager.resolve_load_skill.assert_not_called()
         # ...but Self-Augmentation is still looked up (global toggle ON).
         assert 'self-augmentation' in [c.args[0] for c in mock_pool.skill_manager.load_full_instructions.call_args_list]
-        engine.lifecycle.build_system_message.assert_called_once()
+        engine._system_prompt_builder.assert_called_once()
 
     def test_global_off_injects_nothing_even_if_per_call_auto(self):
         """CORRECTED RULE: when the GLOBAL 'Enable skills' toggle is OFF (mode NONE),
@@ -304,7 +308,7 @@ class TestNewInstancePerCallNone:
         # Global OFF gates the whole skill block — neither resolve nor self-aug lookup.
         mock_pool.skill_manager.resolve_load_skill.assert_not_called()
         mock_pool.skill_manager.load_full_instructions.assert_not_called()
-        engine.lifecycle.build_system_message.assert_called_once()
+        engine._system_prompt_builder.assert_called_once()
 
 
 # ──────────────────────────────────────────────
@@ -328,7 +332,7 @@ class TestExternalLoadInjectsSelfAugmentation:
         _run(engine, load_skill='AUTO')
 
         # Fresh system message built + self-augmentation looked up and injected.
-        engine.lifecycle.build_system_message.assert_called_once()
+        engine._system_prompt_builder.assert_called_once()
         assert 'self-augmentation' in [c.args[0] for c in mock_pool.skill_manager.load_full_instructions.call_args_list]
 
 
@@ -362,7 +366,7 @@ class TestRecallKeepsSkillsVerbatim:
         # one-off _ensure_discovered at core.py:2770 is the Skill Advisor gate and runs
         # for every delegation regardless of recall; it does NOT fetch/rewrite content.)
         mock_pool.skill_manager.load_full_instructions.assert_not_called()
-        engine.lifecycle.build_system_message.assert_not_called()
+        engine._system_prompt_builder.assert_not_called()
         # The edited skill is NOT picked up — prompt unchanged byte-for-byte.
         assert inst.conversation[0].content == original_content
         assert 'NEW SELF-AUG CONTENT (edited)' not in inst.conversation[0].content
@@ -395,7 +399,7 @@ class TestRecallKeepsSkillsVerbatim:
         # (The one-off _ensure_discovered at core.py:2770 is the Skill Advisor gate and
         # runs for every delegation regardless of recall; it does NOT fetch/rewrite.)
         mock_pool.skill_manager.load_full_instructions.assert_not_called()
-        engine.lifecycle.build_system_message.assert_not_called()
+        engine._system_prompt_builder.assert_not_called()
         # EXACT equality — any mutation (even whitespace) fails this test.
         assert inst.conversation[0].content == original_content
         assert 'NEW-MATCHED-BODY' not in inst.conversation[0].content
@@ -420,7 +424,7 @@ class TestRebuildPathStillRefreshesSkills:
         _run(engine, load_skill='AUTO')
 
         # Rebuild path: fresh system message built + skills resolved and self-aug looked up.
-        engine.lifecycle.build_system_message.assert_called_once()
+        engine._system_prompt_builder.assert_called_once()
         mock_pool.skill_manager.resolve_load_skill_pairs.assert_called_once()
         assert 'self-augmentation' in [c.args[0] for c in mock_pool.skill_manager.load_full_instructions.call_args_list]
 
@@ -439,7 +443,7 @@ class TestRebuildPathStillRefreshesSkills:
         _run(engine, load_skill='AUTO')
 
         # Rebuild path taken: fresh system message built + self-augmentation injected.
-        engine.lifecycle.build_system_message.assert_called_once()
+        engine._system_prompt_builder.assert_called_once()
         assert 'self-augmentation' in [c.args[0] for c in mock_pool.skill_manager.load_full_instructions.call_args_list]
 
 

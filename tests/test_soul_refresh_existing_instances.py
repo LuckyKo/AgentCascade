@@ -114,13 +114,18 @@ def soul_pool(tmp_path):
     yield pool, soul
 
 
-def _make_inst(name, agent_class, sys_body, *, frozen=True, soul_body_hash=None):
+def _make_inst(name, agent_class, sys_body, *, frozen=True, soul_body_hash=None,
+               system_started_at='2024-01-01 00:00'):
     """Bare AgentInstance whose conv[0] carries sys_body, with _cached_messages mirroring
     production's shallow copy of conversation (so cached[0] IS conversation[0]).
 
     soul_body_hash seeds the _soul_body_hash staleness marker: pass the current template hash
     to model an up-to-date instance (a no-op refresh leaves it untouched), or an older/None
     value to model a stale instance (the next refresh rewrites conv[0]).
+
+    system_started_at is pinned to a fixed string: _build_session_metadata stamps the
+    'System:' line from it (falling back to wall-clock only when unset), so a live-source
+    rebuild stays byte-deterministic across two refreshes (the idempotency assertion).
     """
     conversation = [Message(role=SYSTEM, content=sys_body)]
     inst = AgentInstance(
@@ -130,6 +135,7 @@ def _make_inst(name, agent_class, sys_body, *, frozen=True, soul_body_hash=None)
         created_at=time.monotonic(),
         last_activity=time.monotonic(),
         latest_marker_index=-1,
+        system_started_at=system_started_at,
     )
     # Production sets _cached_messages = list(conversation) (agent_instance.py:777);
     # the shallow copy means conv[0] and cached[0] are the SAME Message object.
@@ -143,6 +149,20 @@ def _template_key(pool):
     """Return the discovered template key for the temp soul (robust to discovery casing)."""
     assert pool.templates, 'template discovery produced no templates'
     return next(iter(pool.templates))
+
+
+@pytest.fixture(autouse=True)
+def _deterministic_untrusted_flag(monkeypatch):
+    """Make the trust-boundary flag deterministic regardless of the host environment.
+
+    ``_resolve_untrusted_wrapper_flag`` gives an explicitly-set ``AGENT_CASCADE_UNTRUSTED_TOOL_OUTPUT``
+    env var precedence OVER ``pool.settings`` (deployment override). On a host that sets it to ``0``
+    the refresh tests would see the flag as OFF even though ``_install_live_skill_source`` turns it
+    ON via ``pool.settings.untrusted_tool_output_wrapper = True``, so the trust-boundary count
+    assertions become host-dependent. Removing the env var here keeps ``pool.settings`` (the
+    UI-persisted source of truth) authoritative, making these tests deterministic everywhere.
+    """
+    monkeypatch.delenv('AGENT_CASCADE_UNTRUSTED_TOOL_OUTPUT', raising=False)
 
 
 class TestApplySoulRefresh:
@@ -368,18 +388,36 @@ def _decorated_with_skills(soul_body: str = 'SOUL BODY') -> str:
 
 
 class TestSoulRefreshPreservesInjectedSections:
-    """BUG_0530: a soul refresh must not wipe or shrink the injected sections.
+    """BUG_0530 / BUG_0568: a soul refresh must not wipe or shrink the injected sections.
 
-    The refresh used to write the raw soul body into conv[0], dropping Session Metadata,
-    AVAILABLE AGENTS, the Active Skills bodies and the trust boundary — and the per-turn
-    refresh could never restore them (it never re-injects Active Skills and its metadata
-    rebuild narrowed to the live OperationManager's folders).
+    Under BUG_0568 the refresh rebuilds conv[0] from LIVE sources via
+    ``build_instance_system_prompt``, so Active Skills and the trust boundary survive only
+    when the live owners can serve them — not by verbatim copy of the old prompt. These
+    tests therefore install a deterministic live skill source + the trust flag so the
+    rebuild re-derives exactly those sections once (see _install_live_skill_source).
     """
+
+    def _install_live_skill_source(self, pool):
+        """Drive the pool's LIVE skill + trust sources deterministically.
+
+        The temp skill registry holds no skills, so the builder's live re-derivation of an
+        ``## Active Skills`` block parsed from conv[0] would re-fetch a None body and drop
+        the section. This installs a skill_manager whose load_full_instructions returns
+        _SELF_AUG_BODY for any parsed skill name and turns the trust wrapper ON, so the
+        refresh rebuild emits the skills section (with its body) and the trust boundary
+        exactly once — exercising the new live-source contract.
+        """
+        sm = MagicMock()
+        sm.load_full_instructions = MagicMock(return_value=_SELF_AUG_BODY)
+        pool.skill_manager = sm
+        pool.settings.untrusted_tool_output_wrapper = True
+        return sm
 
     def test_refresh_preserves_metadata_paths_skills_and_no_compact_index(self, soul_pool):
         pool, _ = soul_pool
         key = _template_key(pool)
         current_hash = pool._compute_template_hash(key)
+        self._install_live_skill_source(pool)
 
         inst = _make_inst('Preserve1', key, _decorated_with_skills(),
                           soul_body_hash='STALE_OLD_HASH')
@@ -409,7 +447,10 @@ class TestSoulRefreshPreservesInjectedSections:
         assert metadata is not None
         assert SESSION_METADATA_TRAILER in metadata
         folders = parse_work_folders(metadata)
-        assert folders == {'ro': _RO_PATHS, 'rw': _RW_PATHS}
+        # The builder sorts extra paths for KV-cache prefix determinism (helpers.py), so the
+        # rebuilt metadata is sorted — unlike the verbatim copy it replaces. _saved_work_folders
+        # (the stash from the OLD prompt) preserves the original order; the rebuilt block does not.
+        assert folders == {'ro': sorted(_RO_PATHS), 'rw': sorted(_RW_PATHS)}
 
         # The session's paths are re-stashed on the instance, so the next per-turn
         # metadata rebuild reproduces them instead of narrowing to the live OM.
@@ -422,6 +463,7 @@ class TestSoulRefreshPreservesInjectedSections:
         """A second stale-marker refresh composes the same prompt — no duplicated sections."""
         pool, _ = soul_pool
         key = _template_key(pool)
+        self._install_live_skill_source(pool)
         inst = _make_inst('Preserve2', key, _decorated_with_skills(),
                           soul_body_hash='STALE_OLD_HASH')
         pool.instances['Preserve2'] = inst

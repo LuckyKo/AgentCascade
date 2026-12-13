@@ -646,10 +646,10 @@ class AgentLifecycleManager:
         Returns:
             Conversation list (either preserved or newly created)
         """
-        # Pre-log injection: ensures the block reaches the JSONL on disk for every
-        # instance class. This is the PERSISTING writer. The refresh-only path in _setup_turn()
-        # only updates an already-present block and never first-injects — so do NOT remove this
-        # call assuming _setup_turn covers persistence.
+        # Idempotent safety net: the single system-prompt builder already stamps identity and
+        # metadata into conv[0], so these calls normally no-op. They remain so the block still
+        # reaches the JSONL on any path that bypasses the builder, and are unit-tested — harmless
+        # to keep. They are NOT the sole persisting writer.
         _stamp_identity_to_instance_name(sys_msg, instance.instance_name)
         _inject_metadata_into_message(sys_msg, self.pool, instance)
 

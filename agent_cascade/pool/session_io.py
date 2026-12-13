@@ -1002,6 +1002,13 @@ class SessionIOMixin:
                 except Exception as e:  # must never abort a load
                     logger.warning(
                         f'[ENDPOINT PRIORITIES] snapshot restore on load failed for {instance_name}: {e}')
+        # BUG_0568: re-stash a bespoke root's caller-authored base so the single builder
+        # keeps it (instead of re-deriving from the template) on any later soul refresh.
+        # isinstance(str) guard: fresh logs carry no key (None) and MagicMock doubles
+        # auto-create a truthy NON-str attribute; both must fall through to a strict no-op.
+        saved_bespoke = (metadata or {}).get('bespoke_base_override')
+        if isinstance(saved_bespoke, str) and saved_bespoke:
+            new_inst._bespoke_base_override = saved_bespoke
         self._instances_version += 1
         return new_inst
 

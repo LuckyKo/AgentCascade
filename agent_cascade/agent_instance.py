@@ -515,6 +515,13 @@ class AgentInstance:
     # so the first "refresh souls" re-syncs it. A None/older hash != current triggers a rewrite;
     # an equal hash is a true no-op (no conv[0] touch, no config bump).
     _soul_body_hash: Optional[str] = None
+    # BUG_0568: caller-supplied bespoke base for a bespoke root/job prompt. When set,
+    # build_instance_system_prompt uses THIS text as the soul base (identity-stamped)
+    # instead of deriving it from template.system_message, so a soul refresh never clobbers
+    # a caller-authored base. Stashed at creation (runner root path / job mint) and
+    # persisted through save→restore on SessionFile.bespoke_base_override. None = derive
+    # from the template (the normal case). Read via getattr() so a missing value is inert.
+    _bespoke_base_override: Optional[str] = field(default=None, repr=False, compare=False)
 
     # ── Loop Detection Cooldown (Fix /compress Bug) ───────────────────────────
     # After compression/rollback, the conversation state has concentrated patterns that can trigger

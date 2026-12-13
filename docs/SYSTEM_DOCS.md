@@ -1543,13 +1543,25 @@ You are <instance>.            ← identity line (soul base)
   so the next per-turn rebuild reproduces the same path list instead of narrowing to the
   live `OperationManager`.
 
+**Single builder — `build_instance_system_prompt`.** `engine/system_prompt.py` exposes
+`build_instance_system_prompt(pool, instance)` as the one live-source builder of
+`conversation[0]`. Every path that writes the system prompt — fresh root/job creation,
+child spawn, soul refresh, per-turn refresh and chapter rotation — calls it, so a freshly
+created instance's `conv[0]` is byte-identical to a refreshed one. Each section is re-derived
+live from its owner: the soul base (honouring a bespoke `_bespoke_base_override`), Session
+Metadata, the AVAILABLE AGENTS registry, Active Skills (bodies re-fetched through the skill
+manager, deleted skills skipped, `self-augmentation` promoted before the count cap), and the
+Trust Boundary gated on the resolved untrusted-output wrapper flag. Keeping `compose_system_prompt`
+as its internal assembler means section vocabulary, order and primitives stay a single source.
+
 **Soul refresh.** `_apply_soul_refresh_to_existing_instances` (called on every
-`refresh_agents()`) re-composes `conversation[0]` from the fresh soul base **plus a
-verbatim copy of the sections it already carried** (Session Metadata, AVAILABLE AGENTS,
-Active Skills, trust boundary). It never writes a raw soul body, so a refresh cannot wipe
-the skill bodies (the per-turn refresh never re-injects `## Active Skills`) or shrink the
-metadata path list. The rewrite still unfreezes the prompt and triggers a config bump so
-the volatile sections refresh with live data on the next turn.
+`refresh_agents()`) rebuilds `conversation[0]` through that same builder against the fresh
+soul base instead of verbatim-copying the old sections. A base-portion change therefore
+propagates to every existing instance, while skill bodies, the agent registry and the trust
+flag come from their live owners (not the stale prompt). `_saved_work_folders` is re-stashed
+from the prompt's own metadata so narrowed `OperationManager` folders never clobber session
+paths. The rewrite unfreezes the prompt and bumps the config version so volatile sections
+refresh with live data on the next turn.
 
 ---
 

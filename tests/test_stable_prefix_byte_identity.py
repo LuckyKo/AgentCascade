@@ -53,6 +53,10 @@ def _make_pool():
     pool.operation_manager = om
 
     template = MagicMock()
+    # soul_base_content (BUG_0568) reads system_message FIRST as the canonical base;
+    # a MagicMock template auto-creates a truthy non-str system_message, so it must be
+    # pinned to the real soul body or the base collapses to '' (apply_identity guard).
+    template.system_message = FIXED_SOUL
     template.base_system_message = FIXED_SOUL
     pool.get_template.return_value = template
 
@@ -298,6 +302,8 @@ def _soul_body(filename):
 def _render_with_soul(agent_class, instance_name, supervisor, soul_body):
     """conversation[0] built the production way, but over a caller-supplied soul body."""
     pool = _make_pool()
+    # Pin the canonical base (soul_base_content reads system_message first, BUG_0568).
+    pool.get_template.return_value.system_message = soul_body
     pool.get_template.return_value.base_system_message = soul_body
     manager = AgentLifecycleManager(pool)
     sys_msg = manager.build_system_message(agent_class, instance_name)
