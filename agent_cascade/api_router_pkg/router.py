@@ -1327,8 +1327,9 @@ class APIRouter:
             # Maps the stored endpoint ID (UUID) back to an ENABLED endpoint in self.endpoints via
             # O(1) dict lookup. On no match (endpoint removed/disabled by a UI reload) the tier logs
             # a WARN and Tier-4 remains the last resort. Read-only w.r.t. the markers — no writes.
-            # NOTE: distinct from _instance_committed_endpoint, retained solely as the per-instance
-            # probe fast-path gate (skip re-probing a live connection).
+            # NOTE: distinct from _instance_committed_endpoint, which serves BOTH the per-instance
+            # probe fast-path gate (skip re-probing a live connection) AND the Tier 1.5 sticky
+            # source below (a pure-sentinel agent pins to its own committed endpoint).
             #
             # Capability matching: we hand the agent the last-used/last-released endpoint directly.
             # We do NOT first-fit to an arbitrary free endpoint when that pool is saturated — that
@@ -1349,7 +1350,23 @@ class APIRouter:
             # above holds only ENABLED Tier-1 endpoints, so an agent whose sole assignment is a
             # DISABLED real endpoint (and has no sentinel) is treated as unassigned → [default].
             wants_last_active = USE_LAST_ENDPOINT in self.agent_priorities.get(normalized_agent_type, [])
-            _la_id = self._last_released_endpoint or self._last_active_endpoint
+            # Sticky per-instance (model_change cache-waste fix): a pure-sentinel agent pins to
+            # its OWN committed endpoint (the one its last successful call used, recorded at the
+            # success path) so it does NOT flap as the GLOBAL _last_released/_last_active marker
+            # changes with every other agent's call. Only a brand-new instance (no committed
+            # endpoint) or a committed endpoint that no longer resolves (removed/disabled by a
+            # reload → _endpoint_id_for_key returns None) falls back to the global marker. This
+            # preserves the "first call follows the caller" semantics for a fresh instance.
+            # Agents with NO sentinel (wants_last_active False) are untouched — they keep the
+            # global-marker-after-Tier-1 behavior. A mixed [real_ep, sentinel] list ALSO gets sticky
+            # Tier 1.5 (wants_last_active is True for it). Under self._lock (outer scope);
+            # _endpoint_id_for_key does not re-acquire.
+            _sticky_id = None
+            if wants_last_active and instance_name:
+                _committed = self._instance_committed_endpoint.get(instance_name)
+                if _committed is not None:
+                    _sticky_id = self._endpoint_id_for_key(_committed[0], _committed[1])
+            _la_id = _sticky_id or self._last_released_endpoint or self._last_active_endpoint
             if _la_id is not None and (wants_last_active or endpoint_configs):
                 _la_ep = self.endpoints.get(_la_id)  # O(1) dict lookup by ID
                 if _la_ep is not None and _la_ep.enabled:

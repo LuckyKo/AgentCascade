@@ -19,7 +19,7 @@ import logging
 import pytest
 
 from agent_cascade.api_router import APIEndpoint
-from agent_cascade.api_router_pkg.router import USE_LAST_ENDPOINT
+from agent_cascade.api_router_pkg.router import USE_LAST_ENDPOINT, normalize_api_base
 # Reuse the shared router fixture + helpers from conftest (isolated config dir, FAST policy).
 from tests.conftest import _add_endpoint
 
@@ -225,3 +225,49 @@ class TestUseLastEndpoint:
             'priority list should remain, now sentinel-only'
         assert canon not in router._agent_types_with_priorities, \
             'sentinel-only list must not be Tier-3 eligible after the last real endpoint is removed'
+
+    def test_R12_sentinel_sticks_to_committed_endpoint(self, router):
+        """R12 (model_change cache-waste fix): a pure-sentinel agent pins to its OWN committed
+        endpoint so it does NOT flap as the GLOBAL last-active marker changes with other agents.
+
+        Setup: Security_guard committed to endpoint A (its last successful call); the global
+        marker now points at B (another agent just used B). The chain must lead with A (sticky),
+        not B.
+        """
+        _add_endpoint(router, 'a', 'http://a-api', model='model-a')
+        _add_endpoint(router, 'b', 'http://b-api', model='model-b')
+        router.set_agent_priorities('security', [USE_LAST_ENDPOINT])
+        with router._lock:
+            router._instance_committed_endpoint['Security_guard'] = (
+                normalize_api_base('http://a-api'), 'model-a')
+            # Another agent just used B → global marker points at B.
+            router._last_active_endpoint = 'ep_b'
+            router._last_released_endpoint = 'ep_b'
+
+        chain = router.get_endpoint_chain('security', instance_name='Security_guard')
+        bases = [c['api_base'] for c in chain]
+        assert bases == ['http://a-api', 'http://default-api'], \
+            f"sticky sentinel must lead with its committed endpoint A, got {bases}"
+        assert chain[0]['model'] == 'model-a'
+
+    def test_R13_fresh_sentinel_instance_falls_back_to_global(self, router):
+        """R13: a brand-new sentinel instance (no committed endpoint) still follows the global
+        marker — preserves the "first call follows the caller" semantics.
+
+        Setup: a committed endpoint exists for a DIFFERENT instance, not this fresh one; the
+        global marker points at B. The fresh instance must resolve to B (global fallback), not A.
+        """
+        _add_endpoint(router, 'a', 'http://a-api', model='model-a')
+        _add_endpoint(router, 'b', 'http://b-api', model='model-b')
+        router.set_agent_priorities('security', [USE_LAST_ENDPOINT])
+        with router._lock:
+            router._instance_committed_endpoint['other_sec'] = (
+                normalize_api_base('http://a-api'), 'model-a')
+            router._last_active_endpoint = 'ep_b'
+            router._last_released_endpoint = 'ep_b'
+
+        chain = router.get_endpoint_chain('security', instance_name='brand_new_sec')
+        bases = [c['api_base'] for c in chain]
+        assert bases == ['http://b-api', 'http://default-api'], \
+            f"fresh sentinel instance must fall back to the global marker B, got {bases}"
+        assert chain[0]['model'] == 'model-b'
