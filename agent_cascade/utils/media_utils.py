@@ -208,7 +208,7 @@ def save_image_from_data_uri(data_uri: str) -> str:
         data_uri: A data URI string like 'data:image/png;base64,iVBORw0KGgo...'.
 
     Returns:
-        Absolute path to saved .jpg file with forward slashes.
+        Absolute path to saved .png file with forward slashes.
 
     Raises:
         MediaStorageError: If the data URI is invalid or saving fails.
@@ -283,7 +283,7 @@ def save_media_to_media(
 
     - ``media_type == 'image'`` delegates VERBATIM to :func:`save_image_to_media`, so
       the image path is byte-identical to the existing image pipeline (same resize/
-      encode/size-check/filename logic, same ``img_*.jpg`` output).
+      encode/size-check/filename logic, same ``img_*.png`` output).
     - ``media_type in ('audio', 'video', 'music')`` writes the raw bytes to the
       matching subdirectory with an ``aud_``/``vid_`` filename. ``music`` shares the
       ``audio`` directory (it is audio output).

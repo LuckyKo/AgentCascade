@@ -792,8 +792,8 @@ class TestMediaUploadEndpoint:
         from agent_cascade import api_server
         assert api_server.MAX_MEDIA_UPLOAD_BYTES == 100 * 1024 * 1024
 
-    def test_upload_image_returns_saved_jpg_path(self, client):
-        """A small PNG uploads, is re-encoded to a server-generated .jpg, ≤10 MB."""
+    def test_upload_image_returns_saved_png_path(self, client):
+        """A small PNG uploads and is saved as a server-generated .png, ≤10 MB."""
         files = {'file': ('photo.png', self._tiny_png(), 'image/png')}
         resp = client.post('/api/media/upload', files=files)
         assert resp.status_code == 200, resp.text
@@ -802,7 +802,7 @@ class TestMediaUploadEndpoint:
             assert os.path.isfile(path), f'path missing: {path}'
             name = os.path.basename(path)
             assert name.startswith('img_'), f'bad prefix: {name}'
-            assert name.endswith('.jpg'), f'expected .jpg re-encode, got {name}'
+            assert name.endswith('.png'), f'expected MIME-preserved .png, got {name}'
             assert os.path.getsize(path) <= 10 * 1024 * 1024
         finally:
             self._cleanup(path)
