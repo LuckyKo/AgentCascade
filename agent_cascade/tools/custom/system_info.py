@@ -799,16 +799,16 @@ class SystemInfo(BaseTool):
                 if max_out > 0:
                     limits.append(f'max output {max_out} tok')
 
-            # Detect a reserved endpoint sentinel for this class (USE_LAST_ENDPOINT or
-            # USE_CALLER_ENDPOINT): such a class rides on a dynamically/committed-resolved
-            # endpoint rather than a fixed assignment, so the caller labels it distinctly.
+            # Detect the "Use Last Endpoint" sentinel for this class: such a class
+            # rides on whatever endpoint was most recently used (dynamic), so the
+            # caller labels it distinctly instead of implying a fixed assignment.
             use_last = False
             try:
-                from agent_cascade.api_router_pkg.router import _ENDPOINT_SENTINELS
+                from agent_cascade.api_router_pkg.router import USE_LAST_ENDPOINT
                 norm = (router._normalize_agent_type(agent_class)
                         if hasattr(router, '_normalize_agent_type') else agent_class)
-                _prios = (getattr(router, 'agent_priorities', None) or {}).get(norm, [])
-                use_last = any(sentinel in _prios for sentinel in _ENDPOINT_SENTINELS)
+                use_last = USE_LAST_ENDPOINT in (
+                    (getattr(router, 'agent_priorities', None) or {}).get(norm, []))
             except Exception:
                 use_last = False
 
