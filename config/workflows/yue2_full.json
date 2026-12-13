@@ -59,7 +59,7 @@
       "filename_prefix": "audio/YuE2",
       "format": "flac",
       "audio": [
-        "24",
+        "25",
         0
       ]
     },
@@ -155,16 +155,18 @@
       "title": "YuE2 Generate ABC"
     }
   },
-  "24": {
+  "25": {
     "inputs": {
-      "anything": [
+      "clear_vram": true,
+      "clear_cache": true,
+      "value": [
         "17",
         0
       ]
     },
-    "class_type": "easy cleanGpuUsed",
+    "class_type": "FreeMemory",
     "_meta": {
-      "title": "Clean VRAM Used"
+      "title": "Free Memory (VRAM + Cache)"
     }
   }
 }

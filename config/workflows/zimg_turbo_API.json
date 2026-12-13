@@ -74,6 +74,7 @@
   "11": {
     "inputs": {
       "shift": 3,
+      "sampling": "flow",
       "model": [
         "16",
         0
@@ -149,7 +150,7 @@
     "inputs": {
       "filename_prefix": "luckyw/Zimage/ZI_iter",
       "images": [
-        "52",
+        "53",
         0
       ]
     },
@@ -158,16 +159,18 @@
       "title": "Save Image"
     }
   },
-  "52": {
+  "53": {
     "inputs": {
-      "anything": [
+      "clear_vram": true,
+      "clear_cache": false,
+      "value": [
         "8",
         0
       ]
     },
-    "class_type": "easy cleanGpuUsed",
+    "class_type": "FreeMemory",
     "_meta": {
-      "title": "Clean VRAM Used"
+      "title": "Free Memory (VRAM + Cache)"
     }
   }
 }

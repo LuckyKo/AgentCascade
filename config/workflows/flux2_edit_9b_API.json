@@ -3,7 +3,7 @@
     "inputs": {
       "filename_prefix": "luckyw/Flux2-Klein/F2K_2026_09_15",
       "images": [
-        "127",
+        "129",
         0
       ]
     },
@@ -14,23 +14,11 @@
   },
   "76": {
     "inputs": {
-      "image": "none.png"
+      "image": "7e88e716-3e57-4a97-a59d-0cd3e2517776.jpeg"
     },
     "class_type": "LoadImage",
     "_meta": {
       "title": "Load Image"
-    }
-  },
-  "127": {
-    "inputs": {
-      "anything": [
-        "75:65",
-        0
-      ]
-    },
-    "class_type": "easy cleanGpuUsed",
-    "_meta": {
-      "title": "Clean VRAM Used"
     }
   },
   "128": {
@@ -42,7 +30,21 @@
       "title": "Prompt"
     }
   },
-  "75:61": {
+  "129": {
+    "inputs": {
+      "clear_vram": true,
+      "clear_cache": false,
+      "value": [
+        "75_65",
+        0
+      ]
+    },
+    "class_type": "FreeMemory",
+    "_meta": {
+      "title": "Free Memory (VRAM + Cache)"
+    }
+  },
+  "75_61": {
     "inputs": {
       "sampler_name": "euler"
     },
@@ -51,7 +53,7 @@
       "title": "KSamplerSelect"
     }
   },
-  "75:72": {
+  "75_72": {
     "inputs": {
       "vae_name": "flux2-vae.safetensors"
     },
@@ -60,7 +62,7 @@
       "title": "Load VAE"
     }
   },
-  "75:71": {
+  "75_71": {
     "inputs": {
       "clip_name": "qwen_3_8b_fp8mixed.safetensors",
       "type": "flux2",
@@ -71,7 +73,7 @@
       "title": "Load CLIP"
     }
   },
-  "75:70": {
+  "75_70": {
     "inputs": {
       "unet_name": "flux-2-klein-9b-fp8.safetensors",
       "weight_dtype": "default"
@@ -81,7 +83,7 @@
       "title": "Load Diffusion Model"
     }
   },
-  "75:73": {
+  "75_73": {
     "inputs": {
       "noise_seed": 432262096973735
     },
@@ -90,7 +92,7 @@
       "title": "RandomNoise"
     }
   },
-  "75:80": {
+  "75_80": {
     "inputs": {
       "upscale_method": "lanczos",
       "megapixels": 2,
@@ -105,27 +107,11 @@
       "title": "Scale Image to Total Pixels"
     }
   },
-  "75:83": {
-    "inputs": {
-      "PowerLoraLoaderHeaderWidget": {
-        "type": "PowerLoraLoaderHeaderWidget"
-      },
-      "➕ Add Lora": "",
-      "model": [
-        "75:70",
-        0
-      ]
-    },
-    "class_type": "Power Lora Loader (rgthree)",
-    "_meta": {
-      "title": "Power Lora Loader (rgthree)"
-    }
-  },
-  "75:74": {
+  "75_74": {
     "inputs": {
       "text": "",
       "clip": [
-        "75:71",
+        "75_71",
         0
       ]
     },
@@ -134,10 +120,42 @@
       "title": "CLIP Text Encode (Negative Prompt)"
     }
   },
-  "75:105": {
+  "75_75": {
+    "inputs": {
+      "text": [
+        "128",
+        0
+      ],
+      "clip": [
+        "75_71",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Positive Prompt)"
+    }
+  },
+  "75_83": {
+    "inputs": {
+      "PowerLoraLoaderHeaderWidget": {
+        "type": "PowerLoraLoaderHeaderWidget"
+      },
+      "➕ Add Lora": "",
+      "model": [
+        "75_70",
+        0
+      ]
+    },
+    "class_type": "Power Lora Loader (rgthree)",
+    "_meta": {
+      "title": "Power Lora Loader (rgthree)"
+    }
+  },
+  "75_105": {
     "inputs": {
       "image": [
-        "75:80",
+        "75_80",
         0
       ]
     },
@@ -146,14 +164,14 @@
       "title": "Get Image Size"
     }
   },
-  "75:79:78": {
+  "75_79_78": {
     "inputs": {
       "pixels": [
-        "75:80",
+        "75_80",
         0
       ],
       "vae": [
-        "75:72",
+        "75_72",
         0
       ]
     },
@@ -162,10 +180,10 @@
       "title": "VAE Encode"
     }
   },
-  "75:82": {
+  "75_82": {
     "inputs": {
       "conditioning": [
-        "75:74",
+        "75_74",
         0
       ]
     },
@@ -174,14 +192,14 @@
       "title": "Conditioning Zero Out"
     }
   },
-  "75:66": {
+  "75_66": {
     "inputs": {
       "width": [
-        "75:105",
+        "75_105",
         0
       ],
       "height": [
-        "75:105",
+        "75_105",
         1
       ],
       "batch_size": 1
@@ -191,15 +209,15 @@
       "title": "Empty Flux 2 Latent"
     }
   },
-  "75:62": {
+  "75_62": {
     "inputs": {
       "steps": 5,
       "width": [
-        "75:105",
+        "75_105",
         0
       ],
       "height": [
-        "75:105",
+        "75_105",
         1
       ]
     },
@@ -208,30 +226,14 @@
       "title": "Flux2Scheduler"
     }
   },
-  "75:75": {
-    "inputs": {
-      "text": [
-        "128",
-        0
-      ],
-      "clip": [
-        "75:71",
-        0
-      ]
-    },
-    "class_type": "CLIPTextEncode",
-    "_meta": {
-      "title": "CLIP Text Encode (Positive Prompt)"
-    }
-  },
-  "75:79:77": {
+  "75_79_77": {
     "inputs": {
       "conditioning": [
-        "75:75",
+        "75_75",
         0
       ],
       "latent": [
-        "75:79:78",
+        "75_79_78",
         0
       ]
     },
@@ -240,14 +242,14 @@
       "title": "Set Reference Latent"
     }
   },
-  "75:79:106": {
+  "75_79_106": {
     "inputs": {
       "conditioning": [
-        "75:82",
+        "75_82",
         0
       ],
       "latent": [
-        "75:79:78",
+        "75_79_78",
         0
       ]
     },
@@ -256,19 +258,19 @@
       "title": "Set Reference Latent"
     }
   },
-  "75:63": {
+  "75_63": {
     "inputs": {
       "cfg": 1,
       "model": [
-        "75:83",
+        "75_83",
         0
       ],
       "positive": [
-        "75:79:77",
+        "75_79_77",
         0
       ],
       "negative": [
-        "75:79:106",
+        "75_79_106",
         0
       ]
     },
@@ -277,26 +279,26 @@
       "title": "CFG Guider"
     }
   },
-  "75:64": {
+  "75_64": {
     "inputs": {
       "noise": [
-        "75:73",
+        "75_73",
         0
       ],
       "guider": [
-        "75:63",
+        "75_63",
         0
       ],
       "sampler": [
-        "75:61",
+        "75_61",
         0
       ],
       "sigmas": [
-        "75:62",
+        "75_62",
         0
       ],
       "latent_image": [
-        "75:66",
+        "75_66",
         0
       ]
     },
@@ -305,14 +307,14 @@
       "title": "SamplerCustomAdvanced"
     }
   },
-  "75:65": {
+  "75_65": {
     "inputs": {
       "samples": [
-        "75:64",
+        "75_64",
         0
       ],
       "vae": [
-        "75:72",
+        "75_72",
         0
       ]
     },

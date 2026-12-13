@@ -3,7 +3,7 @@
     "inputs": {
       "filename_prefix": "luckyw/Anima/Anim_2026_09_02",
       "images": [
-        "83",
+        "84",
         0
       ]
     },
@@ -12,19 +12,21 @@
       "title": "Save Image"
     }
   },
-  "83": {
+  "84": {
     "inputs": {
-      "anything": [
-        "60:8",
+      "clear_vram": true,
+      "clear_cache": true,
+      "value": [
+        "60_8",
         0
       ]
     },
-    "class_type": "easy cleanGpuUsed",
+    "class_type": "FreeMemory",
     "_meta": {
-      "title": "Clean VRAM Used"
+      "title": "Free Memory (VRAM + Cache)"
     }
   },
-  "60:28": {
+  "60_28": {
     "inputs": {
       "width": 512,
       "height": 512,
@@ -35,7 +37,7 @@
       "title": "Empty Latent Image"
     }
   },
-  "60:72": {
+  "60_72": {
     "inputs": {
       "Number": "1.0"
     },
@@ -44,7 +46,7 @@
       "title": "Float New"
     }
   },
-  "60:74": {
+  "60_74": {
     "inputs": {
       "Number": "1"
     },
@@ -53,7 +55,7 @@
       "title": "Float Load"
     }
   },
-  "60:75": {
+  "60_75": {
     "inputs": {
       "value": true
     },
@@ -62,7 +64,7 @@
       "title": "Use LORA"
     }
   },
-  "60:15": {
+  "60_15": {
     "inputs": {
       "vae_name": "qwen_image_vae.safetensors"
     },
@@ -71,7 +73,7 @@
       "title": "Load VAE"
     }
   },
-  "60:45": {
+  "60_45": {
     "inputs": {
       "clip_name": "qwen_3_06b_base.safetensors",
       "type": "stable_diffusion",
@@ -82,7 +84,7 @@
       "title": "Load CLIP"
     }
   },
-  "60:80": {
+  "60_80": {
     "inputs": {
       "unet_name": "anima-base-v1.0-int8rowwise.safetensors",
       "weight_dtype": "default",
@@ -96,15 +98,15 @@
       "title": "Load Diffusion Model INT8 (W8A8)"
     }
   },
-  "60:70": {
+  "60_70": {
     "inputs": {
       "switch": true,
       "on_false": [
-        "60:74",
+        "60_74",
         0
       ],
       "on_true": [
-        "60:72",
+        "60_72",
         0
       ]
     },
@@ -113,11 +115,11 @@
       "title": "If/Else Switch"
     }
   },
-  "60:11": {
+  "60_11": {
     "inputs": {
       "text": "diorama of group of cats playing on top of a balding man's head",
       "clip": [
-        "60:45",
+        "60_45",
         0
       ]
     },
@@ -126,11 +128,11 @@
       "title": "CLIP Text Encode (Positive Prompt)"
     }
   },
-  "60:12": {
+  "60_12": {
     "inputs": {
       "text": "worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, sepia, watermark, censored, mosaic",
       "clip": [
-        "60:45",
+        "60_45",
         0
       ]
     },
@@ -139,7 +141,7 @@
       "title": "CLIP Text Encode (Negative Prompt)"
     }
   },
-  "60:81": {
+  "60_81": {
     "inputs": {
       "lora_1": "Anima\\anima-turbo-lora-v0.2.safetensors",
       "strength_1": 0.5,
@@ -162,7 +164,7 @@
       "lora_10": "None",
       "strength_10": 1,
       "model": [
-        "60:80",
+        "60_80",
         0
       ]
     },
@@ -171,18 +173,18 @@
       "title": "INT8 Grouped LoRA"
     }
   },
-  "60:76": {
+  "60_76": {
     "inputs": {
       "switch": [
-        "60:75",
+        "60_75",
         0
       ],
       "on_false": [
-        "60:80",
+        "60_80",
         0
       ],
       "on_true": [
-        "60:81",
+        "60_81",
         0
       ]
     },
@@ -191,7 +193,7 @@
       "title": "If/Else Switch"
     }
   },
-  "60:19": {
+  "60_19": {
     "inputs": {
       "seed": 731877526756387,
       "steps": 14,
@@ -199,23 +201,23 @@
       "sampler_name": "er_sde",
       "scheduler": "simple",
       "denoise": [
-        "60:70",
+        "60_70",
         0
       ],
       "model": [
-        "60:76",
+        "60_76",
         0
       ],
       "positive": [
-        "60:11",
+        "60_11",
         0
       ],
       "negative": [
-        "60:12",
+        "60_12",
         0
       ],
       "latent_image": [
-        "60:28",
+        "60_28",
         0
       ]
     },
@@ -224,14 +226,14 @@
       "title": "KSampler"
     }
   },
-  "60:8": {
+  "60_8": {
     "inputs": {
       "samples": [
-        "60:19",
+        "60_19",
         0
       ],
       "vae": [
-        "60:15",
+        "60_15",
         0
       ]
     },

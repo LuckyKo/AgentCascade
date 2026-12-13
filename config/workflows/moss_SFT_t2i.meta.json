@@ -1,5 +1,5 @@
 {
-  "description": "moss_SFT_t2i (comfyui)",
+  "description": "moss_SFT_t2i (comfyui) - fast, decent art and semi-realistic pictures, strong prompt following",
   "prompt_node": "18_17",
   "prompt_field": "value",
   "negative_node": "18_5",

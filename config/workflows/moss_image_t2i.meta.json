@@ -1,5 +1,5 @@
 {
-  "description": "text→image (fast, 8-16s) — best for landscapes, clean commercial shots, batch/preview; slightly AI-smooth on skin/texture detail",
+  "description": "text→image (fast, 8-16s) — best for high quality art and 2.5D characters; excellent for outfit design; slightly AI-smooth on skin/texture detail",
   "prompt_node": "18_17",
   "prompt_field": "value",
   "negative_node": "18_5",

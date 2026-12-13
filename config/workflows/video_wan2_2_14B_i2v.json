@@ -15,7 +15,7 @@
       "format.codec": "auto",
       "codec": "auto",
       "video": [
-        "129_170",
+        "111",
         0
       ]
     },
@@ -31,6 +31,20 @@
     "class_type": "SeedNode",
     "_meta": {
       "title": "Seed"
+    }
+  },
+  "111": {
+    "inputs": {
+      "clear_vram": true,
+      "clear_cache": true,
+      "value": [
+        "129_94",
+        0
+      ]
+    },
+    "class_type": "FreeMemory",
+    "_meta": {
+      "title": "Free Memory (VRAM + Cache)"
     }
   },
   "129_128": {
@@ -543,13 +557,13 @@
       "fast_mode": false,
       "ensemble": true,
       "scale_factor": 1,
+      "dtype": "float16",
+      "torch_compile": false,
+      "batch_size": 1,
       "frames": [
         "129_165",
         0
-      ],
-      "dtype": "float16",
-      "torch_compile": false,
-      "batch_size": 1
+      ]
     },
     "class_type": "RIFE VFI",
     "_meta": {
@@ -573,18 +587,6 @@
     "class_type": "CreateVideo",
     "_meta": {
       "title": "Create Video"
-    }
-  },
-  "129_170": {
-    "inputs": {
-      "anything": [
-        "129_94",
-        0
-      ]
-    },
-    "class_type": "easy cleanGpuUsed",
-    "_meta": {
-      "title": "Clean VRAM Used"
     }
   }
 }

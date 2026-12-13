@@ -251,11 +251,6 @@
         "strength": 0.7
       },
       "lora_3": {
-        "on": false,
-        "lora": "qwen21\\qwen-image-2.1_penis_coachbate_preview1.safetensors",
-        "strength": 0.7
-      },
-      "lora_4": {
         "on": true,
         "lora": "qwen21\\qwen-image-2.1-fix-1.0-comfy.safetensors",
         "strength": 0.3

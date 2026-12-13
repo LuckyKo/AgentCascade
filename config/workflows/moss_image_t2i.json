@@ -3,25 +3,13 @@
     "inputs": {
       "filename_prefix": "luckyw/moss_image_t2i/kromoss_2026_10_21",
       "images": [
-        "27",
+        "29",
         0
       ]
     },
     "class_type": "SaveImage",
     "_meta": {
       "title": "Save Image"
-    }
-  },
-  "27": {
-    "inputs": {
-      "anything": [
-        "18_8",
-        0
-      ]
-    },
-    "class_type": "easy cleanGpuUsed",
-    "_meta": {
-      "title": "Clean VRAM Used"
     }
   },
   "28": {
@@ -33,6 +21,20 @@
     "class_type": "EmptyLatentImage",
     "_meta": {
       "title": "Empty Latent Image"
+    }
+  },
+  "29": {
+    "inputs": {
+      "clear_vram": true,
+      "clear_cache": true,
+      "value": [
+        "18_8",
+        0
+      ]
+    },
+    "class_type": "FreeMemory",
+    "_meta": {
+      "title": "Free Memory (VRAM + Cache)"
     }
   },
   "18_17": {
