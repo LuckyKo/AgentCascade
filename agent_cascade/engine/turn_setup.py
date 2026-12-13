@@ -249,7 +249,14 @@ class TurnSetupMixin:
                 m0['content'] = new_content
             else:
                 m0.content = new_content
-            instance._last_config_version = -1   # house idiom: force ONE working-set rebuild so LLM sees it
+            # MCP-surface change is a toolset change: thaw conv[0] (request_system_prompt_rebuild
+            # also sets _last_config_version = -1, the house idiom forcing ONE working-set rebuild
+            # this turn) so the single NOT-frozen branch of _refresh_system_prompt may re-derive
+            # the WHOLE prompt and pick up any OTHER stale content (e.g. a work-folder change),
+            # not just this block. _sync_turn_cache re-freezes at turn end. We deliberately do NOT
+            # call build_instance_system_prompt here — that would duplicate the refresh writer and
+            # bust KV on warm turns; the targeted upsert above stays the surgical fast-path.
+            instance.request_system_prompt_rebuild()
             logger.info('[MCP_RECONCILE] re-injected AVAILABLE AGENTS block for %s (MCP surface changed)', inst_name)
         instance._last_seen_mcp_fp = fp
 

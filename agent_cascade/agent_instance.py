@@ -777,6 +777,32 @@ class AgentInstance:
                 return
             self._system_prompt_frozen = True
 
+    def request_system_prompt_rebuild(self) -> None:
+        """Thaw the system prompt and force exactly ONE working-set rebuild.
+
+        Companion to ``freeze_system_prompt``: called when the *toolset* changes (a
+        deferred-tool ``tool_search`` unlock, or an MCP enabled-set change) so the normal
+        per-turn refresh — the NOT-frozen branch of ``_refresh_system_prompt`` — MAY
+        re-derive conversation[0] from live sources and pick up any other stale content
+        (e.g. a work-folder change) while the barrier is down. It does NOT itself rebuild
+        and does NOT mandate a refresh; it only removes the freeze barrier at the change
+        moment. A toolset change lands mid-turn (during tool dispatch), so the rebuild runs
+        on the NEXT ``_setup_turn``; its ``_sync_turn_cache`` then calls ``freeze_system_prompt``,
+        which bounds the thaw to exactly one rebuild rather than leaving it permanently open.
+
+        ``_last_config_version = -1`` (the house invalidation idiom, cf.
+        ``reset_conversation``) guarantees that next working-set pass misses the cache, so the
+        thaw actually reaches ``_refresh_system_prompt`` before the re-freeze.
+        Unlike ``reset_conversation`` this clears NOTHING else — caches, identity, and the
+        bespoke base (``_bespoke_base_override``, re-read by the builder) all survive.
+
+        Idempotent, thread-safe (``_compression_lock`` is an RLock, so it is safe to call
+        from a section that already holds it), and never raises.
+        """
+        with self._compression_lock:
+            self._system_prompt_frozen = False
+            self._last_config_version = -1
+
     def trim_tail(self, count: int) -> List[Message]:
         """Remove last N messages. Returns removed messages. Updates cached lists.
 
