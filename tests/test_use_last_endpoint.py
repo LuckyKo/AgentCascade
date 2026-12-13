@@ -1,8 +1,13 @@
-"""TODO 90 — "Use Last Endpoint" selector entry + global-endpoint default fallback.
+"""TODO 90 — "Use Last Endpoint" / "Use Caller Endpoint" selector entries + global-endpoint default fallback.
 
-Feature contract tests for the reserved ``USE_LAST_ENDPOINT`` sentinel that rides
+Feature contract tests for the reserved endpoint sentinels that ride
 ``agent_priorities[type]`` to make the global last-active (Tier 1.5) fallback an EXPLICIT
-per-agent opt-in. Scope B (confirmed):
+per-agent opt-in:
+
+  * ``USE_LAST_ENDPOINT``   — DYNAMIC: Tier 1.5 follows the GLOBAL last-released/active marker.
+  * ``USE_CALLER_ENDPOINT``  — PINNED: Tier 1.5 pins to the instance's committed endpoint.
+
+Scope B (confirmed):
 
   * Sentinel selected          → [last-active, global default]   (today's unassigned behavior, explicit).
   * No assignment, no sentinel → [global default] only          (the behavior change — skips Tier 1.5).
@@ -19,7 +24,7 @@ import logging
 import pytest
 
 from agent_cascade.api_router import APIEndpoint
-from agent_cascade.api_router_pkg.router import USE_LAST_ENDPOINT, normalize_api_base
+from agent_cascade.api_router_pkg.router import USE_LAST_ENDPOINT, USE_CALLER_ENDPOINT, normalize_api_base
 # Reuse the shared router fixture + helpers from conftest (isolated config dir, FAST policy).
 from tests.conftest import _add_endpoint
 
@@ -226,17 +231,18 @@ class TestUseLastEndpoint:
         assert canon not in router._agent_types_with_priorities, \
             'sentinel-only list must not be Tier-3 eligible after the last real endpoint is removed'
 
-    def test_R12_sentinel_sticks_to_committed_endpoint(self, router):
-        """R12 (model_change cache-waste fix): a pure-sentinel agent pins to its OWN committed
+    def test_R12_caller_endpoint_sticks_to_committed_endpoint(self, router):
+        """R12 (model_change cache-waste fix): a USE_CALLER_ENDPOINT agent pins to its OWN committed
         endpoint so it does NOT flap as the GLOBAL last-active marker changes with other agents.
 
         Setup: Security_guard committed to endpoint A (its last successful call); the global
         marker now points at B (another agent just used B). The chain must lead with A (sticky),
-        not B.
+        not B. This pinned behavior is now gated behind USE_CALLER_ENDPOINT; USE_LAST_ENDPOINT
+        is restored to pure-dynamic (see R14).
         """
         _add_endpoint(router, 'a', 'http://a-api', model='model-a')
         _add_endpoint(router, 'b', 'http://b-api', model='model-b')
-        router.set_agent_priorities('security', [USE_LAST_ENDPOINT])
+        router.set_agent_priorities('security', [USE_CALLER_ENDPOINT])
         with router._lock:
             router._instance_committed_endpoint['Security_guard'] = (
                 normalize_api_base('http://a-api'), 'model-a')
@@ -247,19 +253,19 @@ class TestUseLastEndpoint:
         chain = router.get_endpoint_chain('security', instance_name='Security_guard')
         bases = [c['api_base'] for c in chain]
         assert bases == ['http://a-api', 'http://default-api'], \
-            f"sticky sentinel must lead with its committed endpoint A, got {bases}"
+            f"pinned caller-endpoint must lead with its committed endpoint A, got {bases}"
         assert chain[0]['model'] == 'model-a'
 
-    def test_R13_fresh_sentinel_instance_falls_back_to_global(self, router):
-        """R13: a brand-new sentinel instance (no committed endpoint) still follows the global
-        marker — preserves the "first call follows the caller" semantics.
+    def test_R13_fresh_caller_endpoint_instance_falls_back_to_global(self, router):
+        """R13: a brand-new USE_CALLER_ENDPOINT instance (no committed endpoint) still follows the
+        global marker — preserves the "first call follows the caller" semantics.
 
         Setup: a committed endpoint exists for a DIFFERENT instance, not this fresh one; the
         global marker points at B. The fresh instance must resolve to B (global fallback), not A.
         """
         _add_endpoint(router, 'a', 'http://a-api', model='model-a')
         _add_endpoint(router, 'b', 'http://b-api', model='model-b')
-        router.set_agent_priorities('security', [USE_LAST_ENDPOINT])
+        router.set_agent_priorities('security', [USE_CALLER_ENDPOINT])
         with router._lock:
             router._instance_committed_endpoint['other_sec'] = (
                 normalize_api_base('http://a-api'), 'model-a')
@@ -269,5 +275,32 @@ class TestUseLastEndpoint:
         chain = router.get_endpoint_chain('security', instance_name='brand_new_sec')
         bases = [c['api_base'] for c in chain]
         assert bases == ['http://b-api', 'http://default-api'], \
-            f"fresh sentinel instance must fall back to the global marker B, got {bases}"
+            f"fresh caller-endpoint instance must fall back to the global marker B, got {bases}"
+        assert chain[0]['model'] == 'model-b'
+
+    def test_R14_last_endpoint_agent_is_not_pinned(self, router):
+        """R14 (regression lock — pre-14190a53 behavior restored): a USE_LAST_ENDPOINT agent with an
+        EXISTING committed endpoint is NOT pinned — it follows the GLOBAL marker, not the committed
+        endpoint.
+
+        This is the inverse of R12: identical setup (committed A for this instance, global marker
+        now B) but the agent opted in via USE_LAST_ENDPOINT (dynamic). Pinning is now a
+        USE_CALLER_ENDPOINT-only feature, so the chain must lead with B (global), not A.
+        """
+        _add_endpoint(router, 'a', 'http://a-api', model='model-a')
+        _add_endpoint(router, 'b', 'http://b-api', model='model-b')
+        router.set_agent_priorities('security', [USE_LAST_ENDPOINT])
+        with router._lock:
+            # A committed endpoint EXISTS for this exact instance — must be IGNORED by the
+            # dynamic (USE_LAST_ENDPOINT) path.
+            router._instance_committed_endpoint['Security_guard'] = (
+                normalize_api_base('http://a-api'), 'model-a')
+            # Another agent just used B → global marker points at B.
+            router._last_active_endpoint = 'ep_b'
+            router._last_released_endpoint = 'ep_b'
+
+        chain = router.get_endpoint_chain('security', instance_name='Security_guard')
+        bases = [c['api_base'] for c in chain]
+        assert bases == ['http://b-api', 'http://default-api'], \
+            f"pure-dynamic USE_LAST_ENDPOINT must follow the global marker B, not the committed A, got {bases}"
         assert chain[0]['model'] == 'model-b'

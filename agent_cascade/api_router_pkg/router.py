@@ -103,13 +103,20 @@ _probe_err_class_local = threading.local()
 # also scan the (short) formatted messages for the transient codes.
 _ERRNO_MSG_RE = re.compile(r'\[Errno (\d+)\]')
 
-# Reserved pseudo endpoint-ID that rides agent_priorities[type] to opt an agent into the
-# global last-active (Tier 1.5) fallback ("Use Last Endpoint"). It is NOT a real endpoint,
-# so it never appears in self.endpoints; set_agent_priorities whitelists it explicitly so
-# the live REST/WS save path does not strip it (from_dict already preserves it). The web UI
-# selector emits this same literal. Single source of truth — see web_ui/app.js and
+# Reserved pseudo endpoint-IDs that ride agent_priorities[type] to opt an agent into the
+# Tier-1.5 fallback ("Use Last Endpoint"). They are NOT real endpoints, so they never appear
+# in self.endpoints; set_agent_priorities whitelists them explicitly so the live REST/WS save
+# path does not strip them (from_dict already preserves them). The web UI selector emits
+# USE_LAST_ENDPOINT. Single source of truth — see web_ui/app.js and
 # tests/test_use_last_endpoint.py which mirror the literal.
+#   USE_LAST_ENDPOINT   — DYNAMIC: Tier 1.5 uses the GLOBAL last-released/last-active marker.
+#   USE_CALLER_ENDPOINT  — PINNED: Tier 1.5 pins to the instance's committed endpoint (the one
+#                          its last successful call used), falling back to the global marker only
+#                          for a fresh instance or a removed/disabled committed endpoint.
 USE_LAST_ENDPOINT = '__use_last_endpoint__'
+USE_CALLER_ENDPOINT = '__use_caller_endpoint__'
+# Sentinels that are NOT real endpoint IDs (whitelisted through save/reload paths).
+_ENDPOINT_SENTINELS = (USE_LAST_ENDPOINT, USE_CALLER_ENDPOINT)
 
 
 def _iter_probe_error_chain(exc: BaseException):
@@ -486,7 +493,7 @@ class APIRouter:
                 if not self.agent_priorities[agent_type]:
                     del self.agent_priorities[agent_type]
                     self._agent_types_with_priorities.discard(agent_type)
-                elif all(eid == USE_LAST_ENDPOINT for eid in self.agent_priorities[agent_type]):
+                elif all(eid in _ENDPOINT_SENTINELS for eid in self.agent_priorities[agent_type]):
                     # TODO 90: deleting the last REAL endpoint left a sentinel-only list. Same
                     # not-Tier-3-eligible rule as set_agent_priorities/_load — applied at this
                     # mutation site so the invariant holds without waiting for a save/reload.
@@ -573,12 +580,13 @@ class APIRouter:
                 del self.agent_priorities[agent_type]
                 self._agent_types_with_priorities.discard(agent_type)
 
-            # Validate that all IDs exist — EXCEPT the reserved last-active sentinel, which
-            # is intentionally NOT a real endpoint (see USE_LAST_ENDPOINT). Without this
-            # whitelist the live REST/WS save path strips it while from_dict preserves it, so
-            # "Use Last Endpoint" would survive only via bulk save (save-path asymmetry).
+            # Validate that all IDs exist — EXCEPT the reserved sentinels, which are
+            # intentionally NOT real endpoints (see USE_LAST_ENDPOINT / USE_CALLER_ENDPOINT).
+            # Without this whitelist the live REST/WS save path strips them while from_dict
+            # preserves them, so "Use Last Endpoint" would survive only via bulk save
+            # (save-path asymmetry).
             valid_ids = [eid for eid in endpoint_ids
-                         if eid in self.endpoints or eid == USE_LAST_ENDPOINT]
+                         if eid in self.endpoints or eid in _ENDPOINT_SENTINELS]
             filtered_count = len(endpoint_ids) - len(valid_ids)
 
             if valid_ids:
@@ -588,7 +596,7 @@ class APIRouter:
                 # endpoint, so adding it here would flip the Tier-3 gate in get_endpoint_chain
                 # and make the agent last-successful eligible — diverging from the confirmed
                 # no-assigned-slot behavior [last-active, default].
-                if any(eid != USE_LAST_ENDPOINT for eid in valid_ids):
+                if any(eid not in _ENDPOINT_SENTINELS for eid in valid_ids):
                     self._agent_types_with_priorities.add(canonical)  # Track that this agent type was configured
                 else:
                     self._agent_types_with_priorities.discard(canonical)  # sentinel-only: not Tier-3 eligible
@@ -1271,7 +1279,8 @@ class APIRouter:
         NOTE: There is no caller-inheritance tier. Every agent resolves through its own
         Tier 1 → Tier 1.5 (last-active) → Tier 4 chain (single FIFO slot system). Per TODO 90
         (Scope B), an UNCONFIGURED agent uses the global last-active tier ONLY when it has opted in
-        via the USE_LAST_ENDPOINT sentinel; otherwise it falls straight to the global default_llm_cfg
+        via the USE_LAST_ENDPOINT (dynamic) or USE_CALLER_ENDPOINT (pinned) sentinel; otherwise it
+        falls straight to the global default_llm_cfg
         (Tier 4). Tier 3 (last-successful) applies only to agent types that ever had a REAL endpoint
         configured — a sentinel-only "Use Last Endpoint" list does not qualify.
 
@@ -1317,8 +1326,9 @@ class APIRouter:
             # Tier 1.5: Last-active-endpoint fallback — the GLOBAL endpoint most
             # recently used successfully by ANY agent (_last_released_endpoint / _last_active_endpoint).
             # Fires for:
-            #   * UNASSIGNED agents that OPTED IN via the USE_LAST_ENDPOINT sentinel (TODO 90 Scope B):
-            #     it LEADS the chain — the agent inherits whatever the parent (or anyone) just used. No
+            #   * UNASSIGNED agents that OPTED IN via the USE_LAST_ENDPOINT (dynamic) or
+            #     USE_CALLER_ENDPOINT (pinned) sentinel (TODO 90 Scope B): it LEADS the chain — the
+            #     agent inherits whatever the parent (or anyone) just used. No
             #     instance_name is required to look it up. An unassigned agent WITHOUT the sentinel
             #     skips this tier entirely and falls straight to the Tier-4 global default.
             #   * ASSIGNED agents: it is inserted AFTER the agent's own Tier-1 configs and BEFORE the
@@ -1329,7 +1339,8 @@ class APIRouter:
             # a WARN and Tier-4 remains the last resort. Read-only w.r.t. the markers — no writes.
             # NOTE: distinct from _instance_committed_endpoint, which serves BOTH the per-instance
             # probe fast-path gate (skip re-probing a live connection) AND the Tier 1.5 sticky
-            # source below (a pure-sentinel agent pins to its own committed endpoint).
+            # source below — but ONLY for USE_CALLER_ENDPOINT agents (pinned); USE_LAST_ENDPOINT
+            # agents remain pure-dynamic (global marker, never pinned to their committed endpoint).
             #
             # Capability matching: we hand the agent the last-used/last-released endpoint directly.
             # We do NOT first-fit to an arbitrary free endpoint when that pool is saturated — that
@@ -1350,24 +1361,25 @@ class APIRouter:
             # above holds only ENABLED Tier-1 endpoints, so an agent whose sole assignment is a
             # DISABLED real endpoint (and has no sentinel) is treated as unassigned → [default].
             wants_last_active = USE_LAST_ENDPOINT in self.agent_priorities.get(normalized_agent_type, [])
-            # Sticky per-instance (model_change cache-waste fix): a pure-sentinel agent pins to
-            # its OWN committed endpoint (the one its last successful call used, recorded at the
-            # success path) so it does NOT flap as the GLOBAL _last_released/_last_active marker
-            # changes with every other agent's call. Only a brand-new instance (no committed
-            # endpoint) or a committed endpoint that no longer resolves (removed/disabled by a
-            # reload → _endpoint_id_for_key returns None) falls back to the global marker. This
-            # preserves the "first call follows the caller" semantics for a fresh instance.
-            # Agents with NO sentinel (wants_last_active False) are untouched — they keep the
-            # global-marker-after-Tier-1 behavior. A mixed [real_ep, sentinel] list ALSO gets sticky
-            # Tier 1.5 (wants_last_active is True for it). Under self._lock (outer scope);
-            # _endpoint_id_for_key does not re-acquire.
+            wants_caller_ep = USE_CALLER_ENDPOINT in self.agent_priorities.get(normalized_agent_type, [])
+            # Sticky per-instance pinning (model_change cache-waste fix) is a USE_CALLER_ENDPOINT
+            # feature ONLY. A USE_CALLER_ENDPOINT agent pins to its OWN committed endpoint (the one
+            # its last successful call used, recorded at the success path) so it does NOT flap as the
+            # GLOBAL _last_released/_last_active marker changes with every other agent's call. Only a
+            # brand-new instance (no committed endpoint) or a committed endpoint that no longer
+            # resolves (removed/disabled by a reload → _endpoint_id_for_key returns None) falls back
+            # to the global marker, preserving "first call follows the caller" for a fresh instance.
+            # USE_LAST_ENDPOINT is PURE-DYNAMIC: it always uses the GLOBAL marker below and is NEVER
+            # pinned (the pre-14190a53 behavior). Agents with NO sentinel are untouched — they keep
+            # the global-marker-after-Tier-1 path (via endpoint_configs). Under self._lock (outer
+            # scope); _endpoint_id_for_key does not re-acquire.
             _sticky_id = None
-            if wants_last_active and instance_name:
+            if wants_caller_ep and instance_name:
                 _committed = self._instance_committed_endpoint.get(instance_name)
                 if _committed is not None:
                     _sticky_id = self._endpoint_id_for_key(_committed[0], _committed[1])
             _la_id = _sticky_id or self._last_released_endpoint or self._last_active_endpoint
-            if _la_id is not None and (wants_last_active or endpoint_configs):
+            if _la_id is not None and (wants_last_active or wants_caller_ep or endpoint_configs):
                 _la_ep = self.endpoints.get(_la_id)  # O(1) dict lookup by ID
                 if _la_ep is not None and _la_ep.enabled:
                     # Skip if the last-active endpoint IS the Tier-4 default (same base+model):
@@ -3886,7 +3898,7 @@ class APIRouter:
             # types so a reload never resurrects the [last-active, last-successful, default] divergence.
             self._agent_types_with_priorities = {
                 at for at in self._agent_types_with_priorities
-                if any(eid != USE_LAST_ENDPOINT for eid in self.agent_priorities.get(at, []))
+                if any(eid not in _ENDPOINT_SENTINELS for eid in self.agent_priorities.get(at, []))
             }
 
             # Restore the persisted General Settings LLM config so a restart recovers the

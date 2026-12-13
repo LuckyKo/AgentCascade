@@ -965,7 +965,7 @@ class SessionIOMixin:
         #   Stash — keep the raw snapshot on the instance so callers / a future per-instance
         #           override can see what THIS session actually saved.
         #   Swap — single-session global: for each class, trim the saved list against the LIVE
-        #           api_router.endpoints keys + USE_LAST_ENDPOINT (endpoint ids are uuid4s, so a
+        #           api_router.endpoints keys + the reserved sentinels (endpoint ids are uuid4s, so a
         #           recreated endpoint has a new id and any stale saved id must be dropped), then
         #           feed it through api_router.set_agent_priorities so the normal validation /
         #           _agent_types_with_priorities bookkeeping / cursor reset / _save run — never
@@ -984,7 +984,7 @@ class SessionIOMixin:
             api_router = getattr(self, 'api_router', None)
             if api_router is not None:
                 try:
-                    from agent_cascade.api_router_pkg.router import USE_LAST_ENDPOINT
+                    from agent_cascade.api_router_pkg.router import _ENDPOINT_SENTINELS
                     live_eps = getattr(api_router, 'endpoints', None)
                     live_ids = set(live_eps.keys()) if isinstance(live_eps, dict) else set()
                     to_restore = {}
@@ -992,7 +992,7 @@ class SessionIOMixin:
                         if not isinstance(ids, list):
                             continue
                         trimmed = [eid for eid in ids
-                                   if eid in live_ids or eid == USE_LAST_ENDPOINT]
+                                   if eid in live_ids or eid in _ENDPOINT_SENTINELS]
                         # Empty trimmed = every saved id is stale → leave global untouched
                         # (set_agent_priorities on an empty list would DELETE current config).
                         if trimmed and trimmed == api_router.get_agent_priorities(cls):
