@@ -227,7 +227,7 @@ def test_catalog_message_groups_by_server(registered_mcp):
     result = ToolSearch().call({'query': '   '}, agent_obj=agent_obj, agent_instance_name=inst_name)
     body = _message(result)
 
-    assert 'Available MCP tools (3 across 2 server(s)):' in body
+    assert 'Available deferred tools (3 across 2 group(s)):' in body
     assert '  alpha:' in body
     assert '  beta:' in body
     assert '    - alpha-read: Read a file from disk.' in body
@@ -322,7 +322,7 @@ def test_catalog_with_no_mcp_tools_reports_empty_not_missing(registered_mcp):
     assert inner[CATALOG_KEY] == []
     assert inner[COUNT_KEY] == 0
     assert inner[TRUNCATED_KEY] is False
-    assert 'No MCP tools are currently enabled.' in _message(result)
+    assert 'No deferred tools are currently enabled.' in _message(result)
 
 
 def test_search_mode_still_unlocks_and_omits_catalog_keys(registered_mcp):

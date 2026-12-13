@@ -22,6 +22,7 @@ from agent_cascade.engine.system_prompt import (SECTION_ACTIVE_SKILLS, SECTION_A
 from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER, Message
 from agent_cascade.log import logger
 from agent_cascade.prompts.dna import (available_agent_types_label, available_agents_header,
+                                       available_deferred_core_header,
                                        available_mcp_servers_header, arg_caching_pool_text,
                                        no_agents_available)
 from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
@@ -97,42 +98,48 @@ class SleepAction(Enum):
 _MCP_DISCOVERY_WARN_FRACTION = 0.5
 
 
-def order_offered_tool_names(func_map: dict, disabled: set, instance=None) -> list:
-    """Order the tool NAMES this agent should be offered, with MCP tools deferred.
+def order_offered_tool_names(func_map: dict, disabled: set, instance=None, *,
+                             deferred_core=frozenset()) -> list:
+    """Order the tool NAMES this agent should be offered, with deferred tools omitted.
 
     Three-part deterministic assembly — the single source of truth for the offered set:
       1. ``core`` — non-deferred names not disabled, SORTED by name. Deferred membership is
-         ``MCPManager.is_mcp_tool`` (no per-tool flag). Unchanged core ordering keeps the
-         prompt prefix byte-stable across turns (helpers sort-for-KV-cache invariant).
+         ``is_deferred_tool`` = MCPManager.is_mcp_tool ∪ ``deferred_core`` (the BUG_0552
+         opt-in core list from tool_deferral.deferred_core_tools; default empty => MCP-only,
+         byte-identical to pre-BUG_0552). Unchanged core ordering keeps the prompt prefix
+         byte-stable across turns (helpers sort-for-KV-cache invariant).
       2. ``discovered`` tail — deferred names this ``instance`` has unlocked, in the
-         instance's append order (NEVER re-sorted), each still present in ``func_map`` and
-         not hard-disabled. Read-only wrt the instance list: the dispatcher thread is the
-         sole writer (tool_search appends), the main loop reads (F5 — no lock).
+         instance's append order (NEVER re-sorted), each still present in ``func_map``,
+         not hard-disabled and not HIDDEN_OFFERED_TOOLS. Read-only wrt the instance list:
+         the dispatcher thread is the sole writer (tool_search appends), the main loop
+         reads (F5 — no lock).
       3. Undiscovered deferred names are omitted entirely (the token win).
 
     Hard-disable precedence holds for both parts: a discovered name later hard-disabled (a
     per-tool UI toggle or the ``__all_mcp_tools__`` sentinel) is dropped — discovery never
     overrides a hard disable. The ``__all_mcp_tools__`` sentinel is EXPANDED here (not by the
-    callers): when present it disables every deferred (MCP) tool in ``func_map``. Doing the
+    callers): when present it disables every deferred MCP tool in ``func_map`` (MCP-ONLY —
+    core deferral is deliberately outside that sentinel's contract, BUG_0552). Doing the
     fold in the single source of truth means no caller (``agent._get_active_functions``,
     ``_get_active_functions_from_template``, ReAct Seam D) can silently skip it. When
     ``instance`` is None (class/template-level UI builders) there is no discovered tail — only
     core is offered, which is exactly the per-agent tool-toggle view.
     """
     from agent_cascade.tools.mcp_manager import MCPManager
+    from agent_cascade.tools.tool_deferral import is_deferred_tool
     from agent_cascade.constants import HIDDEN_OFFERED_TOOLS
 
-    deferred = {name for name in func_map if MCPManager.is_mcp_tool(name)}
-    # Expand the __all_mcp_tools__ sentinel to its members (the deferred names present in
-    # func_map). Deferred membership == MCPManager._registered_tool_names, so this matches the
-    # member set the old per-caller fold used. ``disabled`` is rebinding, not in-place, so the
-    # caller's set is never mutated.
+    deferred = {name for name in func_map if is_deferred_tool(name, deferred_core=deferred_core)}
+    # Expand the __all_mcp_tools__ sentinel to its MCP members ONLY (the deferred names
+    # present in func_map). Deferred membership == MCPManager._registered_tool_names, so this
+    # matches the member set the old per-caller fold used. ``disabled`` is rebinding, not
+    # in-place, so the caller's set is never mutated.
     if '__all_mcp_tools__' in disabled:
-        disabled = disabled | deferred
+        disabled = disabled | {name for name in func_map if MCPManager.is_mcp_tool(name)}
 
     # HIDDEN_OFFERED_TOOLS are registered/callable but never advertised to the model
-    # (deprecated shims). The discovered-MCP tail below only appends deferred names, so
-    # subtracting here is the single chokepoint.
+    # (deprecated shims). Applied to the core list below AND the discovered tail, so a
+    # deprecated name can never ride in via discovery either.
     offered = [
         name for name in sorted(func_map)
         if name not in deferred and name not in disabled and name not in HIDDEN_OFFERED_TOOLS
@@ -157,71 +164,50 @@ def order_offered_tool_names(func_map: dict, disabled: set, instance=None) -> li
             # into ``disabled`` above) always wins precedence; unload is inert when they exclude a
             # name anyway.
             if (name in deferred and name in func_map and name not in disabled
-                    and name not in unloaded and name not in seen):
+                    and name not in HIDDEN_OFFERED_TOOLS and name not in unloaded
+                    and name not in seen):
                 offered.append(name)
                 seen.add(name)
                 unlocked += 1
         if deferred and unlocked > _MCP_DISCOVERY_WARN_FRACTION * len(deferred):
             logger.warning(
-                f"[{getattr(instance, 'instance_name', 'UNKNOWN')}] discovered MCP tail "
+                f"[{getattr(instance, 'instance_name', 'UNKNOWN')}] discovered deferred tail "
                 f"({unlocked}/{len(deferred)}) exceeds {_MCP_DISCOVERY_WARN_FRACTION:.0%} of the deferred "
                 f"set — the deferred-tool token win is largely eroded for this instance.")
 
     return offered
 
 
-def order_offered_tool_functions(func_map: dict, disabled: set, instance=None) -> list:
+def order_offered_tool_functions(func_map: dict, disabled: set, instance=None, *,
+                                 deferred_core=frozenset()) -> list:
     """Function schemas for the names in ``order_offered_tool_names`` (see that function)."""
-    return [func_map[name].function for name in order_offered_tool_names(func_map, disabled, instance)]
+    return [func_map[name].function
+            for name in order_offered_tool_names(func_map, disabled, instance,
+                                                 deferred_core=deferred_core)]
 
 
-def _get_active_functions_from_template(template, instance=None, pool=None) -> list:
-    """
-    Build the list of active function schemas from a template's function_map,
-    filtering out any tools disabled via the template's LLM generate_cfg.
+def _resolve_effective_disabled_tools(template, instance=None, pool=None) -> set:
+    """Resolve the effective disabled-tools set for a template/instance/pool triple.
 
-    Uses the centralized disabled_tools resolver for all resolution logic.
-    Defense-in-depth (Security/Compressor defaults) is built into the resolver.
-
-    Also reads from agent_pool._ui_disabled_tools for real-time tool assignment
-    updates from the UI settings panel when pool is provided.
-
-    Args:
-        template: The agent template with function_map and llm.generate_cfg.
-        instance: Optional AgentInstance — if provided, its _generate_cfg_override
-                  takes precedence over the template config for disabled_tools.
-        pool: Optional AgentPool — if provided, live UI disabled_tools are read
-              from it for real-time tool assignment updates (highest priority).
-
-    Returns:
-        List of active function schema dicts (tool definitions for the LLM).
+    Single source of truth for disabled resolution on enforcement surfaces:
+    resolver (instance override > template cfg > class defaults) ∪ live UI per-agent map
+    (skipped for ``_exclusive_disabled_tools`` advisors/security) ∪ class read-only floor.
+    ``order_offered_tool_names``'s caller and the BUG_0552 deferred-core consumers
+    (prompt resources block, tool_search catalog/search) must all use THIS function so
+    they agree on the disabled set — otherwise advertised/unlockable/omitted can drift.
     """
     # Centralized disabled_tools resolution — see
     # agent_cascade.utils.disabled_tools
-    from agent_cascade.utils.disabled_tools import resolve_disabled_tools_for_agent
-
-    inst_name = getattr(instance, 'instance_name', 'UNKNOWN') if instance else 'NO_INSTANCE'
+    from agent_cascade.utils.disabled_tools import (resolve_disabled_tools_for_agent,
+                                                    apply_class_read_only_floor)
+    from agent_cascade.tools.tool_deferral import agent_identity
 
     # Gather inputs for the centralized resolver
     instance_override = (getattr(instance, '_generate_cfg_override', None) if instance is not None else None)
     template_cfg = (getattr(template.llm, 'generate_cfg', None) or {}
                     if getattr(template, 'llm', None) is not None else {})
 
-    # Extract disabled_tools value for logging to avoid complex f-string
-    # expressions
-
-    agent_name = getattr(template, 'name', '') or ''
-    agent_type = getattr(template, 'agent_type', '') or ''
-    if not isinstance(agent_type, str):
-        agent_type = ''
-
-    # Also check instance.agent_class for defense-in-depth: the resolver uses
-    # agent_type for class-default enforcement.  If template lacks agent_type
-    # but the instance has a known type (security/compressor), pass it through.
-    if not agent_type and instance is not None:
-        iac = getattr(instance, 'agent_class', None)
-        if iac:
-            agent_type = iac
+    agent_name, agent_type = agent_identity(template, instance)
 
     disabled = resolve_disabled_tools_for_agent(
         instance_override=instance_override,
@@ -251,8 +237,34 @@ def _get_active_functions_from_template(template, instance=None, pool=None) -> l
     # gate reads it. This union re-applies the floor from the already-resolved agent_type/class
     # every call, so enforcement no longer depends on the carrier surviving. Class-scoped to
     # 'admin' + 'reviewer'.
-    from agent_cascade.utils.disabled_tools import apply_class_read_only_floor
     disabled = apply_class_read_only_floor(disabled, agent_type)
+    return disabled
+
+
+def _get_active_functions_from_template(template, instance=None, pool=None) -> list:
+    """
+    Build the list of active function schemas from a template's function_map,
+    filtering out any tools disabled via the template's LLM generate_cfg.
+
+    Uses the centralized disabled_tools resolver for all resolution logic.
+    Defense-in-depth (Security/Compressor defaults) is built into the resolver.
+
+    Also reads from agent_pool._ui_disabled_tools for real-time tool assignment
+    updates from the UI settings panel when pool is provided.
+
+    Args:
+        template: The agent template with function_map and llm.generate_cfg.
+        instance: Optional AgentInstance — if provided, its _generate_cfg_override
+                  takes precedence over the template config for disabled_tools.
+        pool: Optional AgentPool — if provided, live UI disabled_tools are read
+              from it for real-time tool assignment updates (highest priority).
+
+    Returns:
+        List of active function schema dicts (tool definitions for the LLM).
+    """
+    inst_name = getattr(instance, 'instance_name', 'UNKNOWN') if instance else 'NO_INSTANCE'
+
+    disabled = _resolve_effective_disabled_tools(template, instance, pool)
 
     # Defensive: template.function_map may be None for templates without tools
     func_map = getattr(template, 'function_map', None)
@@ -260,12 +272,22 @@ def _get_active_functions_from_template(template, instance=None, pool=None) -> l
         logger.info(f"[{inst_name}] _get_active_functions_from_template: No function_map, returning empty list")
         return []
 
+    # BUG_0552 core deferral. INERT unless this agent actually has tool_search enabled:
+    # an agent without the unlock path must keep every core tool offered (not stranded).
+    # deferred_core is resolved with the SAME disabled set as the enforcement gate and the
+    # SAME canonical agent_identity, so offer/prompt/catalog cannot drift (ticket invariants).
+    deferred_core = frozenset()
+    if 'tool_search' in func_map and 'tool_search' not in disabled:
+        from agent_cascade.tools.tool_deferral import deferred_core_tools, agent_identity
+        agent_name, agent_type = agent_identity(template, instance)
+        deferred_core = deferred_core_tools(agent_name, agent_type, pool, disabled=disabled)
+
     # Deferral-aware assembly (single source of truth for the offered set): sorted core
-    # first (unchanged -> stable prefix) + this instance's discovered MCP tail in discovery
+    # first (unchanged -> stable prefix) + this instance's discovered tail in discovery
     # order, minus hard-disabled. The __all_mcp_tools__ sentinel is expanded INSIDE
     # order_offered_tool_names, so it is not repeated here (DRY + no caller can skip it).
     # Undiscovered deferred tools are omitted. See order_offered_tool_names().
-    return order_offered_tool_functions(func_map, disabled, instance)
+    return order_offered_tool_functions(func_map, disabled, instance, deferred_core=deferred_core)
 
 
 def estimate_instance_tool_schema_tokens(instance, pool=None) -> int:
@@ -720,6 +742,28 @@ def _build_resources_block(pool, template, instance=None) -> str:
     if mcp_lines and can_use_tool_search:
         content_parts.append(available_mcp_servers_header)
         content_parts.extend(mcp_lines)
+
+    # BUG_0552 deferred-core-tools subsection. Same gating as MCP servers: listing
+    # unlockable tools to an agent that cannot unlock them is noise (inert without
+    # tool_search). Source = the ONE resolver over the SAME canonical identity +
+    # disabled set the offer path uses, intersected with this template's function_map.
+    # Stable across turns — derived from DEFERRED_TOOLS minus disabled, never from
+    # per-instance unlock state (a mid-session unlock must not re-shrink the list).
+    from agent_cascade.tools.tool_deferral import agent_identity, deferred_core_tools
+    _dc_name, _dc_type = agent_identity(template, instance)
+    _deferred_names = sorted(
+        set(template.function_map) & deferred_core_tools(
+            _dc_name, _dc_type, pool,
+            disabled=_resolve_effective_disabled_tools(template, instance, pool)))
+    if _deferred_names and can_use_tool_search:
+        from agent_cascade.tools.search_tools.tool_search import _CATALOG_DESC_LEN
+        content_parts.append(available_deferred_core_header)
+        for name in _deferred_names:
+            desc = (template.function_map[name].function.get('description', '') or '').strip()
+            first_line = desc.splitlines()[0] if desc else ''
+            if len(first_line) > _CATALOG_DESC_LEN:
+                first_line = first_line[:_CATALOG_DESC_LEN - 1] + '…'
+            content_parts.append(f"- **{name}**: {first_line}\n")
 
     # The '## AVAILABLE AGENTS' header is not decoration — it is the SECTION ANCHOR the
     # placement engine (turn_setup.upsert_section / has_section) uses to find and update

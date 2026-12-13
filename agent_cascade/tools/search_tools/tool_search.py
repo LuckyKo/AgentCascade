@@ -209,17 +209,20 @@ class ToolSearch(BaseTool):
         template = get_template(getattr(instance, 'agent_class', None)) if callable(get_template) else None
         return instance, template
 
-    def _candidate_docs(self, func_map: Dict[str, Any], discovered: List[str]) -> List[Dict[str, str]]:
-        """Build ``{'name','text'}`` docs for the not-yet-unlocked deferred (MCP) tools.
+    def _candidate_docs(self, func_map: Dict[str, Any], discovered: List[str],
+                        deferred_core=frozenset()) -> List[Dict[str, str]]:
+        """Build ``{'name','text'}`` docs for the not-yet-unlocked deferred tools.
 
-        Deferred membership is ``MCPManager.is_mcp_tool`` (single source of truth); core
-        tools and ``tool_search`` itself are never candidates. ``text`` is the description
-        plus parameter names/descriptions (mirrors pi ``tool-search.ts``)."""
-        from agent_cascade.tools.mcp_manager import MCPManager
+        Deferred membership is ``is_deferred_tool`` (MCP ∪ this agent's deferred core set —
+        single source of truth, tool_deferral); already-discovered names and non-deferred
+        core tools are never candidates (``tool_search`` itself is PROTECTED → never a
+        candidate). ``text`` is the description plus parameter names/descriptions (mirrors
+        pi ``tool-search.ts``)."""
+        from agent_cascade.tools.tool_deferral import is_deferred_tool
         discovered_set = set(discovered)
         docs = []
         for name, tool in func_map.items():
-            if name in discovered_set or not MCPManager.is_mcp_tool(name):
+            if name in discovered_set or not is_deferred_tool(name, deferred_core=deferred_core):
                 continue
             function = getattr(tool, 'function', None) or {}
             parts = [function.get('description', '') or '']
@@ -232,26 +235,29 @@ class ToolSearch(BaseTool):
             docs.append({'name': name, 'text': ' '.join(parts)})
         return docs
 
-    def _catalog(self, func_map: Dict[str, Any]) -> List[Dict[str, str]]:
-        """Build ``{'name','server','desc'}`` entries for ALL MCP tools in ``func_map`` —
-        discovered or not — so the agent sees the full landscape. Membership predicate is
-        ``MCPManager.is_mcp_tool`` (same single source of truth as ``_candidate_docs``).
+    def _catalog(self, func_map: Dict[str, Any], deferred_core=frozenset()) -> List[Dict[str, str]]:
+        """Build ``{'name','server','desc'}`` entries for ALL deferred tools in ``func_map``
+        — discovered or not — so the agent sees the full landscape. Membership predicate is
+        ``is_deferred_tool`` (MCP ∪ deferred core set — same single source of truth as
+        ``_candidate_docs``).
 
-        ``server`` is the segment before the first ``-`` (AC MCP naming is ``server-tool``;
-        a name with no ``-`` yields the whole name). ``desc`` is the description's first line
+        ``server`` is the group key: for MCP tools the segment before the first ``-`` (AC MCP
+        naming is ``server-tool``; a name with no ``-`` yields the whole name); deferred CORE
+        tools group under the synthetic ``core`` key. ``desc`` is the description's first line
         truncated to ``_CATALOG_DESC_LEN`` chars (``…`` appended when cut); empty desc → empty
         string, and the message formatter omits the ``: desc`` suffix."""
-        from agent_cascade.tools.mcp_manager import MCPManager
+        from agent_cascade.tools.tool_deferral import is_deferred_tool
         entries = []
         for name, tool in func_map.items():
-            if not MCPManager.is_mcp_tool(name):
+            if not is_deferred_tool(name, deferred_core=deferred_core):
                 continue
             function = getattr(tool, 'function', None) or {}
             description = function.get('description', '') or ''
             first_line = description.splitlines()[0].strip() if description else ''
             desc = (first_line if len(first_line) <= _CATALOG_DESC_LEN
                     else first_line[:_CATALOG_DESC_LEN] + '…')
-            entries.append({'name': name, 'server': name.split(_NAME_SEP)[0], 'desc': desc})
+            group = 'core' if name in deferred_core else name.split(_NAME_SEP)[0]
+            entries.append({'name': name, 'server': group, 'desc': desc})
         return entries
 
     def _catalog_message(self, entries: List[Dict[str, str]], total_count: int,
@@ -261,11 +267,11 @@ class ToolSearch(BaseTool):
         not merely what fits). Grouping preserves first-seen server order and, within a
         server, ``function_map`` order — ``dict`` insertion order carries both for free."""
         if not entries:
-            return 'No MCP tools are currently enabled.'
+            return 'No deferred tools are currently enabled.'
         grouped: Dict[str, List[Dict[str, str]]] = {}
         for entry in entries:
             grouped.setdefault(entry['server'], []).append(entry)
-        lines = [f'Available MCP tools ({total_count} across {len(grouped)} server(s)):']
+        lines = [f'Available deferred tools ({total_count} across {len(grouped)} group(s)):']
         for server, tools in grouped.items():
             lines.append(f'  {server}:')
             for tool in tools:
@@ -301,10 +307,21 @@ class ToolSearch(BaseTool):
 
         func_map = getattr(template, 'function_map', None) or {}
 
+        # BUG_0552: this agent's deferred core set from the ONE resolver, over the SAME
+        # canonical identity + disabled resolution the offer path uses (anti-drift). The
+        # lazy import keeps helpers ↔ tool_search module-load order uncoupled.
+        from agent_cascade.engine.helpers import _resolve_effective_disabled_tools
+        from agent_cascade.tools.tool_deferral import agent_identity, deferred_core_tools
+        _ts_name, _ts_type = agent_identity(template, instance)
+        _ts_pool = getattr(kwargs.get('agent_obj'), 'pool', None)
+        deferred_core = deferred_core_tools(
+            _ts_name, _ts_type, _ts_pool,
+            disabled=_resolve_effective_disabled_tools(template, instance, _ts_pool))
+
         if not query.strip():
-            # Catalog mode: read-only listing of ALL MCP tools. Do NOT touch
+            # Catalog mode: read-only listing of ALL deferred tools. Do NOT touch
             # instance._discovered_mcp_tools (unlocks nothing); loaded stays [].
-            entries = self._catalog(func_map)
+            entries = self._catalog(func_map, deferred_core=deferred_core)
             capped = entries[:_CATALOG_MAX]
             truncated = len(entries) > _CATALOG_MAX
             message = self._catalog_message(capped, len(entries), truncated)
@@ -314,7 +331,7 @@ class ToolSearch(BaseTool):
         # ``discovered`` is needed only by the search/unlock path; read it here so a
         # catalog request does no pointless per-call list copy.
         discovered = list(getattr(instance, '_discovered_mcp_tools', None) or [])
-        docs = self._candidate_docs(func_map, discovered)
+        docs = self._candidate_docs(func_map, discovered, deferred_core=deferred_core)
         ranked = rank_deferred_tools(query, docs, limit)
 
         if ranked:
@@ -346,17 +363,20 @@ class ToolSearch(BaseTool):
                 from agent_cascade import settings
                 if settings.MCP_LAZY_CONNECT:
                     from agent_cascade.tools.mcp_manager import MCPManager
-                    _pool = getattr(kwargs.get('agent_obj'), 'pool', None)
-                    if _pool is not None:
-                        _mgr = MCPManager()
-                        _mgr.ensure_connected_async(
-                            [_mgr.server_for_tool(n) for n in ranked], _pool)
+                    if _ts_pool is not None:
+                        # Lazy-connect applies to MCP servers only — a deferred CORE tool
+                        # has no server to warm (BUG_0552).
+                        _mcp_ranked = [n for n in ranked if MCPManager.is_mcp_tool(n)]
+                        if _mcp_ranked:
+                            _mgr = MCPManager()
+                            _mgr.ensure_connected_async(
+                                [_mgr.server_for_tool(n) for n in _mcp_ranked], _ts_pool)
             except Exception as e:  # noqa: BLE001 — must never break the search envelope
                 logger.debug('tool_search lazy-connect skipped: %s', e)
-            message = (f'Unlocked {len(ranked)} MCP tool(s) — available on your NEXT call: '
+            message = (f'Unlocked {len(ranked)} deferred tool(s) — available on your NEXT call: '
                        f'{', '.join(ranked)}. Call them directly; you do not need to re-search to use them.')
         else:
-            message = ('No deferred MCP tools matched the query. '
+            message = ('No deferred tools matched the query. '
                        'Try a broader term or a different tool name.')
 
         return self._format_result(ranked, message)

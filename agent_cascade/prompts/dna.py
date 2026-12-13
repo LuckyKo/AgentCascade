@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.4.5'
+DNA_VERSION: str = '1.5.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -52,6 +52,16 @@ Each placeholder is independently resolved and replaced with its cached value.
 Use system_info to view the current cache pool state. When entries are cached, you will see a [CACHE INFO] notification."""
 
 available_mcp_servers_header = '\n### Available MCP Servers\n'
+
+# BUG_0552: header for the deferred-core-tools subsection appended by
+# engine/helpers._build_resources_block (inert when no deferred tools or no
+# tool_search). Lowercase fragment => hash-invisible; DEFERRED_TOOLS itself is
+# folded into PROMPT_HASH explicitly so the list's content is gated.
+available_deferred_core_header = (
+    '\n### Deferred Core Tools\n'
+    'These core tools are not loaded by default — use `tool_search` to unlock any '
+    'of them, then call them directly on your next turn:\n'
+)
 
 # ── Available Tools Registry ────────────────────────────────────────────────
 # Master list of ALL tools that agents can use. Toggle True/False to enable/disable
@@ -106,6 +116,21 @@ AVAILABLE_TOOLS: List[str] = [
 
     # Image generation (ComfyUI text-to-image / SVG rendering) DEPRECATED
     # 'image_gen',  # Generate an image from a text prompt or render SVG code
+]
+
+# ── Deferred Core Tools Registry (BUG_0552) ──────────────────────────────────
+# Core tools (i.e. entries of AVAILABLE_TOOLS) that are NOT offered up front; they
+# become callable via tool_search, exactly like MCP tools. Omitted from the offered
+# functions= set until unlocked. Resolution lives in agent_cascade/tools/tool_deferral.py
+# (single source of truth for all three consumers). Empty this list to disable
+# deferral entirely; per-agent: disabled/absent names are never deferred, and an agent
+# without tool_search gets everything (deferral is inert without it).
+DEFERRED_TOOLS: List[str] = [
+    'call_cli_agent',  # External AI CLI one-shot — heavy schema, rarely used
+    'media_gen',       # Media generation backend registry — large __help surface
+    'view_media',      # Media viewing — only needed when a media file is in play
+    'calculate',       # Arithmetic helper — cheap but niche for most agents
+    'compress_context',  # Context summarization — reserved for compression flow
 ]
 
 # Tools NOT in AVAILABLE_TOOLS (hidden from agents, used internally only):
@@ -1162,11 +1187,12 @@ TOOL_METADATA = {
         }
     },
     'tool_search': {
-        'description': ('Search the deferred MCP (dynamic) tools by name/description and unlock the best '
-                        'matches so they become callable on your NEXT call. Use this when a capability you '
-                        'need is not currently in your tool list — MCP tools are deferred until discovered. '
-                        'Returns the unlocked tool names. Pass an empty query to list all available MCP tools '
-                        '(grouped by server) without unlocking any.'),
+        'description': ('Search the deferred tools (MCP + opt-in core) by name/description and '
+                        'unlock the best matches so they become callable on your NEXT call. Use '
+                        'this when a capability you need is not currently in your tool list — '
+                        'deferred tools are not loaded until discovered. Returns the unlocked '
+                        'tool names. Pass an empty query to list all deferred tools '
+                        '(grouped) without unlocking any.'),
         # Assigned directly to ToolSearch.parameters (validated by BaseTool._verify_json_format_args via
         # jsonschema), so it is full OpenAI JSON-Schema form — unlike the simple {param: desc} mappings.
         'parameters': {
@@ -1345,6 +1371,7 @@ def _compute_prompt_hash() -> str:
         and name != 'PROMPT_HASH'
     ]
     parts.append('AVAILABLE_TOOLS=' + ','.join(AVAILABLE_TOOLS))
+    parts.append('DEFERRED_TOOLS=' + ','.join(DEFERRED_TOOLS))
     return hashlib.sha256('\n'.join(sorted(parts)).encode('utf-8')).hexdigest()[:16]
 
 

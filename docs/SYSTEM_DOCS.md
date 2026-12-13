@@ -1970,7 +1970,7 @@ A speculative working-set cache that, at a root task boundary (and on a pool idl
 
 Agent Cascade offers two classes of tools to the LLM:
 
-- **Core tools** (file ops, `shell_cmd`, web, `call_agent`, `tool_search`, …) — always present in the offered `functions=` set.
+- **Core tools** (file ops, `shell_cmd`, web, `call_agent`, `tool_search`, …) — always present in the offered `functions=` set, **except** a small opt-in subset listed in `dna.DEFERRED_TOOLS` (`call_cli_agent`, `media_gen`, `view_media`, `calculate`, `compress_context`), which is deferred like MCP tools and unlocked via `tool_search` (§11.2). Deferral is inert for any agent that lacks `tool_search`; protected tools (`tool_search`, `call_agent`, `dismiss_agent`) and hidden/internal tools are never deferred.
 - **MCP tools** (from connected Model Context Protocol servers, e.g. `chrome-devtools`, `blender`) — *deferred*: they are **not** in the offered set until an agent discovers them.
 
 ### 11.1 Why MCP Tools Are Deferred
@@ -1982,7 +1982,7 @@ Offering every MCP tool on every call bloats the `functions=` payload (each tool
 `tool_search` is the discovery mechanism:
 
 - **Search mode** (`query` non-empty): ranks the not-yet-unlocked MCP tools by BM25 relevance to the query and **unlocks** the top matches for the next call. Unlocked names are appended to the instance's discovered set, so they appear in the offered `functions=` set from the following turn.
-- **Catalog mode** (`query` empty): a read-only listing of all *enabled* MCP tools (grouped by server, one-line description each), for orienting without unlocking anything.
+- **Catalog mode** (`query` empty): a read-only listing of all *enabled* deferred tools — MCP tools grouped by server plus any opt-in core tools under a `core` group (one-line description each) — for orienting without unlocking anything.
 
 Unlocks are **append-only** on the instance's discovered set; a tool, once discovered, stays offered for the rest of the session. The result carries a trailing JSON envelope (`{"tool_search": {"loaded": [...]}}`) that `session_io` re-derives on load, so a reloaded session offers the same tools.
 

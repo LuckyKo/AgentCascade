@@ -74,6 +74,15 @@ _KNOWN_DNA_PAIRS = {
     # description/param texts for the file-read core and the FTS search block.
     # TOOL_METADATA-only edit; PROMPT_HASH unchanged (dict is hash-invisible).
     ('1.4.5', '0d1dc5638dc6322d'): 'read_logs schema prose diet (all params kept; hash-invisible dict; hash unchanged)',
+    # 1.4.6: BUG_0552 — tool_search description reworded for deferred CORE tools
+    # ("Search the deferred tools (MCP + opt-in core)..."). TOOL_METADATA-only edit;
+    # PROMPT_HASH unchanged (dict is hash-invisible, same case as 1.4.0–1.4.5).
+    ('1.4.6', '0d1dc5638dc6322d'): 'tool_search description: MCP+core deferral wording (hash-invisible dict; hash unchanged)',
+    # 1.5.0: BUG_0552 — DEFERRED_TOOLS registry added (call_cli_agent, media_gen,
+    # view_media, calculate, compress_context) and folded into PROMPT_HASH via an
+    # explicit 'DEFERRED_TOOLS=' part in _compute_prompt_hash (mirrors AVAILABLE_TOOLS),
+    # so the registry's content is hash-gated. MINOR bump (additive registry); NEW hash.
+    ('1.5.0', 'f708595cb3185623'): 'BUG_0552 DEFERRED_TOOLS registry + explicit hash fold (new hash)',
 }
 
 
