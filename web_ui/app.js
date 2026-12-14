@@ -359,6 +359,7 @@ const UI_PREFS_ALLOWLIST = new Set([
   'setting-sound-intervention', 'setting-sound-completed', 'setting-sound-notification',
   'setting-user-color', 'setting-assistant-color', 'setting-raw-edit-color',
   'setting-font-size', 'truncate-tools', 'auto-tab-focus',
+  'setting-message-streaming',
   'setting-image-detail', 'setting-max-image-size',
 ]);
 
@@ -1117,6 +1118,7 @@ const settingFontSize = $('#setting-font-size');
 const valFontSize = $('#val-font-size');
 const settingLinesEnabled = $('#setting-lines-enabled');
 const settingMsgMeta = $('#setting-msg-meta');
+const settingMessageStreaming = $('#setting-message-streaming');
 const settingMaxContext = $('#setting-max-context');
 const settingMaxTokens = $('#setting-max-tokens');
 const settingSoundIntervention = $('#setting-sound-intervention');
@@ -1657,6 +1659,7 @@ function saveSettings(sendToServer) {
   const s = getGenerateCfg();
   if (settingLinesEnabled) s['setting-lines-enabled'] = settingLinesEnabled.checked;
   if (settingMsgMeta) s['setting-msg-meta'] = settingMsgMeta.checked;
+  if (settingMessageStreaming) s['setting-message-streaming'] = settingMessageStreaming.checked;
   if (settingSoundIntervention) s['setting-sound-intervention'] = settingSoundIntervention.checked;
   if (settingSoundCompleted) s['setting-sound-completed'] = settingSoundCompleted.checked;
   if (settingSoundNotification) s['setting-sound-notification'] = settingSoundNotification.checked;
@@ -1856,6 +1859,10 @@ function loadSettings() {
     if (settingTruncateTools) {
       settingTruncateTools.checked = _present(s['truncate-tools']) ? !!s['truncate-tools'] : true;
       settingTruncateTools.dispatchEvent(new Event('change'));
+    }
+    // Class-D: message streaming (default ON when absent; read live at render gate, no change dispatch)
+    if (settingMessageStreaming) {
+      settingMessageStreaming.checked = _present(s['setting-message-streaming']) ? !!s['setting-message-streaming'] : true;
     }
 
     // Class-D: auto-tab-focus
@@ -3063,12 +3070,15 @@ function handleServerMessage(data) {
       // user perceives). Hidden agents and non-growing frames keep the coarse adaptive throttle.
       // Adaptive: use measured render duration to avoid re-triggering a slow render at the fixed 100ms cadence,
       // capped at RENDER_STREAM_MAX_MS so the visible refresh never stalls past the repo's render-throttle ceiling.
+      // BUG_0577: presentation-only pref (class D). Default ON — reads the live checkbox,
+      // missing element defaults to ON (same pattern as settingAutoTabFocus).
+      const streamingEnabled = !settingMessageStreaming || settingMessageStreaming.checked;
       const smoothCadence = Math.min(THROTTLE.RENDER_STREAM_MAX_MS, Math.max(THROTTLE.RENDER_STREAM_SMOOTH_MS, state.genStats.lastSubAgentRenderDuration || 0));
       const renderThrottle = visibleContentGrowing ? smoothCadence : subThrottleContent;
       const shouldRender = completionDetected ||
                            stackChanged ||
                            subAgentNewVisibleMessage ||
-                           (now - state.genStats.lastSubAgentRender > renderThrottle);
+                           (streamingEnabled && (now - state.genStats.lastSubAgentRender > renderThrottle));
       if (shouldRender) {
               // Measure render duration for adaptive throttling; reset timer AFTER to avoid stacking
               const renderStart = now;
