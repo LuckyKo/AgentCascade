@@ -20,11 +20,11 @@ from agent_cascade.tools.tool_deferral import (PROTECTED_DEFERRED_TOOLS, agent_i
                                                deferred_core_tools, is_deferred_tool)
 
 # Pinned set must mirror dna.DEFERRED_TOOLS exactly (test_deferred_tools_constant_matches_ticket).
-# NOTE: this mirrors the COMMITTED dna.DEFERRED_TOOLS. The in-flight dna.py WIP (adds re_indent,
-# comments out view_media) is NOT part of this change set; once that WIP is committed, re-sync
-# this set to match (same class as the test_dna_version_bump hash pin).
-ALL_DEFERRED = frozenset({'call_cli_agent', 'media_gen', 'view_media',
-                          'calculate', 'compress_context'})
+# Re-synced to the committed dna.DEFERRED_TOOLS (adds copy_file/re_indent; view_media is now
+# commented out in dna.py). Keep this in lockstep with the DNA version-bump hash pin — update it
+# whenever dna.DEFERRED_TOOLS changes.
+ALL_DEFERRED = frozenset({'call_cli_agent', 'media_gen', 'calculate',
+                          'compress_context', 'copy_file', 're_indent'})
 
 
 @pytest.fixture(autouse=True)
@@ -68,8 +68,12 @@ class _Pool:
 
 
 def _instance(cls='coder', discovered=None):
-    return types.SimpleNamespace(agent_class=cls, instance_name='i1',
-                                 _discovered_mcp_tools=list(discovered or []))
+    inst = types.SimpleNamespace(agent_class=cls, instance_name='i1',
+                                 _discovered_mcp_tools=list(discovered or []),
+                                 _unloaded_mcp_tools=[], rebuild_count=0)
+    inst.request_system_prompt_rebuild = lambda: setattr(
+        inst, 'rebuild_count', inst.rebuild_count + 1)
+    return inst
 
 
 # ── Resolver ─────────────────────────────────────────────────────────────────
@@ -299,3 +303,93 @@ def test_post_compression_core_unlock_unload_and_rediscover():
     unloaded2: list = []
     assert _rederive_discovered_mcp_tools(msgs, unloaded2) == ['calculate']
     assert unloaded2 == []
+
+
+# ── BUG_0552 regression: discovered-then-unloaded deferred core is re-findable ────────
+# The append-only `_discovered_mcp_tools` keeps a core name it once unlocked even after the
+# sweep puts it in `_unloaded_mcp_tools`, so the name lives in BOTH lists. The search must
+# still rank it and pop it from the unloaded tail; skipping *every* discovered name made the
+# re-unlock pop structurally dead for exactly that state. Helpers `_core_both_*` build it.
+
+def _core_both_state():
+    """(func_map, pool, instance) with 'media_gen' in BOTH the append-only discovered
+    history and the unloaded tail — the discovered-then-unloaded deadlock state."""
+    fm = _func_map({'read_file', 'media_gen', 'tool_search'})
+    fm['media_gen'].function['description'] = 'zzzmedia generate media from prompt'
+    tpl = _template(fm)
+    inst = _instance(discovered=['media_gen'])
+    inst._unloaded_mcp_tools = ['media_gen']
+    pool = _Pool()
+    pool.instances['i1'] = inst
+    pool.tpl_map['coder'] = tpl
+    return fm, pool, inst
+
+
+def test_tool_search_revives_discovered_then_unloaded_core():
+    # T1 (the regression itself, core case): full ToolSearch.call must rank media_gen despite
+    # the stale discovery, pop it from _unloaded_mcp_tools, and thaw the toolset seam.
+    from agent_cascade.tools.search_tools.tool_search import (
+        ToolSearch, TOOL_SEARCH_ENVELOPE_KEY, DISCOVERED_KEY)
+    fm, pool, inst = _core_both_state()
+    res = ToolSearch().call({'query': 'zzzmedia'},
+                            agent_obj=types.SimpleNamespace(pool=pool), agent_instance_name='i1')
+    inner = json.loads(res.strip().splitlines()[-1])[TOOL_SEARCH_ENVELOPE_KEY]
+    assert 'media_gen' in inner[DISCOVERED_KEY]        # re-ranked despite the stale discovery
+    assert 'media_gen' not in inst._unloaded_mcp_tools  # the re-unlock pop fired
+    assert inst.rebuild_count >= 1                      # toolset-change seam thawed
+
+
+def test_active_discovery_stays_out_of_search_candidates():
+    # T2 (no over-widening): a discovered-and-NOT-unloaded core name must remain a
+    # non-candidate — re-searching it is a pointless no-op that would churn the prompt cache.
+    from agent_cascade.tools.search_tools.tool_search import ToolSearch
+    fm, pool, inst = _core_both_state()
+    inst._unloaded_mcp_tools = []  # active discovery, not suppressed
+    res = ToolSearch().call({'query': 'zzzmedia'},
+                            agent_obj=types.SimpleNamespace(pool=pool), agent_instance_name='i1')
+    assert 'No deferred tools matched' in res
+    assert inst.rebuild_count == 0
+
+
+def test_unloaded_core_reoffered_after_reunlock():
+    # T4 (re-offer round trip): suppressed from the offer tail while unloaded; offered again
+    # once tool_search revives it.
+    from agent_cascade.tools.search_tools.tool_search import ToolSearch
+    fm, pool, inst = _core_both_state()
+    assert 'media_gen' not in order_offered_tool_names(fm, set(), inst, deferred_core=ALL_DEFERRED)
+    ToolSearch().call({'query': 'zzzmedia'},
+                      agent_obj=types.SimpleNamespace(pool=pool), agent_instance_name='i1')
+    assert 'media_gen' in order_offered_tool_names(fm, set(), inst, deferred_core=ALL_DEFERRED)
+
+
+def test_reload_seeded_core_unload_is_rediscoverable():
+    # T5 (§3.4): session re-derive has NO is_mcp_tool filter, so a marker naming a CORE tool
+    # seeds that name into the unloaded tail — exactly like an MCP name. Prove both halves: the
+    # core name lands in the unloaded tail on reload, and a later tool_search revives it.
+    from agent_cascade.compression.handler import MCP_TOOLS_UNLOADED_MARKER
+    from agent_cascade.tools.search_tools.tool_search import (
+        ToolSearch, TOOL_SEARCH_ENVELOPE_KEY, DISCOVERED_KEY)
+    from agent_cascade.pool.session_io import _rederive_discovered_mcp_tools
+
+    # 1. A real unload marker naming the CORE tool media_gen seeds it into the unloaded tail.
+    #    Re-derive does not gate on is_mcp_tool, so the core name is handled like an MCP one.
+    msgs = [{'role': 'tool', 'content': f'{MCP_TOOLS_UNLOADED_MARKER}: media_gen'}]
+    seeded_unloaded: list = []
+    assert _rederive_discovered_mcp_tools(msgs, seeded_unloaded) == []
+    assert seeded_unloaded == ['media_gen']   # core name seeded, no is_mcp_tool filter
+
+    # 2. A resumed instance carrying that unloaded tail re-discovers media_gen via tool_search,
+    #    popping it from the tail so the offer path re-folds it.
+    inst = _instance(discovered=[])
+    inst._unloaded_mcp_tools = list(seeded_unloaded)
+    fm = _func_map({'read_file', 'media_gen', 'tool_search'})
+    fm['media_gen'].function['description'] = 'zzzmedia generate media from prompt'
+    tpl = _template(fm)
+    pool = _Pool()
+    pool.instances['i1'] = inst
+    pool.tpl_map['coder'] = tpl
+    res = ToolSearch().call({'query': 'zzzmedia'},
+                            agent_obj=types.SimpleNamespace(pool=pool), agent_instance_name='i1')
+    inner = json.loads(res.strip().splitlines()[-1])[TOOL_SEARCH_ENVELOPE_KEY]
+    assert 'media_gen' in inner[DISCOVERED_KEY]
+    assert 'media_gen' not in inst._unloaded_mcp_tools

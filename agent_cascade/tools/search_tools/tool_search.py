@@ -213,19 +213,26 @@ class ToolSearch(BaseTool):
         return instance, template
 
     def _candidate_docs(self, func_map: Dict[str, Any], discovered: List[str],
-                        deferred_core=frozenset()) -> List[Dict[str, str]]:
+                        deferred_core=frozenset(), unloaded=frozenset()) -> List[Dict[str, str]]:
         """Build ``{'name','text'}`` docs for the not-yet-unlocked deferred tools.
 
         Deferred membership is ``is_deferred_tool`` (MCP ∪ this agent's deferred core set —
-        single source of truth, tool_deferral); already-discovered names and non-deferred
-        core tools are never candidates (``tool_search`` itself is PROTECTED → never a
-        candidate). ``text`` is the description plus parameter names/descriptions (mirrors
-        pi ``tool-search.ts``)."""
+        single source of truth, tool_deferral); already-discovered-and-active names and
+        non-deferred core tools are never candidates (``tool_search`` itself is PROTECTED →
+        never a candidate). A discovered name that is CURRENTLY UNLOADED re-enters here so it
+        can be re-unlocked. ``text`` is the description plus parameter names/descriptions
+        (mirrors pi ``tool-search.ts``)."""
         from agent_cascade.tools.tool_deferral import is_deferred_tool
-        discovered_set = set(discovered)
+        # Skip only ACTIVE discoveries (discovered and not currently unloaded). A discovered
+        # name that is currently UNLOADED is deliberately re-exposed so the re-unlock pop in
+        # ``call`` can rank and revive it — otherwise the offer-path suppression in
+        # engine/helpers.py could never be undone via tool_search. Re-searching an active
+        # (not-unloaded) discovery is a pointless no-op, so it stays excluded and the prompt
+        # cache does not churn.
+        discovered_active = set(discovered) - unloaded
         docs = []
         for name, tool in func_map.items():
-            if name in discovered_set or not is_deferred_tool(name, deferred_core=deferred_core):
+            if name in discovered_active or not is_deferred_tool(name, deferred_core=deferred_core):
                 continue
             function = getattr(tool, 'function', None) or {}
             parts = [function.get('description', '') or '']
@@ -332,7 +339,9 @@ class ToolSearch(BaseTool):
         # ``discovered`` is needed only by the search/unlock path; read it here so a
         # catalog request does no pointless per-call list copy.
         discovered = list(getattr(instance, '_discovered_mcp_tools', None) or [])
-        docs = self._candidate_docs(func_map, discovered, deferred_core=deferred_core)
+        unloaded = set(getattr(instance, '_unloaded_mcp_tools', None) or [])
+        docs = self._candidate_docs(func_map, discovered, deferred_core=deferred_core,
+                                    unloaded=unloaded)
         ranked = rank_deferred_tools(query, docs, limit)
 
         if ranked:

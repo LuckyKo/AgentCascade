@@ -117,6 +117,31 @@ def _marker(names, tool_name='some_tool'):
             'content': 'tool result body\n' + f'{MCP_TOOLS_UNLOADED_MARKER}: {', '.join(names)}'}
 
 
+class _ReunlockTemplate:
+    """Minimal template double — ``tool_search`` context resolution needs only ``function_map``."""
+    def __init__(self, function_map):
+        self.function_map = function_map
+
+
+class _ReunlockPool:
+    """Minimal pool double for ``tool_search`` context: instance-by-name + template lookup."""
+    def __init__(self, instance, template):
+        self._instance = instance
+        self._template = template
+
+    def get_instance(self, name):
+        return self._instance if name == self._instance.instance_name else None
+
+    def get_template(self, agent_class):
+        return self._template
+
+
+class _ReunlockAgentObj:
+    """Minimal agent_obj double carrying only the pool (``tool_search``'s context input)."""
+    def __init__(self, pool):
+        self.pool = pool
+
+
 # ── Knob / inert-when-off ──────────────────────────────────────────────────────
 
 def test_knob_defaults_off():
@@ -569,41 +594,16 @@ def test_reunlock_pop_driven_by_real_tool_search():
     import json as _json
     from agent_cascade.tools.search_tools.tool_search import ToolSearch
 
-    class _FakeTool2:
-        def __init__(self, name):
-            self.name = name
-            self.function = {'name': name, 'description': 'read a file from disk',
-                             'parameters': {'type': 'object', 'properties': {}}}
-
-    class _FakeTemplate:
-        def __init__(self, function_map):
-            self.function_map = function_map
-
-    class _FakePool:
-        def __init__(self, instance, template):
-            self._instance = instance
-            self._template = template
-
-        def get_instance(self, name):
-            return self._instance if name == self._instance.instance_name else None
-
-        def get_template(self, agent_class):
-            return self._template
-
-    class _FakeAgentObj:
-        def __init__(self, pool):
-            self.pool = pool
-
     mcp_name = 'srv-pop-reunlock'
+    fm = {mcp_name: _FakeTool(mcp_name, 'read a file from disk')}
     with _registered_mcp(mcp_name):
         inst = _make_instance()
-        inst._discovered_mcp_tools = []  # re-searched fresh; ranker skips already-discovered names
+        inst._discovered_mcp_tools = []  # fresh search — only ACTIVE (not-unloaded) discoveries are skipped
         inst._unloaded_mcp_tools = [mcp_name]  # suppressed by the offer guard
         # Suppressed before the search.
-        assert order_offered_tool_names(_func_map([mcp_name]), set(), instance=inst) == []
+        assert order_offered_tool_names(fm, set(), instance=inst) == []
 
-        template = _FakeTemplate({mcp_name: _FakeTool2(mcp_name)})
-        agent_obj = _FakeAgentObj(_FakePool(inst, template))
+        agent_obj = _ReunlockAgentObj(_ReunlockPool(inst, _ReunlockTemplate(fm)))
         result = ToolSearch().call(
             {'query': 'read file from disk', 'limit': 1},
             agent_obj=agent_obj, agent_instance_name=inst.instance_name,
@@ -614,6 +614,32 @@ def test_reunlock_pop_driven_by_real_tool_search():
         assert mcp_name in inst._discovered_mcp_tools
         # And it is offered again.
         assert order_offered_tool_names(_func_map([mcp_name]), set(), instance=inst) == [mcp_name]
+
+
+def test_reunlock_refinds_discovered_then_unloaded_mcp():
+    # BUG_0552 regression, MCP parity: the deadlock is the name living in BOTH
+    # _discovered_mcp_tools and _unloaded_mcp_tools (append-only discovery never clears).
+    # Unlike test_reunlock_pop_driven_by_real_tool_search (which empties discovered first and
+    # so sidesteps the bug), this keeps the stale discovery and proves the search still revives it.
+    import json as _json
+    from agent_cascade.tools.search_tools.tool_search import ToolSearch
+
+    mcp_name = 'srv-both-deadlock'
+    fm = {mcp_name: _FakeTool(mcp_name, 'zzztool generate')}
+    with _registered_mcp(mcp_name):
+        inst = _make_instance()
+        inst._discovered_mcp_tools = [mcp_name]  # stale discovery — the deadlock trigger
+        inst._unloaded_mcp_tools = [mcp_name]
+        # Suppressed from the offer tail before the search.
+        assert mcp_name not in order_offered_tool_names(fm, set(), instance=inst)
+        ao = _ReunlockAgentObj(_ReunlockPool(inst, _ReunlockTemplate(fm)))
+        result = ToolSearch().call({'query': 'zzztool', 'limit': 1},
+                                   agent_obj=ao, agent_instance_name=inst.instance_name)
+        inner = _json.loads(result.strip().splitlines()[-1])[TOOL_SEARCH_ENVELOPE_KEY]
+        assert mcp_name in inner[DISCOVERED_KEY]      # re-ranked despite the stale discovery
+        assert mcp_name not in inst._unloaded_mcp_tools  # the re-unlock pop fired
+        # And it is offered again.
+        assert mcp_name in order_offered_tool_names(fm, set(), instance=inst)
 
 
 # ── L2-only placement + consolidation-success gate (regression guards, reviewer Finding 2) ──
