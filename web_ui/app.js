@@ -5903,9 +5903,6 @@ let agentAutoLoadSkills = {};
 // agentAutoLoadSkills loads THIS, not nothing — so the UI must show it checked and the first
 // toggle must start from it (else checking one skill silently drops the default).
 let autoLoadSkillsDefault = [];
-// Cached list of registry skill names from GET /api/skills (single fetch). Used to render
-// one checkbox per real skill and to reject typos client-side before posting.
-let availableSkillNames = [];
 
 if (!localStorage.getItem('agent-cascade-tools-migrated-v2')) {
   localStorage.removeItem('agent-cascade-disabled-tools');
@@ -5996,22 +5993,12 @@ function handleToolToggleChange(e) {
 }
 
 // ── Auto-Load Skills (BUG_0572) ────────────────────────────────────────────────
-// Registry skill-name list is fetched once from GET /api/skills and cached; it is the
-// single source for both rendering the checkboxes and rejecting typos client-side (the
-// backend also silently filters unknowns, but the UI refuses to send what it would drop).
-let _skillsFetchStarted = false;
-function fetchSkillsOnce() {
-  if (_skillsFetchStarted) return;
-  _skillsFetchStarted = true;
-  fetch('/api/skills')
-    .then(res => res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`)))
-    .then(data => {
-      availableSkillNames = (data.skills || []).map(s => s.name).filter(Boolean);
-      renderSkillsForSelectedAgent();
-    })
-    .catch(() => { _skillsFetchStarted = false; }); // allow a later retry
-}
-
+// Per-agent-class "always-load" skill list, rendered as a plain textarea (one skill name
+// per line) instead of a per-skill checkbox grid — the registry has 1000+ skills, so a
+// toggle list is unusable. An ABSENT class loads the server default (autoLoadSkillsDefault,
+// e.g. ['self-augmentation']); a PRESENT list is used verbatim ([] = "none"). Skill names
+// are matched by text only — a typo simply won't match, so be it (no client-side registry
+// validation; the backend filters what it can).
 function renderSkillsForSelectedAgent() {
   if (!settingSkillsList || !settingAgentSelect) return;
   const idx = parseInt(settingAgentSelect.value);
@@ -6019,57 +6006,42 @@ function renderSkillsForSelectedAgent() {
   const agent = state.agents.find(a => a.index === idx);
   if (!agent) return;
 
-  if (!availableSkillNames.length) {
-    settingSkillsList.innerHTML = '<div style="color: var(--text-muted); font-size: 12px;">Loading skills…</div>';
-    fetchSkillsOnce();
-    return;
-  }
-
   // An agent PRESENT in the map renders its stored list verbatim (an explicit [] means
-  // "none"). An agent ABSENT loads the server default, so seed the CHECKED set from
-  // autoLoadSkillsDefault — display only, we do NOT write the default into the map (the
-  // no-default-stamping invariant holds; the map stays absent until a real toggle
-  // materializes it). [] is truthy, so a present-but-empty [] stays [] (not the default).
+  // "none"). An agent ABSENT loads the server default, so seed the textarea from
+  // autoLoadSkillsDefault (e.g. ['self-augmentation']) — display only; the map stays absent
+  // until a real edit materializes it. [] is truthy, so a present-but-empty [] stays [].
   const autoLoad = agentAutoLoadSkills[agent.name] || autoLoadSkillsDefault;
+  const value = (autoLoad || []).join('\n');
 
-  settingSkillsList.innerHTML = availableSkillNames.map(skillName => `
-    <label class="setting-field toggle-field">
-      <span>${escapeHtml(skillName)}</span>
-      <input type="checkbox" class="skill-toggle" data-agent="${escapeHtml(agent.name)}" data-skill="${escapeHtml(skillName)}" ${autoLoad.includes(skillName) ? 'checked' : ''} />
-    </label>
-  `).join('');
+  settingSkillsList.innerHTML = `
+    <textarea id="skillListInput" class="sidebar-input" autocomplete="off" rows="8"
+      style="resize: vertical;" placeholder="self-augmentation">${escapeHtml(value)}</textarea>
+    <div style="color:var(--text-muted);font-size:11px;margin-top:4px;line-height:1.5;">
+      <strong>Auto-load skills</strong> — one skill name per line (injected into this agent
+      class's context on every call).<br>
+      • Default is <code>self-augmentation</code>; leave it as-is for normal use.<br>
+      • Add a line for each extra skill to always load; clear the box to load <em>none</em>.<br>
+      • Names are matched by text — a name that isn't a real skill simply won't match.
+    </div>
+  `;
 
-  if (!skillsDelegationAttached) {
-    skillsDelegationAttached = true;
-    settingSkillsList.addEventListener('change', handleSkillToggleChange);
-  }
+  // The textarea is recreated on every render (innerHTML), so attach a fresh listener each
+  // time — no accumulation (the prior element is discarded with the old innerHTML).
+  const input = settingSkillsList.querySelector('#skillListInput');
+  if (input) input.addEventListener('change', handleSkillListChange);
 }
 
-let skillsDelegationAttached = false; // Guard against accumulating listeners on settingSkillsList
-
-function handleSkillToggleChange(e) {
-  const chk = e.target.closest('.skill-toggle');
-  if (!chk) return;
-  const aName = chk.dataset.agent;
-  const sName = chk.dataset.skill;
-  // Reject an unknown name against the cached registry BEFORE touching the map (a stale
-  // /api/skills cache could offer one) — keeps the invariant that only a real toggle writes.
-  if (e.target.checked && !availableSkillNames.includes(sName)) {
-    e.target.checked = false;
-    return;
-  }
-  // Materialize a previously-ABSENT class from the effective default (what the server would
-  // load), NOT from [], so the first toggle can't silently drop the default. Toggling on
-  // yields default ∪ checks; toggling the last default member off yields an explicit [].
-  // A class already PRESENT in the map is left untouched (respect its explicit list).
-  if (!Array.isArray(agentAutoLoadSkills[aName])) agentAutoLoadSkills[aName] = [...autoLoadSkillsDefault];
-  if (e.target.checked) {
-    if (!agentAutoLoadSkills[aName].includes(sName)) agentAutoLoadSkills[aName].push(sName);
-  } else {
-    agentAutoLoadSkills[aName] = agentAutoLoadSkills[aName].filter(s => s !== sName);
-  }
-  // Absence-preserving: toggling off the LAST skill leaves [] (explicit "none"), distinct
-  // from the key being absent (which means "use the global default"). Do NOT delete the key.
+function handleSkillListChange(e) {
+  const idx = parseInt(settingAgentSelect.value);
+  if (isNaN(idx)) return;
+  const agent = state.agents.find(a => a.index === idx);
+  if (!agent) return;
+  const aName = agent.name;
+  // One skill per line: trim each, drop empties, order-preserving dedup. An empty box yields
+  // [] (explicit "none"), distinct from an ABSENT class (which uses the global default).
+  // Names are matched by text only — no registry check (a miss simply won't match).
+  const list = [...new Set((e.target.value || '').split('\n').map(s => s.trim()).filter(Boolean))];
+  agentAutoLoadSkills[aName] = list;
   queueSettingChange('auto_load_skills', { ...agentAutoLoadSkills });
 }
 
