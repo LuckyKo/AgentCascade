@@ -7791,14 +7791,69 @@ function updateTelemetrySkillTable(rows) {
   }).join('');
 }
 
-// ── Hint Usage table: display cap + sortable columns ──────────────────────────
-// The hint table can accumulate hundreds of skills, so we keep the FULL row set in
-// telemetryHintRows but render only the first HINT_TABLE_CAP rows of the active sort.
-// Clicking a column header reorders (and re-caps) the table.
-const HINT_TABLE_CAP = 50;
+// ── Shared telemetry-table helpers: display cap + sortable column headers ─────
+// The three telemetry tables (Hint Usage, Skill Evolution, DNA Versions) can each
+// accumulate many rows, so they all cap their DISPLAY to TELEMETRY_TABLE_CAP rows of
+// the active sort, and let the user reorder by clicking a column header. The full row
+// set is kept in memory per table; only the sorted, capped slice is rendered.
+const TELEMETRY_TABLE_CAP = 25;
+
+// Shared comparator: sort a copy of `rows` by (key, dir). null/undefined values always
+// sink to the bottom, in either direction; strings compare case-insensitively.
+function telemetrySortRows(rows, key, dir) {
+  return [...rows].sort((a, b) => {
+    const av = a[key], bv = b[key];
+    if (av == null && bv == null) return 0;
+    if (av == null) return 1;
+    if (bv == null) return -1;
+    if (typeof av === 'string' || typeof bv === 'string') {
+      const s = String(av).toLowerCase(), t = String(bv).toLowerCase();
+      return dir === 'asc' ? s.localeCompare(t) : t.localeCompare(s);
+    }
+    return dir === 'asc' ? av - bv : bv - av;
+  });
+}
+
+// Render a capped, sortable telemetry table body and reflect the active sort on its
+// headers (▲ asc / ▼ desc + accent highlight). `renderRow(row)` returns the <tr>…</tr>;
+// `noData` is the empty-state row.
+function telemetryRenderCappedTable(tbodyId, rows, sort, renderRow, noData) {
+  const tbody = document.getElementById(tbodyId);
+  if (!tbody) return;
+  if (!rows.length) { tbody.innerHTML = noData; return; }
+  tbody.innerHTML = telemetrySortRows(rows, sort.key, sort.dir).slice(0, TELEMETRY_TABLE_CAP)
+    .map(renderRow).join('');
+  const thead = tbody.parentElement.querySelector('thead');
+  if (thead) thead.querySelectorAll('th[data-sort]').forEach(th => {
+    const active = th.dataset.sort === sort.key;
+    th.textContent = th.textContent.replace(/\s*[▲▼]$/, '') + (active ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : '');
+    th.classList.toggle('th-sortable-active', active);
+  });
+}
+
+// Wire a thead's column headers to a per-table sort state. Click sorts by that column;
+// re-click flips the direction. Text columns (in `textCols`) default to asc, numeric to
+// desc (biggest first). Idempotent — attaches once per thead.
+function telemetryAttachSort(thead, sortRef, onSort, textCols) {
+  if (!thead || thead.__telemetrySortAttached) return;
+  thead.__telemetrySortAttached = true;
+  thead.addEventListener('click', e => {
+    const th = e.target.closest('th[data-sort]');
+    if (!th) return;
+    const key = th.dataset.sort;
+    if (sortRef.key === key) {
+      sortRef.dir = sortRef.dir === 'asc' ? 'desc' : 'asc';
+    } else {
+      sortRef.key = key;
+      sortRef.dir = (textCols && textCols.includes(key)) ? 'asc' : 'desc';
+    }
+    onSort();
+  });
+}
+
+// ── Hint Usage table ───────────────────────────────────────────────────────────
 let telemetryHintRows = [];
 let telemetryHintSort = { key: 'hints', dir: 'desc' }; // default: most-hinted first
-let hintSortHandlerAttached = false;
 
 function updateTelemetryHintTable(rows) {
   telemetryHintRows = Array.isArray(rows) ? rows : [];
@@ -7807,36 +7862,10 @@ function updateTelemetryHintTable(rows) {
 
 function renderTelemetryHintTable() {
   const tbody = document.getElementById('telem-hint-tbody');
-  if (!tbody) return;
-
-  // Attach the delegated header-click handler once (the thead is static HTML).
-  if (!hintSortHandlerAttached) {
-    hintSortHandlerAttached = true;
-    const thead = tbody.parentElement && tbody.parentElement.querySelector('thead');
-    if (thead) thead.addEventListener('click', handleHintSortClick);
+  if (tbody && tbody.parentElement) {
+    telemetryAttachSort(tbody.parentElement.querySelector('thead'), telemetryHintSort, renderTelemetryHintTable, ['skill']);
   }
-
-  if (!telemetryHintRows.length) {
-    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No hint data yet</td></tr>';
-    return;
-  }
-
-  const { key, dir } = telemetryHintSort;
-  const sorted = [...telemetryHintRows].sort((a, b) => {
-    let av = a[key], bv = b[key];
-    // A null action_rate (no hints → no rate) always sinks to the bottom, in either dir.
-    if (av == null && bv == null) return 0;
-    if (av == null) return 1;
-    if (bv == null) return -1;
-    if (typeof av === 'string') {
-      av = av.toLowerCase(); bv = bv.toLowerCase();
-      return dir === 'asc' ? av.localeCompare(bv) : bv.localeCompare(av);
-    }
-    return dir === 'asc' ? av - bv : bv - av;
-  });
-
-  const shown = sorted.slice(0, HINT_TABLE_CAP);
-  tbody.innerHTML = shown.map(r => {
+  const renderRow = (r) => {
     // action_rate = total_loads / hints. total_loads is a durable SUPERSET (it also counts
     // init-time AUTO/advisor/explicit loads), so the rate CAN exceed 1.0 (>100%). Reuse
     // getSuccessClass only for the ≤1.0 range; a >100% rate is not a "success" — render it
@@ -7853,47 +7882,26 @@ function renderTelemetryHintTable() {
       <td>${formatNumber(r.loads || 0)}</td>
       <td>${rateCell}</td>
     </tr>`;
-  }).join('');
-
-  updateHintSortHeaders(tbody);
+  };
+  telemetryRenderCappedTable('telem-hint-tbody', telemetryHintRows, telemetryHintSort, renderRow,
+    '<tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No hint data yet</td></tr>');
 }
 
-// Reflect the active sort on the headers (▲ asc / ▼ desc) and highlight the sorted column.
-function updateHintSortHeaders(tbody) {
-  const thead = tbody && tbody.parentElement ? tbody.parentElement.querySelector('thead') : null;
-  if (!thead) return;
-  thead.querySelectorAll('th[data-sort]').forEach(th => {
-    const isActive = th.dataset.sort === telemetryHintSort.key;
-    const base = th.textContent.replace(/\s*[▲▼]$/, '');
-    th.textContent = base + (isActive ? (telemetryHintSort.dir === 'asc' ? ' ▲' : ' ▼') : '');
-    th.classList.toggle('th-sortable-active', isActive);
-  });
-}
-
-// Click a column header to sort by it (re-click toggles direction). Text columns default
-// to asc; numeric columns default to desc (biggest first). Re-caps to HINT_TABLE_CAP.
-function handleHintSortClick(e) {
-  const th = e.target.closest('th[data-sort]');
-  if (!th) return;
-  const key = th.dataset.sort;
-  if (telemetryHintSort.key === key) {
-    telemetryHintSort.dir = telemetryHintSort.dir === 'asc' ? 'desc' : 'asc';
-  } else {
-    telemetryHintSort = { key, dir: key === 'skill' ? 'asc' : 'desc' };
-  }
-  renderTelemetryHintTable();
-}
+// ── Skill Evolution table ────────────────────────────────────────────────────
+let telemetryEvoRows = [];
+let telemetryEvoSort = { key: 'updates', dir: 'desc' }; // default: most-updated first
 
 function updateTelemetryEvoTable(rows) {
+  telemetryEvoRows = Array.isArray(rows) ? rows : [];
+  renderTelemetryEvoTable();
+}
+
+function renderTelemetryEvoTable() {
   const tbody = document.getElementById('telem-evo-tbody');
-  if (!tbody) return;
-
-  if (!rows || rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-secondary)">No evolution data yet</td></tr>';
-    return;
+  if (tbody && tbody.parentElement) {
+    telemetryAttachSort(tbody.parentElement.querySelector('thead'), telemetryEvoSort, renderTelemetryEvoTable, ['skill', 'status']);
   }
-
-  tbody.innerHTML = rows.map(r => {
+  const renderRow = (r) => {
     // status is 'active' | 'inactive' | null (never churned). Degrade to '—', never 'null'.
     const status = r.status == null ? '—' : escapeHtml(r.status);
     return `<tr>
@@ -7904,7 +7912,9 @@ function updateTelemetryEvoTable(rows) {
       <td>${formatNumber(r.transitions || 0)}</td>
       <td>${status}</td>
     </tr>`;
-  }).join('');
+  };
+  telemetryRenderCappedTable('telem-evo-tbody', telemetryEvoRows, telemetryEvoSort, renderRow,
+    '<tr><td colspan="6" style="text-align:center; color:var(--text-secondary)">No evolution data yet</td></tr>');
 }
 
 function updateTelemetryEvoCards(agg) {
@@ -7921,18 +7931,26 @@ function updateTelemetryEvoCards(agg) {
   set('telem-evo-churn', formatNumber(agg && agg.net_inactive != null ? agg.net_inactive : 0));
 }
 
-// ── DNA Versions panel (BUG_0528) ────────────────────────────────────────────
+// ── DNA Versions table ───────────────────────────────────────────────────────
+let telemetryDnaRows = [];
+let telemetryDnaSort = { key: 'sessions', dir: 'desc' }; // default: most sessions first
+let telemetryDnaCurrentHash = null;
+
 function updateTelemetryDnaTable(versions, currentHash) {
+  telemetryDnaRows = Array.isArray(versions) ? versions : [];
+  telemetryDnaCurrentHash = currentHash || null;
+  renderTelemetryDnaTable();
+}
+
+function renderTelemetryDnaTable() {
   const tbody = document.getElementById('telem-dna-tbody');
-  if (!tbody) return;
-
-  if (!versions || versions.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="9" style="text-align:center; color:var(--text-secondary)">No DNA version data yet</td></tr>';
-    return;
+  if (tbody && tbody.parentElement) {
+    // 'time_range' is a nested {start,end} object → not a sortable column (left plain).
+    telemetryAttachSort(tbody.parentElement.querySelector('thead'), telemetryDnaSort, renderTelemetryDnaTable, ['dna_version', 'gate_status']);
   }
-
+  const currentHash = telemetryDnaCurrentHash;
   const fmtT = (t) => t ? String(t).replace('T', ' ').replace('Z', '') : '—';
-  tbody.innerHTML = versions.map(v => {
+  const renderRow = (v) => {
     const isCur = currentHash && v.prompt_hash === currentHash;
     const tr = v.time_range || {};
     const range = escapeHtml(`${fmtT(tr.start)} → ${fmtT(tr.end)}`);
@@ -7950,7 +7968,9 @@ function updateTelemetryDnaTable(versions, currentHash) {
       <td>${gate}</td>
       <td title="${range}">${range}</td>
     </tr>`;
-  }).join('');
+  };
+  telemetryRenderCappedTable('telem-dna-tbody', telemetryDnaRows, telemetryDnaSort, renderRow,
+    '<tr><td colspan="9" style="text-align:center; color:var(--text-secondary)">No DNA version data yet</td></tr>');
 }
 
 async function fetchDnaSummary() {
