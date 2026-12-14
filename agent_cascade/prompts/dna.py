@@ -580,6 +580,23 @@ KNOWLEDGE_SNIPPET = {'zh': KNOWLEDGE_SNIPPET_ZH, 'en': KNOWLEDGE_SNIPPET_EN}
 #      Do NOT convert these to structured dicts — 12+ consumers read them as strings.
 #   2. Structured-dict ('name': {'type':..., 'description':...}) — passed through as-is
 #      (used by call_agent / dismiss_agent / load_skill).
+#
+# RULES for adding/changing a tool schema (see the BUG_0573 cleanup for before/after):
+#   * Tight & clear. One concept per param: purpose + default + units/format + the gotcha
+#     (e.g. "start_line, not offset; 1-based; negative counts from the end"). If a sentence
+#     wouldn't change how the model calls the tool, cut it — no filler, no marketing prose.
+#   * No dead params. Every param in the schema MUST be read by the handler. If it isn't,
+#     remove it; if the handler code is kept dormant, mute the schema arg (don't advertise
+#     it) — never ship a param the code ignores.
+#   * Single source of truth. Don't restate a default/format that lives in code; reference
+#     it so it can't drift (e.g. grep.timeout's default is single-sourced, not re-typed).
+#   * Keep the two formats above intact; don't convert simple-strings to dicts.
+#   * House style: mirror the existing entries (concise, explicit defaults, "X, not Y").
+# VERSIONING: editing an UPPERCASE str prompt template, or the AVAILABLE_TOOLS /
+#   DEFERRED_TOOLS lists, changes PROMPT_HASH (see _compute_prompt_hash below) -> bump
+#   DNA_VERSION and register the (version, hash) pair. Editing this TOOL_METADATA dict,
+#   or adding comments, is hash-invisible (no pair needed; bump DNA_VERSION only by
+#   convention if you want to mark the change).
 TOOL_METADATA = {
     'read_file': {
         'description': ('Read a file. Large files are truncated; binary files return a hex dump '
