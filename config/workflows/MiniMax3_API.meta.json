@@ -3,5 +3,6 @@
   "prompt_node": "188:136",
   "prompt_field": "prompt",
   "duration_node": "188:132",
-  "size_selectors": ["188:115", "188:291"]
+  "size_selectors": ["188:115", "188:291"],
+  "usage": "prompt=\"<structured H3 prompt>\", reference_file=\"<reference image>\", media_size={\"duration\": <seconds; default 15>}, overrides={\"aspect_ratio\": \"<preset listed in description>\"}"
 }

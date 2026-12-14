@@ -164,17 +164,17 @@ def _unlink_quiet(path) -> None:
         pass
 
 
-def _read_description_field(path) -> Optional[str]:
-    """Return the JSON file's 'description' field (a str), or None on any I/O /
+def _read_description_field(path, field: str = 'description') -> Optional[str]:
+    """Return the JSON file's ``field`` value (a str), or None on any I/O /
     parse failure or when the field is absent. Shared by _describe_config's
-    sidecar and inline lookups; never raises."""
+    sidecar/inline lookups and _usage_for's per-workflow usage; never raises."""
     try:
         with open(path, 'r', encoding='utf-8') as f:
             data = json.load(f)
     except (OSError, ValueError):
         return None
-    if isinstance(data, dict) and isinstance(data.get('description'), str):
-        return data['description']
+    if isinstance(data, dict) and isinstance(data.get(field), str):
+        return data[field]
     return None
 
 
@@ -1141,7 +1141,7 @@ class MediaGen(BaseTool):
 
     def _help_entry(self, backend_id: str, mtype, stem: str, config: dict, unclaimed: bool = False) -> list:
         desc = self._describe_config(backend_id, stem, config)
-        usage = self._usage_for(backend_id, mtype, stem)
+        usage = self._usage_for(backend_id, mtype, stem, config)
         mark = ' (unclaimed)' if unclaimed else ''
         return [f"    - {stem}{mark}  {desc}", f"      usage: {usage}"]
 
@@ -1195,16 +1195,23 @@ class MediaGen(BaseTool):
             p = root / p
         return str(p / f"{stem}.json")
 
-    def _usage_for(self, backend_id: str, mtype: str, stem: str) -> str:
+    def _usage_for(self, backend_id: str, mtype: str, stem: str, config: Optional[dict] = None) -> str:
         """Exact params to pass for one (backend, media-type, config) case.
 
-        Data-driven: the per-media-type usage tails live in the manifest's
-        ``usage_hints``; a backend that declares none for a media type gets a
-        generic fallback assembled from its agent_args/overrides_keys. No
-        per-backend branch here — a new backend documents itself in its manifest.
+        Data-driven resolution order:
+        1. Per-workflow sidecar ``<stem>.meta.json`` ``usage`` field — the
+           workflow documents its own knobs (BUG_0581).
+        2. Manifest ``usage_hints`` tail for the media type.
+        3. Generic fallback assembled from agent_args/overrides_keys.
+        No per-backend branch here — each layer documents itself.
         """
         entry = BACKEND_MANIFEST.get(backend_id) or {}
-        tail = (entry.get('usage_hints') or {}).get(mtype)
+        path = self._config_json_path(backend_id, stem, config or {})
+        tail = None
+        if path:
+            tail = _read_description_field(path.replace('.json', '.meta.json'), 'usage')
+        if tail is None:
+            tail = (entry.get('usage_hints') or {}).get(mtype)
         if tail is None:
             parts = [f'prompt="<{mtype} description>"']
             if 'media_size' in entry.get('agent_args', ()):

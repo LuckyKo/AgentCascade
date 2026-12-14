@@ -1333,6 +1333,31 @@ class TestHelpCommand:
         assert 'backend: comfyui' in result[0].text
         assert 'yue2_full' in result[0].text
 
+    # ── BUG_0581: per-workflow sidecar usage overrides the manifest tail ──────
+
+    def test_help_usage_prefers_sidecar_field(self, tmp_path):
+        """A sidecar 'usage' field is the workflow's own knob documentation."""
+        (tmp_path / 'wf1.json').write_text(json.dumps(
+            {'1': {'class_type': 'KSampler', 'inputs': {}},
+             '2': {'class_type': 'VHS_VideoCombine', 'inputs': {}}}), encoding='utf-8')
+        (tmp_path / 'wf1.meta.json').write_text(json.dumps(
+            {'description': 'desc', 'usage': 'prompt="x", media_size={"duration": 8}'}), encoding='utf-8')
+        cfg = {'comfyui': {'workflow_dir': str(tmp_path),
+                           'media_types': {'video': ['wf1'], 'image': [], 'audio': []}}}
+        text = MediaGen()._format_media_help(cfg, 'comfyui')
+        assert 'usage: backend=comfyui, config=wf1, prompt="x", media_size={"duration": 8}' in text
+
+    def test_help_usage_falls_back_without_sidecar(self, tmp_path):
+        """No sidecar usage field → manifest usage_hints tail unchanged."""
+        (tmp_path / 'wf1.json').write_text(json.dumps(
+            {'1': {'class_type': 'KSampler', 'inputs': {}},
+             '2': {'class_type': 'VHS_VideoCombine', 'inputs': {}}}), encoding='utf-8')
+        cfg = {'comfyui': {'workflow_dir': str(tmp_path),
+                           'media_types': {'video': ['wf1'], 'image': [], 'audio': []}}}
+        text = MediaGen()._format_media_help(cfg, 'comfyui')
+        assert 'usage: backend=comfyui, config=wf1,' in text
+        assert 'media_size' not in text.split('config=wf1,')[1].splitlines()[0]
+
     # ── BUG_0138: __help must honour the requested backend filter ───────────
 
     def test_help_filter_empty_renders_all_backends(self):
