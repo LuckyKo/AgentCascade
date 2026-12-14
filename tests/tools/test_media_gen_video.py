@@ -114,6 +114,13 @@ class TestVideoExtraction:
     def test_find_save_node_prefix(self):
         assert _find_save_node_prefix(_WAN_WF) == 'video/Wan2.2_i2v'
 
+    def test_find_save_node_prefix_vhs(self):
+        # VideoHelperSuite graphs carry the prefix on VHS_VideoCombine.
+        wf = {'145': {'inputs': {'filename_prefix': 'luckyw/Video/2026-12-14/x',
+                                 'format': 'video/h265-mp4'},
+                      'class_type': 'VHS_VideoCombine'}}
+        assert _find_save_node_prefix(wf) == 'luckyw/Video/2026-12-14/x'
+
     def test_find_newest_output_picks_new_file(self, tmp_path):
         out = tmp_path / 'video'
         out.mkdir()

@@ -11,7 +11,8 @@ test in §8.5). The IMAGE branch below is byte-for-byte the increment-1 code.
 VIDEO (WAN i2v) reuses the SAME injection path as image — the workflow carries
 CLIPTextEncode nodes and direct-int width/height on WanImageToVideo, so
 ``_inject_params`` works unchanged. The difference is OUTPUT EXTRACTION: a
-SaveVideo node writes to disk, not to ``outputs[*]['images']``, so we read the
+a video save node (SaveVideo / VHS_VideoCombine) writes to disk, not to
+``outputs[*]['images']``, so we read the
 newest matching file from ``comfyui.output_dir`` (a CONFIG field — never
 hardcoded) under the save node's ``filename_prefix`` subfolder.
 
@@ -52,8 +53,10 @@ from agent_cascade.log import _AppLoggerProxy
 logger = _AppLoggerProxy()
 
 # Save-node class types that write a file to disk (video / audio) rather than
-# returning bytes in the /history outputs.
-_DISK_SAVE_NODES = ('SaveVideo', 'SaveAudioAdvanced', 'SaveAudio')
+# returning bytes in the /history outputs. Video covers both the core SaveVideo
+# node and VideoHelperSuite's VHS_VideoCombine (reports ``gifs`` coordinates).
+_VIDEO_SAVE_NODES = ('SaveVideo', 'VHS_VideoCombine')
+_DISK_SAVE_NODES = _VIDEO_SAVE_NODES + ('SaveAudioAdvanced', 'SaveAudio')
 # YuE2 text-bearing nodes (music): style + lyrics live on these.
 _MUSIC_TEXT_NODES = ('YuE2GenerateMusic', 'YuE2GenerateABC')
 
@@ -62,15 +65,13 @@ def _infer_media_type(workflow: dict) -> str:
     """Derive the media type from the loaded workflow (no caller media_type param).
 
     Order matters: a YuE2 music graph also has a SaveAudio node, so music is
-    detected FIRST by its text nodes; then video by its ``SaveVideo`` node;
-    otherwise it is an image graph. Verified against the real workflows in
-    ``config/workflows`` (only ``yue2_full`` has YuE2 nodes; only
-    ``video_wan2_2_14B_i2v`` has ``SaveVideo``; no image workflow has either).
+    detected FIRST by its text nodes; then video by a video save node
+    (SaveVideo / VHS_VideoCombine); otherwise it is an image graph.
     """
     nodes = [n for n in workflow.values() if isinstance(n, dict)]
     if any(n.get('class_type') in _MUSIC_TEXT_NODES for n in nodes):
         return 'audio'
-    if any(n.get('class_type') == 'SaveVideo' for n in nodes):
+    if any(n.get('class_type') in _VIDEO_SAVE_NODES for n in nodes):
         return 'video'
     return 'image'
 
@@ -179,7 +180,7 @@ def _first_saved_output(outputs: dict) -> dict | None:
     """Return the first ``{filename, subfolder, type}`` a save node reported, or None.
 
     Accepts the save-node output keys ComfyUI uses — ``audio`` (SaveAudio) and
-    ``images``/``gifs`` (SaveVideo) — which are distinct from the ``type`` VALUE
+    ``images``/``gifs`` (SaveVideo/VHS_VideoCombine) — which are distinct from the ``type`` VALUE
     (read from the entry, never hardcoded here). Single-shot: returns the first
     entry, matching media_gen's one-call→one-file semantics.
     """
@@ -203,7 +204,7 @@ def _comfyui_generate_to_file(url: str, workflow: dict, output_dir: str,
     prefix = _find_save_node_prefix(workflow)
     if not prefix:
         raise RuntimeError(
-            'No disk-save node (SaveVideo/SaveAudio) found in the workflow; '
+            'No video/audio save node found in the workflow; '
             'cannot extract a server-written file.'
         )
     subfolder, base = _split_prefix(prefix)
@@ -380,8 +381,8 @@ class ComfyUIBackend(MediaBackend):
         size = req.media_size or {}
         overrides = req.overrides or {}
         # media_type is DERIVED from the workflow (no caller param): music → audio,
-        # SaveVideo → video, else image. Set on req so the caller's save/feedback path
-        # sees the real type.
+        # video save node → video, else image. Set on req so the caller's save/feedback
+        # path sees the real type.
         media_type = _infer_media_type(workflow)
         req.media_type = media_type
 
@@ -486,7 +487,7 @@ class ComfyUIBackend(MediaBackend):
             prefix = _find_save_node_prefix(workflow)
             if not prefix:
                 raise RuntimeError(
-                    'Selected workflow has no disk-save node (SaveVideo/SaveAudio); '
+                    'Selected workflow has no video/audio save node; '
                     'cannot retrieve its output.'
                 )
             prepared['fetch'] = 'server_file'

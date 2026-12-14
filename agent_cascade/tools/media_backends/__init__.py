@@ -9,7 +9,7 @@ Backend selection is EXPLICIT: the caller must name a backend (``comfyui`` /
 ``sdcpp`` / ``kobold_tts``); there is no AUTO magic and no config-ownership
 reverse index. ``media_type`` is DERIVED, never caller-supplied: single-type
 backends take their only type, and comfyui infers its type from the loaded
-workflow in ``preflight`` (YuE2 nodes → audio, ``SaveVideo`` → video, else image).
+workflow in ``preflight`` (YuE2 nodes → audio, video save node → video, else image).
 """
 
 from .base import MEDIA_TYPES, MediaBackend  # noqa: F401 (re-export)
@@ -59,7 +59,7 @@ def resolve_backend(req):
     ``media_type`` is DERIVED, never a tool parameter:
       - single-type backends (sdcpp=image, kobold_tts=audio) take their only type.
       - comfyui (image/video/audio) infers its type from the loaded workflow in
-        ``preflight`` (YuE2 nodes → audio, ``SaveVideo`` → video, else image), so
+        ``preflight`` (YuE2 nodes → audio, video save node → video, else image), so
         we leave it unset here and let ``preflight`` set it.
     """
     if not req.backend_id:

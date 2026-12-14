@@ -1292,7 +1292,7 @@ class TestFeedbackContract:
 # ── comfyui media-type inference (no caller media_type param) ─────────────────
 
 class TestMediaInference:
-    """comfyui derives media_type from the loaded workflow: YuE2→audio, SaveVideo→video, else image."""
+    """comfyui derives media_type from the loaded workflow: YuE2→audio, video save node→video, else image."""
     def test_infer_music(self):
         wf = {'22': {'class_type': 'YuE2GenerateMusic', 'inputs': {}},
               '10': {'class_type': 'SaveAudioAdvanced', 'inputs': {}}}
@@ -1301,6 +1301,12 @@ class TestMediaInference:
     def test_infer_video(self):
         wf = {'1': {'class_type': 'KSampler', 'inputs': {}},
               '9': {'class_type': 'SaveVideo', 'inputs': {}}}
+        assert _infer_media_type(wf) == 'video'
+
+    def test_infer_video_vhs(self):
+        # VideoHelperSuite graphs combine via VHS_VideoCombine, not SaveVideo.
+        wf = {'1': {'class_type': 'KSampler', 'inputs': {}},
+              '145': {'class_type': 'VHS_VideoCombine', 'inputs': {}}}
         assert _infer_media_type(wf) == 'video'
 
     def test_infer_image(self):
