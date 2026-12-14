@@ -1097,20 +1097,30 @@ class ToolDispatcher:
             # needs to swap the parent model back in. A non-last child re-acquires its slot
             # (keeping FIFO permit accounting and the next child's _slot_release gate intact)
             # but DEFERS the KV restore via defer_kv_restore=True, leaving _state_label
-            # pending so the last child's full restore consumes it (a mid-batch early exit
-            # self-heals at the next _setup_turn). is_last_ca is decided by BATCH POSITION
-            # (computed once by the dispatch loop), NOT by which child actually ran.
+            # pending so the LAST child's restore consumes it. BUG_0575: even the last child
+            # now DEFERS — it re-acquires the slot but hands the actual KV restore to the
+            # engine's post-tool compression check (engine/tool_execution.py), which runs it
+            # only when compression will NOT rebuild the working set (otherwise the just-
+            # restored KV would be discarded). It arms caller_slot_holder
+            # ._last_ca_sync_deferred_restore so exactly one deferred restore is dispatched.
+            # A mid-batch early exit still self-heals at the next _setup_turn; an ASYNC last
+            # child never runs this branch, so it leaves the label pending for self-heal as
+            # before. is_last_ca is decided by BATCH POSITION (computed once by the dispatch
+            # loop), NOT by which child actually ran.
             if _yielded:
                 logger.debug(f"[SLOT_SYNC_REACQUIRE] Attempting to re-acquire slot for '{caller_name}' after sync child")
                 if is_last_ca:
-                    # Forensic coarse bracket: only the last child runs the full KV
-                    # restore (deferred children and the no-yield branch do not, so they
-                    # are intentionally unbracketed). Isolates a death anywhere in the
-                    # reacquire -> restore_held_slot_state -> restore_state chain.
+                    # Forensic coarse bracket: the last child runs the slot re-acquire (the
+                    # KV restore is deferred to the engine post-check, so the restore chain
+                    # itself is bracketed there). Isolates a death in reacquire_for.
                     crash_forensics.mark('SLOT_REACQUIRE_RESTORE_ENTER',
                                          caller=caller_name, child=instance_name)
                     self.engine.reacquire_after_slot_yield(
-                        caller_slot_holder, caller_name, 'sync child', tolerate_failure=False, respect_toggle=False)
+                        caller_slot_holder, caller_name, 'sync child', tolerate_failure=False, respect_toggle=False,
+                        defer_kv_restore=True)
+                    # BUG_0575: tell the engine this SYNC last child deferred its KV restore
+                    # to after the post-tool compression check. Read-and-cleared there.
+                    caller_slot_holder._last_ca_sync_deferred_restore = True
                     crash_forensics.mark('SLOT_REACQUIRE_RESTORE_COMPLETE', caller=caller_name)
                 else:
                     self.engine.reacquire_after_slot_yield(

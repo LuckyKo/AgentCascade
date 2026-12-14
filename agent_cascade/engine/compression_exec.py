@@ -233,7 +233,7 @@ class CompressionExecMixin:
         llm_messages: List[Message],
         response: Optional[List[Message]] = None,
         check_label: str = 'proactive'
-    ) -> None:
+    ) -> bool:
         """Check context usage after post-tool / async-drain appends and trigger compression if needed.
 
         Best-effort check — all exceptions are caught internally and never escape
@@ -248,6 +248,16 @@ class CompressionExecMixin:
                 to _force_compression for warning injection and working-set rebuild.
             response: Optional response list for streaming notifications
             check_label: Label for log messages ("post-tool", "async-drain", etc.)
+
+        Returns:
+            True iff usage_pct > proactive_threshold — i.e. the LLM working set may
+            be rebuilt and any KV cache restored earlier this turn would be discarded.
+            This holds even when _force_compression is itself skipped by cooldown /
+            max-attempts (it logs and defers to the next pre-LLM guard): compression is
+            imminent, so a KV reload would be discarded either way and the pending
+            _state_label self-heals at the next _setup_turn. The caller (BUG_0575) uses
+            this to skip a wasted KV reload. False only when usage_pct is at/below the
+            threshold, or on any exception (fail-safe: the caller then still reloads).
         """
         try:
             inst_name = instance.instance_name
@@ -274,9 +284,12 @@ class CompressionExecMixin:
                         f"[{inst_name}] {check_label} compression skipped (cooldown/max-attempts) "
                         f"at {usage_pct:.1f}% — pre-LLM guard will catch overflow"
                     )
+                return True
+            return False
         except Exception as e:
             # Never let this fail the caller's path (tool execution or async drain)
             logger.debug(f"[{instance.instance_name}] {check_label} proactive compression check failed (non-fatal): {e}")
+            return False
 
 
     def _inject_compression_warning(

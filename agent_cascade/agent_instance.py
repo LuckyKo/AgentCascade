@@ -476,6 +476,14 @@ class AgentInstance:
     _last_endpoint_config: Optional[
         dict] = None  # Cached endpoint config (api_base, model, state_save_enabled) for state save/restore decisions
     _boot_kv_restore_pending: bool = False  # One-shot boot KV restore armed at session-load, consumed at first slot-held turn
+    # One-shot control-flow flag (BUG_0575): set True by ToolDispatcher._run_child_sync's last-child
+    # SYNC defer branch when it defers the parent's KV restore to the engine post-check. The engine's
+    # post-tool compression check (engine/tool_execution.py) reads-and-clears it: it runs the deferred
+    # restore UNLESS compression will rebuild the working set (which would discard the restore). NOT a
+    # deferral flag and distinct from reached_last_ca — only the SYNC last child sets it, so an ASYNC
+    # last child (label intentionally left pending for self-heal) never arms it and gets no in-batch
+    # restore. Cleared at start of every batch and on termination so it cannot leak across turns.
+    _last_ca_sync_deferred_restore: bool = False
     # True while this instance is running a shell_cmd `safe`-mode command — forces KV
     # save/restore ON for the window regardless of the checkpoint toggle (see
     # state_ops.kv_save_effectively_enabled). Set/cleared by shell_cmd._execute_safe;
@@ -1045,6 +1053,7 @@ class AgentInstance:
             self._last_endpoint_config = None
             self._safe_mode_kv = False  # safe-mode KV override must not leak past termination
             self._boot_kv_restore_pending = False  # One-shot boot restore must not survive termination
+            self._last_ca_sync_deferred_restore = False  # BUG_0575 deferred-restore signal must not survive termination
 
         # Phase 3: Cancel any pending tickets for this agent.
         # This is best-effort — the pool reference may not be available here,

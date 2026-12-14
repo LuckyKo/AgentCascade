@@ -188,7 +188,8 @@ class SlotLifecycleMixin:
 
     def reacquire_after_slot_yield(self, instance: AgentInstance, inst_name: str, context: str = '',
                                    *, tolerate_failure: bool = False, respect_toggle: bool = True,
-                                   skip_kv_restore: bool = False, defer_kv_restore: bool = False) -> bool:
+                                   skip_kv_restore: bool = False, defer_kv_restore: bool = False,
+                                   skip_reacquire: bool = False) -> bool:
         """Re-acquire the caller's slot after a yield and (normally) restore its KV.
 
         Shared re-acquire + restore for every ``yield_caller_slot`` production caller
@@ -242,27 +243,47 @@ class SlotLifecycleMixin:
                 re-arms the restore by a stable label); the two are opposite marker policies and MUST NOT be
                 conflated. The defer short-circuit returns BEFORE the no-slot / skip_kv_restore / toggle /
                 restore branches, so the label is never cleared on any defer path — which is what makes the
-                deferral safe under early batch exits. Default False — every existing caller is unchanged.
+                deferral safe under early batch exits. Default False — every existing caller is
+                unchanged.
+            skip_reacquire: When True, SKIP the ``reacquire_for`` call and run only the toggle /
+                no-slot / ``skip_kv_restore`` / restore gates. Used ONLY by the BUG_0575
+                post-compression deferred restore of the LAST sync ``call_agent``: the child's
+                ``defer_kv_restore=True`` short-circuit already re-acquired the slot and left it
+                held (it does not release), so re-entering ``reacquire_for`` would hit the
+                already-held fast path and log a misleading ``sticky-keep`` WARNING on the primary
+                path (slot_lifecycle.reacquire_for). The caller asserts the slot is still held; the
+                existing ``_slot_release is None`` / ``has_saved_state`` gates still cover the
+                (unexpected) not-held case by clearing the label. Default False — every existing
+                caller is unchanged.
 
         Returns:
             True if the slot was re-acquired (restored or not), else False.
         """
-        try:
-            ok = self.reacquire_for(instance, inst_name, context=context)
-        except Exception as e:
-            # Clear any pending label so it does not leak and re-fire a restore later,
-            # then honor the caller's failure policy. A DEFERRING caller (parallel call_agent non-last)
-            # must KEEP its label pending for the last child / next-turn self-heal, so it is not cleared here.
-            if not defer_kv_restore:
-                self._clear_orphaned_state_label(instance, inst_name)
-            if tolerate_failure:
-                logger.warning(
-                    f"[SLOT_REACQUIRE_DEGRADED] {context or 'slot-yield'} for '{inst_name}' "
-                    f"failed to re-acquire its slot; continuing WITHOUT a re-acquired slot: {e}",
-                    exc_info=True,
-                )
-                return False
-            raise
+        if skip_reacquire:
+            # BUG_0575: the caller asserts the slot is STILL held (the last sync child's
+            # defer_kv_restore short-circuit already re-acquired it and does not release).
+            # Re-entering reacquire_for here would hit its already-held fast path and log a
+            # misleading sticky-keep WARNING on the primary path, so skip the acquire and fall
+            # through to the toggle / no-slot / restore gates below (which still clear a stale
+            # label via the _slot_release is None / has_saved_state checks on an unexpected miss).
+            ok = True
+        else:
+            try:
+                ok = self.reacquire_for(instance, inst_name, context=context)
+            except Exception as e:
+                # Clear any pending label so it does not leak and re-fire a restore later,
+                # then honor the caller's failure policy. A DEFERRING caller (parallel call_agent non-last)
+                # must KEEP its label pending for the last child / next-turn self-heal, so it is not cleared here.
+                if not defer_kv_restore:
+                    self._clear_orphaned_state_label(instance, inst_name)
+                if tolerate_failure:
+                    logger.warning(
+                        f"[SLOT_REACQUIRE_DEGRADED] {context or 'slot-yield'} for '{inst_name}' "
+                        f"failed to re-acquire its slot; continuing WITHOUT a re-acquired slot: {e}",
+                        exc_info=True,
+                    )
+                    return False
+                raise
 
         if not ok:
             # reacquire_for returned False (no router available) — no slot held.

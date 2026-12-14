@@ -534,6 +534,12 @@ class ToolExecMixin:
         # (terminal-stop break / AgentTerminatedError raise) before the last guard.
         ran_guard = False
         reached_last_guard = False
+        # BUG_0575: per-instance control-flow marker armed by the SYNC last child's
+        # _run_child_sync when it defers the parent KV restore to after the post-tool
+        # compression check. Cleared here so a stale value from a prior turn cannot leak
+        # into this batch's deferred-restore decision (the flag is also cleared on
+        # consumption below and on instance termination).
+        instance._last_ca_sync_deferred_restore = False
 
         # The whole loop is wrapped in try/finally so the deferred restore is guaranteed to run on
         # EVERY exit path — including the terminal-stop break and the AgentTerminatedError raise, both
@@ -593,8 +599,28 @@ class ToolExecMixin:
             self._handle_orphaned_tool_calls(
                 instance, inst_name, turn_output, executed_tools, response)
 
+        compressing = False
         if used_any_tool:
-            self._proactive_compression_check(instance, messages, llm_messages, response, check_label='post-tool')
+            compressing = self._proactive_compression_check(
+                instance, messages, llm_messages, response, check_label='post-tool') or False
+
+        # BUG_0575: the SYNC last child's _run_child_sync re-acquired the slot but deferred
+        # the parent KV restore to here — AFTER the compression check above — so we do not
+        # reload a KV cache that compression is about to discard. Run the deferred restore
+        # only when the child actually armed the marker (it must have been a SYNC last
+        # child; an ASYNC last child never arms it and self-heals at the next _setup_turn)
+        # and compression will not rebuild the working set. If compression fired we leave
+        # _state_label pending; the normal next-turn self-heal picks it up. Read-and-clear
+        # so the one-shot signal never double-fires.
+        if instance._last_ca_sync_deferred_restore:
+            instance._last_ca_sync_deferred_restore = False
+            if not compressing:
+                # Slot is still held (the sync child's defer short-circuit re-acquired
+                # it and never released), so skip_reacquire=True avoids re-entering
+                # reacquire_for, which would log a misleading sticky-keep WARNING.
+                self.reacquire_after_slot_yield(
+                    instance, inst_name, 'post-compression deferred call_agent',
+                    tolerate_failure=True, respect_toggle=False, skip_reacquire=True)
 
         return used_any_tool
 

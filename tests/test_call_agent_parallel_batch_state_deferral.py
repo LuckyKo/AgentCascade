@@ -91,6 +91,12 @@ def _make_pool(caller, *, allow_parallel=True, real_router=None):
     pool.settings.allow_parallel_agents = allow_parallel
     pool.settings.max_nesting_depth = 10
     pool.settings.cache_threshold_chars = 10**9
+    # BUG_0575: a MagicMock auto-creates these as TRUTHY child mocks, which would make
+    # `usage_pct > proactive_threshold` truthy and skip the deferred restore in tests 1-4
+    # (which expect it to fire). Pin them to real high floats so compression never fires
+    # unless a test explicitly overrides them (see magicmock-pool-setting-truthy-default).
+    pool.settings.compression_proactive_threshold = 100.0
+    pool.settings.compression_warning_threshold = 100.0
 
     pool.instances = {caller.instance_name: caller}
     pool.get_instance.side_effect = lambda name: pool.instances.get(name)
@@ -318,6 +324,80 @@ def test_mixed_batch_last_async_no_in_batch_load():
     assert caller._state_label == f'{CALLER_NAME}_20260101_000000', 'label must remain pending for the next-turn self-heal'
     # The last child genuinely routed async.
     assert pool.register_async_call.called, 'last call_agent must have taken the async path'
+
+
+# ---------------------------------------------------------------------------
+# BUG_0575: the last SYNC child's KV restore is deferred to AFTER the post-tool
+# compression check, so a reload is skipped exactly when compression will rebuild
+# the working set (discarding the restore) — and still runs when it will not.
+# Driven through the REAL _proactive_compression_check: only its measurement inputs
+# are overridden, so the single-source-of-truth threshold decision is exercised.
+# ---------------------------------------------------------------------------
+
+
+def _drive_with_measurement(engine, pool, caller, usage_pct, threshold=80.0):
+    """Run a single SYNC call_agent batch with a fixed proactive-compression usage.
+
+    Overrides only _proactive_compression_check's measurement seams on the real engine:
+    _measure_usage (fixed usage_pct), _get_max_tokens, _force_compression (recorder),
+    and _inject_compression_warning (no-op). Returns (save, restore, compressed) mocks
+    recorded over one _run_batch.
+    """
+    pool.settings.compression_proactive_threshold = threshold
+    pool.settings.compression_warning_threshold = 95.0  # above usage → warning branch skipped
+    engine._get_max_tokens = lambda inst: 1000
+    engine._measure_usage = lambda inst, msgs, maxt: (900, 1000, usage_pct)
+    compressed = MagicMock(return_value=True)
+    engine._force_compression = compressed
+    engine._inject_compression_warning = lambda *a, **k: None
+
+    turn_output = [_ca_msg('childA', SYNC_CHILD_CLASS)]
+    save, restore, resolve = _state_ops_patches()
+    with save as sv, restore as rs, resolve, _child_runner_patch():
+        _run_batch(engine, caller, turn_output)
+    return sv, rs, compressed
+
+
+def test_last_sync_child_skips_restore_when_compression_fires():
+    caller = _SimpleInstance(CALLER_NAME, CALLER_CLASS, slot_release=lambda: None,
+                             last_endpoint_config=dict(_ENDPOINT_CFG))
+    pool = _make_pool(caller, allow_parallel=False)  # force SYNC (the child is also last)
+    engine = _make_engine(pool, caller)
+
+    sv, rs, compressed = _drive_with_measurement(engine, pool, caller, usage_pct=95.0, threshold=80.0)
+
+    # Precondition: the patched measurement genuinely exceeds the threshold, so the skip
+    # is not vacuous (the compression path MUST have been entered).
+    assert 95.0 > pool.settings.compression_proactive_threshold, \
+        'patched usage must exceed the proactive threshold for this test to mean anything'
+    assert compressed.called, '_force_compression must have been entered (compression will rebuild the set)'
+    # Compression discards the just-restored KV, so the deferred restore must NOT fire.
+    assert sv.call_count == 1, f"the sync last child must still save ONCE, got {sv.call_count}"
+    assert rs.call_count == 0, (
+        f"/state/load must be SKIPPED when compression will fire, got {rs.call_count}")
+    # Label stays pending — it self-heals at the next turn's _setup_turn (not wasted).
+    assert caller._state_label == f'{CALLER_NAME}_20260101_000000', \
+        'label must remain pending for the next-turn self-heal when the reload is skipped'
+
+
+def test_last_sync_child_reloads_when_no_compression():
+    caller = _SimpleInstance(CALLER_NAME, CALLER_CLASS, slot_release=lambda: None,
+                             last_endpoint_config=dict(_ENDPOINT_CFG))
+    pool = _make_pool(caller, allow_parallel=False)
+    engine = _make_engine(pool, caller)
+
+    sv, rs, compressed = _drive_with_measurement(engine, pool, caller, usage_pct=5.0, threshold=80.0)
+
+    # Precondition: measurement is below the threshold, so compression must NOT fire.
+    assert 5.0 <= pool.settings.compression_proactive_threshold, \
+        'patched usage must stay at or below the proactive threshold'
+    assert not compressed.called, 'compression must not fire below the threshold'
+    # No rebuild → the deferred restore MUST still run exactly once (no-regression guard:
+    # identical to test_single_call_agent_control_one_save_one_load).
+    assert sv.call_count == 1, f"single sync child must save ONCE, got {sv.call_count}"
+    assert rs.call_count == 1, (
+        f"deferred /state/load must fire EXACTLY ONCE when no compression fires, got {rs.call_count}")
+    assert caller._state_label is None, 'the deferred restore must consume the pending label'
 
 
 if __name__ == '__main__':
