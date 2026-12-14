@@ -51,3 +51,14 @@ class TestHintUsageUiWiring:
             'app.js: telem-hints-posted card never populated'
         assert "set('telem-hint-chars'" in APP_JS, \
             'app.js: telem-hint-chars card never populated'
+
+    def test_js_has_hint_table_cap_and_sort(self):
+        # The hint table is capped to HINT_TABLE_CAP rows (it can accumulate hundreds of
+        # skills) and is sortable by clicking a column header. Guard both seams so a
+        # refactor can't silently drop the cap (re-exposing the whole table) or the sort.
+        assert 'HINT_TABLE_CAP' in APP_JS, \
+            'app.js: hint-table display cap (HINT_TABLE_CAP) missing'
+        assert 'handleHintSortClick' in APP_JS, \
+            'app.js: hint-table sort handler missing'
+        assert 'data-sort="hints"' in INDEX_HTML, \
+            'index.html: hint-table sortable header (data-sort) missing'

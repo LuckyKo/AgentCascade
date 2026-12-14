@@ -2811,6 +2811,17 @@ button.cli-agent-oauth-placeholder {
   border-bottom: 2px solid var(--bg-elevated);
 }
 
+.telemetry-table th.th-sortable {
+  cursor: pointer;
+  user-select: none;
+}
+.telemetry-table th.th-sortable:hover {
+  color: var(--text-primary);
+}
+.telemetry-table th.th-sortable-active {
+  color: var(--accent);
+}
+
 .telemetry-table td {
   padding: 7px 10px;
   border-bottom: 1px solid var(--bg-elevated);

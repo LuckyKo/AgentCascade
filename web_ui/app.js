@@ -7791,16 +7791,52 @@ function updateTelemetrySkillTable(rows) {
   }).join('');
 }
 
+// ── Hint Usage table: display cap + sortable columns ──────────────────────────
+// The hint table can accumulate hundreds of skills, so we keep the FULL row set in
+// telemetryHintRows but render only the first HINT_TABLE_CAP rows of the active sort.
+// Clicking a column header reorders (and re-caps) the table.
+const HINT_TABLE_CAP = 50;
+let telemetryHintRows = [];
+let telemetryHintSort = { key: 'hints', dir: 'desc' }; // default: most-hinted first
+let hintSortHandlerAttached = false;
+
 function updateTelemetryHintTable(rows) {
+  telemetryHintRows = Array.isArray(rows) ? rows : [];
+  renderTelemetryHintTable();
+}
+
+function renderTelemetryHintTable() {
   const tbody = document.getElementById('telem-hint-tbody');
   if (!tbody) return;
 
-  if (!rows || rows.length === 0) {
+  // Attach the delegated header-click handler once (the thead is static HTML).
+  if (!hintSortHandlerAttached) {
+    hintSortHandlerAttached = true;
+    const thead = tbody.parentElement && tbody.parentElement.querySelector('thead');
+    if (thead) thead.addEventListener('click', handleHintSortClick);
+  }
+
+  if (!telemetryHintRows.length) {
     tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No hint data yet</td></tr>';
     return;
   }
 
-  tbody.innerHTML = rows.map(r => {
+  const { key, dir } = telemetryHintSort;
+  const sorted = [...telemetryHintRows].sort((a, b) => {
+    let av = a[key], bv = b[key];
+    // A null action_rate (no hints → no rate) always sinks to the bottom, in either dir.
+    if (av == null && bv == null) return 0;
+    if (av == null) return 1;
+    if (bv == null) return -1;
+    if (typeof av === 'string') {
+      av = av.toLowerCase(); bv = bv.toLowerCase();
+      return dir === 'asc' ? av.localeCompare(bv) : bv.localeCompare(av);
+    }
+    return dir === 'asc' ? av - bv : bv - av;
+  });
+
+  const shown = sorted.slice(0, HINT_TABLE_CAP);
+  tbody.innerHTML = shown.map(r => {
     // action_rate = total_loads / hints. total_loads is a durable SUPERSET (it also counts
     // init-time AUTO/advisor/explicit loads), so the rate CAN exceed 1.0 (>100%). Reuse
     // getSuccessClass only for the ≤1.0 range; a >100% rate is not a "success" — render it
@@ -7818,6 +7854,34 @@ function updateTelemetryHintTable(rows) {
       <td>${rateCell}</td>
     </tr>`;
   }).join('');
+
+  updateHintSortHeaders(tbody);
+}
+
+// Reflect the active sort on the headers (▲ asc / ▼ desc) and highlight the sorted column.
+function updateHintSortHeaders(tbody) {
+  const thead = tbody && tbody.parentElement ? tbody.parentElement.querySelector('thead') : null;
+  if (!thead) return;
+  thead.querySelectorAll('th[data-sort]').forEach(th => {
+    const isActive = th.dataset.sort === telemetryHintSort.key;
+    const base = th.textContent.replace(/\s*[▲▼]$/, '');
+    th.textContent = base + (isActive ? (telemetryHintSort.dir === 'asc' ? ' ▲' : ' ▼') : '');
+    th.classList.toggle('th-sortable-active', isActive);
+  });
+}
+
+// Click a column header to sort by it (re-click toggles direction). Text columns default
+// to asc; numeric columns default to desc (biggest first). Re-caps to HINT_TABLE_CAP.
+function handleHintSortClick(e) {
+  const th = e.target.closest('th[data-sort]');
+  if (!th) return;
+  const key = th.dataset.sort;
+  if (telemetryHintSort.key === key) {
+    telemetryHintSort.dir = telemetryHintSort.dir === 'asc' ? 'desc' : 'asc';
+  } else {
+    telemetryHintSort = { key, dir: key === 'skill' ? 'asc' : 'desc' };
+  }
+  renderTelemetryHintTable();
 }
 
 function updateTelemetryEvoTable(rows) {
