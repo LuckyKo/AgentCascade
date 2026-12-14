@@ -1975,7 +1975,7 @@ CANDIDATE_MAX_PENDING_DAYS: float = float(os.getenv(
     'AGENT_CASCADE_CANDIDATE_MAX_PENDING_DAYS', 14.0))  # A candidate still short of CANDIDATE_MIN_RATINGS after this
 # many days is finalized (promoted) instead of hanging forever: it has already been serving since registration.
 # 0 disables the deadline (candidates then wait for ratings only).
-AUTO_SKILL_MAX_SIZE_KB: int = 15  # Maximum SKILL.md file size in KB
+AUTO_SKILL_MAX_SIZE_KB: int = 16  # Maximum SKILL.md file size in KB (16384 bytes = 2^14, a clean power-of-two boundary)
 MIN_SKILL_BODY_LENGTH: int = 100  # Minimum body char count for skill validation
 MIN_DESCRIPTION_LENGTH: int = 20  # Minimum description length for skill validation
 # Propose_skill's non-fatal unresolved-skill-reference scan (advisory only — it
