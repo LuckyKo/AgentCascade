@@ -1021,5 +1021,241 @@ class TestHeadStallAlarm:
             f"V22: resolver observed pool._cond owned ({cond_owned_at_resolve}) — lock-order inversion"
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# BUG_0576 — Seam A: pool-authoritative adoption of a desynced holder
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestBug0576PoolAdoption:
+    def test_stale_local_callback_adopts_pool_holder(self, leak_harness):
+        """Seam A (BUG_0576): a nullified local `_slot_release` over a live pool holder is
+        re-adopted instead of enqueueing a self-contenting FIFO ticket.
+
+        The pre-fix wedge: `reacquire_for`'s only already-held guard read the instance-local
+        `_slot_release`, which a prior release/stale-permit path can nullify WHILE the pool's
+        authoritative `_running` still lists the agent. Defeated guard → `SlotPool.acquire`'s
+        capacity-only fast path enqueues a ticket for a permit the agent already owns → the conc=0
+        slot never frees → the call times out (fast window, then the tail re-queue). This test
+        simulates the desync by nullifying `_slot_release`/`_slot_key` under `_state_lock` (the
+        REAL trigger shape) while the pool keeps the name, then asserts adoption — NOT a self-enqueue.
+        """
+        h = leak_harness
+        router, pool, shared = h['router'], h['pool'], h['shared']
+        from agent_cascade.agent_instance import AgentState
+
+        inst = _make_instance(pool, 'bug0576_adopt', 'coder')
+        name = inst.instance_name
+        # Production callers are RUNNING when they reacquire; an IDLE instance would be rejected
+        # by _store_reacquired_permit's _run_still_wants_slot gate (correct — no dead run adopts).
+        inst.state = AgentState.RUNNING
+
+        rel = _acquire_shared(router, name)        # real pool now lists `name` as holder
+        _hold(inst, rel)
+        assert name in shared._running
+
+        # Simulate the desync (the exact production trigger): a release/stale-permit path cleared
+        # the LOCAL callback while the POOL still holds the name. Pool side is left untouched.
+        with inst._state_lock:
+            inst._slot_release = None
+            inst._slot_key = None
+        assert inst._slot_release is None
+        assert name in shared._running, 'desync must leave the pool-side holder intact'
+
+        engine = _make_engine(router.scheduler, SEQ_BASE, 0)
+        records, handler, targets = _capture_logs()
+        try:
+            t0 = time.monotonic()
+            ok = engine.reacquire_for(inst, name, context='after_security_check')
+            elapsed = time.monotonic() - t0
+        finally:
+            _restore_logs(handler, targets)
+
+        assert ok is True, 'a pool-authoritative holder must be adopted (returns True, no wedge)'
+        # No self-contention: the FIFO-tail log line only appears if it enqueued — it must NOT.
+        assert not _find(records, 'action=acquire-queued'), \
+            'adoption must not enqueue a self-contenting FIFO ticket'
+        assert elapsed < 0.25, \
+            f'adoption took {elapsed:.3f}s — it waited, so it did not fast-path (timeout is 0.3s)'
+        # The pool still holds the name EXACTLY once (no second permit minted).
+        with shared._cond:
+            assert list(shared._running).count(name) == 1, \
+                f'expected the name held exactly once: {list(shared._running)}'
+        # Re-adopted: the caller now has a live local callback again.
+        assert inst._slot_release is not None, 'stale local callback was not re-adopted'
+        # The adopted callback is genuinely bound: releasing through it must free the pool entry.
+        _release_permit(inst)
+        with shared._cond:
+            assert name not in shared._running, \
+                'adopted callback did not free the pool entry (unbound callback → permanent leak)'
+        # Canary preserved: adoption logs action=sticky-adopt, NEVER the sticky-keep WARNING.
+        assert _find(records, 'action=sticky-adopt'), \
+            'adoption path must emit action=sticky-adopt'
+        assert not _find(records, 'action=sticky-keep'), \
+            'sticky-keep canary must not fire on the legitimate adoption path'
+
+    def test_foreign_holder_does_not_adopt(self, leak_harness):
+        """Seam A negative: `_running` is keyed by instance_name, so a foreign holder never fast-paths.
+
+        A different agent holds the shared conc=0 slot; calling `reacquire_for` for OUR name must
+        NOT adopt the foreign holder — it enqueues the normal FIFO path and is granted only once the
+        foreign holder releases. This locks in that the fix never lets an agent adopt another's permit.
+        """
+        h = leak_harness
+        router, pool, shared = h['router'], h['pool'], h['shared']
+        from agent_cascade.agent_instance import AgentState
+
+        foreign = _make_instance(pool, 'bug0576_foreign', 'coder')
+        rel_foreign = _acquire_shared(router, 'bug0576_foreign')
+        _hold(foreign, rel_foreign)
+        assert 'bug0576_foreign' in shared._running
+
+        mine = _make_instance(pool, 'bug0576_mine', 'coder')
+        mine.state = AgentState.RUNNING
+        assert 'bug0576_mine' not in shared._running
+
+        engine = _make_engine(router.scheduler, SEQ_BASE, 0)
+        records, handler, targets = _capture_logs()
+        result = {'ok': None, 'err': None}
+
+        def call():
+            try:
+                result['ok'] = engine.reacquire_for(mine, 'bug0576_mine', context='after_security_check')
+            except Exception as e:  # capture so the assertion runs on the main thread
+                result['err'] = e
+
+        t = threading.Thread(target=call)
+        t.start()
+        try:
+            # It must take the normal FIFO path: the tail-re-queue line appears (the 0.3s fast
+            # window times out because the foreign holder holds the only permit).
+            assert _wait_for_log(records, 'action=acquire-queued', timeout=4.0), \
+                'negative: our reacquire must enqueue (normal FIFO) when a foreign holder holds'
+            assert not _find(records, 'action=sticky-adopt'), \
+                'adoption must NEVER fire for a foreign holder'
+        finally:
+            # Free the foreign holder → our waiter is granted through the real FIFO.
+            _release_permit(foreign)
+            t.join(timeout=15)
+            _restore_logs(handler, targets)
+
+        assert result['err'] is None, f"reacquire raised unexpectedly: {result['err']!r}"
+        assert result['ok'] is True, 'waiter should be granted after the foreign holder releases'
+        with shared._cond:
+            assert 'bug0576_mine' in shared._running and 'bug0576_foreign' not in shared._running
+        _release_permit(mine)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# BUG_0576 — Seam B: preserve_label_on_failure keeps the KV restore pending
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestBug0576DeferredRestore:
+    def test_failure_preserves_label_only_when_requested(self, leak_harness):
+        """Seam B: a genuine reacquire failure clears the pending label by default, but not
+        when `preserve_label_on_failure=True`.
+
+        Covers BOTH failure paths in `reacquire_after_slot_yield`: the `except` block (a raised
+        error) and the `if not ok:` block (`reacquire_for` returning False, e.g. no router). Driving
+        the real `_clear_orphaned_state_label` (which nullifies `_state_label`) makes each contrast a
+        true behavioral assertion: default False reproduces the old bug (label lost → finally finds
+        "no saved state to restore"), True keeps the label so the finally can restore.
+        """
+        h = leak_harness
+        router, pool = h['router'], h['pool']
+
+        for preserve in (False, True):
+            tag = f'bug0576_seamb_{preserve}'
+            inst = _make_instance(pool, tag, 'coder')
+            rel = _acquire_shared(router, tag)
+            _hold(inst, rel)
+            with inst._state_lock:
+                inst._state_label = 'pending-label'
+
+            engine = _make_engine(router.scheduler, SEQ_BASE, 0)
+            # Force a genuine early reacquire failure. tolerate_failure=True so it returns
+            # False instead of propagating (the decision under test is the clear/skip, not the raise).
+            with patch.object(engine, 'reacquire_for', side_effect=TimeoutError('simulated wedge')):
+                ok = engine.reacquire_after_slot_yield(
+                    inst, tag, 'after_security_check',
+                    tolerate_failure=True, preserve_label_on_failure=preserve)
+            assert ok is False, 'a failed reacquire must report False'
+            if preserve:
+                assert inst._state_label == 'pending-label', \
+                    'preserve_label_on_failure=True must NOT clear the pending label on failure'
+            else:
+                assert inst._state_label is None, \
+                    'default behavior must clear the orphaned label on failure (inert for existing callers)'
+            _release_permit(inst)
+
+        # Second failure path: `reacquire_for` RETURNING False (e.g. no router) hits the
+        # `if not ok:` guard, not the `except`. The same preserve/clear contrast must hold.
+        for preserve in (False, True):
+            tag = f'bug0576_seamb_nook_{preserve}'
+            inst = _make_instance(pool, tag, 'coder')
+            rel = _acquire_shared(router, tag)
+            _hold(inst, rel)
+            with inst._state_lock:
+                inst._state_label = 'pending-label'
+
+            engine = _make_engine(router.scheduler, SEQ_BASE, 0)
+            with patch.object(engine, 'reacquire_for', return_value=False):
+                ok = engine.reacquire_after_slot_yield(
+                    inst, tag, 'after_security_check',
+                    tolerate_failure=True, preserve_label_on_failure=preserve)
+            assert ok is False, 'a False-returning reacquire must report False'
+            if preserve:
+                assert inst._state_label == 'pending-label', \
+                    'preserve_label_on_failure=True must NOT clear the label on the no-ok path'
+            else:
+                assert inst._state_label is None, \
+                    'default behavior must clear the orphaned label on the no-ok path (inert for existing callers)'
+            _release_permit(inst)
+
+    def test_preserved_label_drives_restore_on_retry(self, leak_harness):
+        """Seam B effect: with the label preserved, the finally's re-attempt reaches
+        `_restore_held_slot_state`; with the default (label cleared), it does not.
+
+        Mirrors the Security finally: attempt 1 fails early (label kept/cleared per flag), attempt 2
+        re-acquires successfully. `respect_toggle=False` is the same knob the sync-child path uses to
+        force the restore branch — it isolates the label-survival effect from the KV save toggle.
+        """
+        h = leak_harness
+        router, pool = h['router'], h['pool']
+
+        for preserve in (False, True):
+            tag = f'bug0576_seamb_restore_{preserve}'
+            inst = _make_instance(pool, tag, 'coder')
+            rel = _acquire_shared(router, tag)
+            _hold(inst, rel)
+            with inst._state_lock:
+                inst._state_label = 'pending-label'
+
+            engine = _make_engine(router.scheduler, SEQ_BASE, 0)
+            restore_calls = []
+            engine._restore_held_slot_state = lambda instance, inst_name, label=None: (
+                restore_calls.append(inst_name) or True)
+
+            # Attempt 1: early failure. tolerate_failure=True swallows it (Security's finally re-tries).
+            with patch.object(engine, 'reacquire_for', side_effect=TimeoutError('simulated wedge')):
+                engine.reacquire_after_slot_yield(
+                    inst, tag, 'after_security_check',
+                    tolerate_failure=True, preserve_label_on_failure=preserve)
+            assert restore_calls == [], 'a failed attempt must not restore'
+
+            # Attempt 2 (the finally): reacquire now succeeds → restore runs iff the label survived.
+            with patch.object(engine, 'reacquire_for', return_value=True):
+                engine.reacquire_after_slot_yield(
+                    inst, tag, 'after_security_check',
+                    tolerate_failure=True, respect_toggle=False,
+                    preserve_label_on_failure=preserve)
+
+            if preserve:
+                assert restore_calls == [tag], \
+                    'with the label preserved, the finally re-attempt must reach _restore_held_slot_state'
+            else:
+                assert restore_calls == [], \
+                    'default: the label was cleared on failure → no saved state → no restore (the old bug)'
+            _release_permit(inst)
+
+
 # Note: V10–V12 / V22 are new behavior (no pre-fix state) — they pin the
 # threshold/suppression/lock-discipline contract of the head-stall alarm.

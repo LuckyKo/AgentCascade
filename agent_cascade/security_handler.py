@@ -1094,18 +1094,16 @@ class SecurityAdvisorHandler:
                         # attempt.
                         _yielded_slot = False
                     # A False return (could not re-acquire, e.g. no router at slot_lifecycle.py:442-443)
-                    # leaves _yielded_slot set so the finally retries the SLOT. It does NOT retry the KV
-                    # restore: the failed attempt already cleared the pending label via
-                    # _clear_orphaned_state_label, so a KV retry would find "no saved state to restore".
+                    # leaves _yielded_slot set so the finally re-attempts; preserve_label_on_failure keeps
+                    # the KV label pending too (see reacquire_after_slot_yield).
                 except Exception as e:
                     # Any hard failure (TimeoutError from the acquire phase, or ANY exception
-                    # reacquire_after_slot_yield re-raises at slot_lifecycle.py:231) must NOT skip the
-                    # verdict — _handle_result still runs. Leave _yielded_slot set so the finally re-attempts
-                    # the SLOT ONLY (NOT the KV restore — the failed attempt already cleared the pending
-                    # label via _clear_orphaned_state_label). A transient early failure may be recovered by
-                    # the finally (self-healing).
+                    # reacquire_after_slot_yield re-raises) must NOT skip the verdict — _handle_result
+                    # still runs. Leave _yielded_slot set so the finally re-attempts; preserve_label_on_failure
+                    # keeps the KV label pending too (see reacquire_after_slot_yield). A transient early
+                    # failure may be recovered by the finally (self-healing).
                     logger.warning(f"[SECURITY_SLOT_REACQUIRE] early restore deferred for '{caller_agent}': {e} — "
-                                   f"the finally will re-attempt the slot only (not the KV restore)")
+                                   f"the finally will re-attempt the slot AND the KV restore (label kept pending)")
 
             # ── Extract output and parse verdict ───────────────────────────
             from agent_cascade.compression.helpers import extract_instance_output
@@ -1246,7 +1244,10 @@ class SecurityAdvisorHandler:
             return engine.reacquire_after_slot_yield(
                 caller_inst_sec, caller_agent, 'after_security_check', tolerate_failure=False,
                 skip_kv_restore=bool(getattr(caller_inst_sec, '_safe_mode_kv', False)),
-                defer_kv_restore=defer_kv_restore)
+                defer_kv_restore=defer_kv_restore,
+                # preserve_label_on_failure: keeps the KV label pending on a genuine failure so the outer
+                # finally's retry restores the KV too (see reacquire_after_slot_yield).
+                preserve_label_on_failure=True)
         except SlotCancelled:
             # A stop/dismiss cancelled the reacquire. EXPECTED, not a failure. Do not let it
             # propagate — doing so made a successful APPROVED check report "Security check failed".

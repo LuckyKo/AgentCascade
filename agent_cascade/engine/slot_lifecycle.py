@@ -189,7 +189,8 @@ class SlotLifecycleMixin:
     def reacquire_after_slot_yield(self, instance: AgentInstance, inst_name: str, context: str = '',
                                    *, tolerate_failure: bool = False, respect_toggle: bool = True,
                                    skip_kv_restore: bool = False, defer_kv_restore: bool = False,
-                                   skip_reacquire: bool = False) -> bool:
+                                   skip_reacquire: bool = False,
+                                   preserve_label_on_failure: bool = False) -> bool:
         """Re-acquire the caller's slot after a yield and (normally) restore its KV.
 
         Shared re-acquire + restore for every ``yield_caller_slot`` production caller
@@ -255,6 +256,13 @@ class SlotLifecycleMixin:
                 existing ``_slot_release is None`` / ``has_saved_state`` gates still cover the
                 (unexpected) not-held case by clearing the label. Default False — every existing
                 caller is unchanged.
+            preserve_label_on_failure: When True, a GENUINE re-acquire failure (the except path below or
+                ``reacquire_for`` returning False) does NOT clear the pending ``_state_label`` — it stays
+                pending so a later re-attempt (the Security ``finally``) restores the KV, not just the slot.
+                Unlike ``defer_kv_restore`` (which also defers the SUCCESS-path restore to a later batch
+                member), this flag touches ONLY the failure-clear paths. A total failure leaves the label
+                pending, which self-heals via next-turn ``_setup_turn``/``_restore_turn_state``.
+                Default False — existing callers unchanged.
 
         Returns:
             True if the slot was re-acquired (restored or not), else False.
@@ -274,7 +282,9 @@ class SlotLifecycleMixin:
                 # Clear any pending label so it does not leak and re-fire a restore later,
                 # then honor the caller's failure policy. A DEFERRING caller (parallel call_agent non-last)
                 # must KEEP its label pending for the last child / next-turn self-heal, so it is not cleared here.
-                if not defer_kv_restore:
+                # BUG_0576: a Security caller that will re-attempt in its finally (preserve_label_on_failure)
+                # must ALSO keep the label pending so the finally's retry restores the KV, not just the slot.
+                if not (defer_kv_restore or preserve_label_on_failure):
                     self._clear_orphaned_state_label(instance, inst_name)
                 if tolerate_failure:
                     logger.warning(
@@ -287,7 +297,9 @@ class SlotLifecycleMixin:
 
         if not ok:
             # reacquire_for returned False (no router available) — no slot held.
-            if not defer_kv_restore:
+            # BUG_0576: a Security caller that re-attempts in its finally keeps the label pending
+            # (preserve_label_on_failure) so the finally's retry restores the KV, not just the slot.
+            if not (defer_kv_restore or preserve_label_on_failure):
                 self._clear_orphaned_state_label(instance, inst_name)
             return False
 
@@ -549,7 +561,7 @@ class SlotLifecycleMixin:
             during the unbounded re-queue propagate to callers (never returns slotless).
         """
         # Lazy import to avoid a module-level circular dependency with api_router.
-        from agent_cascade.slot_queue import SlotCancelled, SlotQueueTimeout
+        from agent_cascade.slot_queue import SlotCancelled, SlotQueueTimeout, _make_release_cb, SlotPool
 
         if not instance:
             return False
@@ -589,6 +601,30 @@ class SlotLifecycleMixin:
                            f"action=sticky-keep (reacquire_for fast-path — unexpected: caller should "
                            f"have released first; skipping acquire to avoid self-deadlock)")
             return True
+
+        # Pool-authoritative adoption fast path (BUG_0576): consult the authoritative holder map.
+        # If the pool still lists this agent — a prior release/stale-permit path nullified the
+        # instance-local _slot_release — re-adopt a real release callback via _make_release_cb,
+        # routed through the single _store_reacquired_permit gate. _running is keyed by instance_name,
+        # so a FOREIGN holder returns None and the normal FIFO path runs unchanged. Only a genuine
+        # SlotPool qualifies (a conc=-1 / non-pool lookup returns None).
+        pool_obj = router.scheduler._get_or_create_pool(
+            slot_info.get('api_base'), slot_info.get('concurrency_limit'))
+        if isinstance(pool_obj, SlotPool):
+            # Read the authoritative holder and build the callback under ``_cond`` ONLY, then drop
+            # ``_cond`` before touching any instance state — the lock order is strictly
+            # _cond -> (release) -> _state_lock, never nested or inverted against the release path.
+            with pool_obj._cond:
+                live_holder = pool_obj._running.get(holder_name)
+                adopt_cb = _make_release_cb(pool_obj, live_holder) if live_holder is not None else None
+            if adopt_cb is not None:
+                # Single store gate: _store_reacquired_permit re-checks already-held /
+                # _run_still_wants_slot under _state_lock and releases the cb on an unexpected
+                # miss, so no guard is duplicated here beyond the cheap ``is not None`` above.
+                if self._store_reacquired_permit(instance, holder_name, slot_info, adopt_cb):
+                    logger.debug(f"[SLOTPOOL] instance={holder_name} pool={slot_info.get('slot_key')} "
+                                 f"action=sticky-adopt reason='already-holder-in-pool (stale local callback)'")
+                    return True
 
         try:
             # BUG_0051 (F1): pass the caller's TRUE endpoint identity so the scheduler's acquire log
