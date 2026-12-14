@@ -870,6 +870,26 @@ class SkillManager:
                          else d['fair_window_turns']},
         }
 
+    def _serve_candidate_names(self, metrics_snap, servable, env_disabled, active_names=None):
+        """Serve-candidate set = active ∪ (servable inactive not env-disabled), from a metrics snapshot.
+
+        ``active_names`` may be passed when the caller already computed the active list (avoids a
+        second scan); when None it is derived from ``metrics_snap``. The inactive-servable tail is
+        the comprehension both call sites (the pre-loop pin and the per-iteration re-read) used
+        inline before this extraction, so they now share one definition (no drift)."""
+        if active_names is None:
+            active_names = [nm for nm, m in metrics_snap.items()
+                            if isinstance(m, dict) and m.get('status') == 'active']
+        inactive = [nm for nm, m in metrics_snap.items()
+                    if isinstance(m, dict) and m.get('status') == 'inactive'
+                    and str(nm).lower() in servable and str(nm).lower() not in env_disabled]
+        return list(active_names) + inactive
+
+    def _fresh_class_counts(self):
+        """Fresh zeroed class-count tally (backs the active-row table + existing tests)."""
+        return {cls: 0 for cls in (CLASS_BAD, CLASS_PROTECTED, CLASS_USEFUL,
+                                   CLASS_USELESS, CLASS_UNPROVEN)}
+
     def rebalance_active_skills(self, k: float = SKILL_ACTIVE_TARGET_K,
                                 min_cap: int = SKILL_ACTIVE_MIN_CAP,
                                 max_cap: int = SKILL_ACTIVE_MAX_CAP,
@@ -976,11 +996,7 @@ class SkillManager:
                                             fair_window_turns=fair_window_turns)
             now = time.time()
             always_protected = self._always_protected_set()
-            serve_names = list([nm for nm, m in metrics_snap.items()
-                                if isinstance(m, dict) and m.get('status') == 'active']) + [
-                nm for nm, m in metrics_snap.items()
-                if isinstance(m, dict) and m.get('status') == 'inactive'
-                and str(nm).lower() in servable and str(nm).lower() not in env_disabled]
+            serve_names = self._serve_candidate_names(metrics_snap, servable, env_disabled)
             info, _ = self._classify_active(metrics_snap, serve_names, global_turns_snap, now, score_kw,
                                             always_protected=always_protected)
 
@@ -1029,8 +1045,7 @@ class SkillManager:
             all_abs_gate = []
             all_cap_only = []
             abs_gate_set = set()
-            class_counts = {cls: 0 for cls in (CLASS_BAD, CLASS_PROTECTED, CLASS_USEFUL,
-                                               CLASS_USELESS, CLASS_UNPROVEN)}
+            class_counts = self._fresh_class_counts()
             iterations = 0
             final_active = active_before
             info_last = info  # last iteration's fresh classification (for the audit log below)
@@ -1060,17 +1075,14 @@ class SkillManager:
                 active_names = [nm for nm, m in metrics_snap.items()
                                 if isinstance(m, dict) and m.get('status') == 'active']
                 active_now = len(active_names)
-                serve_names = list(active_names) + [
-                    nm for nm, m in metrics_snap.items()
-                    if isinstance(m, dict) and m.get('status') == 'inactive'
-                    and str(nm).lower() in servable and str(nm).lower() not in env_disabled]
+                serve_names = self._serve_candidate_names(metrics_snap, servable, env_disabled,
+                                                         active_names=active_names)
                 info, _ = self._classify_active(metrics_snap, serve_names, global_turns_snap, now, score_kw,
                                                 always_protected=always_protected)
                 info_last = info
                 # class_counts keeps its ACTIVE-ONLY contract (it backs the active-row table + existing
                 # tests); the servable-wide value tally is n_valuable (computed once, stable) — never merged.
-                class_counts = {cls: 0 for cls in (CLASS_BAD, CLASS_PROTECTED, CLASS_USEFUL,
-                                                   CLASS_USELESS, CLASS_UNPROVEN)}
+                class_counts = self._fresh_class_counts()
                 for nm in active_names:
                     class_counts[info[nm]['class']] += 1
 
