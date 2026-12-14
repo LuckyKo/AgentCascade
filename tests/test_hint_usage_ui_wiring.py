@@ -52,20 +52,31 @@ class TestHintUsageUiWiring:
         assert "set('telem-hint-chars'" in APP_JS, \
             'app.js: telem-hint-chars card never populated'
 
-    def test_js_has_hint_table_cap_and_sort(self):
-        # The three telemetry tables (Hint Usage, Skill Evolution, DNA Versions) are
-        # capped to TELEMETRY_TABLE_CAP rows and sortable by clicking a column header,
-        # all via the shared telemetryRenderCappedTable/telemetryAttachSort helpers.
-        # Guard those seams so a refactor can't silently drop the cap or the sort wiring.
+    def test_js_all_telemetry_tables_sortable(self):
+        # Every telemetry table is sortable by clicking a column header, via the shared
+        # telemetryRenderSortableTable/telemetryAttachSort helpers. The Hint/Evo/DNA
+        # tables are also capped to TELEMETRY_TABLE_CAP rows; the tool/config/agent-class/
+        # skill tables are uncapped. Guard those seams so a refactor can't silently drop
+        # the shared renderer, the cap, or the per-table sort wiring.
         assert 'TELEMETRY_TABLE_CAP' in APP_JS, \
             'app.js: telemetry-table display cap (TELEMETRY_TABLE_CAP) missing'
-        assert 'telemetryRenderCappedTable' in APP_JS, \
-            'app.js: shared capped telemetry-table renderer missing'
+        assert 'telemetryRenderSortableTable' in APP_JS, \
+            'app.js: shared sortable telemetry-table renderer missing'
         assert 'telemetryAttachSort' in APP_JS, \
             'app.js: shared telemetry-table sort wiring missing'
+        # Capped tables
         assert 'data-sort="hints"' in INDEX_HTML, \
             'index.html: hint-table sortable header (data-sort) missing'
         assert 'data-sort="updates"' in INDEX_HTML, \
             'index.html: evolution-table sortable header (data-sort) missing'
         assert 'data-sort="sessions"' in INDEX_HTML, \
             'index.html: dna-table sortable header (data-sort) missing'
+        # Uncapped tables
+        assert 'data-sort="calls"' in INDEX_HTML, \
+            'index.html: tool-table sortable header (data-sort) missing'
+        assert 'data-sort="llm_calls"' in INDEX_HTML, \
+            'index.html: config-table sortable header (data-sort) missing'
+        assert 'data-sort="runs"' in INDEX_HTML, \
+            'index.html: agent-class-table sortable header (data-sort) missing'
+        assert 'data-sort="loads"' in INDEX_HTML, \
+            'index.html: skill-table sortable header (data-sort) missing'

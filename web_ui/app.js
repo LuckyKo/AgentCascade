@@ -7692,40 +7692,61 @@ function updateTelemetryPanel(telemetry) {
   // (i.e. at least one priced endpoint served a measured call); — otherwise.
   set('telem-session-cost', telemetry.session_cost != null ? '$' + telemetry.session_cost.toFixed(3) : '—');
 
-  // Tool effectiveness table
-  const toolTbody = document.getElementById('telem-tool-tbody');
-  if (toolTbody && telemetry.tool_effectiveness) {
-    const tools = telemetry.tool_effectiveness;
-    const entries = Object.entries(tools);
-    if (entries.length === 0) {
-      toolTbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No tool data yet</td></tr>';
-    } else {
-      // Sort by total calls descending
-      entries.sort((a, b) => b[1].total - a[1].total);
-      toolTbody.innerHTML = entries.map(([name, data]) => {
-        const rateClass = getSuccessClass(data.success_rate);
-        const safeName = escapeHtml(name);
-        return `<tr>
-          <td title="${safeName}">${safeName}</td>
-          <td>${data.total}</td>
-          <td class="${rateClass}">${data.success_rate}%</td>
-          <td>${formatMs(data.avg_latency_ms)}</td>
-        </tr>`;
-      }).join('');
-    }
+  // Tool effectiveness table (sortable via the shared telemetry-table helper)
+  if (telemetry.tool_effectiveness) {
+    updateTelemetryToolTable(Object.entries(telemetry.tool_effectiveness));
   }
 }
 
-function updateTelemetryConfigTable(configs) {
-  const configTbody = document.getElementById('telem-config-tbody');
-  if (!configTbody) return;
+// ── Tool Effectiveness table (sortable, uncapped) ────────────────────────────
+let telemetryToolRows = [];
+let telemetryToolSort = { key: 'calls', dir: 'desc' }; // default: most calls first
 
-  if (!configs || configs.length === 0) {
-    configTbody.innerHTML = '<tr><td colspan="7" style="text-align:center; color:var(--text-secondary)">No config data yet</td></tr>';
-    return;
+function updateTelemetryToolTable(entries) {
+  // entries: array of [toolName, {total, success_rate, avg_latency_ms}] → flat sortable rows.
+  telemetryToolRows = (entries || []).map(([name, data]) => ({
+    tool: name,
+    calls: data.total,
+    success_rate: data.success_rate,
+    avg_latency_ms: data.avg_latency_ms,
+  }));
+  renderTelemetryToolTable();
+}
+
+function renderTelemetryToolTable() {
+  const tbody = document.getElementById('telem-tool-tbody');
+  if (tbody && tbody.parentElement) {
+    telemetryAttachSort(tbody.parentElement.querySelector('thead'), telemetryToolSort, renderTelemetryToolTable, ['tool']);
   }
+  const renderRow = (r) => {
+    const rateClass = getSuccessClass(r.success_rate);
+    return `<tr>
+      <td title="${escapeHtml(r.tool)}">${escapeHtml(r.tool)}</td>
+      <td>${r.calls}</td>
+      <td class="${rateClass}">${r.success_rate}%</td>
+      <td>${formatMs(r.avg_latency_ms)}</td>
+    </tr>`;
+  };
+  telemetryRenderSortableTable('telem-tool-tbody', telemetryToolRows, telemetryToolSort, renderRow,
+    '<tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No tool data yet</td></tr>');
+}
 
-  configTbody.innerHTML = configs.map(c => {
+// ── Config Fingerprint (A/B) table (sortable, uncapped) ──────────────────────
+let telemetryConfigRows = [];
+let telemetryConfigSort = { key: 'llm_calls', dir: 'desc' }; // default: most LLM calls first
+
+function updateTelemetryConfigTable(configs) {
+  telemetryConfigRows = Array.isArray(configs) ? configs : [];
+  renderTelemetryConfigTable();
+}
+
+function renderTelemetryConfigTable() {
+  const tbody = document.getElementById('telem-config-tbody');
+  if (tbody && tbody.parentElement) {
+    // 'config_fingerprint' is a hash-like label → default to asc when its column is clicked.
+    telemetryAttachSort(tbody.parentElement.querySelector('thead'), telemetryConfigSort, renderTelemetryConfigTable, ['config_fingerprint']);
+  }
+  const renderRow = (c) => {
     const desc = c.config_description || {};
     const safeModel = desc.model ? escapeHtml(desc.model) : '';
     // The fingerprint groups by MODEL ONLY (sampling params are not part of the
@@ -7743,19 +7764,26 @@ function updateTelemetryConfigTable(configs) {
       <td>${c.avg_tps ? c.avg_tps.toFixed(1) : '—'}</td>
       <td>${(c.cache_hits ?? 0)}/${(c.cache_misses ?? 0)}${c.cache_hit_ratio != null ? ' (' + (c.cache_hit_ratio * 100).toFixed(0) + '%)' : ''}</td>
     </tr>`;
-  }).join('');
+  };
+  telemetryRenderSortableTable('telem-config-tbody', telemetryConfigRows, telemetryConfigSort, renderRow,
+    '<tr><td colspan="7" style="text-align:center; color:var(--text-secondary)">No config data yet</td></tr>');
 }
 
+// ── Agent Class Usage table (sortable, uncapped) ─────────────────────────────
+let telemetryAgentClassRows = [];
+let telemetryAgentClassSort = { key: 'runs', dir: 'desc' }; // default: most runs first
+
 function updateTelemetryAgentClassTable(rows) {
+  telemetryAgentClassRows = Array.isArray(rows) ? rows : [];
+  renderTelemetryAgentClassTable();
+}
+
+function renderTelemetryAgentClassTable() {
   const tbody = document.getElementById('telem-agentclass-tbody');
-  if (!tbody) return;
-
-  if (!rows || rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-secondary)">No agent class data yet</td></tr>';
-    return;
+  if (tbody && tbody.parentElement) {
+    telemetryAttachSort(tbody.parentElement.querySelector('thead'), telemetryAgentClassSort, renderTelemetryAgentClassTable, ['agent_class']);
   }
-
-  tbody.innerHTML = rows.map(r => {
+  const renderRow = (r) => {
     const hasAcc = r.tool_usage_accuracy !== null && r.tool_usage_accuracy !== undefined;
     const accCell = hasAcc
       ? `<span class="${getSuccessClass(r.tool_usage_accuracy)}">${r.tool_usage_accuracy.toFixed(1)}%</span>`
@@ -7768,19 +7796,27 @@ function updateTelemetryAgentClassTable(rows) {
       <td>${formatMs((r.llm_time_sec || 0) * 1000)}</td>
       <td>${formatNumber(r.tokens_generated)}</td>
     </tr>`;
-  }).join('');
+  };
+  telemetryRenderSortableTable('telem-agentclass-tbody', telemetryAgentClassRows, telemetryAgentClassSort, renderRow,
+    '<tr><td colspan="6" style="text-align:center; color:var(--text-secondary)">No agent class data yet</td></tr>');
 }
 
+// ── Skill Usage table (sortable, uncapped) ───────────────────────────────────
+let telemetrySkillRows = [];
+let telemetrySkillSort = { key: 'loads', dir: 'desc' }; // default: most-loaded first
+
 function updateTelemetrySkillTable(rows) {
+  telemetrySkillRows = Array.isArray(rows) ? rows : [];
+  renderTelemetrySkillTable();
+}
+
+function renderTelemetrySkillTable() {
   const tbody = document.getElementById('telem-skill-tbody');
-  if (!tbody) return;
-
-  if (!rows || rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No skill data yet</td></tr>';
-    return;
+  if (tbody && tbody.parentElement) {
+    // 'agent_classes' is a multi-value display column (not a scalar) → left non-sortable.
+    telemetryAttachSort(tbody.parentElement.querySelector('thead'), telemetrySkillSort, renderTelemetrySkillTable, ['skill', 'top_mode']);
   }
-
-  tbody.innerHTML = rows.map(r => {
+  const renderRow = (r) => {
     const classes = Array.isArray(r.agent_classes) ? r.agent_classes.join(', ') : (r.agent_classes || '');
     return `<tr>
       <td title="${escapeHtml(r.skill)}">${escapeHtml(r.skill)}</td>
@@ -7788,7 +7824,9 @@ function updateTelemetrySkillTable(rows) {
       <td title="${escapeHtml(classes)}">${escapeHtml(classes) || '—'}</td>
       <td>${escapeHtml(r.top_mode || '')}</td>
     </tr>`;
-  }).join('');
+  };
+  telemetryRenderSortableTable('telem-skill-tbody', telemetrySkillRows, telemetrySkillSort, renderRow,
+    '<tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No skill data yet</td></tr>');
 }
 
 // ── Shared telemetry-table helpers: display cap + sortable column headers ─────
@@ -7814,15 +7852,18 @@ function telemetrySortRows(rows, key, dir) {
   });
 }
 
-// Render a capped, sortable telemetry table body and reflect the active sort on its
-// headers (▲ asc / ▼ desc + accent highlight). `renderRow(row)` returns the <tr>…</tr>;
-// `noData` is the empty-state row.
-function telemetryRenderCappedTable(tbodyId, rows, sort, renderRow, noData) {
+// Render a sortable telemetry table body and reflect the active sort on its headers
+// (▲ asc / ▼ desc + accent highlight). `renderRow(row)` returns the <tr>…</tr>; `noData`
+// is the empty-state row. `cap` (optional) limits the rendered rows; omit it (or pass
+// null) to show every row — the hint/evo/dna tables pass TELEMETRY_TABLE_CAP, the
+// tool/config/agent-class/skill tables pass nothing (uncapped).
+function telemetryRenderSortableTable(tbodyId, rows, sort, renderRow, noData, cap) {
   const tbody = document.getElementById(tbodyId);
   if (!tbody) return;
   if (!rows.length) { tbody.innerHTML = noData; return; }
-  tbody.innerHTML = telemetrySortRows(rows, sort.key, sort.dir).slice(0, TELEMETRY_TABLE_CAP)
-    .map(renderRow).join('');
+  const sorted = telemetrySortRows(rows, sort.key, sort.dir);
+  const shown = (cap == null) ? sorted : sorted.slice(0, cap);
+  tbody.innerHTML = shown.map(renderRow).join('');
   const thead = tbody.parentElement.querySelector('thead');
   if (thead) thead.querySelectorAll('th[data-sort]').forEach(th => {
     const active = th.dataset.sort === sort.key;
@@ -7883,8 +7924,8 @@ function renderTelemetryHintTable() {
       <td>${rateCell}</td>
     </tr>`;
   };
-  telemetryRenderCappedTable('telem-hint-tbody', telemetryHintRows, telemetryHintSort, renderRow,
-    '<tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No hint data yet</td></tr>');
+  telemetryRenderSortableTable('telem-hint-tbody', telemetryHintRows, telemetryHintSort, renderRow,
+    '<tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No hint data yet</td></tr>', TELEMETRY_TABLE_CAP);
 }
 
 // ── Skill Evolution table ────────────────────────────────────────────────────
@@ -7913,8 +7954,8 @@ function renderTelemetryEvoTable() {
       <td>${status}</td>
     </tr>`;
   };
-  telemetryRenderCappedTable('telem-evo-tbody', telemetryEvoRows, telemetryEvoSort, renderRow,
-    '<tr><td colspan="6" style="text-align:center; color:var(--text-secondary)">No evolution data yet</td></tr>');
+  telemetryRenderSortableTable('telem-evo-tbody', telemetryEvoRows, telemetryEvoSort, renderRow,
+    '<tr><td colspan="6" style="text-align:center; color:var(--text-secondary)">No evolution data yet</td></tr>', TELEMETRY_TABLE_CAP);
 }
 
 function updateTelemetryEvoCards(agg) {
@@ -7969,8 +8010,8 @@ function renderTelemetryDnaTable() {
       <td title="${range}">${range}</td>
     </tr>`;
   };
-  telemetryRenderCappedTable('telem-dna-tbody', telemetryDnaRows, telemetryDnaSort, renderRow,
-    '<tr><td colspan="9" style="text-align:center; color:var(--text-secondary)">No DNA version data yet</td></tr>');
+  telemetryRenderSortableTable('telem-dna-tbody', telemetryDnaRows, telemetryDnaSort, renderRow,
+    '<tr><td colspan="9" style="text-align:center; color:var(--text-secondary)">No DNA version data yet</td></tr>', TELEMETRY_TABLE_CAP);
 }
 
 async function fetchDnaSummary() {

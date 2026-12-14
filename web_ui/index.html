@@ -1166,7 +1166,7 @@
                   <div id="telemetry-tool-table" class="telemetry-table-container">
                     <table class="telemetry-table">
                       <thead>
-                        <tr><th>Tool</th><th>Calls</th><th>Success</th><th>Avg Latency</th></tr>
+                        <tr><th data-sort="tool" class="th-sortable">Tool</th><th data-sort="calls" class="th-sortable">Calls</th><th data-sort="success_rate" class="th-sortable">Success</th><th data-sort="avg_latency_ms" class="th-sortable">Avg Latency</th></tr>
                       </thead>
                       <tbody id="telem-tool-tbody">
                         <tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No data yet</td></tr>
@@ -1182,7 +1182,7 @@
                   <div id="telemetry-config-table" class="telemetry-table-container">
                     <table class="telemetry-table">
                       <thead>
-                        <tr><th>Config</th><th>LLM Calls</th><th>Tokens</th><th title="Sum of LLM call latency (includes TTFT + streaming)">LLM Time</th><th title="Turn wall-clock: includes prefill, tools, sub-agent waits and idle time">Turn Time</th><th>TPS</th><th title="Prompt-cache hits/misses (hit-rate of classified calls)">Cache</th></tr>
+                        <tr><th data-sort="config_fingerprint" class="th-sortable">Config</th><th data-sort="llm_calls" class="th-sortable">LLM Calls</th><th data-sort="total_tokens" class="th-sortable">Tokens</th><th data-sort="total_llm_latency_sec" class="th-sortable" title="Sum of LLM call latency (includes TTFT + streaming)">LLM Time</th><th data-sort="total_duration_sec" class="th-sortable" title="Turn wall-clock: includes prefill, tools, sub-agent waits and idle time">Turn Time</th><th data-sort="avg_tps" class="th-sortable">TPS</th><th data-sort="cache_hit_ratio" class="th-sortable" title="Prompt-cache hits/misses (hit-rate of classified calls)">Cache</th></tr>
                       </thead>
                       <tbody id="telem-config-tbody">
                         <tr><td colspan="7" style="text-align:center; color:var(--text-secondary)">No data yet</td></tr>
@@ -1198,7 +1198,7 @@
                   <div id="telemetry-agentclass-table" class="telemetry-table-container">
                     <table class="telemetry-table">
                       <thead>
-                        <tr><th>Agent Class</th><th>Runs</th><th>Tool Accuracy</th><th title="Turn wall-clock: includes prefill, tools, sub-agent waits and idle time">Turn Time</th><th title="Sum of this class's LLM call latency">LLM Time</th><th>Tokens Generated</th></tr>
+                        <tr><th data-sort="agent_class" class="th-sortable">Agent Class</th><th data-sort="runs" class="th-sortable">Runs</th><th data-sort="tool_usage_accuracy" class="th-sortable">Tool Accuracy</th><th data-sort="total_time_sec" class="th-sortable" title="Turn wall-clock: includes prefill, tools, sub-agent waits and idle time">Turn Time</th><th data-sort="llm_time_sec" class="th-sortable" title="Sum of this class's LLM call latency">LLM Time</th><th data-sort="tokens_generated" class="th-sortable">Tokens Generated</th></tr>
                       </thead>
                       <tbody id="telem-agentclass-tbody">
                         <tr><td colspan="6" style="text-align:center; color:var(--text-secondary)">No data yet</td></tr>
@@ -1214,7 +1214,7 @@
                   <div id="telemetry-skill-table" class="telemetry-table-container">
                     <table class="telemetry-table">
                       <thead>
-                        <tr><th>Skill</th><th>Loads</th><th>Agent Classes</th><th>Mode</th></tr>
+                        <tr><th data-sort="skill" class="th-sortable">Skill</th><th data-sort="loads" class="th-sortable">Loads</th><th>Agent Classes</th><th data-sort="top_mode" class="th-sortable">Mode</th></tr>
                       </thead>
                       <tbody id="telem-skill-tbody">
                         <tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No data yet</td></tr>
