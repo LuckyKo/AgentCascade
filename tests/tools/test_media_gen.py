@@ -1358,6 +1358,27 @@ class TestHelpCommand:
         assert 'usage: backend=comfyui, config=wf1,' in text
         assert 'media_size' not in text.split('config=wf1,')[1].splitlines()[0]
 
+    # ── BUG_0583: unclaimed workflows group by graph-inferred media type ──────
+
+    def test_help_groups_unclaimed_workflow_by_inferred_type(self, tmp_path):
+        """Drop-in workflow needs no claim: listed under its inferred type, no marker."""
+        (tmp_path / 'vhs.json').write_text(json.dumps(
+            {'1': {'class_type': 'KSampler', 'inputs': {}},
+             '2': {'class_type': 'VHS_VideoCombine', 'inputs': {}}}), encoding='utf-8')
+        cfg = {'comfyui': {'workflow_dir': str(tmp_path),
+                           'media_types': {'video': [], 'image': [], 'audio': []}}}
+        text = MediaGen()._format_media_help(cfg, 'comfyui')
+        assert '- vhs' in text
+        assert '(unclaimed)' not in text
+
+    def test_help_unreadable_workflow_keeps_unclaimed_marker(self, tmp_path):
+        """Inference failure (unparsable JSON) falls back to marker + first type, never raises."""
+        (tmp_path / 'broken.json').write_text('{not json', encoding='utf-8')
+        cfg = {'comfyui': {'workflow_dir': str(tmp_path),
+                           'media_types': {'video': [], 'image': [], 'audio': []}}}
+        text = MediaGen()._format_media_help(cfg, 'comfyui')
+        assert '- broken (unclaimed)' in text
+
     # ── BUG_0138: __help must honour the requested backend filter ───────────
 
     def test_help_filter_empty_renders_all_backends(self):

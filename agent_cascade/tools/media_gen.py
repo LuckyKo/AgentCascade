@@ -1105,14 +1105,18 @@ class MediaGen(BaseTool):
                     if listed < self._HELP_MAX_STEMS:
                         lines.extend(self._help_entry(bid, mtype, stem, config))
                     listed += 1
-            # 2) stems on disk claimed by NOBODY (marked as such).
+            # 2) stems on disk claimed by NOBODY: group workflow_dir stems by the
+            #    media type INFERRED from their graph (drop-in workflows need no
+            #    claim to be listed correctly); other backends keep the marker.
             for stem in self._scan_available(bid, avail_dir):
                 if stem in claimed or stem in own_stems:
                     continue
                 if listed < self._HELP_MAX_STEMS:
-                    lines.extend(
-                        self._help_entry(bid, manifest['media_types'][0], stem, config, unclaimed=True)
-                    )
+                    inferred = (self._infer_disk_media_type(avail_dir, stem)
+                                if avail_key == 'workflow_dir' else None)
+                    lines.extend(self._help_entry(
+                        bid, inferred or manifest['media_types'][0], stem, config,
+                        unclaimed=inferred is None))
                 listed += 1
             extra = listed - self._HELP_MAX_STEMS
             if extra > 0:
@@ -1158,6 +1162,23 @@ class MediaGen(BaseTool):
             return [e['name'] for e in entries if isinstance(e, dict) and isinstance(e.get('name'), str)]
         except Exception:
             return []
+
+    def _infer_disk_media_type(self, directory: str, stem: str) -> Optional[str]:
+        """Media type inferred from a workflow graph on disk, or None if unreadable.
+
+        Drop-in workflows group under their real type in __help without needing a
+        media_types claim; the claim list stays an ownership guard only (BUG_0583).
+        Path resolution mirrors _config_json_path; never raises."""
+        try:
+            p = Path(directory)
+            if not p.is_absolute():
+                p = Path(__file__).resolve().parent.parent.parent / p
+            with open(p / f'{stem}.json', 'r', encoding='utf-8') as f:
+                wf = json.load(f)
+            from agent_cascade.tools.media_backends.comfyui import _infer_media_type
+            return _infer_media_type(wf)
+        except Exception:
+            return None
 
     def _describe_config(self, backend_id: str, stem: str, config: dict) -> str:
         """One-line description for a config/workflow stem. Never raises.
