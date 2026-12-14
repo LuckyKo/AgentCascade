@@ -414,6 +414,7 @@ class ComfyUIBackend(MediaBackend):
                     height=size.get('height'),
                     seed=overrides.get('seed'),
                     duration=size.get('duration'),
+                    aspect_ratio=overrides.get('aspect_ratio'),
                     prompt_config=meta,
                 )
                 # Optional non-destructive cfg/steps override on KSampler-family nodes.

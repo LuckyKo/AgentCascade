@@ -248,6 +248,7 @@ def _list_sdcpp_configs(config_dir: str) -> List[dict]:
 def _inject_params(workflow: dict, prompt: str, negative_prompt: str = '',
                    width: Optional[int] = None, height: Optional[int] = None,
                    seed: Optional[int] = None, duration: Optional[float] = None,
+                   aspect_ratio: Optional[str] = None,
                    prompt_config: Optional[dict] = None) -> Tuple[dict, List[str]]:
     """Inject generation parameters into a ComfyUI workflow (mutates in place).
 
@@ -267,6 +268,12 @@ def _inject_params(workflow: dict, prompt: str, negative_prompt: str = '',
     frames-at-fps expression downstream::
 
         {"duration_node": "188:132"}
+
+    ``aspect_ratio`` (exact ResolutionSelector preset string) is written to
+    every node listed in the sidecar's ``size_selectors``; each selector's
+    ``megapixels`` budget stays per-selector::
+
+        {"size_selectors": ["188:115", "188:291"]}
 
     Returns ``(workflow, report)`` where ``report`` lists what was injected.
     Raises ValueError if the positive prompt could not be placed anywhere.
@@ -403,6 +410,19 @@ def _inject_params(workflow: dict, prompt: str, negative_prompt: str = '',
         elif dur_node_id:
             report.append(
                 f"meta duration_node '{dur_node_id}' not in workflow — duration ignored")
+
+    # Aspect preset → every sidecar-pinned ResolutionSelector (MiniMax H3
+    # pattern): the selectors own size as aspect+MP, so write the preset and
+    # leave each selector's megapixels budget untouched.
+    if aspect_ratio is not None and prompt_config:
+        for sel_id in prompt_config.get('size_selectors') or ():
+            sel_node = workflow.get(sel_id)
+            if isinstance(sel_node, dict) and 'aspect_ratio' in (sel_node.get('inputs') or {}):
+                sel_node['inputs']['aspect_ratio'] = aspect_ratio
+                report.append(f"aspect_ratio={aspect_ratio} → {sel_id}")
+            else:
+                report.append(
+                    f"meta size_selector '{sel_id}' unusable — aspect_ratio ignored for it")
 
     # 4. Override width/height (direct ints and/or node references).
     if width or height:

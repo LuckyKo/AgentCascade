@@ -447,6 +447,32 @@ class TestInjectParamsMetaConfig:
         _, report = _inject_params(wf, prompt='ok', seed=1, duration=8.0, prompt_config=cfg)
         assert any('duration ignored' in r for r in report)
 
+    def test_meta_size_selectors_get_aspect(self):
+        """overrides.aspect_ratio → every sidecar-pinned ResolutionSelector."""
+        wf = self._qwen_wf()
+        wf['188:115'] = {'class_type': 'ResolutionSelector',
+                         'inputs': {'aspect_ratio': '9:16 (Portrait Widescreen)',
+                                    'megapixels': 0.3}}
+        wf['188:291'] = {'class_type': 'ResolutionSelector',
+                         'inputs': {'aspect_ratio': '9:16 (Portrait Widescreen)',
+                                    'megapixels': 0.8}}
+        cfg = {'prompt_node': '5', 'prompt_field': 'prompt',
+               'size_selectors': ['188:115', '188:291']}
+        _, report = _inject_params(wf, prompt='ok', seed=1,
+                                   aspect_ratio='16:9 (Widescreen)', prompt_config=cfg)
+        assert wf['188:115']['inputs']['aspect_ratio'] == '16:9 (Widescreen)'
+        assert wf['188:291']['inputs']['aspect_ratio'] == '16:9 (Widescreen)'
+        assert wf['188:115']['inputs']['megapixels'] == 0.3  # budget untouched
+        assert any('aspect_ratio=16:9' in r for r in report)
+
+    def test_meta_size_selector_unusable_reported(self):
+        """A pinned selector missing/unusable is reported, never fatal."""
+        wf = self._qwen_wf()
+        cfg = {'prompt_node': '5', 'prompt_field': 'prompt', 'size_selectors': ['99']}
+        _, report = _inject_params(wf, prompt='ok', seed=1,
+                                   aspect_ratio='1:1 (Square)', prompt_config=cfg)
+        assert any('aspect_ratio ignored' in r for r in report)
+
     def test_meta_config_missing_node_falls_back(self):
         """When the meta-specified node isn't in the workflow, auto-detect kicks in."""
         wf = {
