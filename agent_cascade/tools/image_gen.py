@@ -247,7 +247,7 @@ def _list_sdcpp_configs(config_dir: str) -> List[dict]:
 
 def _inject_params(workflow: dict, prompt: str, negative_prompt: str = '',
                    width: Optional[int] = None, height: Optional[int] = None,
-                   seed: Optional[int] = None,
+                   seed: Optional[int] = None, duration: Optional[float] = None,
                    prompt_config: Optional[dict] = None) -> Tuple[dict, List[str]]:
     """Inject generation parameters into a ComfyUI workflow (mutates in place).
 
@@ -261,6 +261,12 @@ def _inject_params(workflow: dict, prompt: str, negative_prompt: str = '',
     without code changes::
 
         {"prompt_node": "5", "prompt_field": "prompt", "negative_field": "negative_prompt"}
+
+    ``duration`` (seconds) is written to the sidecar-pinned ``duration_node``
+    when present — MiniMax H3 pattern, where the node's value feeds a
+    frames-at-fps expression downstream::
+
+        {"duration_node": "188:132"}
 
     Returns ``(workflow, report)`` where ``report`` lists what was injected.
     Raises ValueError if the positive prompt could not be placed anywhere.
@@ -383,6 +389,20 @@ def _inject_params(workflow: dict, prompt: str, negative_prompt: str = '',
             logger.debug(
                 'image_gen: negative prompt ignored — no secondary CLIPTextEncode node found'
             )
+
+    # Duration in seconds → sidecar-pinned primitive node (MiniMax H3 pattern):
+    # the node's value feeds a frames-at-fps expression downstream, so write
+    # raw seconds and let the graph do the conversion.
+    if duration is not None and prompt_config:
+        dur_node_id = prompt_config.get('duration_node')
+        dur_node = workflow.get(dur_node_id) if dur_node_id else None
+        if isinstance(dur_node, dict):
+            dur = float(duration)  # seconds; the graph converts to frames at fps
+            dur_node.setdefault('inputs', {})['value'] = dur
+            report.append(f"duration={dur}s → {dur_node_id}")
+        elif dur_node_id:
+            report.append(
+                f"meta duration_node '{dur_node_id}' not in workflow — duration ignored")
 
     # 4. Override width/height (direct ints and/or node references).
     if width or height:

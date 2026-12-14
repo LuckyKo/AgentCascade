@@ -205,7 +205,7 @@ class TestVideoGenerateToFile:
         with pytest.raises(RuntimeError) as e:
             _comfyui_generate_to_file('http://x', wf, '/tmp', timeout=10,
                                       client=httpx.Client())
-        assert 'No disk-save node' in str(e.value)
+        assert 'No video/audio save node' in str(e.value)
 
 
 # ── /view fetch from history outputs (the fix; no disk pre-creation) ─────────

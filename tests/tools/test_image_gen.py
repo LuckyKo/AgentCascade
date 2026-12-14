@@ -431,6 +431,22 @@ class TestInjectParamsMetaConfig:
         assert wf['5']['inputs']['negative_prompt'] == 'blurry'
         assert any('via meta' in r for r in report)
 
+    def test_meta_duration_node_writes_seconds(self):
+        """duration (seconds) → sidecar-pinned primitive node's value."""
+        wf = self._qwen_wf()
+        wf['188:132'] = {'class_type': 'PrimitiveFloat', 'inputs': {'value': 15.0}}
+        cfg = {'prompt_node': '5', 'prompt_field': 'prompt', 'duration_node': '188:132'}
+        _, report = _inject_params(wf, prompt='ok', seed=1, duration=8.0, prompt_config=cfg)
+        assert wf['188:132']['inputs']['value'] == 8.0
+        assert any('duration=8.0s' in r for r in report)
+
+    def test_meta_duration_node_missing_ignored(self):
+        """A duration_node absent from the workflow is reported, never fatal."""
+        wf = self._qwen_wf()
+        cfg = {'prompt_node': '5', 'prompt_field': 'prompt', 'duration_node': '99'}
+        _, report = _inject_params(wf, prompt='ok', seed=1, duration=8.0, prompt_config=cfg)
+        assert any('duration ignored' in r for r in report)
+
     def test_meta_config_missing_node_falls_back(self):
         """When the meta-specified node isn't in the workflow, auto-detect kicks in."""
         wf = {
