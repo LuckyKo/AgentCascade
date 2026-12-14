@@ -1629,6 +1629,22 @@ class MemoryHintManager:
         display = [self._display_path(p, roots=roots_snapshot) for p in to_hint]
         return to_hint, display
 
+    def _get_skill_metrics(self, sm, name: str, label: str) -> dict:
+        """Best-effort skill metrics dict (never breaks the memory path, plan §D6).
+
+        Returns ``sm.get_metrics()`` when it is a dict, else ``{}`` (mock / unavailable /
+        malformed). ``label`` (e.g. ``'bandit'`` / ``'precision'``) only feeds the DEBUG
+        line, so the two Gate-4 branches share one definition without drift.
+        """
+        try:
+            metrics = sm.get_metrics()
+        except Exception as e:                         # plan §D6 — never break the memory path
+            logger.debug('[MEMORY_HINT] %s: %s metrics unavailable: %s', name, label, e)
+            metrics = {}
+        if not isinstance(metrics, dict):              # mock / exotic double → no-op
+            metrics = {}
+        return metrics
+
     def _match_skills_for_hint(self, job: dict, settings: dict, inst) -> List[str]:
         """Skill sub-pipeline: an INDEPENDENT gate over ``SkillManager.match_skills``.
 
@@ -1795,13 +1811,7 @@ class MemoryHintManager:
             # subset, not the total_loads superset — BUG_0356). Draw θ once, modulate by
             # M(θ)=clamp(θ/p̄, M_FLOOR, 1/M_FLOOR), blend W=min(1,weight), admit θ≥θ_min.
             # self-augmentation neutral (never value-ranked). Admitted-empty ⇒ raw order (never blank).
-            try:
-                metrics = sm.get_metrics()
-            except Exception as e:                         # never break the memory path
-                logger.debug('[MEMORY_HINT] %s: bandit metrics unavailable: %s', name, e)
-                metrics = {}
-            if not isinstance(metrics, dict):              # mock / exotic double → no-op
-                metrics = {}
+            metrics = self._get_skill_metrics(sm, name, 'bandit')
             scores = {n: s for n, s in strong}             # to_hint ⊆ strong
             pbar = self._bandit_pbar(metrics)
             try:
@@ -1828,13 +1838,7 @@ class MemoryHintManager:
             except Exception as e:                         # best-effort: keep raw order, never blank
                 logger.debug('[MEMORY_HINT] %s: bandit re-rank failed (raw order): %s', name, e)
         elif SKILL_PRECISION_WEIGHT:                       # legacy Gate-4 fallback (default today)
-            try:
-                metrics = sm.get_metrics()
-            except Exception as e:                         # plan §D6 — never break the memory path
-                logger.debug('[MEMORY_HINT] %s: precision metrics unavailable: %s', name, e)
-                metrics = {}
-            if not isinstance(metrics, dict):              # mock / exotic double → degrade to no-op
-                metrics = {}
+            metrics = self._get_skill_metrics(sm, name, 'precision')
             scores = {n: s for n, s in strong}             # name -> scorer score (all to_hint ⊆ strong)
 
             def _loads_hints(nm):
