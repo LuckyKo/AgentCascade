@@ -8445,13 +8445,11 @@ function handleApiEndpointRangeInput(e) {
 }
 
 function renderAgentApiAssignments() {
-  // Reserved pseudo endpoint-IDs, must match the _ENDPOINT_SENTINELS tuple in
-  // agent_cascade/api_router_pkg/router.py (USE_LAST_ENDPOINT / USE_CALLER_ENDPOINT).
-  // __use_last_endpoint__ = DYNAMIC Tier 1.5 (rides the global last-released/last-active marker);
-  // __use_caller_endpoint__ = PINNED Tier 1.5 (pins to the instance's own committed endpoint).
+  // Reserved pseudo endpoint-ID, must match the _ENDPOINT_SENTINELS tuple in
+  // agent_cascade/api_router_pkg/router.py (USE_LAST_ENDPOINT).
+  // __use_last_endpoint__ = DYNAMIC Tier 1.5 (rides the global last-released/last-active marker).
   // With NO assignment the agent falls to the General Settings API default. Keep literals in sync.
   const USE_LAST_ENDPOINT = '__use_last_endpoint__';
-  const USE_CALLER_ENDPOINT = '__use_caller_endpoint__';
   const container = document.getElementById('agent-api-assignments');
   if (!container) return;
 
@@ -8525,39 +8523,34 @@ function renderAgentApiAssignments() {
     const availableEndpoints = endpoints.filter(ep => !assignedIds.includes(ep.id));
     const friendlyName = typeToName[type] || (type.charAt(0).toUpperCase() + type.slice(1));
 
-    // Both sentinel options are always available (independent of availableEndpoints) so a user can
-    // opt into last-active (dynamic) or caller-pinned even when every real endpoint is already
-    // assigned. Each is hidden once assigned, mirroring real-endpoint dedup to avoid duplicates.
-    // TODO 90 Scope B: sentinels ride agent_priorities[type] and are honored ONLY by
+    // The sentinel option is always available (independent of availableEndpoints) so a user can
+    // opt into last-active (dynamic) even when every real endpoint is already assigned.
+    // It is hidden once assigned, mirroring real-endpoint dedup to avoid duplicates.
+    // TODO 90 Scope B: the sentinel rides agent_priorities[type] and is honored ONLY by
     // get_endpoint_chain (Tier 1.5). The Classifier (skill_selector) resolves its endpoints via
     // skills/selector.py:resolve_endpoints, which drops non-endpoint ids and never calls
-    // get_endpoint_chain — so a sentinel is a no-op there, and neither is deliberately offered.
+    // get_endpoint_chain — so the sentinel is a no-op there, and it is not deliberately offered.
     const showUseLast = type !== 'skill_selector' && type !== 'caption';
     const useLastOption = (showUseLast && !assignedIds.includes(USE_LAST_ENDPOINT))
       ? `<option value="${USE_LAST_ENDPOINT}">Use Last Endpoint</option>`
-      : '';
-    const useCallerOption = (showUseLast && !assignedIds.includes(USE_CALLER_ENDPOINT))
-      ? `<option value="${USE_CALLER_ENDPOINT}">Use Caller Endpoint</option>`
       : '';
     const addSelectHtml = `
       <select class="agent-api-add-select">
         <option value="">+ Add Endpoint</option>
         ${availableEndpoints.map(ep => `<option value="${escapeHtml(ep.id)}">${escapeHtml(ep.name)}</option>`).join('')}
         ${useLastOption}
-        ${useCallerOption}
       </select>
     `;
 
     let listHtml = assignedIds.map((eid, idx) => {
       const isLastActive = eid === USE_LAST_ENDPOINT;
-      const isCallerEp = eid === USE_CALLER_ENDPOINT;
       const ep = endpoints.find(e => e.id === eid);
       // Real endpoint removed from the list → hide it; a sentinel is never a real endpoint so it
       // must render even though endpoints.find misses it — EXCEPT where sentinels are never
       // offered (see showUseLast), so hide any stale persisted sentinel too.
-      if ((isLastActive || isCallerEp) && !showUseLast) return '';
-      if (!isLastActive && !isCallerEp && !ep) return '';
-      const displayName = isLastActive ? 'Use Last Endpoint' : (isCallerEp ? 'Use Caller Endpoint' : ep.name);
+      if (isLastActive && !showUseLast) return '';
+      if (!isLastActive && !ep) return '';
+      const displayName = isLastActive ? 'Use Last Endpoint' : ep.name;
       return `
         <div class="agent-api-priority-item">
           <span class="priority-num">${idx + 1}.</span>
