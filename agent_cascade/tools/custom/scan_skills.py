@@ -11,6 +11,7 @@ from pathlib import Path
 
 from agent_cascade.prompts.dna import TOOL_METADATA
 from agent_cascade.skills.manager import rating_sort_key
+from agent_cascade.settings import AUTO_SKILL_MAX_SIZE_KB
 from agent_cascade.tools.base import BaseTool, register_tool
 from agent_cascade.tools.schema_common import tool_params
 from agent_cascade.tools.utils import parse_tool_params
@@ -270,13 +271,18 @@ class ScanSkills(BaseTool):
         max_run = max((len(m.group()) for m in re.finditer(r'`+', content)), default=0)
         fence = '`' * max(3, max_run + 1)
 
-        meta = ''
-        if version or source:
-            parts = []
-            if version:
-                parts.append(f'v{version}')
-            if source:
-                parts.append(source)
-            meta = f" ({', '.join(parts)})"
+        # Byte usage vs the propose_skill cap (single source of truth: AUTO_SKILL_MAX_SIZE_KB,
+        # the same value validator.py enforces) so the caller sees how much headroom remains
+        # before proposing an update. Same byte computation the validator uses.
+        byte_count = len(content.encode('utf-8'))
+        size_cap = AUTO_SKILL_MAX_SIZE_KB * 1024
+
+        parts = []
+        if version:
+            parts.append(f'v{version}')
+        if source:
+            parts.append(source)
+        parts.append(f'{byte_count}/{size_cap} bytes')
+        meta = f" ({', '.join(parts)})"
         return (f"## Skill Preview: {display_name}{meta}\n\n"
                 f"{fence}markdown\n{content}\n{fence}")

@@ -2588,6 +2588,14 @@ class TestScanSkillsPreview:
         assert out.startswith('## Skill Preview: alpha')
         assert 'v2.3.4' in out.splitlines()[0]
         assert 'user' in out.splitlines()[0]
+        # Byte usage vs the propose_skill cap is shown in the header (BUG_0574). The cap is
+        # derived from the same AUTO_SKILL_MAX_SIZE_KB constant the validator enforces, so
+        # this assertion stays green across cap bumps.
+        import re as _re
+        from agent_cascade.settings import AUTO_SKILL_MAX_SIZE_KB
+        _cap = AUTO_SKILL_MAX_SIZE_KB * 1024
+        assert _re.search(rf'\d+/{_cap} bytes', out.splitlines()[0]), \
+            'preview header must show byte usage vs the cap (e.g. 223/16384 bytes)'
         # Full RAW text is present — frontmatter AND body, not just the body.
         assert 'name: alpha' in out          # frontmatter survives (load_full_instructions strips it)
         assert '# Alpha Body' in out         # body present
