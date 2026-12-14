@@ -37,6 +37,7 @@ from agent_cascade.agent_instance import AgentState
 from agent_cascade.engine.core import ExecutionEngine
 from agent_cascade.llm.schema import ASSISTANT, SYSTEM, Message
 from agent_cascade.skills.advisor import SkillAdvisorResult
+from agent_cascade.settings import DEFAULT_AUTO_LOAD_SKILLS
 
 import pytest  # noqa: E402
 
@@ -166,6 +167,12 @@ class FakePool:
 
     def is_instance_terminated(self, instance_name):
         return False
+
+    def get_ui_auto_load_skills_for_agent(self, agent_class):
+        # Mirror the real pool's default-when-class-absent behavior: the default
+        # always-load list is DEFAULT_AUTO_LOAD_SKILLS (['self-augmentation']), so the
+        # self-augmentation skill injects exactly once (asserted by the telemetry test).
+        return list(DEFAULT_AUTO_LOAD_SKILLS)
 
 
 class FakeInstance:
