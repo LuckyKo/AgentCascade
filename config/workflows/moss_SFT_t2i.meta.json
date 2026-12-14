@@ -1,7 +1,8 @@
 {
-  "description": "moss_SFT_t2i (comfyui) - fast, decent art and semi-realistic pictures, strong prompt following",
+  "description": "moss_SFT text→image — decent art and semi-realistic pictures, strong prompt following; the non-turbo SFT sibling of moss_image_t2i: 40 steps at cfg 3 (5× the turbo sibling's step count; the negative prompt is effective at this default). 512×512 default. Carries an optional LLM prompt-expander switched off by default (prompt used verbatim). No reference image.",
   "prompt_node": "18_17",
   "prompt_field": "value",
   "negative_node": "18_5",
-  "negative_field": "text"
+  "negative_field": "text",
+  "usage": "prompt=\"<image description>\", negative_prompt=\"<what to avoid>\", media_size={\"width\": 512, \"height\": 512}, overrides={\"seed\": <int>, \"steps\": 40, \"guidance\": 3}"
 }

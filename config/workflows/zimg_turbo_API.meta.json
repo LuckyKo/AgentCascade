@@ -1,7 +1,8 @@
 {
-  "description": "text→image (32-38s) — solid general-purpose; slightly muted palette; good realism; weak background conssistency",
+  "description": "text→image (32-38s) — solid general-purpose; slightly muted palette; good realism; weak background consistency. z-image-turbo (AuraFlow sampling), guidance-1 turbo: 9 steps at cfg 1, 1024×1024 default. A negative prompt is wired but only bites if guidance is raised above 1. Size goes through a CR Aspect Ratio node forced to custom by media_size. No reference image.",
   "prompt_node": "6",
   "prompt_field": "text",
   "negative_node": "7",
-  "negative_field": "text"
+  "negative_field": "text",
+  "usage": "prompt=\"<image description>\", negative_prompt=\"<optional; only effective at guidance>1>\", media_size={\"width\": 1024, \"height\": 1024}, overrides={\"seed\": <int>, \"steps\": 9, \"guidance\": 1}"
 }

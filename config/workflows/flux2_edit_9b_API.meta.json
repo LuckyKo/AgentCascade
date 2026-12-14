@@ -1,5 +1,6 @@
 {
-  "description": "image edit (flux2 9B) — pass reference_file as the image to edit",
+  "description": "image edit (Flux-2 Klein 9B fp8) — pass reference_file as the image to edit; output size follows the reference. Guidance-1 distilled graph (CFGGuider fixed at cfg 1, Flux2Scheduler) — state what should appear; a negative_prompt is accepted but has no effect at cfg 1 and cfg cannot be overridden. Steps/guidance are not tunable on this graph. Use a short edit instruction (e.g. \"make it photorealistic\").",
   "prompt_node": "128",
-  "prompt_field": "value"
+  "prompt_field": "value",
+  "usage": "prompt=\"<edit instruction, e.g. \\\"make it photorealistic\\\">\", reference_file=\"<image to edit>\", overrides={\"seed\": <int>}"
 }

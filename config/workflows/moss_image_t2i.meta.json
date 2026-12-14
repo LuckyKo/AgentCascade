@@ -1,7 +1,8 @@
 {
-  "description": "text→image (fast, 8-16s) — best for high quality art and 2.5D characters; excellent for outfit design; slightly AI-smooth on skin/texture detail",
+  "description": "text→image (fast, 8-16s) — best for high quality art and 2.5D characters; excellent for outfit design; slightly AI-smooth on skin/texture detail. Fast turbo sampling: 8 steps at cfg 1 (guidance-1), 512×512 default. A negative prompt is wired but only bites if you raise guidance above 1. The graph carries an optional LLM prompt-expander that is switched off by default, so your prompt is used verbatim. No reference image.",
   "prompt_node": "18_17",
   "prompt_field": "value",
   "negative_node": "18_5",
-  "negative_field": "text"
+  "negative_field": "text",
+  "usage": "prompt=\"<image description>\", negative_prompt=\"<optional; only effective at guidance>1>\", media_size={\"width\": 512, \"height\": 512}, overrides={\"seed\": <int>, \"steps\": 8, \"guidance\": 1}"
 }

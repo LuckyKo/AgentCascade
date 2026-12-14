@@ -1,7 +1,8 @@
 {
-  "description": "text→music (YuE2) — pass overrides.style + overrides.lyrics",
+  "description": "text→music (YuE2) — full-song generation. Two fields drive it: overrides.style (mood/instrumentation/genre) and overrides.lyrics (with [verse]/[chorus]/[bridge] section tags). The prompt alone only sets style; if lyrics are omitted the graph's baked-in default lyrics are used (not instrumental). Style and lyrics are written to both YuE2 text nodes and the seed to all sampling nodes via overrides.seed. No reference image, no media_size, and steps/guidance do not apply (music path). max_duration up to 360s (node parameter).",
   "style_node": "22",
   "style_field": "style",
   "lyrics_node": "22",
-  "lyrics_field": "lyrics"
+  "lyrics_field": "lyrics",
+  "usage": "overrides={\"style\": \"<mood/instrumentation/genre>\", \"lyrics\": \"[verse]\\n<lyric line>\\n[chorus]\\n<lyric line>\", \"seed\": <int>} (prompt alone sets style if overrides.style omitted)"
 }

@@ -1,7 +1,8 @@
 {
-  "description": "anime/illustration text→image (~23s) — expressive eyes, soft cel shading, vibrant pastel palette, strong on character portraits; anime-tuned",
-  "prompt_node": "60:11",
+  "description": "anime/illustration text→image (~23s) — expressive eyes, soft cel shading, vibrant pastel palette, strong on character portraits; anime-tuned. INT8 row-wise quantized anima-base with the anima-turbo LoRA v0.2 (strength 0.5) baked in, Qwen-Image VAE + Qwen3 0.6B CLIP. Default 512×512 at 14 steps, cfg 3 — the cfg>1 default means a negative prompt has real effect. Prompt scene/subject directly; no reference image.",
+  "prompt_node": "60_11",
   "prompt_field": "text",
-  "negative_node": "60:12",
-  "negative_field": "text"
+  "negative_node": "60_12",
+  "negative_field": "text",
+  "usage": "prompt=\"<scene/subject description>\", negative_prompt=\"<what to avoid>\", media_size={\"width\": 512, \"height\": 512}, overrides={\"seed\": <int>, \"steps\": 14, \"guidance\": 3}"
 }

@@ -1,5 +1,6 @@
 {
-  "description": "text→image (30s) — good overall quality: photorealism (skin, hands), artistic/stylized (Ghibli, watercolor), text rendering; use when quality matters over speed",
+  "description": "text→image (30s) — good overall quality: photorealism (skin, hands), artistic/stylized (Ghibli, watercolor), text rendering; use when quality matters over speed. Flux-2 Klein 9B fp8. Guidance-1 distilled graph (CFGGuider fixed at cfg 1, Flux2Scheduler) — describe what to include; a negative_prompt is accepted but inert at cfg 1, and steps/guidance are not tunable (SamplerCustomAdvanced). Size goes through a CR Aspect Ratio node forced to custom by media_size (default 1024×1024). No reference image.",
   "prompt_node": "76",
-  "prompt_field": "value"
+  "prompt_field": "value",
+  "usage": "prompt=\"<image description>\", media_size={\"width\": 1024, \"height\": 1024}, overrides={\"seed\": <int>}"
 }
