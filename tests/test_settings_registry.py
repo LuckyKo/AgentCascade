@@ -71,7 +71,7 @@ def test_registry_pool_set_matches_config_handlers():
 def test_extra_persist_keys_match():
     assert set(EXTRA_PERSIST_KEYS) == {
         'disabled_tools', 'auto_security', 'compression_fraction',
-        'enable_stack_swap', 'stack_restore_on_boot',
+        'enable_stack_swap', 'stack_restore_on_boot', 'auto_load_skills',
     }
 
 
@@ -294,9 +294,9 @@ def test_stack_swap_keys_registry_coverage():
         _POOL_SETTINGS_KEY_COUNT,
     )
 
-    # Counts are pinned: pool is now 130 (log_index_prune_dead_files + log_index_max_db_mb for BUG_0470, + 2 skill-relevance keys for BUG_0469), extra persist is 5.
+    # Counts are pinned: pool is now 130 (log_index_prune_dead_files + log_index_max_db_mb for BUG_0470, + 2 skill-relevance keys for BUG_0469), extra persist is 6 (auto_load_skills for BUG_0572).
     assert _POOL_SETTINGS_KEY_COUNT == 137, 'pool key count must stay 137'
-    assert _EXTRA_PERSIST_KEY_COUNT == 5, 'extra-persist key count must be 5'
+    assert _EXTRA_PERSIST_KEY_COUNT == 6, 'extra-persist key count must be 6 (auto_load_skills added for BUG_0572)'
 
     for key in ('enable_stack_swap', 'stack_restore_on_boot'):
         assert key in SETTING_SPECS, f"{key} missing from the registry specs"

@@ -99,7 +99,7 @@ _POOL_KEYS: Tuple[str, ...] = (
 # Top-level extra keys persisted to config/pool_settings.json (historical
 # ``EXTRA_PERSIST_KEYS``).
 _EXTRA_KEYS: Tuple[str, ...] = (
-    'auto_security', 'compression_fraction', 'disabled_tools',
+    'auto_load_skills', 'auto_security', 'compression_fraction', 'disabled_tools',
     'enable_stack_swap', 'stack_restore_on_boot',
 )
 
@@ -277,6 +277,10 @@ _SEED_DEFAULTS: Dict[str, Any] = {
     'session_name': DEFAULT_SESSION_NAME,
     # Extra top-level pool_settings.json keys.
     'disabled_tools': {},
+    # Per-class always-load skills (dict[agent_class -> list[str]]). Collection default
+    # is NOT auto-derived (default_factory fields are EXCLUDED from _POOL_FIELD_DEFAULTS),
+    # so it must be seeded here or _make_specs() KeyErrors at import.
+    'auto_load_skills': {},
     # CLI-agent dict maps (default_factory fields are EXCLUDED from _POOL_FIELD_DEFAULTS,
     # so they must be seeded explicitly here or _make_specs() KeyErrors at import).
     'cli_agent_enabled': {},
@@ -304,6 +308,8 @@ _DEFAULTS: Dict[str, Any] = {
 #: keys). Everything else derives from ``type(default)``.
 _PY_TYPES: Dict[str, Any] = {
     'disabled_tools': (dict, list),
+    # Per-class always-load skills: the live shape is dict[agent_class, list[str]].
+    'auto_load_skills': dict,
     'work_access_folders_ro': list,
     'work_access_folders_rw': list,
     'stop_sequences': (str, list),
@@ -322,6 +328,7 @@ _PY_TYPES: Dict[str, Any] = {
 #: Keys the server never imports from a client-side blob during migration.
 _SERVER_WINS_KEYS: FrozenSet[str] = frozenset({
     'disabled_tools',
+    'auto_load_skills',
     'work_access_folders_ro',
     'work_access_folders_rw',
     'auto_security',
@@ -568,7 +575,7 @@ def spec(key: str) -> SettingSpec:
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
 _POOL_SETTINGS_KEY_COUNT: int = 137
-_EXTRA_PERSIST_KEY_COUNT: int = 5
+_EXTRA_PERSIST_KEY_COUNT: int = 6
 
 
 def validate_registry() -> None:

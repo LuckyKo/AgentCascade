@@ -102,6 +102,10 @@ def _make_pool():
     # Real, deterministic skill body returned by the injection path.
     pool.skill_manager.load_full_instructions.return_value = _SELF_AUG_BODY
 
+    # Always-load list drives the expanded injector (self-augmentation is now a member).
+    # Must be explicit: a bare MagicMock's auto-attribute iterates empty and would skip it.
+    pool.get_ui_auto_load_skills_for_agent.return_value = ['self-augmentation']
+
     return pool
 
 

@@ -1569,6 +1569,13 @@ DEFAULT_AUTO_SKILL_MODE: str = os.getenv('AGENT_CASCADE_DEFAULT_AUTO_SKILL_MODE'
 AUTO_SKILL_MODE_BASIC: str = 'basic'
 AUTO_SKILL_MODE_ADVANCED: str = 'advanced'
 AUTO_SKILL_MODE_NONE: str = 'none'
+# Default always-load skills for an agent class that has NO per-class
+# `auto_load_skills` entry. Self-augmentation is the foundational root skill, so an
+# unset class keeps today's behavior (self-aug always loaded). A class can override
+# this (add/remove members, or [] for none) via the agent-class settings panel.
+# Per-class overrides live in pool_settings.json::auto_load_skills (an EXTRA key,
+# same surface as disabled_tools) — this constant is only the fallback default.
+DEFAULT_AUTO_LOAD_SKILLS: list[str] = ['self-augmentation']
 # Skill selector mode — which strategy backs SkillManager.match_skills auto-matching:
 #   "keyword" (default) — existing keyword matcher only (today's behavior, byte-identical)
 #   "api"             — decision-model endpoint (/v1/systemone) picks the best skill,

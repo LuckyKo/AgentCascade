@@ -219,7 +219,12 @@ class TestLoadSkillDedup:
 
 
 def _make_self_aug_pool(load_result='SELF-AUG-BODY', load_skill_mode='AUTO'):
-    """Build a pool whose ``skill_manager`` returns ``load_result`` for self-augmentation."""
+    """Build a pool whose ``skill_manager`` returns ``load_result`` for self-augmentation.
+
+    Always-load accessor returns ['self-augmentation'] so the expanded injector (which now
+    reads the per-class always-load list instead of hardcoding self-aug) drives the same
+    seed path under test.
+    """
     skill_manager = SimpleNamespace(
         _ensure_discovered=lambda: None,
         load_full_instructions=lambda name: load_result if name == 'self-augmentation' else None,
@@ -229,6 +234,7 @@ def _make_self_aug_pool(load_result='SELF-AUG-BODY', load_skill_mode='AUTO'):
     return SimpleNamespace(
         settings=SimpleNamespace(default_load_skill_mode=load_skill_mode),
         skill_manager=skill_manager,
+        get_ui_auto_load_skills_for_agent=lambda agent_class: ['self-augmentation'],
         telemetry=None,  # skip the telemetry branch; we only care about _loaded_skill_names
     )
 

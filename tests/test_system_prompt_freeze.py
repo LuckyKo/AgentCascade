@@ -109,6 +109,11 @@ def _make_pool(config_version=0):
     pool.skill_manager.load_full_instructions = MagicMock(
         return_value='Self-Augmentation Protocol body here.')
 
+    # Always-load list for the expanded injector; pinned so the frozen-instance no-op test
+    # exercises the real load path (then hits the heading-exists guard), not a MagicMock that
+    # iterates empty. Result stays False via the guard, as asserted.
+    pool.get_ui_auto_load_skills_for_agent.return_value = ['self-augmentation']
+
     return pool
 
 

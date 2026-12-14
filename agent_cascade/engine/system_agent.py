@@ -14,7 +14,8 @@ from typing import Any, List, Optional, Tuple
 from agent_cascade.agent_identity import display_label
 from agent_cascade.agent_instance import AgentInstance, AgentState
 from agent_cascade.exceptions import LogFileNotFoundError
-from agent_cascade.engine.helpers import _merge_loaded_skill_names, _with_run_identity
+from agent_cascade.engine.helpers import (_always_load_source_label, _collect_always_load_skills,
+                                         _merge_loaded_skill_names, _with_run_identity)
 from agent_cascade.engine.system_prompt import build_instance_system_prompt
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, SYSTEM, Message
 from agent_cascade.log import logger
@@ -335,22 +336,25 @@ class SystemAgentMixin:
                         instance_name, inst, mode='explicit')
                 # else: "none" mode + AUTO/default -> no auto-matched skills (loaded_skills stays [])
 
-                # (2) Self-Augmentation - gated by the GLOBAL "Enable skills" toggle
-                #     (global_skills_enabled), INDEPENDENT of the per-call load_skill arg.
-                #     It is the meta-skill that enables runtime discovery and must be
-                #     present whenever skills are globally ON, even if this call passed
-                #     load_skill="NONE". Dedup is handled by the membership check below and
-                #     the single builder renders the '## Active Skills' section exactly once.
-                self_augmentation_instructions = skill_manager.load_full_instructions('self-augmentation')
-                if (self_augmentation_instructions and
-                    ('self-augmentation', self_augmentation_instructions) not in loaded_skills):
-                    loaded_skills.append(('self-augmentation', self_augmentation_instructions))
-                    # Telemetry: capture Self-Augmentation (init path only). The restore/
-                    # runner paths record it in _inject_self_augmentation_skill instead -
-                    # these are mutually exclusive, so each injection is counted once.
-                    _tel = getattr(self.pool, 'telemetry', None)
-                    if _tel is not None:
-                        _tel.record_skills_loaded(inst.agent_class, ['self-augmentation'], 'self-augmentation')
+                # (2) Always-load skills for THIS class (Self-Augmentation is now just a
+                #     member; per-class on/off). Gated by the GLOBAL "Enable skills" toggle
+                #     (global_skills_enabled), INDEPENDENT of the per-call load_skill arg —
+                #     same as the old unconditional self-augmentation seed. Resolved through
+                #     the SAME accessor as the runner/restore injector (single source of
+                #     truth); appended AFTER auto/explicit resolution so dedup-by-(name, body)
+                #     is handled here and the always-load list is never subject to the AUTO cap.
+                for _name, _body in _collect_always_load_skills(self.pool, skill_manager, inst.agent_class):
+                    if (_name, _body) not in loaded_skills:
+                        loaded_skills.append((_name, _body))
+                        # Telemetry: label self-augmentation specifically (so the existing
+                        # action-rate / evolution exclusion keyed on that name stays correct);
+                        # any other always-load member is 'auto-load' (shared label helper).
+                        # The restore/runner paths record these in _inject_self_augmentation_skill
+                        # instead — mutually exclusive, so each injection is counted exactly once.
+                        _tel = getattr(self.pool, 'telemetry', None)
+                        if _tel is not None:
+                            _tel.record_skills_loaded(inst.agent_class, [_name],
+                                                      _always_load_source_label(_name))
 
             # Build the full canonical conv[0] via the single builder, passing this run's
             # resolved (name, body) pairs so the skill section is ordered/capped identically

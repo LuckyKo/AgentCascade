@@ -781,8 +781,9 @@ class SessionIOMixin:
             cleaned=cleaned,
         )
 
-        # ── Skills System: Inject self-augmentation skill into loaded instance's system message ──
-        # On restart, only inject self-augmentation (the default root skill).
+        # ── Skills System: inject the loaded instance's per-class always-load skills ──
+        # On restart, only inject the class's always-load skills (default: self-augmentation,
+        # the root skill) — never AUTO-match against the restored history.
         # Do NOT run AUTO matching against old conversation history — that would
         # match stale tasks from the previous session. AUTO matching is handled
         # by _create_and_run_agent when a new agent is spawned with a fresh task.

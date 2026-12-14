@@ -217,6 +217,16 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # _apply_loaded_disabled_tools() -> set_ui_disabled_tools() which acquires this lock.
         self._ui_disabled_tools: Dict[str, Any] = {}
         self._ui_disabled_tools_lock = threading.RLock()
+        # ── Live UI auto_load_skills cache (per-class always-load skill lists) ──
+        # Per-agent-class always-load skill list from the UI settings panel, keyed
+        # dict[agent_class -> list[str]]. Read at injection time by
+        # engine/helpers._inject_self_augmentation_skill and system_agent's fresh-child
+        # path (both via get_ui_auto_load_skills_for_agent). An absent class falls back
+        # to settings.DEFAULT_AUTO_LOAD_SKILLS; a present-but-empty list means "none".
+        # Must be created BEFORE _load_pool_settings(): the load path calls
+        # _apply_loaded_auto_load_skills() -> set_ui_auto_load_skills() which acquires this lock.
+        self._ui_auto_load_skills: Dict[str, list] = {}
+        self._ui_auto_load_skills_lock = threading.RLock()
         # Pending-config deferral attribute: initialize to None BEFORE _load_pool_settings()
         # so it always exists. The load path sets it to a dict when the persisted keys are
         # present; _apply_pending_config (called right after) reads it once operation_manager

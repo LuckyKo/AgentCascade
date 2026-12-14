@@ -45,6 +45,17 @@ class ConfigPersistMixin:
                     if self._ui_disabled_tools:
                         data['disabled_tools'] = dict(self._ui_disabled_tools)
 
+                # Add auto_load_skills (per-class always-load list). Same re-attach
+                # discipline as disabled_tools: this is a top-level EXTRA key (not a
+                # PoolSettings field), so the model-rebuild save must explicitly re-attach
+                # it or every save would silently drop it. A non-empty top-level map is
+                # always written; an empty map {} is dropped (means "no overrides").
+                # A per-class empty list (e.g. {'writer': []}) lives INSIDE the map, so
+                # "writer has nothing always-loaded" round-trips correctly.
+                with self._ui_auto_load_skills_lock:
+                    if self._ui_auto_load_skills:
+                        data['auto_load_skills'] = dict(self._ui_auto_load_skills)
+
                 # Add work folders + default workspace from operation_manager.
                 # An empty list is a VALID persisted value (an intentional clear must
                 # round-trip), so always write both lists when operation_manager exists —
@@ -158,6 +169,7 @@ class ConfigPersistMixin:
             enable_async_shell_console_window_raw = data.pop('enable_async_shell_console_window', None)
             enable_stack_swap_raw = data.pop('enable_stack_swap', None)
             stack_restore_on_boot_raw = data.pop('stack_restore_on_boot', None)
+            auto_load_skills_raw = data.pop('auto_load_skills', None)
 
             # Apply stack swap & boot restore settings to settings module
             from agent_cascade import settings as _ac_settings
@@ -172,6 +184,12 @@ class ConfigPersistMixin:
             # Apply disabled_tools with backwards-compatible validation
             if disabled_tools_raw:
                 self._apply_loaded_disabled_tools(disabled_tools_raw)
+
+            # Apply auto_load_skills. Presence gate (is not None), NOT truthiness: a
+            # deliberate {'writer': []} (a class with nothing always-loaded) must apply,
+            # while an absent key means "no overrides yet" and leaves the default path.
+            if auto_load_skills_raw is not None:
+                self._apply_loaded_auto_load_skills(auto_load_skills_raw)
 
             # Apply work folders after operation_manager is initialized
             # (This is called during __init__ before om exists, so defer to post-init).
@@ -465,6 +483,89 @@ class ConfigPersistMixin:
                 self.set_ui_disabled_tools(normalize_disabled_tools(disabled_tools_raw))
         except Exception as e:
             logger.warning(f"[disabled_tools] Failed to apply loaded disabled tools config: {e}")
+
+    def _apply_loaded_auto_load_skills(self, auto_load_skills_raw):
+        """Apply loaded auto_load_skills config (per-class always-load skill lists).
+
+        Skill names are stored as-is (normalized to list[str]) WITHOUT filtering against
+        the skill registry — the same load-time contract as _apply_loaded_disabled_tools.
+        A skill removed between runs must not be dropped at load time; it simply no-ops at
+        injection time (load_full_instructions returns None), so the class's explicit
+        "these are my always-load skills" intent round-trips faithfully.
+        """
+        try:
+            if isinstance(auto_load_skills_raw, dict):
+                validated_dict = {}
+                for agent_key, agent_skills in auto_load_skills_raw.items():
+                    # Always store a list[str]: keeps the value JSON-serializable for
+                    # _save_pool_settings() and the per-class empty-list case intact.
+                    validated_dict[agent_key] = [
+                        s for s in (agent_skills or []) if isinstance(s, str)
+                    ]
+                self.set_ui_auto_load_skills(validated_dict)
+            else:
+                logger.warning(
+                    '[auto_load_skills] Loaded value is type %r (expected dict); ignoring',
+                    type(auto_load_skills_raw).__name__,
+                )
+        except Exception as e:
+            logger.warning(f"[auto_load_skills] Failed to apply loaded auto_load_skills config: {e}")
+
+    def set_ui_auto_load_skills(self, auto_load_skills_dict: dict | None = None) -> None:
+        """Update the live UI auto_load_skills config from the settings panel.
+
+        Thread-safe write that replaces the entire cache atomically. Called by the
+        auto_load_skills config handler when the user edits a class's always-load list.
+
+        Args:
+            auto_load_skills_dict: Per-agent always-load skill dict (or empty dict to clear).
+        """
+        if auto_load_skills_dict is None:
+            auto_load_skills_dict = {}
+        elif not isinstance(auto_load_skills_dict, dict):
+            logger.warning(f"[auto_load_skills] set_ui_auto_load_skills called with non-dict type "
+                           f"{type(auto_load_skills_dict).__name__}, ignoring")
+            return
+        with self._ui_auto_load_skills_lock:
+            self._ui_auto_load_skills = dict(auto_load_skills_dict)
+
+    def get_ui_auto_load_skills_for_agent(self, agent_class: str) -> list:
+        """Get the always-load skill list for a specific agent class from live UI config.
+
+        Single source of truth for the always-load injection decision (used by both
+        engine/helpers._inject_self_augmentation_skill and system_agent's fresh-child path).
+
+        Lookup mirrors the disabled_tools resolver's key chain so a map written by the UI
+        (keyed by agent.name) matches whatever token the injector holds (agent_class may be
+        'Coder', 'coder', etc.). Returns the stored list verbatim when the class is present
+        (a present-but-empty list means "nothing always-loaded" and is NOT replaced by the
+        default); returns DEFAULT_AUTO_LOAD_SKILLS only when the class is absent entirely.
+
+        Args:
+            agent_class: Agent class token (display/template name of the instance).
+
+        Returns:
+            A list of skill names to always-load for this class (a fresh copy).
+        """
+        from agent_cascade.settings import DEFAULT_AUTO_LOAD_SKILLS
+
+        with self._ui_auto_load_skills_lock:
+            m = self._ui_auto_load_skills
+            if m and agent_class:
+                # Try the exact token first, then the normalizations the disabled_tools
+                # resolver accepts (lowercase, slugified, title-case). First match wins so
+                # exact 'Coder' beats a co-existing 'coder' key.
+                candidates = (
+                    agent_class,
+                    agent_class.lower(),
+                    agent_class.lower().replace(' ', '_'),
+                    agent_class.title(),
+                )
+                for key in candidates:
+                    if key in m:
+                        value = m[key]
+                        return list(value) if isinstance(value, (list, tuple, set)) else []
+        return list(DEFAULT_AUTO_LOAD_SKILLS)
 
     def _migrate_class_defaults_to_ui_config(self):
         """One-time migration: seed pool_settings.json with the old per-class tool defaults.

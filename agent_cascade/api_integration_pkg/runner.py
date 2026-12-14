@@ -143,11 +143,12 @@ def create_main_agent_instance(
             if not soul_base_content(_tmpl, instance_name):
                 instance._bespoke_base_override = resolved_base
 
-    # ── Skills System: seed self-augmentation so the single builder resolves it ──
-    # Self-augmentation is the foundational root skill that teaches agents how to discover
-    # and load specialized skills at runtime; seeding _loaded_skill_names makes it present
-    # in the composed prompt on every path (the builder re-fetches its live body). Mirrors
-    # the injection in load_session_from_log for consistency between new/restored sessions.
+    # ── Skills System: seed the per-class always-load list so the single builder resolves it ──
+    # _inject_self_augmentation_skill loads this agent class's always-load skills (default:
+    # self-augmentation, the foundational root skill that teaches agents to discover and load
+    # specialized skills at runtime) and seeds _loaded_skill_names so they are present in the
+    # composed prompt on every path (the builder re-fetches their live bodies). Mirrors the
+    # injection in load_session_from_log for consistency between new/restored sessions.
     try:
         from agent_cascade.execution_engine import _inject_self_augmentation_skill
         _inject_self_augmentation_skill(pool, instance)

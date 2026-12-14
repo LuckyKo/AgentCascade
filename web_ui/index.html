@@ -1049,6 +1049,20 @@
                     <!-- Tool toggles injected here -->
                   </div>
                 </div>
+
+                <!-- Auto-Load Skills Section (per-class always-load list; Self-Augmentation is a member) -->
+                <div class="settings-section">
+                  <h3 class="settings-section-title">Auto-Load Skills</h3>
+                  <div style="padding:4px 8px;font-size:11px;color:var(--text-muted);">
+                    ℹ️ Skills always loaded into this agent's prompt, independent of AUTO matching.
+                    Self-Augmentation is a member here — remove it (or check nothing) to turn it off
+                    for this agent. An unset agent defaults to Self-Augmentation; a global off is
+                    the "Enable skills" setting.
+                  </div>
+                  <div id="setting-skills-list" class="settings-section-body">
+                    <!-- Skill toggles injected here -->
+                  </div>
+                </div>
               </div>
             </div>
           </div>

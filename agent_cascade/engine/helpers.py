@@ -905,22 +905,65 @@ def _inject_skills_to_system_message(pool, instance_or_sysmsg, skills_to_inject=
     return True
 
 
-def _inject_self_augmentation_skill(pool, instance) -> bool:
-    """Inject self-augmentation skill into instance's system message when skills are enabled.
+def _collect_always_load_skills(pool, skill_manager, agent_class) -> list:
+    """Resolve an agent class's always-load skills into (name, body) pairs for injection.
 
-    Self-augmentation is the foundational root skill that teaches agents how to
-    discover and load specialized skills at runtime. It must be injected into every
-    main agent instance so they can bootstrap their own capability expansion, regardless
-    of whether load_skill is AUTO or an explicit list. On session restore, only
-    self-augmentation is injected (no AUTO matching against stale history); new agents
-    spawned with fresh tasks get full AUTO matching.
+    Single source of truth for the load step: reads the per-class always-load list via
+    pool.get_ui_auto_load_skills_for_agent (an absent class -> DEFAULT_AUTO_LOAD_SKILLS; a
+    present-but-empty list -> []), loads each body, and drops names whose body is missing
+    (a skill removed from the registry after it was configured, which is a no-op at
+    injection time).
+
+    Shared by BOTH always-load injection paths so the load/skip logic lives in one place:
+    engine/system_agent._prepare_child_system_message (fresh child) and
+    _inject_self_augmentation_skill below (runner / session-restore). The AUTO per-call cap
+    (MAX_AUTO_SKILLS_PER_CALL) is applied ONLY to keyword-matched AUTO skills inside
+    skill_manager.match_skills and is deliberately NOT applied here — a user-configured
+    always-load entry is never silently dropped by the auto-match cap.
+
+    Does NOT call skill_manager._ensure_discovered(); each caller keeps its own discovery
+    timing so behavior stays byte-for-byte identical to the two inlined loops it replaces.
+    Returns pairs in always-load order (a fresh list; empty when nothing loads).
+    """
+    collected = []
+    for _name in pool.get_ui_auto_load_skills_for_agent(agent_class):
+        _body = skill_manager.load_full_instructions(_name)
+        if not _body:
+            # A skill removed from the registry after being configured — skip it.
+            logger.debug("[SKILLS] always-load '%s' body not found in registry; skipping", _name)
+            continue
+        collected.append((_name, _body))
+    return collected
+
+
+def _always_load_source_label(skill_name: str) -> str:
+    """Telemetry source label for an always-load skill.
+
+    self-augmentation keeps its own source name (the existing action-rate / evolution
+    exclusion keys off that exact label); every other always-load member is 'auto-load'."""
+    return 'self-augmentation' if skill_name == 'self-augmentation' else 'auto-load'
+
+
+def _inject_self_augmentation_skill(pool, instance) -> bool:
+    """Inject the per-class always-load skills into an instance's system message.
+
+    The always-load list for an agent class (default: ['self-augmentation']) is read via
+    pool.get_ui_auto_load_skills_for_agent — Self-Augmentation is now just a member of that
+    list and can be turned off per class. It must be injected on the runner and session-restore
+    paths (independent of AUTO vs. an explicit load_skill list) so agents can bootstrap their
+    own capability expansion; on session restore, only the always-load skills are injected (no
+    AUTO matching against stale history); new agents spawned with fresh tasks get full AUTO
+    matching in engine/system_agent._prepare_child_system_message.
+
+    The function name is kept (heavily patch-tested) even though it now injects the full
+    always-load list rather than only Self-Augmentation.
 
     Args:
-        pool: AgentPool instance providing skill_manager and settings.
+        pool: AgentPool instance providing skill_manager, settings, and the always-load accessor.
         instance: AgentInstance whose system message may be modified in-place.
 
     Returns:
-        True if self-augmentation skill was injected, False otherwise.
+        True if any always-load skill was injected, False otherwise.
         Safe to call multiple times (checks for existing '## Active Skills' block).
     """
     from agent_cascade.settings import DEFAULT_LOAD_SKILL_MODE, LOAD_SKILL_NONE
@@ -932,7 +975,6 @@ def _inject_self_augmentation_skill(pool, instance) -> bool:
         load_skill_value_upper = 'AUTO'
 
     skill_manager = getattr(pool, 'skill_manager', None)
-    skills_to_inject = []
     if not skill_manager:
         logger.debug('[SKILLS] _inject_self_augmentation_skill: no skill_manager on pool, skipping')
         return False
@@ -941,24 +983,26 @@ def _inject_self_augmentation_skill(pool, instance) -> bool:
             '[SKILLS] _inject_self_augmentation_skill: default_load_skill_mode is NONE (skills disabled), skipping')
         return False
 
-    # Self-augmentation is injected for any enabled mode (AUTO or explicit list).
-    # It's the meta-skill that enables runtime discovery, so it must always be present.
-
+    # Always-load skills for THIS class (Self-Augmentation is now just a member; per-class
+    # on/off). Read ONLY via the shared accessor so both injection paths resolve through one
+    # implementation. An absent class → DEFAULT_AUTO_LOAD_SKILLS; a present-but-empty list →
+    # no always-load skills for this class.
     skill_manager._ensure_discovered()
-    self_augmentation_instructions = skill_manager.load_full_instructions('self-augmentation')
-    if not self_augmentation_instructions:
-        logger.warning("[SKILLS] _inject_self_augmentation_skill: 'self-augmentation' skill not found in registry")
-        return False
+    skills_to_inject = _collect_always_load_skills(pool, skill_manager, instance.agent_class)
+    loaded_names = [name for name, _body in skills_to_inject]
 
-    skills_to_inject.append(('self-augmentation', self_augmentation_instructions))
+    if not skills_to_inject:
+        logger.debug('[SKILLS] _inject_self_augmentation_skill: no always-load skill bodies for class %r; '
+                     'nothing to inject', instance.agent_class)
+        return False
 
     injected = _inject_skills_to_system_message(pool, instance, skills_to_inject)
 
     # Seed the reflection list so the root/main agent's "Skills loaded this run" is
-    # accurate: self-augmentation IS in its system message on every path that reaches
+    # accurate: every always-load skill IS in its system message on every path that reaches
     # here. This must run even when `injected` is False — on session restore the system
     # message already carries '## Active Skills', so _inject_skills_to_system_message's
-    # idempotency guard skips (returns False) yet the skill is still active and must be
+    # idempotency guard skips (returns False) yet the skills are still active and must be
     # listed. Preserve any existing names and dedupe; runtime load_skill loads append later.
     try:
         # Build a fresh list (don't mutate the existing one in case it's shared),
@@ -968,18 +1012,21 @@ def _inject_self_augmentation_skill(pool, instance) -> bool:
         # has no such messages → prior == [] → byte-identical to before this change.
         existing = instance._loaded_skill_names or []
         prior = rederive_loaded_skill_names(instance.conversation)
-        instance._loaded_skill_names = list(dict.fromkeys(prior + existing + ['self-augmentation']))
+        instance._loaded_skill_names = list(dict.fromkeys(prior + existing + loaded_names))
     except Exception as e:
         logger.debug('[SKILLS] _inject_self_augmentation_skill: failed to seed _loaded_skill_names: %s', e)
 
-    # Telemetry: capture Self-Augmentation for the restore/runner paths. The fresh-init
-    # path records it in core.py (_create_and_run_agent) instead — these are mutually
-    # exclusive code paths, so each self-aug injection is counted exactly once. Only
-    # record when injection actually happened (idempotency guard may have skipped).
+    # Telemetry: capture the always-load skills for the restore/runner paths. The fresh-init
+    # path records them in core.py (_create_and_run_agent) instead — these are mutually
+    # exclusive code paths, so each injection is counted exactly once. Only record when
+    # injection actually happened (idempotency guard may have skipped). self-augmentation
+    # keeps its own source label so the existing telemetry / action-rate exclusion behavior
+    # is unchanged; the others are labeled 'auto-load'.
     if injected:
         _tel = getattr(pool, 'telemetry', None)
         if _tel is not None:
-            _tel.record_skills_loaded(instance.agent_class, ['self-augmentation'], 'self-augmentation')
+            for _n in loaded_names:
+                _tel.record_skills_loaded(instance.agent_class, [_n], _always_load_source_label(_n))
     return injected
 
 

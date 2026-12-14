@@ -446,6 +446,25 @@ def build_pool_settings_snapshot(pool: Any) -> Dict[str, Any]:
         except Exception:
             pass  # Don't let lock issues break state broadcast
 
+    # Add auto_load_skills from live cache if available. Without this the registry's
+    # save_trigger makes the key broadcast-EXPECTED but the value is never read into the
+    # snapshot, so the UI renders blank even when the server has the value (silent
+    # hydration gap) — mirrors the disabled_tools block above.
+    if hasattr(pool, '_ui_auto_load_skills') and pool._ui_auto_load_skills:
+        try:
+            with pool._ui_auto_load_skills_lock:
+                if pool._ui_auto_load_skills:
+                    pool_settings['auto_load_skills'] = dict(pool._ui_auto_load_skills)
+        except Exception:
+            pass  # Don't let lock issues break state broadcast
+
+    # Expose the server's DEFAULT always-load list as a read-side hint. The server resolves a
+    # class ABSENT from auto_load_skills to DEFAULT_AUTO_LOAD_SKILLS, so an unset class is NOT
+    # "nothing" — without this the UI shows every checkbox unchecked for a fresh class and its
+    # first toggle silently turns the default off. UI-only: never persisted, never echoed back
+    # in a save body (sibling to the auto_load_skills block above).
+    pool_settings['auto_load_skills_default'] = list(settings.DEFAULT_AUTO_LOAD_SKILLS)
+
     # Add work folders and default workspace from operation_manager
     if hasattr(pool, 'operation_manager') and pool.operation_manager:
         om = pool.operation_manager

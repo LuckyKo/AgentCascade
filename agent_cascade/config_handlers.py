@@ -1083,6 +1083,58 @@ def _handle_disabled_tools(ui_cfg: dict, agent_pool: Optional[Any], agents: list
         _logger.warning(f"[disabled_tools] Failed to update disabled tools config: {e}")
 
 
+@register_config_handler('auto_load_skills')
+def _handle_auto_load_skills(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Update per-agent-class always-load skill lists from the UI settings panel.
+
+    Validates skill names against the live skill registry and silently ignores unknown
+    names for robustness (skills may be added/removed over time) — same policy as
+    _handle_disabled_tools. The UI rejects typos before posting; this backend filter is
+    a safety net that never 500s.
+    """
+    if agent_pool is None or 'auto_load_skills' not in ui_cfg:
+        return
+
+    from agent_cascade.log import logger as _logger
+
+    raw_als = ui_cfg['auto_load_skills']
+    if not raw_als:
+        # Empty value — clear all per-class overrides (every class falls back to default).
+        agent_pool.set_ui_auto_load_skills({})
+        return
+
+    if not isinstance(raw_als, dict):
+        _logger.warning('[auto_load_skills] Ignoring non-dict value of type %s',
+                        type(raw_als).__name__)
+        return
+
+    # Single source for the live registry name set. skill_manager may be absent on a stub
+    # pool — in that case skip name-filtering (persist as-is) rather than drop everything.
+    skill_manager = getattr(agent_pool, 'skill_manager', None)
+    known_skills = None
+    if skill_manager is not None and hasattr(skill_manager, 'get_skill_names'):
+        known_skills = set(skill_manager.get_skill_names())
+
+    try:
+        validated_dict = {}
+        for agent_key, agent_skills in raw_als.items():
+            if isinstance(agent_skills, str):
+                agent_skills = [agent_skills]
+            normalized = [s for s in (agent_skills or []) if isinstance(s, str)]
+            if known_skills is not None:
+                valid_skills = [s for s in normalized if s in known_skills]
+                ignored = set(normalized) - set(valid_skills)
+                if ignored:
+                    _logger.debug(f"[auto_load_skills] Ignoring unknown skills for '{agent_key}': {ignored}")
+            else:
+                valid_skills = normalized
+            # Preserve order (dedup, no sort) so the UI's checkbox order round-trips.
+            validated_dict[agent_key] = list(dict.fromkeys(valid_skills))
+        agent_pool.set_ui_auto_load_skills(validated_dict)
+    except Exception as e:
+        _logger.warning(f"[auto_load_skills] Failed to update auto_load_skills config: {e}")
+
+
 # ── PoolSettings handlers for fields without special logic ───────────────
 
 
