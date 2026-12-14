@@ -82,6 +82,11 @@ _KNOWN_DNA_PAIRS = {
     # (mirrors AVAILABLE_TOOLS), so the registry's content is hash-gated. MINOR bump
     # (additive registry); NEW hash.
     ('1.5.0', 'f708595cb3185623'): 'BUG_0552 tool_search description reword + DEFERRED_TOOLS registry/hash fold (new hash)',
+    # 1.6.0: BUG_0573 follow-on — TOOL_METADATA prose diet (34,705 -> 22,477 chars,
+    # hash-invisible dict) + copy_file added to DEFERRED_TOOLS (folded into PROMPT_HASH
+    # via the explicit 'DEFERRED_TOOLS=' part, mirroring AVAILABLE_TOOLS). MINOR bump
+    # (new deferred-tool entry); NEW hash.
+    ('1.6.0', '31ec68173d9f7fdc'): 'prose diet (hash-invisible) + copy_file DEFERRED_TOOLS entry (new hash)',
 }
 
 

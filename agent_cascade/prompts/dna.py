@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.5.0'
+DNA_VERSION: str = '1.6.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -131,6 +131,7 @@ DEFERRED_TOOLS: List[str] = [
     # 'view_media',      # Media viewing — only needed when a media file is in play
     'calculate',       # Arithmetic helper — cheap but niche for most agents
     'compress_context',  # Context summarization — reserved for compression flow
+    'copy_file',       # Copy files or directories
     're_indent',       # Re-indent code blocks
 ]
 
@@ -581,119 +582,127 @@ KNOWLEDGE_SNIPPET = {'zh': KNOWLEDGE_SNIPPET_ZH, 'en': KNOWLEDGE_SNIPPET_EN}
 #      (used by call_agent / dismiss_agent / load_skill).
 TOOL_METADATA = {
     'read_file': {
-        'description': ('Reads and returns the content of a specified file. If the file is large, '
-                        'the content will be truncated. For binary files, displays a '
-                        'hex dump of the first N bytes with ASCII representation. '
-                        'By default (mode="numbered") each line is prefixed with its 1-based line '
-                        'number (e.g. "42:content"); strip the "NNN:" prefix to transcribe lines '
-                        'into edit_file — the remaining text preserves original indentation exactly. '
-                        'Set mode="raw" for verbatim content with no line-number prefix (for exact '
-                        'transcription), or mode="whitespace" to reveal invisible whitespace '
-                        '(tabs as \\t, trailing spaces as ·).'),
+        'description': ('Read a file. Large files are truncated; binary files return a hex dump '
+                        'of the first bytes. mode="numbered" (default) prefixes each line with its '
+                        '1-based number ("42:content") — strip the "NNN:" prefix when reusing text '
+                        'in edit_file. mode="raw" returns verbatim content; mode="whitespace" '
+                        'exposes tabs (\\t) and trailing spaces (·).'),
         'parameters': {
             'path':
-                "Path to the file, absolute or relative to the workspace root (e.g., 'src/main.py', 'D:/data/input.csv').",
+                "File path, absolute or relative to the workspace root (e.g. 'src/main.py').",
             'start_line':
-                ('Optional: 1-based line number to start reading from. This parameter is named '
-                 "'start_line', not 'offset'. Supports negative values (-1 = last line, -3 = "
-                 'third-to-last). Default: 1.'),
+                ('Optional 1-based start line ("start_line", not "offset"). Negative values count '
+                 'from the end (-1 = last line). Default: 1. Line numbers shift after edits — re-read '
+                 'before paginating.'),
             'limit':
-                "Optional: For text files, maximum number of lines to read. Set to -1 for unlimited (uses higher internal line cap). Use with 'start_line' to paginate through large files.",
+                'Optional max lines to read; -1 = unlimited. Pair with start_line to paginate large files.',
             'mode':
-                "Optional: rendering mode. 'numbered' (default) prefixes each line with its 1-based line number (NNN:). 'raw' returns verbatim content with no line-number prefix — use it when you need to transcribe content exactly (e.g. as edit_file old_content) without stripping a prefix. 'whitespace' reveals invisible whitespace (tabs as \\t, trailing spaces as ·) for debugging indentation issues — a debug aid, not a faithful byte dump."
+                "Rendering: 'numbered' (default, NNN: prefix), 'raw' (verbatim, no prefix), "
+                "'whitespace' (tabs as \\t, trailing spaces as ·; debug aid, not a byte dump)."
         }
     },
     'view_image': {
-        'description': ('View an image file in the workspace, download and view an http(s) image URL, '
-                        'or capture screen/window content. Returns the image for the model to see. '
-                        'Supports PNG, JPG, GIF, WEBP, SVG (auto-converted to PNG), and BMP formats. '
-                        'Supports special paths for screen/window capture — see \'path\' param for details. '
-                        'Use crop_region to view a specific area of large images in more detail.'),
+        'description': ('View a workspace image file or an http(s) image URL. Supports PNG, JPG, '
+                        'GIF, WEBP, BMP, and SVG (auto-converted). Use crop_region to inspect large '
+                        'images in detail.'),
         'parameters': {
             'path':
-                'Path to the image file, absolute or relative to the workspace root, or an http(s) image URL to download and view. Special directives: "__screen_capture" for full screen capture (all monitors); "__screen_capture:N" to capture physical monitor N by 0-based index; "__window_capture:PID" to capture a specific window by its process ID.',
+                'Image file path or http(s) URL. Special directives: "__screen_capture" (all monitors), '
+                '"__screen_capture:N" (monitor N, 0-based), "__window_capture:PID" (a window by process ID).',
             'crop_region':
-                'Optional. Crop region as "x,y,w,h" where x,y are the top-left pixel coordinates in the original image and w,h are the crop width/height in pixels. Use this to zoom into details of large images (e.g., "100,200,500,300" crops a 500x300 region starting at pixel (100,200)).'
+                'Optional "x,y,w,h" crop in original-image pixels (e.g. "100,200,500,300").'
         }
     },
     'view_media': {
-        'description': ('View an image, audio, or video file so the model can perceive it. '
-                        'Optional transforms: "crop_region" crops a pixel region of an image; '
-                        '"time_range" trims an audio/video file to a [start,end] slice; '
-                        '"frame_at" extracts one video frame as an image; '
-                        '"audio_track" extracts a video\'s audio track as a 16 kHz mono WAV. '
-                        'Provides text captions to any media type that the model can\'t support. '),
+        'description': ('View an image, audio, or video file. Optional transforms: crop_region (image '
+                        'crop), time_range (audio/video slice), frame_at (one video frame), audio_track '
+                        '(video audio as 16 kHz mono WAV). Unsupported media types fall back to text '
+                        'captions.'),
         'parameters': {
             'path':
-                'Media file path, absolute or relative to the workspace root, an http(s) media URL, or a capture directive. Special directives: "__screen_capture" for full screen capture (all monitors); "__screen_capture:N" to capture physical monitor N by 0-based index; "__window_capture:PID" to capture a specific window by its process ID (images only).',
+                'Media file path, http(s) URL, or capture directive ("__screen_capture", '
+                '"__screen_capture:N", "__window_capture:PID" — images only).',
             'crop_region':
-                'Optional, images only. Crop region as "x,y,w,h" (x,y top-left; w,h size in pixels). Not applicable to audio/video (use time_range).',
+                'Optional, images only. Crop as "x,y,w,h" (x,y top-left; w,h size in pixels).',
             'time_range':
-                'Optional, audio/video only. Trim to a "start,end" range in seconds (e.g. "5,15"). Mutually exclusive with frame_at/audio_track.',
+                'Optional, audio/video only. Trim to "start,end" in seconds (e.g. "5,15"). '
+                'Exclusive with frame_at/audio_track.',
             'frame_at':
-                'Optional, video only. Timestamp in seconds (number) of a single frame to extract as an image. Mutually exclusive with time_range/audio_track.',
+                'Optional, video only. Timestamp (seconds) of one frame to extract. '
+                'Exclusive with time_range/audio_track.',
             'audio_track':
-                'Optional, video only. Set true to extract the video\'s audio track as a 16 kHz mono WAV. Mutually exclusive with time_range/frame_at.'
+                'Optional, video only. true = extract audio as 16 kHz mono WAV. '
+                'Exclusive with time_range/frame_at.'
         }
     },
     'write_file': {
-        'description': ('Creates a new file or overwrites an existing one with full content. '
-                        'If the file already exists, a backup is automatically created. '
-                        'This is auto-approved for new files. Overwriting an existing file '
-                        'requires user approval if you do not own it.'),
+        'description': ('Create or overwrite a file with full content. New files are auto-approved; '
+                        'existing files are backed up, and overwriting a file you do not own requires '
+                        'approval.'),
         'parameters': {
-            'path': "Path to the file, absolute or relative to the workspace root (e.g., 'src/main.py').",
-            'content': 'The full content to write to the file.',
-            'justification': 'Why you need to create or overwrite this file'
+            'path': "File path, absolute or relative to the workspace root (e.g. 'src/main.py').",
+            'content': 'The full content to write.',
+            'justification': 'Why you need to create or overwrite this file.'
         }
     },
     'edit_file': {
-        'description': ('Performs a surgical text replacement within an existing file. '
-                        'Always use this instead of write_file for modifying parts of a file, '
-                        'as it is safer and preserves the rest of the content. '
-                        'Requires user approval if you do not own the file. You may issue several edits to the same '
-                        'file in one turn — make each edit\'s old_content unique and non-overlapping so every edit is '
-                        'independently findable. Always read the file content before attempting an edit.'),
+        'description': ('Surgical text replacement in an existing file. Prefer over write_file for '
+                        'partial edits. Read the file first. Several edits to the same file per turn '
+                        'are fine if each old_content is unique and non-overlapping. Requires approval '
+                        'if you do not own the file.'),
         'parameters': {
             'path':
-                "Path to the file, absolute or relative to the workspace root (e.g., 'src/main.py').",
+                "File path, absolute or relative to the workspace root (e.g. 'src/main.py').",
             'old_content':
-                'For exact/heuristic modes: The EXACT literal text to replace (include at least 3 lines of context). Not used in delete_and_insert mode — omit it and use `range` to select the lines to delete. When copying from read_file output, strip the "NNN:" line-number prefix (line number + colon) to get the raw content — or call read_file with mode="raw" for verbatim content with no prefix to strip.',
+                'EXACT literal text to replace (include ~3 lines of context). Strip the "NNN:" prefix '
+                'from read_file output (or read with mode="raw"). Omit in delete_and_insert mode.',
             'new_content':
-                'The exact literal text to replace old_content with. For match_mode=\'delete_and_insert\' it is inserted VERBATIM at the range — there is no anchor concept in that mode, so do NOT repeat the preceding/surrounding line inside new_content unless you want a duplicate line (the range, not new_content, decides what is deleted). Inserted lines are written verbatim — the caller is responsible for supplying correct indentation. For exact/heuristic modes, include the anchor line exactly once as part of the replaced text. For delete_and_insert, an empty string means delete-only.',
+                'Replacement text. In delete_and_insert mode it is inserted VERBATIM at `range` '
+                '(no anchor; do not repeat surrounding lines) and must carry correct indentation; '
+                'an empty string deletes only. In exact/heuristic modes include the anchor line '
+                'exactly once.',
             'match_mode':
-                "Match mode for editing. Options: 'exact' (default, character-for-character match), 'heuristic' (Python-aware structure matching), 'heuristic_agnostic' (whitespace-only normalization), or 'delete_and_insert' (uses the `range` parameter to specify which lines to delete before inserting new_content verbatim — no anchor text is expected in new_content).",
+                "Edit mode: 'exact' (default), 'heuristic' (Python-aware), 'heuristic_agnostic' "
+                "(whitespace-normalized), or 'delete_and_insert' (delete `range`, then insert "
+                'new_content verbatim).',
             'range':
-                "Required for delete_and_insert match_mode: A line range string specifying which lines to delete before inserting new_content (or use empty string for new_content to delete only). Format: 'start:end' (1-indexed, inclusive) e.g. '5:10' deletes lines 5-10; '5:' deletes from line 5 to end; ':10' deletes from start through line 10. IMPORTANT: A single number like '5' is INSERT-ONLY before that line — no deletion occurs. To delete a single line, use 'N:N' (e.g., '3:3'). Use '0' to append at end of file. ':' (empty start AND end) deletes the ENTIRE file — that is NOT an append; to append at EOF use '0' (or '0:'); a single line number inserts before that line, not at EOF.",
+                "Required for delete_and_insert: lines to delete, 'start:end' 1-indexed inclusive "
+                "('5:10'); '5:' to EOF; ':10' from start. A single number ('5') inserts before that "
+                "line and deletes nothing; use 'N:N' to delete one line. '0' appends at EOF. "
+                "':' deletes the entire file (not an append). Passing `range` alone does NOT select "
+                'delete_and_insert — also set match_mode (otherwise old_content is required).',
             'occurrence':
-                "Optional 1-based index selecting WHICH match to replace when the pattern is found multiple times in exact mode (e.g., occurrence=2 replaces only the 2nd match). Use -1 to replace ALL occurrences in the file. Only used with match_mode='exact'; ignored for other modes. When omitted, a non-unique pattern errors as before.",
+                "Optional 1-based match index for match_mode='exact' (e.g. 2 = second match); "
+                '-1 = replace all. Omitted with multiple matches = error.',
             'justification':
-                'Why you need to edit this file'
+                'Why you need to edit this file.'
         }
     },
     're_indent': {
         'description': (
-            'Re-indents a specific block of code in a file. '
-            'It allows shifting, flattening, converting indentation between tabs and spaces, or adjusting base indentation.'
+            'Re-indent a block of code in a file: shift, flatten, or convert indentation, or adjust '
+            'the base indent.'
         ),
         'parameters': {
             'path':
-                "Path to the file, absolute or relative to the workspace root (e.g., 'src/main.py').",
+                'File path, absolute or relative to the workspace root.',
             'lines':
-                "Line range to re-indent, 1-based inclusive (e.g., '1:10', '5:', ':20').",
+                "1-based inclusive line range (e.g. '1:10', '5:', ':20').",
             'indent':
-                "Target indent unit size: number of spaces per indent level (for 'min'/'flat' modes), or tab width in columns (for 'convert' mode). For 'shift' mode: number of indent characters to add/remove per line — positive adds, negative removes; result clamped to no leading whitespace minimum.",
+                'Target indent width in spaces (min/flat modes), tab width in columns (convert), or '
+                'number of indent characters to add/remove (shift; negative removes).',
             'indent_type':
                 "Indentation character type: 'space' or 'tab'.",
             'mode':
-                "Optional: Re-alignment mode. Can be 'min' (default, trims to minimum indentation level then applies target indent while preserving relative hierarchy), 'shift' (adds or removes indent units from each line; positive adds, negative removes), 'flat' (flattens entire block to target indent), or 'convert' (converts between tabs and spaces using visual column alignment where 1 tab = indent spaces)."
+                "Optional: 'min' (default; trim to minimum indent, preserve relative hierarchy), "
+                "'shift' (add/remove indent units), 'flat' (flatten block to target indent), or "
+                "'convert' (tabs <-> spaces by visual column)."
         }
     },
     'list_dir': {
         'description': (
-            'List files and subdirectories in a directory. Supports glob filtering, recursive '
-            'traversal, and sorting. For anything beyond that (size/date filters, exclusions, '
-            'complex searches) use `shell_cmd` (e.g. `dir /s /b <pattern>` or `ls`).'
+            'List files and subdirectories with glob filtering, recursive traversal, and sorting. '
+            'Use shell_cmd for size/date filters, exclusions, or more complex queries.'
         ),
         'parameters': {
             'path':
@@ -705,122 +714,123 @@ TOOL_METADATA = {
             'max_depth':
                 'Maximum recursion depth when recursive; -1 = unlimited. Default: -1.',
             'files_only':
-                'Show only files (mutually exclusive with dirs_only). Default: false.',
+                'Only files (exclusive with dirs_only). Default: false.',
             'dirs_only':
-                'Show only directories (mutually exclusive with files_only). Default: false.',
+                'Only directories (exclusive with files_only). Default: false.',
             'sort_by':
                 "Sort order: 'name' (default), 'size', 'date', or 'type'.",
             'max_entries':
-                'Maximum entries to display before truncating. Default: 500.',
+                'Maximum entries before truncating. Default: 500.',
         }
     },
     'grep': {
-        'description': ('Search for a text pattern in files. Supports Python regex syntax. '
-                        'Smart case by default (case-insensitive unless the pattern contains uppercase letters); '
-                        'respects .gitignore/.ignore/.rgignore and skips VCS/build dirs by default; '
-                        'set ignore_vcs=false to also search gitignored files. '
-                        'Each result line is "path:LINE: content", where content is the raw file text — never '
-                        'indented or padded. With context>0 the matching line additionally carries a ">>>" marker '
-                        'directly before the content. When copying lines into edit_file (exact match), strip the '
-                        '"path:LINE: " prefix and any ">>>" marker; never add whitespace that is absent from the '
-                        'content, and prefer read_file when transcribing a large block. '
-                        'Very long lines (e.g. single-line JSONL log records) are abbreviated with a '
-                        '"[… line abbreviated: +N chars]" suffix so they cannot flood the result; use '
-                        'count_only=true for counts of those files, or read_logs/read_file with a '
-                        'range/offset to inspect one record.'
-                        " There is no dedicated glob tool — to match files by NAME pattern (not content), use `list_dir`'s `include` glob pattern (or `shell_cmd` for richer filters); `grep` matches by content."),
+        'description': ('Search file contents with Python regex. Smart case by default; honors '
+                        '.gitignore/.ignore/.rgignore and skips VCS/build dirs (ignore_vcs=false '
+                        'searches them too). Results are "path:LINE: content" — strip that prefix and '
+                        'any ">>>" match marker before reusing text in edit_file. Very long lines are '
+                        'abbreviated; use count_only=true for counts, or read_file/read_logs to '
+                        'inspect one record. There is no dedicated glob tool — to match files by NAME '
+                        '(not content), use list_dir include.'),
         'parameters': {
             'pattern':
-                'Text or regex pattern to search for (Python regex syntax)',
+                'Text or regex pattern to search for (Python regex syntax).',
             'path':
-                'Directory to search in, absolute or relative to the workspace root (default: ".")',
+                'Directory to search in, absolute or relative to the workspace root (default: ".").',
             'include':
-                'File glob pattern to include (e.g., "*.py", "*.md"). Default: "*"',
+                'File glob pattern to include (e.g. "*.py", "*.md"). Default: "*".',
             'exclude':
-                'File glob pattern to exclude (e.g., "*_test.py", "docs/*"). Default: ""',
+                'File glob pattern to exclude (e.g. "*_test.py", "docs/*"). Default: "".',
             'ignore_vcs':
-                'When True (default), honour .gitignore/.ignore/.rgignore and skip .git/ and other '
-                'VCS/build directories. Set False to search everything, including gitignored files.',
+                'When True (default), honor .gitignore/.ignore/.rgignore and skip VCS/build '
+                'directories. False searches everything, including gitignored files.',
             'context':
-                'Number of lines to show before/after each match (like -C N). Default: 0',
+                'Lines to show before/after each match (like -C N). Default: 0.',
             'smart_case':
-                'When True (default), case-insensitive unless the pattern contains uppercase letters. '
-                'Set False for always case-sensitive.',
+                'When True (default), case-insensitive unless the pattern has uppercase letters. '
+                'False = always case-sensitive.',
             'literal':
-                'When True, treat the pattern as a literal string (no regex interpretation). Useful for searching paths containing backslashes (e.g., Windows paths) or other regex metacharacters. Default: False.',
+                'Treat the pattern as a literal string (no regex). Useful for Windows paths and '
+                'other metacharacters. Default: False.',
             'count_only':
-                'When True, return per-file matching-line counts (plus a per-alternative breakdown for top-level "|" patterns) instead of the matched lines. Counts are matching lines (not submatch occurrences); totals are reported before any display cap. context is ignored in count mode. Use for count claims instead of shell counting (wc -l, find /c, grep -c). Default: False.'
+                'Return per-file matching-line counts (plus a per-alternative breakdown for top-level '
+                '"|" patterns) instead of the lines. Ignores context. Prefer over shell counting '
+                '(wc -l, grep -c). Default: False.'
         }
     },
     'delete_file': {
         'description': (
-            'Delete one or more files/directories. Each entry is moved to a backup folder so it can be restored if needed. '
-            'Entries you created in this session are auto-approved; any entry not owned by the current agent requires user approval.'),
+            'Delete one or more files/directories. Each entry is moved to a backup folder. '
+            'Entries you created in this session are auto-approved; others require user approval.'),
         'parameters': {
             'path':
-                "Path(s) to delete — a single string or a list of strings, absolute or relative to the workspace root (e.g., 'temp/scratch.py' or ['a.md', 'b.md']). A string is ONE path: do not comma-join several paths (\"a.md,b.md\" is rejected) — pass a list. At least one path is required.",
+                "Path or list of paths, absolute or relative to the workspace root (e.g. 'temp/scratch.py' "
+                "or ['a.md', 'b.md']). A string is ONE path — do not comma-join; pass a list. "
+                'At least one path is required.',
             'include':
-                'Optional glob pattern(s) restricting which entries are deleted. Applied within the '
-                'base directory of each path. A path is one target; a directory is expanded and only '
-                'matching files (and directories, when a name filter is given) are deleted. '
-                "Single pattern or comma-separated ('*.md' or '*.py,*.js'); '**' is not supported.",
+                "Optional glob(s) restricting which entries are deleted, applied within each path's base "
+                'directory. A directory is expanded; only matching files (and directories, when a name '
+                "filter is given) are deleted. Single or comma-separated pattern ('*.md' or '*.py,*.js'); "
+                "'**' is not supported.",
             'justification':
-                'Why you need to delete these file(s)'
+                'Why you need to delete these file(s).'
         }
     },
     'copy_file': {
         'description':
-            ('Copy a file or directory to a new location. If the destination already exists, '
-             'a timestamped backup is created before overwriting. This is auto-approved if the destination is new. '
-             'You become the owner of the copied file, allowing you to edit it freely without user approval.'),
+            ('Copy a file or directory. An existing destination is backed up first. New destinations are '
+             'auto-approved; you become owner of the copy, so you can edit it without approval.'),
         'parameters': {
-            'source': "Path to the source file/directory, absolute or relative to the workspace root (e.g., 'src/old.py')",
-            'destination': "Path to the destination, absolute or relative to the workspace root (e.g., 'src/new.py')"
+            'source': 'Source path, absolute or relative to the workspace root.',
+            'destination': 'Destination path, absolute or relative to the workspace root.'
         }
     },
     'code_interpreter': {
         'description': (
-            'Python code sandbox (Docker-based). The workspace and extra paths are mounted, exact mapping can be found by using system_info tool; workspace relative paths work directly. '
-            'Use for quick snippets; for longer code, write .py files via file tools and import them here. '
-            'To reach host services, use "host.docker.internal" instead of "localhost". '
-            'NOTE: the container clock is UTC — file mtimes and datetime.now() inside the sandbox are UTC, not host-local. '
-            'Check system_info for the host timezone offset before comparing timestamps.'),
+            'Python sandbox in Docker. The workspace and extra paths are mounted (see system_info for '
+            'host↔container paths); workspace-relative paths work directly. Use for quick snippets; write '
+            'longer code to .py files and import it. Reach host services via "host.docker.internal".'),
         'parameters': {
             'code':
-                'The Python code to execute.',
+                'Python code to execute.',
             'fix_paths':
-                'Auto-translate Windows host paths to Docker container paths. Default: true. Set to false to disable.',
+                'Auto-translate Windows host path literals to container paths. Default: true.',
             'fresh':
-                'Force a fresh kernel with a new container, discarding all existing state. This will terminate any existing container shared by agents in this session. Default: false. Use when you need a clean environment.',
+                'Force a fresh kernel/container, discarding existing state (terminates the container '
+                'shared by this session\'s agents). Default: false.',
             'idle_timeout':
-                'Seconds of no output before the kernel is killed. Default: 30. Raise for code that runs silently (blocking I/O, big-file parse, subprocess). Silence limit, it is NOT a wall-clock.',
+                'Seconds without output before the kernel is killed (silence limit, not wall-clock). '
+                'Default: 30. Raise for silent long-running code.',
         }
     },
     'shell_cmd': {
         'description': (
-            'Execute a shell command on the host system. DO NOT USE shell_cmd if there are other tools that can accomplish the same task; it requires an expensive security/user approval. '
-            'Execution mode auto/sync/async/safe — see execution_mode param. '
-            'In async mode a tool_id is returned immediately and the final result is delivered automatically when done; manage it with special commands via that tool_id. '
-            'Special commands (no justification required): __help (list auto-approved commands), __wait, __status, __kill, __ctrl_c, __heartbeat=N. '
-            'WARNING: DO NOT use async shell_cmd with file redirects, pipes or filters because its a pointless waste of turns if you do. '
-            'WARNING: Use `safe` mode when running programs or tests that require a lot of free RAM/VRAM (like loading LLMs), check in advance if the system is overloaded. '
-            'On Windows hosts the shell is cmd.exe — POSIX tools (grep, awk, sed) and PowerShell cmdlets (Select-String, etc.) are NOT available; use findstr, or a Python snippet / the grep/read_file tools, or invoke powershell -Command "..." to get PowerShell syntax.'
+            'Execute a shell command on the host. Prefer a dedicated tool when one exists — this '
+            'requires security/user approval. execution_mode: auto (default; background if timeout > 60s, '
+            'else blocking), sync, async, safe. Async returns a tool_id immediately and delivers the '
+            'result later; control it with __help / __wait / __status / __kill / __ctrl_c / __heartbeat=N '
+            '(no justification required). Do not use async for redirects, pipes, or filters — use sync. '
+            'For GPU/RAM-heavy commands use safe mode and check system load first. On Windows the shell is '
+            'cmd.exe: no grep/ls/wc or PowerShell cmdlets — use findstr, Python, or powershell -Command.'
         ),
         'parameters': {
             'command':
-                'The exact shell command to execute. In async mode with an existing tool_id, use special commands: __kill (terminate), __wait (waits to next heartbeat + output),  __status (immediate status check), __heartbeat=N (set new heartbeat interval in seconds), __ctrl_c (send interrupt signal). Any other text is sent as stdin input to the running process — this is NOT a shell command and should not be validated as one.',
+                'The command. With an async tool_id, use __kill, __wait, __status, __heartbeat=N, or '
+                '__ctrl_c; any other text is sent as stdin to the running process.',
             'justification':
-                'REQUIRED (except the special commands listed in the tool description): why you need to execute this command.',
+                'Required (except the special commands): why you need this command.',
             'cwd':
                 'Optional working directory, absolute or relative to the workspace root.',
             'timeout':
-                'Timeout in seconds. With default auto mode, values over 60s run in the background. Default: 30s.',
+                'Timeout in seconds. In auto mode, values over 60s run in the background. Default: 30.',
             'execution_mode':
-                '"auto" (default) = background if timeout>60s else blocking; "sync" = always blocking; "async" = always background with heartbeat updates; "safe" = same as sync but automatically frees local model RAM/VRAM around the command — use it for GPU/memory-heavy commands; null ≡ auto.',
+                '"auto" (default) = background if timeout>60s else blocking; "sync" = always blocking; '
+                '"async" = always background with heartbeat updates; "safe" = sync but frees local model '
+                'RAM/VRAM around the command (use for GPU/memory-heavy work); null ≡ auto.',
             'heartbeat_interval':
-                'Seconds between heartbeat output updates (-1 means only notify on completion, 0 or positive = periodic heartbeats). Only effective in async execution. Default: -1.',
+                'Seconds between heartbeat output updates (-1 = only notify on completion; 0 or positive = '
+                'periodic). Only effective in async mode. Default: -1.',
             'tool_id':
-                'Reference an existing running shell by its tool_id to send input, update settings, or kill it. Returned in the initial response when launching in async mode.'
+                'Reference an existing async run by tool_id to send input, update settings, or kill it.'
         }
     },
     'system_info': {
@@ -828,9 +838,7 @@ TOOL_METADATA = {
             'Returns a live summary of the host and AgentCascade: OS / time / timezone, '
             'host resources (CPU, RAM, per-GPU VRAM), the AC server version + address, '
             'the LLM endpoint + model, available MCP servers and tools, workspace mount paths '
-            '(host → Docker), and per-session stats (context usage, turn, budget/cost, cache pool). '
-            'Use it when a path works on the host but fails inside a Docker container — '
-            'the output shows exactly where each folder is mounted.'),
+            '(host → Docker), and per-session stats (context usage, turn, budget/cost, cache pool).'),
         'parameters': {
             'help':
                 'Optional. Instead of the live summary, return a reference section about the '
@@ -856,10 +864,11 @@ TOOL_METADATA = {
                 ("1-based inclusive entry range, e.g. '1:10', '5:', ':20', '-1' (last). Default: last 20 "
                  'entries (or last 20 matches when `filter` is set). Entry index is not the physical line.'),
             'mode':
-                "'trim_tools' (default) truncates tool outputs only; 'trim_all' truncates every string; "
-                "'none' disables truncation.",
+                'Truncation mode: "trim_tools" (default) truncates tool outputs only; "trim_all" '
+                'truncates every string; "none" disables truncation. Not the output format.',
             'format':
-                "'simple' (default) human-readable; 'raw' original JSON lines with L<n>/E<n> prefixes.",
+                'Rendering: "simple" (default) human-readable; "raw" original JSON lines with '
+                'L<n>/E<n> prefixes. Not the truncation mode.',
             'filter':
                 ('Keep entries containing this text (whole entry, pre-truncation). Literal '
                  'case-insensitive substring; regex if it contains metacharacters (an invalid pattern '
@@ -879,45 +888,45 @@ TOOL_METADATA = {
         }
     },
     'image_gen': {
-        'description': ('⚠ DEPRECATED — use media_gen instead, which supports image/video/music/TTS with an '
-                        'explicit backend selector (run media_gen with prompt=__help to list options). '
-                        'This tool still works and is kept for backward compatibility. '
-                        'Generate an image from a text prompt (via ComfyUI or the local '
-                        'stable-diffusion.cpp backend), or render SVG code to an image.'),
+        'description': ('DEPRECATED — use media_gen (prompt="__help" lists backends). Generate an image '
+                        'from text (ComfyUI or stable-diffusion.cpp) or render SVG code.'),
         'parameters': {
-            'prompt': 'Text prompt for image generation, or SVG code to render to an image.',
-            'negative_prompt': 'Negative prompt to exclude elements (image backends).',
-            'workflow': 'Full path to a ComfyUI workflow JSON file. Omit to use the default from settings.',
+            'prompt': 'Text prompt, or SVG code to render.',
+            'negative_prompt': 'Elements to exclude (image backends).',
+            'workflow': 'ComfyUI workflow JSON path. Omit for the settings default.',
             'width': 'Output width in pixels (overrides workflow default).',
             'height': 'Output height in pixels (overrides workflow default).',
-            'seed': 'Random seed for reproducibility (random if omitted).',
-            'input_image': 'Optional local image file path to use as reference or for editing in ComfyUI workflows (single LoadImage node). Not used for SVG rendering.',
-            'sdcpp_config': 'sdcpp model config filename stem (e.g. "z_image_turbo"); a full .json path is also accepted. Omit to use the default from settings. (sdcpp backend only).',
-            'guidance': 'Guidance scale. sdcpp: overrides the config-file value (fallback 7.0). ComfyUI: optionally overrides cfg on KSampler nodes (no-op if none). Omit to use the default.',
-            'steps': 'Diffusion steps. sdcpp: overrides the config-file value (fallback 20). ComfyUI: optionally overrides steps on KSampler nodes (no-op if none). Lower = faster.'
+            'seed': 'Random seed; random if omitted.',
+            'input_image': 'Local image for reference/editing in ComfyUI workflows. Not used for SVG.',
+            'sdcpp_config': 'sdcpp model config stem or .json path. Omit for the settings default.',
+            'guidance': 'Guidance scale; overrides config (sdcpp) or KSampler cfg (ComfyUI). Omit for default.',
+            'steps': 'Diffusion steps; overrides config (sdcpp) or KSampler steps (ComfyUI). Lower = faster.'
         }
     },
     'media_gen': {
         'description': (
-            'Generate image / video / audio via an explicit backend. '
-            'backend is REQUIRED. '
-            'Handles VRAM management automatically. '
-            "Pass prompt='__help' (no other args) to list every backend, its configs, and exact params. "
-            'Pass prompts=[...] and/or variations=N to generate several outputs in one call '
-            '(seeds increment from overrides.seed, or from a random base); every output is '
-            'labelled with its prompt+seed. '
-            'media_type is NOT a parameter — it is derived from the backend/workflow.'
+            'Generate image/video/audio through an explicit backend (backend is required; media_type is '
+            'derived from it). VRAM is managed automatically. prompt="__help" lists backends, configs, and '
+            'params. prompts=[...] and/or variations=N batch multiple outputs (serial, single VRAM swap, '
+            'capped by MEDIA_GEN_MAX_BATCH).'
         ),
         'parameters': {
-            'prompt': 'Text prompt for generation (or the text to speak for TTS). Use instead of prompts, not both.',
-            'prompts': 'Array of prompts, each rendered once (cross-product with variations; N x K outputs total). Use instead of prompt (passing both is an error). Runs serially, one backend invocation at a time, under a single VRAM swap; capped by MEDIA_GEN_MAX_BATCH.',
-            'variations': 'K takes per prompt with incremental seeds: one contiguous run across all outputs, starting at overrides.seed (or one random base when absent). Must be >= 1. On seedless backends (e.g. kobold_tts) you still get K takes, labelled take=k/K instead of a seed.',
-            'backend': 'REQUIRED for generation. Backend id: see __help (backend names are listed there). No AUTO — you must name the backend. Omit only for the __help command.',
-            'config': "Config name (filename stem) or full .json path; everything else is derived from it. Omit to use the backend's configured default. See __help for the exact config stems each backend accepts.",
-            'negative_prompt': 'Negative prompt to exclude elements (image backends).',
-            'reference_file': 'Reference/edit image for image-edit & i2v video first-frame; reference audio for TTS voice-cloning (optional for Chatterbox — defaults to the configured default_voice). NOT supported by the sdcpp backend (image-only, no LoadImage) — use comfyui for edits.',
-            'media_size': 'Generalized size. Backend picks the fields it uses: image→width/height; video→width/height/duration/fps; audio→duration.',
-            'overrides': 'Scalar overrides merged over the loaded config (e.g. seed, steps, guidance). For MUSIC (YuE2 audio) pass overrides.style and overrides.lyrics — the prompt alone only sets style; lyrics is dropped if omitted. For AUDIO output format pass overrides.format ("mp3" | "wav"; acemusic also accepts "flac") — TTS backends default to mp3, set format="wav" for lossless.',
+            'prompt': 'Text prompt (or text to speak for TTS). Use instead of prompts.',
+            'prompts': 'Array of prompts, each rendered once (cross-product with variations). Use instead of '
+                       'prompt. Serial, single VRAM swap, capped by MEDIA_GEN_MAX_BATCH.',
+            'variations': 'Takes per prompt with incremental seeds (from overrides.seed or one random base). '
+                          'Must be >= 1. Seedless backends label takes as take=k/K.',
+            'backend': 'Required for generation; see __help. No AUTO. Omit only for __help.',
+            'config': "Config name (filename stem) or .json path. Omit for the backend's default. "
+                      'See __help for accepted stems.',
+            'negative_prompt': 'Elements to exclude (image backends).',
+            'reference_file': 'Reference/edit image (image-edit, i2v first frame) or voice-cloning audio '
+                              '(optional for Chatterbox). Not supported by sdcpp — use comfyui for edits.',
+            'media_size': 'Generalized size; backend picks fields: image -> width/height, video -> '
+                          'width/height/duration/fps, audio -> duration.',
+            'overrides': 'Scalar config overrides (e.g. seed, steps, guidance). Music: set overrides.style and '
+                         'overrides.lyrics (lyrics dropped if omitted). Audio: overrides.format ("mp3" | "wav"; '
+                         "acemusic also accepts 'flac').",
         }
     },
     'web_search': {
@@ -933,13 +942,13 @@ TOOL_METADATA = {
         }
     },
     'web_extractor': {
-        'description': ('Get content of one webpage. Image URLs found in the page are included inline as '
-                        'markdown ![alt](url) entries in reading order, so they can be viewed with view_image.'),
+        'description': ('Get the content of one webpage. Image URLs are included inline as markdown '
+                        '![alt](url) in reading order, so they can be viewed with view_image. May fail '
+                        'on blocked, JS-only, or 404 pages.'),
         'parameters': {
             'url':
-                'The webpage url.',
-            'extract_images': ('Whether to include image URLs found in the page as inline markdown '
-                               '![alt](url) entries (default: true). Set false to get text only.')
+                'The webpage URL.',
+            'extract_images': ('Include image URLs as inline markdown (default: true). Set false for text only.')
         }
     },
     'retrieval': {
@@ -963,29 +972,31 @@ TOOL_METADATA = {
                 'type':
                     'string',
                 'description':
-                    'The class of agent to call (e.g. "coder", "researcher"). Required only when starting a NEW instance; when instance_name already exists its own class is used, so you may omit this (if given, it must match the existing instance).'
+                    'Agent class (e.g. "coder", "researcher"). You MUST pass it when starting a NEW '
+                    'instance (there is no default). When instance_name already exists its own class is '
+                    'used, so you may omit it (if given, it must match the existing instance).'
             },
             'instance_name': {
                 'type':
                     'string',
                 'description':
-                    'A unique name for this agent instance. If this name exists, the existing session is continued regardless of agent_class.'
+                    'Unique instance name. If it exists, the existing session continues regardless of agent_class.'
             },
             'task': {
                 'type': 'string',
-                'description': 'The task or question to delegate'
+                'description': 'The task or question to delegate.'
             },
             'context': {
                 'type':
                     'string',
                 'description':
-                    'Optional background context for the agent instance, useful for the auto skill allocator to match relevant skills.'
+                    'Optional background context; helps the skill allocator match relevant skills.'
             },
             'log_file': {
                 'type':
                     'string',
                 'description':
-                    'Path to a JSONL log file to restore the agent session from before starting. Only use for resuming old sessions. If provided and the instance_name does not already exist in the pool, the session will be loaded from this log file.'
+                    'Optional JSONL log path to restore an old session before starting.'
             },
             'max_turns': {
                 'type':
@@ -993,7 +1004,7 @@ TOOL_METADATA = {
                 'minimum':
                     1,
                 'description':
-                    'Optional turn limit for sub-agent execution. If omitted, defaults to caller\'s limit. Useful for short tasks requiring strict budget control. The sub-agent will be informed of its turn budget via context.'
+                    'Optional turn limit for the sub-agent. Defaults to the caller\'s limit.'
             },
             'token_budget': {
                 'type':
@@ -1001,7 +1012,7 @@ TOOL_METADATA = {
                 'minimum':
                     1,
                 'description':
-                    'Optional token budget (generated tokens) for sub-agent execution. Additive to max_turns; only honored when agent budgeting is enabled. If omitted, defaults to caller\'s budget. The sub-agent runs in tokens mode and is warned at 50%/90% and at the cap.'
+                    'Optional generated-token budget (only when agent budgeting is enabled). Defaults to the caller\'s budget.'
             },
             'load_skill': {
                 'oneOf': [{
@@ -1023,27 +1034,29 @@ TOOL_METADATA = {
                     'description': 'Omit skill loading (same as "NONE").'
                 }],
                 'description':
-                    'Controls which specialized skills are loaded for this agent call. Must be a real JSON array of skill names (e.g. ["skill-a", "skill-b"]), or one of the strings "AUTO" / "NONE", or omitted. Do NOT pass a string representation of an array like "[\\"skill-a\\"]". Use scan_skills to discover available skills.'
+                    'Skill names to load, "AUTO" (match from task/context), "NONE", or omit (same as '
+                    '"NONE"). Pass a real JSON array, not a stringified one. Discover skills with scan_skills.'
             },
             'expect': {
                 'type':
                     'string',
                 'description':
-                    'Optional agent class name (e.g. "coder") whose output contract to validate against. When provided, the sub-agent\'s final response is validated against that class\'s output schema; on failure, one bounded re-prompt is issued. Omit for normal free-text behavior (no change).'
+                    'Optional agent class whose output contract validates the sub-agent\'s final response; '
+                    'one bounded re-prompt on failure. Omit for free text.'
             },
         },
         'required': ['instance_name', 'task'],
     },
     'call_cli_agent': {
         'description': (
-            'Run ONE external AI coding CLI (Claude Code, opencode, Google Antigravity, or GitHub Copilot) EXACTLY once as a '
-            'one-shot Docker container and return its stdout. The CLI is spawned with its own account/credential '
-            'store — it does NOT inherit AgentCascade\'s LLM keys. Output is external and therefore untrusted: it is '
-            'trust-wrapped automatically. This is a bounded, single-turn "run and capture" call — NOT a conversational '
-            'sub-agent like call_agent (no slot/KV, no multi-turn). The container is hard-killed on timeout. '
-            'Use this for difficult tasks when regular agents fail to deliver satisfying results, it uses expensive frontier models that are often rate/token limited. '
-            'Calls to the same harness are spaced at least cli_agent_rate_limit_seconds apart (default 5s) to avoid provider ban heuristics: a burst of calls queues and still runs in order, so do not fire duplicates to "retry". '
-            'Avoid using when handling sensitive data containing user info or anything that might trip their security guardrails. '
+            'Run one external AI coding CLI (Claude Code, opencode, Antigravity, Copilot) once in a '
+            'one-shot Docker container and return its stdout. Uses the CLI\'s own credentials, not AC\'s '
+            'keys. Output is untrusted and trust-wrapped. Single-turn run-and-capture — not a '
+            'conversational sub-agent (no slot/KV, no multi-turn); the container is hard-killed on '
+            'timeout. Use for hard tasks that regular agents cannot solve; frontier models are expensive '
+            'and rate-limited. Same-harness calls are spaced by cli_agent_rate_limit_seconds (default 5s) '
+            'and queue in order — do not fire duplicates to retry. Avoid sensitive user data that may '
+            'trip provider guardrails.'
         ),
         'parameters': {
             'harness': {
@@ -1051,23 +1064,26 @@ TOOL_METADATA = {
                     'string',
                 'enum': ['claude_code', 'opencode', 'antigravity', 'copilot'],
                 'description':
-                    'Which external AI coding CLI to run: claude_code (claude -p), opencode (opencode run), antigravity (agy -p), or copilot (copilot -p).'
+                    'External CLI to run: claude_code (claude -p), opencode (opencode run), antigravity (agy -p), or copilot (copilot -p).'
             },
             'task': {
                 'type': 'string',
-                'description': 'The prompt handed to the CLI as a single one-shot task (no shell metacharacter risk).'
+                'description': 'The one-shot prompt handed to the CLI.'
             },
             'workspace': {
                 'type':
                     'string',
                 'description':
-                    'Primary host path the CLI runs in (mounted read-write at /workspace and used as the working directory). Must be the agent\'s default workspace or one of its extra read-write paths — a read-only path or any path outside the agent\'s allowed base is rejected. Defaults to the caller\'s default workspace. Use extra_paths to mount additional dirs.'
+                    'Primary host path to run in (mounted RW at /workspace and used as cwd). Must be the '
+                    'agent\'s default workspace or an extra RW path; anything else is rejected. Defaults '
+                    'to the caller\'s workspace.'
             },
             'extra_paths': {
                 'type': 'array',
                 'items': {'type': 'string'},
                 'description':
-                    'Optional additional host dirs to mount read-write alongside the primary workspace, at /extra_1, /extra_2, … (1-based, in the order given). Each must be the agent\'s default workspace or one of its extra read-write paths — a read-only path or any path outside the agent\'s allowed base is rejected per path. An entry equal to the primary workspace is ignored; omit for the default single-mount behavior.'
+                    'Optional extra RW host dirs, mounted at /extra_1, /extra_2, … Each must be the '
+                    'agent\'s default workspace or an extra RW path; duplicates of the primary are ignored.'
             },
             'timeout': {
                 'type':
@@ -1075,19 +1091,22 @@ TOOL_METADATA = {
                 'minimum':
                     1,
                 'description':
-                    'Hard wall-clock cap in seconds; the container + its whole process tree is killed if exceeded. Defaults to 30 minutes (pool settings cli_agent_timeout); pass a larger value to extend for long-running tasks.'
+                    'Hard wall-clock cap in seconds; kills the container and its process tree. Default: '
+                    'cli_agent_timeout (30 min).'
             },
             'status': {
                 'type':
                     'boolean',
                 'description':
-                    'True to introspect every harness instead of running one: returns per-harness {enabled, key_configured, image_present, quota_available, model}. When true, harness/task are ignored and no container spawns.'
+                    'true = return per-harness readiness {enabled, key_configured, image_present, '
+                    'quota_available, model}; harness/task are ignored and nothing spawns.'
             },
             'model': {
                 'type':
                     'string',
                 'description':
-                    'Optional model to request from the CLI. Falls back to the pool\'s per-harness cli_agent_models default; if neither is set the CLI uses its own default. Harnesses without a documented model flag ignore it.'
+                    'Optional model for the CLI. Falls back to the pool\'s per-harness cli_agent_models '
+                    'default, then the CLI\'s own default. Ignored by harnesses without a model flag.'
             },
             'execution_mode': {
                 'type':
@@ -1096,13 +1115,16 @@ TOOL_METADATA = {
                 'default':
                     'async',
                 'description':
-                    '"async" (default) launches the container in the background and returns immediately with a Tool ID; the completion is delivered later, and you can check it with call_cli_agent(tool_id=N, execution_mode="async", task="__status") or kill it with task="__kill". "sync" blocks and returns the CLI output inline (pass it to run in the foreground). Async runs notify on completion only (no heartbeats).'
+                    '"async" (default) launches in the background and returns a Tool ID; completion is '
+                    'delivered later. "sync" blocks and returns the output inline. Async notifies on '
+                    'completion only.'
             },
             'tool_id': {
                 'type':
                     'integer',
                 'description':
-                    'With execution_mode="async": the Tool ID of a previously-launched background run. Pass task="__status" to get its status/output or task="__kill" to terminate it. Omit to launch a new run.'
+                    'With execution_mode="async": a previously launched run. task="__status" checks '
+                    'status/output; task="__kill" terminates. Omit to launch.'
             },
         },
         'required': [],
@@ -1118,16 +1140,16 @@ TOOL_METADATA = {
         # schema (additionalProperties:false) forces the fields.
     },
     'dismiss_agent': {
-        'description': ("End a sub-agent instance's current task and clear its conversation context. "
-                        "Use when you're done with a sub-agent and don't need its context anymore."),
+        'description': ("End a sub-agent's current task and clear its conversation context. Use when you "
+                        'no longer need the sub-agent.'),
         'parameters': {
             'instance_name': {
                 'type': 'string',
-                'description': 'Name of the sub-agent instance to dismiss (optional if all_idle is true)'
+                'description': 'Instance to dismiss (optional when all_idle is true).'
             },
             'all_idle': {
                 'type': 'boolean',
-                'description': 'If true, dismiss all sub-agents that are currently IDLE. Default: false.'
+                'description': 'Dismiss all IDLE sub-agents. Default: false.'
             },
         },
         'required': [],  # lenient: both params optional (all_idle=true works alone)
@@ -1140,49 +1162,41 @@ TOOL_METADATA = {
         'parameters': {}
     },
     'send_message': {
-        'description': ('Send an async message to another running agent or the user. '
-                        'Delivered on the recipient\'s next turn without interrupting either party. '
-                        'Fails if the destination is not actively running. '
-                        'When destination is \'user\' and the message contains image/audio file paths '
-                        '(absolute local paths, or ![image](path) / ![audio](path)), the Telegram bridge '
-                        'delivers them as media attachments; the browser/WS path shows them as plain text links.'),
+        'description': ('Send an async message to another running agent or the user, delivered on the '
+                        "recipient's next turn without interrupting either party. Fails if the destination "
+                        "is not running. For destination 'user', image/audio paths (absolute or "
+                        '![image](path)) are delivered as media attachments by the Telegram bridge; the '
+                        'browser/WS path shows plain links.'),
         'parameters': {
             'destination':
-                ("Target of the message. 'user' means the HUMAN end-user (the person running Agent Cascade) — "
-                 'use it ONLY to reach the human, NEVER to reach the orchestrator/supervisor. To message your '
-                 'SUPERVISOR (the parent/orchestrator agent that delegated this task to you; its name appears in '
-                 "the \"Context: This is a message from {caller}.\" prefix of your task), pass that agent's exact instance "
-                 "name. To message a peer/sibling agent, pass its exact instance name (e.g., 'worker1')."),
+                ("'user' = the human end-user (never the orchestrator). To message your supervisor, pass "
+                 "its exact instance name (from the \"Context: This is a message from {caller}.\" prefix of "
+                 'your task). Peers/siblings: exact instance name.'),
             'message': 'The message content to send.',
-            'payload': 'Optional structured payload (JSON object) to attach alongside the text message. '
-                       'The receiving agent sees both the text and the payload. Omit for text-only delivery.'
+            'payload': 'Optional structured payload (JSON object) attached alongside the text. Omit for '
+                       'text-only delivery.'
         }
     },
     'compress_context': {
         'description': (
-            'Summarize the oldest part of the conversation history to free up context space. '
-            'A fraction of history is replaced by a concise summary. Only use before starting a new task if context is tight.'),
+            'Summarize the oldest part of the conversation to free context. Use only before starting a '
+            'new task when context is tight.'),
         'parameters': {
             'fraction':
-                'The fraction of history to summarize (e.g. 0.5 for 50%). Max 1.0.',
+                'Fraction of history to summarize (e.g. 0.5 for 50%). Max 1.0.',
             'mode':
                 "Compression mode: 'auto' (default) or 'manual'.",
             'summary_text':
-                'Your own summary of the conversation history portion that will be trimmed out. Required when mode=manual.',
+                'Your own summary of the history portion that will be trimmed out. Required when mode=manual.',
             'force':
                 'Bypass validation guards (e.g., minimum message count). Used for critical threshold compression.'
         }
     },
     'calculate': {
-        'description': ('Evaluates a mathematical expression and returns the result. '
-                        'Supports basic arithmetic (+, -, *, /, ^), trigonometry (sin, cos, tan), '
-                        'logarithms (log, ln), constants like pi and e, random number generation '
-                        '(random(), randint(a, b), uniform(a, b)), numeric builtins '
-                        '(abs, round, min, max, pow, int, float, bool, len, sum, divmod, trunc, floor, ceil), '
-                        'and list/sequence expressions.'
-                        ' Accepts a single expression only — not a `;`-separated or newline-separated statement block; '
-                        'for multi-step derivations inline the sub-expressions or wrap them in a lambda, '
-                        'e.g. (lambda D: [D, D * 2])(521.0).'),
+        'description': ('Evaluate a mathematical expression: arithmetic (+, -, *, /, ^), trig, log/ln, '
+                        'constants pi/e, random helpers, numeric builtins, and list expressions. One '
+                        "expression only — no ';' or newline blocks; inline sub-expressions or use a "
+                        'lambda, e.g. (lambda D: [D, D * 2])(521.0).'),
         'parameters': {
             'expression': 'The mathematical expression to evaluate (e.g., "sin(pi/2) + randint(1, 10)").'
         }
@@ -1225,76 +1239,71 @@ TOOL_METADATA = {
     },
     'forget_last': {
         'description':
-            ('Retroactively truncate the output of the last N tool call responses in the active conversation history. '
-             'Each truncated response is shortened to a configured maximum length, with a marker indicating truncation. '
-             'Responses already short enough are skipped. An optional justification appends a reason to the truncation marker. '
-             'This frees up context space without losing the fact that the tool was called. '
-             'Affects both the in-memory pool and the log file.'),
+            ('Retroactively truncate the output of the last N tool responses in the active conversation '
+             '(and the log file). Each response is shortened to a configured maximum with a truncation '
+             'marker; responses already short enough are skipped. An optional justification is appended '
+             'to the marker. Frees context without losing the fact that the tool was called.'),
         'parameters': {
             'count':
-                'Number of recent tool call responses to truncate. Counts backwards from the most recent function result, skipping non-function messages. Default: 1.',
+                'Number of recent tool responses to truncate, counting backwards and skipping non-function '
+                'messages. Default: 1.',
             'justification':
-                'Optional reason for truncation. Appended to the truncation marker for context awareness.',
+                'Optional reason for truncation; appended to the truncation marker.',
         }
     },
     'syntax_check': {
-        'description': ('Check a file for syntax errors without executing it. '
-                        'Auto-detects the language from the file extension and applies the '
-                        'appropriate syntax checker. Works with Python, JavaScript, TypeScript, '
-                        'JSON, YAML, TOML, XML, HTML, CSS, C, C++, C#, Java, Go, Rust, and more. '
-                        'Returns "Valid (<language>)" or a detailed error message. '
-                        'C/C++ results are heuristic/advisory when no C++ compiler is available on the host.'),
+        'description': ('Check a file for syntax errors without executing it. Auto-detects the language '
+                        'from the extension and applies the appropriate checker. Returns "Valid '
+                        '(<language>)" or a detailed error. C/C++ results are advisory when no compiler is '
+                        'available.'),
         'parameters': {
             'path': 'Path to the file to check, absolute or relative to the workspace root.',
             'force_as': 'Optional. Override extension-based language detection with a known '
                         'language name, e.g. "typescript" to check a .js file as TypeScript, or '
-                        '"python" for a file with no/unrecognized extension. The forced language '
-                        'always wins over the extension. If omitted, the language is auto-detected '
-                        'from the extension. An invalid value returns an error listing all '
-                        'supported languages.'
+                        '"python" for a file with no/unrecognized extension.'
         }
     },
     'scan_skills': {
-        'description': ('Scan registered skills and return matching skills with relevance scores. '
-                        'Use this to discover which skills are available before calling call_agent with load_skill. '
-                        'Returns skill names, descriptions, match scores, and quality ratings for the given query. '
-                        'Pass a skill name via `preview` (or as a single-word query) to get its full raw text.'),
+        'description': ('Scan registered skills and return matches with relevance scores. Use to discover '
+                        'skills before call_agent(load_skill=...). Pass a skill name via `preview` (or as a '
+                        'single-word query) to get its full raw text.'),
         'parameters': {
             'query':
-                'Search query or task description to match against available skills. Leave empty to list all registered skills.',
+                'Search query or task description. Empty = list all registered skills.',
             'active':
-                'If true, restrict the no-query listing to ACTIVE skills only (exclude disabled/inactive ones). Default: false — the default listing includes disabled/inactive skills, each marked with an " (inactive)" suffix.',
+                'If true, the no-query listing includes ACTIVE skills only. Default: false — disabled/'
+                'inactive skills are included and marked with an " (inactive)" suffix.',
             'preview':
-                'Skill name to preview. When provided, returns the full raw text of that skill\'s SKILL.md file in a code block — useful for anchoring when updating an existing skill. Overrides query/listing behavior.'
+                'Skill name to preview: returns the full raw SKILL.md text in a code block. Overrides '
+                'query/listing.'
         }
     },
     'propose_skill': {
-        'description': ('Propose a new reusable skill for future tasks, or rate an existing one. '
-                        '`name` is always required. To CREATE/UPDATE: provide `name` plus the full '
-                        'SKILL.md content (YAML frontmatter + body); if the name already exists this is '
-                        'an update (patch version auto-incremented). To RATE ONLY (no content change): '
-                        'provide just `name` and `rating` — no skill_content needed and no approval is '
-                        'requested, because rating is not a content modification.'),
+        'description': ('Propose a new reusable skill, update an existing one, or rate one. `name` is '
+                        'always required. Create/update: `name` + full SKILL.md content (YAML frontmatter '
+                        '+ body); an existing name is updated (patch version auto-incremented). Rating '
+                        'only: `name` + `rating`, no content and no approval.'),
         'parameters': {
             'name':
-                'REQUIRED. The skill name (snake_case). For new skills it becomes the registered name; for existing names with content it targets an update; with `rating` and no content it records a rating for that skill.',
+                'REQUIRED. Skill name (snake_case). New name = create; existing name + content = update; '
+                'existing name + rating only = record a rating.',
             'skill_content':
-                'Full SKILL.md content including YAML frontmatter (name, description, triggers) and markdown body. Required for creating/updating a skill; omit for rating-only.',
+                'Full SKILL.md content (YAML frontmatter + body). Required to create/update; omit for '
+                'rating-only.',
             'justification':
-                'Why this skill is needed. Required for creating/updating a skill; optional for rating-only.',
+                'REQUIRED whenever skill_content is provided. Why this skill is needed.',
             'rating': {
                 'type': 'number',
                 'minimum': 0,
                 'maximum': 10,
-                'description': 'Optional quality rating (0-10) for an existing skill. Use with `name` for rating-only mode, or alongside `skill_content` to record a rating after registration/update.'
+                'description': 'Optional quality rating 0-10 for an existing skill. Use alone with `name`, '
+                               'or with content after registration/update.'
             },
         }
     },
     'load_skill': {
-        'description': ('Load registered skill instructions into your current context at runtime. '
-                        'Use this when you need specialized expertise for your task. '
-                        'Takes one or more skill names and injects their full instructions as guidelines. '
-                        'Loading a skill that is currently disabled re-activates it; the re-enable is '
+        'description': ('Load registered skill instructions into your current context. Use when you need '
+                        'specialized expertise. Loading a disabled skill re-activates it; the re-enable is '
                         'reported in the output.'),
         'parameters': {
             'skill_names': {
