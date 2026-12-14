@@ -15,11 +15,7 @@ class CodeMap(BaseTool):
     description = TOOL_METADATA['code_map']['description']
     parameters = tool_params(
         properties={
-            'path': {**PATH_PROP, 'description': TOOL_METADATA['code_map']['parameters']['path']},
-            'force_as': {
-                'type': 'string',
-                'description': TOOL_METADATA['code_map']['parameters']['force_as']
-            }
+            'path': {**PATH_PROP, 'description': TOOL_METADATA['code_map']['parameters']['path']}
         },
         required=['path'],
     )

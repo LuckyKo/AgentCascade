@@ -645,11 +645,7 @@ class SyntaxCheck(BaseTool):
     description = TOOL_METADATA['syntax_check']['description']
     parameters = tool_params(
         properties={
-            'path': {**PATH_PROP, 'description': TOOL_METADATA['syntax_check']['parameters']['path']},
-            'force_as': {
-                'type': 'string',
-                'description': TOOL_METADATA['syntax_check']['parameters']['force_as']
-            }
+            'path': {**PATH_PROP, 'description': TOOL_METADATA['syntax_check']['parameters']['path']}
         },
         required=['path'],
     )

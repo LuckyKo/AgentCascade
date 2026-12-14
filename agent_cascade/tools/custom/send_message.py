@@ -31,10 +31,6 @@ class SendMessage(BaseTool):
             'message': {
                 'type': 'string',
                 'description': TOOL_METADATA['send_message']['parameters']['message']
-            },
-            'payload': {
-                'type': 'object',
-                'description': TOOL_METADATA['send_message']['parameters']['payload']
             }
         },
         required=['destination', 'message'],

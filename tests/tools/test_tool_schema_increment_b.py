@@ -26,6 +26,9 @@ tools/test_tool_schema_registry.py`` is the complementary build-time invariant
 (every advertised schema is a well-formed ``additionalProperties:false`` object).
 """
 
+import json
+from types import SimpleNamespace
+
 import jsonschema
 import pytest
 
@@ -119,6 +122,44 @@ def test_edit_file_conditional_required_names_field_not_empty_list():
         inst._verify_json_format_args({'new_content': 'y', 'match_mode': 'exact'})
     msg = str(exc.value)
     assert 'missing required parameter(s)' in msg and "'path'" in msg, msg
+
+
+# ── edit_file: runtime .call() d&i success (schema is not the whole story) ──
+def test_edit_file_delete_and_insert_call_succeeds_runtime():
+    """BUG_0573 C1: drive the real tool path, not just jsonschema.
+
+    The conditional allOf makes ``old_content`` required only for non-d&i modes; the
+    tool-layer ``validate_args`` gate that ``EditFile.call()`` traverses must accept a
+    d&i payload that omits ``old_content`` and instead carries ``range``. Schema-level
+    tests above never reach this, and ``test_edit_file_modes`` drives the OperationManager
+    directly (bypassing the schema), so this closes the tool-layer gap.
+    """
+    from agent_cascade.tools.custom.file_ops import EditFile
+
+    captured = {}
+
+    class _RecordingOM:
+        def edit_file(self, path, agent_name=None, old_content=None, new_content=None,
+                      match_mode='exact', range_param=None, occurrence=None,
+                      justification='', dry_run=False):
+            captured.update({'old_content': old_content, 'match_mode': match_mode,
+                             'range_param': range_param})
+            return 'edited'
+
+    pool = SimpleNamespace(operation_manager=_RecordingOM(), settings=None)
+    tool = EditFile(agent_pool=pool, agent_name='tester')
+
+    # d&i with NO old_content — must pass the tool-layer gate and reach the operation manager.
+    result = tool.call(json.dumps({
+        'path': 'a.txt', 'new_content': 'X\nY\n',
+        'match_mode': 'delete_and_insert', 'range': '3:5',
+    }))
+
+    assert captured, f'd&i call did not reach the operation manager: {result!r}'
+    assert not str(result).startswith('ERROR'), f'runtime gate rejected a valid d&i call: {result!r}'
+    assert captured['match_mode'] == 'delete_and_insert', captured
+    assert captured['range_param'] == '3:5', captured
+    assert captured['old_content'] is None, f'd&i must not require/invent old_content: {captured!r}'
 
 
 # ── media_gen: backend required UNLESS prompt == __help (case-insensitive) ──

@@ -1829,6 +1829,15 @@ class ListDir(BaseTool):
                 'type': 'boolean',
                 'default': False,
                 'description': TOOL_METADATA['list_dir']['parameters']['dirs_only']
+            },
+            'show_summary': {
+                'type': 'boolean',
+                'default': False,
+                'description': TOOL_METADATA['list_dir']['parameters']['show_summary']
+            },
+            'modified_after': {
+                'type': 'string',
+                'description': TOOL_METADATA['list_dir']['parameters']['modified_after']
             }
         },
         required=['path'],
@@ -1855,17 +1864,12 @@ class ListDir(BaseTool):
         recursive = params.get('recursive', False)
         max_depth = params.get('max_depth', -1)
         include = params.get('include')  # None if not provided
-        exclude = params.get('exclude')  # None if not provided
         sort_by = params.get('sort_by', 'name')
         show_summary = params.get('show_summary', False)
         max_entries = params.get('max_entries', 500)
-        min_size = params.get('min_size')
-        max_size = params.get('max_size')
         modified_after = params.get('modified_after')
-        modified_before = params.get('modified_before')
         files_only = bool(params.get('files_only', False))
         dirs_only = bool(params.get('dirs_only', False))
-        skip_vcs = bool(params.get('skip_vcs', True))
 
         if files_only and dirs_only:
             return 'Error: files_only and dirs_only are mutually exclusive. Use only one.'
@@ -1901,19 +1905,14 @@ class ListDir(BaseTool):
             recursive=recursive,
             max_depth=max_depth,
             include=include,
-            exclude=exclude,
             sort_by=sort_by,
             show_summary=show_summary,
             max_entries=max_entries,
             char_limit=char_limit,
             agent_name=agent_name,
-            min_size=min_size,
-            max_size=max_size,
             modified_after=modified_after,
-            modified_before=modified_before,
             files_only=files_only,
             dirs_only=dirs_only,
-            skip_vcs=skip_vcs,
         )
 
 
@@ -1969,8 +1968,7 @@ class Grep(BaseTool):
             'timeout': {
                 'type':
                     'number',
-                'description':
-                    'Timeout in seconds for the grep operation (default: 5.0). Searches normally finish well under this; only raise it for very large codebases.',
+                'description': TOOL_METADATA['grep']['parameters']['timeout'],
                 'default':
                     5.0
             }

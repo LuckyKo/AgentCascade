@@ -87,6 +87,14 @@ _KNOWN_DNA_PAIRS = {
     # via the explicit 'DEFERRED_TOOLS=' part, mirroring AVAILABLE_TOOLS). MINOR bump
     # (new deferred-tool entry); NEW hash.
     ('1.6.0', '31ec68173d9f7fdc'): 'prose diet (hash-invisible) + copy_file DEFERRED_TOOLS entry (new hash)',
+    # 1.7.0: BUG_0573 — structural TOOL_METADATA cleanup (A/B): removed
+    # send_message.payload, code_map.force_as and syntax_check.force_as (call_agent.log_file
+    # was reverted — required for agent resurrection, no other capability path);
+    # exposed list_dir show_summary + modified_after (option 3, deleted the 5 undeclared reads);
+    # grep.timeout moved to single-source. All are TOOL_METADATA (dict) param add/remove =
+    # PROMPT_HASH-INVISIBLE, so the hash is UNCHANGED from 1.6.0 (documented "bump DNA_VERSION,
+    # hash unchanged" case; see dna.py _compute_prompt_hash docstring).
+    ('1.7.0', '31ec68173d9f7fdc'): 'BUG_0573 param removals/exposures (hash-invisible dict; hash unchanged)',
 }
 
 

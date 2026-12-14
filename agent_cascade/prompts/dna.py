@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.6.0'
+DNA_VERSION: str = '1.7.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -721,6 +721,11 @@ TOOL_METADATA = {
                 "Sort order: 'name' (default), 'size', 'date', or 'type'.",
             'max_entries':
                 'Maximum entries before truncating. Default: 500.',
+            'show_summary':
+                'Append a summary line (entry counts and total size) to the output. Default: false.',
+            'modified_after':
+                'ISO-8601 date/datetime; only include entries modified at or after it, '
+                'e.g. "2026-01-15" or "2026-01-15T10:30".',
         }
     },
     'grep': {
@@ -754,7 +759,10 @@ TOOL_METADATA = {
             'count_only':
                 'Return per-file matching-line counts (plus a per-alternative breakdown for top-level '
                 '"|" patterns) instead of the lines. Ignores context. Prefer over shell counting '
-                '(wc -l, grep -c). Default: False.'
+                '(wc -l, grep -c). Default: False.',
+            'timeout':
+                'Timeout in seconds for the grep operation (default: 5.0). Searches normally finish '
+                'well under this; only raise it for very large codebases.'
         }
     },
     'delete_file': {
@@ -1172,9 +1180,7 @@ TOOL_METADATA = {
                 ("'user' = the human end-user (never the orchestrator). To message your supervisor, pass "
                  "its exact instance name (from the \"Context: This is a message from {caller}.\" prefix of "
                  'your task). Peers/siblings: exact instance name.'),
-            'message': 'The message content to send.',
-            'payload': 'Optional structured payload (JSON object) attached alongside the text. Omit for '
-                       'text-only delivery.'
+            'message': 'The message content to send.'
         }
     },
     'compress_context': {
@@ -1233,8 +1239,7 @@ TOOL_METADATA = {
             ('Quickly map a code file to see its structure (classes, functions, methods) and their line numbers. '
              'Use this for an overview of large files before performing targeted reads.'),
         'parameters': {
-            'path': 'Path to the file to map, absolute or relative to the workspace root.',
-            'force_as': 'Optional. Force parsing as a specific language (e.g., "python", "javascript", "cpp", "java").'
+            'path': 'Path to the file to map, absolute or relative to the workspace root.'
         }
     },
     'forget_last': {
@@ -1257,10 +1262,7 @@ TOOL_METADATA = {
                         '(<language>)" or a detailed error. C/C++ results are advisory when no compiler is '
                         'available.'),
         'parameters': {
-            'path': 'Path to the file to check, absolute or relative to the workspace root.',
-            'force_as': 'Optional. Override extension-based language detection with a known '
-                        'language name, e.g. "typescript" to check a .js file as TypeScript, or '
-                        '"python" for a file with no/unrecognized extension.'
+            'path': 'Path to the file to check, absolute or relative to the workspace root.'
         }
     },
     'scan_skills': {
