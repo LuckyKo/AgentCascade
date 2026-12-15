@@ -436,7 +436,11 @@ def test_unsafe_commands():
         'echo $(rm -rf /)',
         'git branch -D main',
         'find . -exec rm {} \\;',
-        'powershell -c "Get-Process"',
+        # BUG_0591: a read-only powershell pipeline is now AUTO-approved, so
+        # 'powershell -c "Get-Process"' is no longer unsafe. This entry stays to
+        # cover the wrapper form: a powershell program with a WRITE cmdlet (not in
+        # _SAFE_POWERSHELL_CMDLETS) is still rejected by the read-only allow-list.
+        'powershell -c "Remove-Item x"',
 
         # ── Pipe-stage wrappers / dangerous stages must stay False after union widening ──
         'ls | cmd /c x',

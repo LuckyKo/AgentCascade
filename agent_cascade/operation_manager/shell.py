@@ -266,6 +266,49 @@ class ShellMixin:
     # untouched — tests and __help text reference it directly.
     _PIPE_STAGE_COMMANDS: set = _SAFE_PIPE_COMMANDS | _SAFE_PRIMARY_COMMANDS
 
+    # Auto-approval allow-list for the `powershell -Command "<program>"` /
+    # `pwsh -Command "<program>"` wrapper form (BUG_0591). A cmdlet belongs in
+    # this set ONLY if it is genuinely read-only — no write/exec side effects and
+    # no script-block argument. Aliases that map to destructive cmdlets (`del`,
+    # `ni`, `ri`, `cp`, `mv`, ...) and every write/exec cmdlet (`remove-item`,
+    # `set-content`, `new-item`, `invoke-expression`/`iex`, ...) are deliberately
+    # NOT listed and are refused by absence (rule 3), not by name matching.
+    _SAFE_POWERSHELL_CMDLETS: set[str] = {
+        'get-childitem',
+        'get-content',
+        'get-item',
+        'get-itemproperty',
+        'get-process',
+        'get-service',
+        'test-path',
+        'select-string',
+        'select-object',
+        'measure-object',
+        'sort-object',
+        'out-null',
+        'format-table',
+        'format-list',
+        'get-command',
+        'get-hotfix',
+    }
+
+    # Matches a WHOLE `powershell|pwsh [-flags…] (-Command|-c) "<program>"` command
+    # and captures <program> in group 5, between matching quotes. The trailing
+    # `\s*$` rejects anything following the closing quote (a second command such as
+    # `'… "…" ; rm x'` → no match → not auto-approved). Group 4 is the opening
+    # quote; `\4` is the closing-quote backreference, so it must match the opening
+    # quote's type. NOTE: the ticket's example used `\3`, but group 3 is
+    # `(-Command|-c)`, so `\3` can never match a quoted program; `\4` is the
+    # correct quote backreference and preserves the stated intent.
+    # The flags group matches only a flag token — `-` then a letter then only word
+    # chars / `:` / `-`. A broader `-\S+` let a shell metacharacter hide inside a
+    # "flag" (e.g. `powershell -No|del -Command "…"` parses in cmd.exe as
+    # `powershell -No | del …`, a destructive pipe stage), so we exclude `|`/`;`/`&`.
+    _POWERSHELL_PROGRAM_RE = re.compile(
+        r'^(powershell|pwsh)\s+((?:-[A-Za-z][\w:-]*\s+)*)(-Command|-c)\s+(["\'])(.*)\4\s*$',
+        re.IGNORECASE,
+    )
+
     # Destructive `find` action flags — any of these makes a find command
     # non-read-only (SEC-01). `-exec`/`-execdir`/`-ok`/`-okdir` execute commands and
     # `-delete` bulk-deletes. The file-WRITING output predicates below (fprint/fprint0/
@@ -439,6 +482,17 @@ class ShellMixin:
         # ── Strip "cd <path> &&" prefix ──
         stripped_cmd = ShellMixin._strip_cd_prefix(cmd)
 
+        # ── PowerShell wrapper: classify in place (BUG_0591) ──
+        # A powershell/pwsh program lives entirely inside the quotes, so it must be
+        # classified BEFORE the &&/;/|| chain split below — otherwise a ';' or '&'
+        # inside the quoted program would be mis-split as shell chaining. Only a
+        # provably read-only `|`-pipeline auto-approves; anything else returns
+        # False here (falls through to manual approval upstream). This supersedes
+        # the old blanket `powershell`/`pwsh` primary reject (now dead — see below).
+        _first_word = stripped_cmd.split(None, 1)[0].lower() if stripped_cmd else ''
+        if _first_word in ('powershell', 'pwsh'):
+            return ShellMixin._classify_powershell_command(stripped_cmd)
+
         # Conditionally-safe commands (curl/python/python3) are side-effect
         # capable, so they are NOT blanket-allowed. Arg-scope them
         # conservatively and decide BEFORE the chain split: a `python -c` snippet
@@ -482,10 +536,12 @@ class ShellMixin:
 
         primary_cmd = words[0].lower()
 
-        # Check for "cmd /c" or "powershell -c" wrappers
+        # Check for "cmd /c" wrappers. cmd/command.com wrappers are always rejected
+        # (cmd runs arbitrary batch/executables and is not classified here).
+        # powershell/pwsh wrappers are NOT rejected here anymore — they are classified
+        # by _classify_powershell_command earlier in this method (BUG_0591), which
+        # auto-approves only a provably read-only `|`-pipeline.
         if primary_cmd in ('cmd', 'command.com'):
-            return False
-        if primary_cmd in ('powershell', 'pwsh'):
             return False
 
         # ── Git command handling ──
@@ -512,6 +568,46 @@ class ShellMixin:
         if not ShellMixin._validate_pipeline_stages(pipeline, ShellMixin._PIPE_STAGE_COMMANDS):
             return False
 
+        return True
+
+    @staticmethod
+    def _classify_powershell_command(cmd: str) -> bool:
+        """True iff ``cmd`` is a single, provably read-only ``powershell -Command
+        "<program>"`` / ``pwsh -Command "<program>"`` pipeline (BUG_0591).
+
+        Three conjunctive rules (ALL must hold, else False → manual approval):
+          1. Single pipeline: the quoted program must contain no ``;`` or ``&``
+             (no statement chaining or backgrounding).
+          2. Character-class deny: the program must contain none of
+             ``$ ( ) { } [ ] @ >`` nor a backtick nor a newline — the characters
+             PowerShell needs for variables, subexpressions, script blocks, type
+             accelerators, splatting, method calls, and redirection, any of which
+             can execute code or write to disk.
+          3. Read-only cmdlet allow-list: every ``|``-separated stage's first
+             token (lowercased) must be in ``_SAFE_POWERSHELL_CMDLETS``.
+
+        Anything that does not match the anchored wrapper regex (unquoted program,
+        trailing content after the closing quote, missing ``-Command``/``-c``) is
+        rejected. Fail-closed: an unrecognised shape always returns False.
+        """
+        match = ShellMixin._POWERSHELL_PROGRAM_RE.match(cmd.strip())
+        if not match:
+            return False
+        program = match.group(5)
+        # Rule 1: single `|`-pipeline only — reject statement chaining / backgrounding.
+        if ';' in program or '&' in program:
+            return False
+        # Rule 2: reject any character that enables code execution, method calls,
+        # script blocks, type accelerators, subexpressions, splatting, or redirection.
+        if any(ch in program for ch in ('$', '(', ')', '{', '}', '[', ']', '@', '`', '\n', '>')):
+            return False
+        # Rule 3: every pipeline stage must begin with a known read-only cmdlet.
+        for stage in program.split('|'):
+            stage = stage.strip()
+            if not stage:
+                continue
+            if stage.split()[0].lower() not in ShellMixin._SAFE_POWERSHELL_CMDLETS:
+                return False
         return True
 
     @staticmethod
@@ -618,7 +714,12 @@ class ShellMixin:
             '',
             "NOT allowed: subshells $(...)/`...`, background '&', redirections that overwrite an existing file",
             "  or target a non-writable/unresolvable path ($VAR, globs, ~, quoted or glued '>' as in \"a>b\"),",
-            "  cmd/powershell wrappers, chained '&&'/'||'/';' beyond the cd prefix.",
+            "  cmd/command.com wrappers, chained '&&'/'||'/';' beyond the cd prefix.",
+            "  PowerShell — a single read-only pipeline IS auto-approved: 'powershell/pwsh -Command \"<program>\"'",
+            "  where every '|'-separated stage begins with a known read-only cmdlet and the quoted program",
+            "  contains no ';', '&', '$', '>', '(', ')', '{', '}', '[', ']', '@' or a backtick (and nothing after the",
+            '  closing quote). Any other PowerShell — aliases (del/ni/ri), write cmdlets, script blocks,',
+            '  subexpressions, or a second command after the quote — still requires approval.',
         ]
         return '\n'.join(lines)
 
