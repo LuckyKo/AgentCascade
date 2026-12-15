@@ -128,6 +128,9 @@ class _ConfigPool(ConfigPersistMixin):
         self._settings_save_lock = threading.Lock()
         self._ui_disabled_tools_lock = threading.RLock()
         self._ui_disabled_tools = {}
+        # BUG_0572: registry-driven save path needs the auto-load map + its lock.
+        self._ui_auto_load_skills = {}
+        self._ui_auto_load_skills_lock = threading.RLock()
         self.llm_cfg = {}
         self.settings = PoolSettings()
         self.auto_security = False

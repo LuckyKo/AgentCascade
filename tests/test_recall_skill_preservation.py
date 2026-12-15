@@ -50,6 +50,10 @@ def _make_engine(inst, is_reuse=False, session_was_loaded=False, global_mode='AU
     mock_pool.is_instance_terminated = MagicMock(return_value=False)
     # GLOBAL "Enable skills" setting (UI toggle → default_load_skill_mode).
     mock_pool.settings.default_load_skill_mode = global_mode
+    # BUG_0572: the always-load path resolves skill names via this pool method; stub it to
+    # the default (['self-augmentation']) so Self-Augmentation injects on a fresh instance.
+    from agent_cascade.settings import DEFAULT_AUTO_LOAD_SKILLS
+    mock_pool.get_ui_auto_load_skills_for_agent = MagicMock(return_value=list(DEFAULT_AUTO_LOAD_SKILLS))
     # No skill manager by default (skills disabled path). Tests that need skills
     # set mock_pool.skill_manager explicitly.
 

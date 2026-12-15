@@ -226,6 +226,10 @@ def _make_pool(tmp_path, ro=(), rw=()):
     pool._pending_work_folders = None
     pool._pending_default_workspace = None
     pool._pool_settings_path = tmp_path / 'pool_settings.json'
+    # BUG_0572: the registry-driven save path (config_persist.py) reads these under a lock;
+    # the real _Pool.__init__ sets both, so the reduced test pool must too.
+    pool._ui_auto_load_skills = {}
+    pool._ui_auto_load_skills_lock = threading.Lock()
     return pool
 
 

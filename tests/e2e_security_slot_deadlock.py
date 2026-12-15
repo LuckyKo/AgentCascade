@@ -611,9 +611,11 @@ def _bind_real_restore_chain(engine_instance, pool, *, toggle=True):
     # Real reacquire/restore (issues /state/load from the pending label onto the held endpoint).
     engine_instance.reacquire_after_slot_yield = (
         lambda instance, inst_name, context='', *, tolerate_failure=False, respect_toggle=True,
-        skip_kv_restore=False, defer_kv_restore=False: ExecutionEngine.reacquire_after_slot_yield(
+        skip_kv_restore=False, defer_kv_restore=False, skip_reacquire=False,
+        preserve_label_on_failure=False: ExecutionEngine.reacquire_after_slot_yield(
             engine_instance, instance, inst_name, context, tolerate_failure=tolerate_failure,
-            respect_toggle=respect_toggle, skip_kv_restore=skip_kv_restore, defer_kv_restore=defer_kv_restore))
+            respect_toggle=respect_toggle, skip_kv_restore=skip_kv_restore, defer_kv_restore=defer_kv_restore,
+            skip_reacquire=skip_reacquire, preserve_label_on_failure=preserve_label_on_failure))
     engine_instance._restore_held_slot_state = (
         lambda instance, inst_name, label=None: ExecutionEngine._restore_held_slot_state(
             engine_instance, instance, inst_name, label))
