@@ -222,6 +222,31 @@ class TestAutoContinue:
         assert auto_events[0]['reason'] == 'malformed output'
 
 
+class TestMessageDrop:
+    """Pinned tests for the send_message drop-on-miss telemetry event."""
+
+    def test_counts_accumulate(self, collector):
+        for _ in range(3):
+            collector.record_message_drop('ghost', 'agentA')
+        assert collector.get_session_summary()['total_message_drops'] == 3
+
+    def test_event_written(self, collector):
+        collector.record_message_drop('ghost', 'agentA')
+        events = collector.get_recent_events(count=10)
+        drop_events = [e for e in events if e.get('type') == 'message_drop']
+        assert len(drop_events) == 1
+        assert drop_events[0]['target'] == 'ghost'
+        assert drop_events[0]['sender'] == 'agentA'
+        assert 'timestamp' in drop_events[0]
+
+    def test_does_not_affect_other_counters(self, collector):
+        collector.record_message_drop('ghost', 'agentA')
+        s = collector.get_session_summary()
+        assert s['total_auto_continues'] == 0
+        assert s['total_loops_detected'] == 0
+        assert s['total_message_drops'] == 1
+
+
 # ---------------------------------------------------------------------------
 # D. Compression
 # ---------------------------------------------------------------------------

@@ -137,23 +137,38 @@ class SendMessage(BaseTool):
         # Thread-safe access: acquire pool lock while checking instance + state
         with pool._pool_lock:
             target_instance = pool.instances.get(destination)
-            if target_instance is None:
-                return f"ERROR: No agent instance named '{destination}' exists."
 
-            # Use direct .state field (AgentState enum), not get_state() which doesn't exist
-            current_state = target_instance.state
-            if current_state not in ACTIVE_STATES:
-                # BUG_0396: an IDLE agent still exists and can hold queued messages;
-                # they are delivered on its next explicit start (user steer / call_agent).
-                # Do NOT start it here. TERMINATED agents are gone — keep rejecting.
-                if current_state == AgentState.IDLE:
-                    is_idle_target = True
+            if target_instance is not None:
+                # Use direct .state field (AgentState enum), not get_state() which doesn't exist
+                current_state = target_instance.state
+                if current_state not in ACTIVE_STATES:
+                    # BUG_0396: an IDLE agent still exists and can hold queued messages;
+                    # they are delivered on its next explicit start (user steer / call_agent).
+                    # Do NOT start it here. TERMINATED agents are gone — keep rejecting.
+                    if current_state == AgentState.IDLE:
+                        is_idle_target = True
+                    else:
+                        state_name = current_state.name
+                        return (f"ERROR: Agent '{destination}' is currently {state_name}. "
+                                'Messages are only delivered to actively running agents.')
                 else:
-                    state_name = current_state.name
-                    return (f"ERROR: Agent '{destination}' is currently {state_name}. "
-                            'Messages are only delivered to actively running agents.')
-            else:
-                is_idle_target = False
+                    is_idle_target = False
+
+        # Drop-on-miss: the target instance no longer exists. No behavior change —
+        # the message is still dropped; we only make the drop observable (the
+        # recurring AFK report-channel gap). Handled OUTSIDE the pool lock so the
+        # telemetry JSONL write never serializes with pool instance operations.
+        if target_instance is None:
+            logger.warning(
+                f"[SEND_MESSAGE] dropped message to '{destination}': "
+                f"no agent instance with that name exists (sender={sender})")
+            telem = getattr(pool, 'telemetry', None)
+            if telem is not None:
+                try:
+                    telem.record_message_drop(destination, sender)
+                except Exception:
+                    pass  # telemetry must never break the tool
+            return f"ERROR: No agent instance named '{destination}' exists."
 
         # Tag message with sender for agent-to-agent context
         tagged_message = f"[MESSAGE from {sender}]: {message}"

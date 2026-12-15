@@ -257,6 +257,8 @@ class TelemetryCollector:
             # Accumulated only when an endpoint carries pricing; surfaced in the
             # summary ONLY when > 0 so unpriced installs see no cost key.
             'session_cost': 0.0,
+            # Inter-agent message drops (send_message target no longer exists).
+            'total_message_drops': 0,
         }
 
         # Per-config aggregates for A/B comparison
@@ -2050,6 +2052,27 @@ class TelemetryCollector:
 
         self._write_event(event)
 
+    def record_message_drop(self, target_instance: str, sender_instance: str) -> None:
+        """Record an inter-agent message that was dropped because the target
+        instance no longer exists (send_message drop-on-miss observability).
+
+        Session-level only — a count surfaced via get_session_summary(). Pure
+        observability: the message is still dropped (no behavior change); this
+        just makes the recurring report-channel gap measurable. Follows the
+        standard ``record_*`` JSONL pattern (no new event schema, just a new
+        ``type``).
+        """
+        with _telemetry_lock:
+            event = {
+                'type': 'message_drop',
+                'target': target_instance,
+                'sender': sender_instance,
+                'timestamp': _now_iso(),
+            }
+            self._session_stats['total_message_drops'] += 1
+
+        self._write_event(event)
+
     def record_skill_advisor_decision(
         self,
         instance_name: str,
@@ -2245,6 +2268,7 @@ class TelemetryCollector:
             'total_compaction_validation_losses': stats.get('total_compaction_validation_losses', 0),
             'write_failures': stats.get('write_failures', 0),
             'agent_instance_calls': stats['agent_instance_calls'],
+            'total_message_drops': stats.get('total_message_drops', 0),
             'llm_calls_by_model': dict(stats['llm_calls_by_model']),
             'tool_effectiveness': tool_success_rates,
             # Skill Advisor (AUTO Skill Helper — Advanced) session counters.

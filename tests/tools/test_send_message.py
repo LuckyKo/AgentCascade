@@ -156,12 +156,26 @@ class TestSendMessageAgentToAgent:
         # No message should be queued
         assert agent_pool_with_agents.drain_queue('agentA') == []
 
-    def test_invalid_destination_no_such_agent(self, send_message_tool):
-        """Sending to a non-existent agent returns an error."""
+    @patch('agent_cascade.tools.custom.send_message._get_current_instance_name', return_value='agentA')
+    def test_invalid_destination_no_such_agent(self, mock_get_name, send_message_tool, agent_pool_with_agents, caplog):
+        """Sending to a non-existent agent returns an error AND records a
+        message_drop telemetry event (drop-on-miss observability)."""
+        # The fixture pool has no live telemetry collector (server init isn't run),
+        # so attach a mock to exercise + pin the drop-on-miss telemetry wiring.
+        telem_mock = MagicMock()
+        agent_pool_with_agents.telemetry = telem_mock
+
         params = json.dumps({'destination': 'nonexistent', 'message': 'hello'})
         result = send_message_tool.call(params)
 
         assert 'ERROR' in result and "'nonexistent'" in result and 'exists' in result.lower()
+        # Drop-on-miss observability: the missing target is recorded as a telemetry
+        # event (wiring pin — a refactor that severs this stays red).
+        telem_mock.record_message_drop.assert_called_once_with('nonexistent', 'agentA')
+        # ...and surfaced as a WARNING log (greppable [SEND_MESSAGE] tag).
+        assert any('dropped message' in r.message and 'nonexistent' in r.message
+                   for r in caplog.records if r.levelname == 'WARNING'), \
+            'expected a [SEND_MESSAGE] dropped-message WARNING in caplog'
 
     def test_supervisor_log_filename_still_rejected(self, send_message_tool):
         """BUG_0094 regression: the metadata fix must NOT loosen the resolver.
