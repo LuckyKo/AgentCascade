@@ -764,3 +764,69 @@ class TestCaptionKeyPersistence:
             'agent_priorities': {'caption': [ep.id]},
         })
         assert router.get_agent_priorities('caption') == [ep.id]
+
+
+# ── Video capability-skip (auto-mode native skip, video_enabled flag) ─────────
+# The image tests above pin the image skip; these pin the same gate for video, the
+# single source of which is _is_active_endpoint_video (video_enabled, absent == NOT
+# capable). When it is True under mode='auto', caption_media discards the modality so
+# the raw video item reaches the endpoint; otherwise it captions. See plan_video_support.md §6.1.
+
+
+def _video_endpoint(router, api_base='http://b:9018/v1', model='basalt-model'):
+    """Register a video-capable endpoint (video_enabled=True) and return it."""
+    ep = APIEndpoint(name='basalt', api_base=api_base, model=model, vision_enabled=True, video_enabled=True)
+    router.add_endpoint(ep)
+    return ep
+
+
+def _msg_with_video(video='media/clip.mp4'):
+    """A user message with an uncaptioned video ContentItem plus a text item."""
+    return Message(role=USER, content=[ContentItem(video=video), ContentItem(text='watch')])
+
+
+class TestVideoCapabilitySkip:
+    """The mode='auto' native skip for video, driven by _is_active_endpoint_video."""
+
+    def test_active_endpoint_video_true_when_flag_set(self):
+        """A video_enabled active endpoint natively handles video (absent-flag asymmetry inverted)."""
+        pool = _make_pool(mode='auto', instance=_instance_with_endpoint('http://b:9018/v1', 'basalt-model'))
+        router = _make_router(pool)
+        _video_endpoint(router)
+        assert router._is_active_endpoint_video('inst1') is True
+        assert router._active_endpoint_handles_modality('inst1', 'generalist', 'video') is True
+
+    def test_active_endpoint_video_false_when_flag_absent(self):
+        """A vision-only endpoint (video_enabled absent == NOT capable) does NOT handle video → it captions."""
+        pool = _make_pool(mode='auto', instance=_instance_with_endpoint('http://v:8080/v1', 'vision-model'))
+        router = _make_router(pool)
+        _vision_endpoint(router)
+        assert router._is_active_endpoint_video('inst1') is False
+        assert router._active_endpoint_handles_modality('inst1', 'generalist', 'video') is False
+
+    def test_auto_skips_video_when_active_endpoint_video_enabled(self):
+        """auto + video_enabled active endpoint: NO caption call; the raw video item is left untouched."""
+        pool = _make_pool(mode='auto', instance=_instance_with_endpoint('http://b:9018/v1', 'basalt-model'))
+        router = _make_router(pool)
+        _video_endpoint(router)
+        messages = [_msg_with_video()]
+        with patch('agent_cascade.llm.get_chat_model') as mock_gcm:
+            router.caption_media(messages, modalities=('video',), agent_type='generalist', instance_name='inst1')
+        assert not mock_gcm.called, 'auto mode must NOT caption video when the active endpoint declares video_enabled'
+        vid_item = messages[0].content[0]
+        assert getattr(vid_item, 'caption', None) is None
+
+    def test_auto_caps_video_when_active_endpoint_not_video(self):
+        """auto + a non-video endpoint: the video modality is NOT skipped → it goes to the caption path."""
+        pool = _make_pool(mode='auto', instance=_instance_with_endpoint('http://v:8080/v1', 'vision-model'))
+        router = _make_router(pool)
+        _vision_endpoint(router)
+        cap = _video_endpoint(router, api_base='http://c:9099/v1', model='cap-model')  # a video-capable caption endpoint
+        router.set_agent_priorities('caption', [cap.id])
+        messages = [_msg_with_video()]
+        with patch('agent_cascade.llm.get_chat_model') as mock_gcm:
+            fake = MagicMock()
+            fake.chat.return_value = iter([[{'role': 'assistant', 'content': 'a clip'}]])
+            mock_gcm.return_value = fake
+            router.caption_media(messages, modalities=('video',), agent_type='generalist', instance_name='inst1')
+        assert mock_gcm.called, 'a non-video active endpoint must send video to the caption path (fallback)'
