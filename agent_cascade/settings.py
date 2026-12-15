@@ -899,7 +899,7 @@ CRASH_FORENSIC_MAX_BYTES: int = int(os.getenv('AGENT_CASCADE_CRASH_FORENSIC_MAX_
 
 # Per-endpoint reasoning effort values (UI pulldown → LLM API `reasoning_effort`).
 # "none" means the param is NOT sent (model uses default behavior).
-# "xhigh" maps to "high" at the API level (future-proofing for extended levels).
+# "xhigh" passes through verbatim (the engine's top reasoning level, e.g. ninfer accepts it).
 REASONING_EFFORT_VALUES: tuple = ('none', 'low', 'medium', 'high', 'xhigh')
 
 # Settings for the Telegram bridge (agent_cascade/telegram_bridge/)

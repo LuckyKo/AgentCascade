@@ -268,11 +268,11 @@ class APIEndpoint:
         cfg['_use_custom_sampling'] = self.use_custom_sampling
 
         # Per-endpoint reasoning effort (independent of custom sampling).
-        # "none"/invalid → param omitted; "xhigh" maps to "high" at the API level.
+        # "none"/invalid → param omitted; valid values (incl. "xhigh") pass through verbatim.
         from agent_cascade.settings import REASONING_EFFORT_VALUES
         effort = str(self.reasoning_effort or 'none')
         if effort in REASONING_EFFORT_VALUES and effort != 'none':
-            cfg['reasoning_effort'] = 'high' if effort == 'xhigh' else effort
+            cfg['reasoning_effort'] = effort
 
         # Extra request-body params (e.g. {"safety_identifier": "..."} for providers that
         # require it). Emitted independently of custom sampling, like reasoning_effort.

@@ -8,7 +8,7 @@ config merge, and flows through ``_build_merged_cfg()`` into the OpenAI SDK call
 Design invariants guarded here:
   * "none" / unset / invalid value → param is NOT sent (model uses default behavior).
   * Valid values pass through unchanged (low/medium/high).
-  * "xhigh" maps to "high" at the API level (future-proofing for extended levels).
+  * "xhigh" passes through verbatim (the engine's top reasoning level).
   * The value survives the custom-sampling strip path (it is not a sampling key).
   * ``to_dict()`` / ``from_dict()`` round-trip the field for persistence.
 
@@ -85,9 +85,9 @@ class TestToLlmCfg:
         cfg = _make_endpoint(value).to_llm_cfg()
         assert cfg.get('reasoning_effort') == value
 
-    def test_xhigh_maps_to_high(self):
+    def test_xhigh_passes_through(self):
         cfg = _make_endpoint('xhigh').to_llm_cfg()
-        assert cfg.get('reasoning_effort') == 'high'
+        assert cfg.get('reasoning_effort') == 'xhigh'
 
     @pytest.mark.parametrize('value', ['ultra', 'MAX', 'low ', ''])
     def test_invalid_values_omitted(self, value):
@@ -127,11 +127,11 @@ class TestBuildMergedCfg:
             _FakeLLM({'temperature': 0.7}), _FakeInstance(), endpoint_cfg=ep.to_llm_cfg())
         assert merged.get('reasoning_effort') == 'high'
 
-    def test_xhigh_maps_to_high_in_merge(self):
+    def test_xhigh_passes_through_in_merge(self):
         ep = _make_endpoint('xhigh')
         merged = LLMCallMixin._build_merged_cfg(
             _FakeLLM(), _FakeInstance(), endpoint_cfg=ep.to_llm_cfg())
-        assert merged.get('reasoning_effort') == 'high'
+        assert merged.get('reasoning_effort') == 'xhigh'
 
     def test_none_not_included(self):
         ep = _make_endpoint('none')
@@ -207,13 +207,13 @@ class TestOaiAllowlist:
         filtered = {k: v for k, v in merged.items() if k in ALLOWED_LLM_PARAMS}
         assert filtered.get('reasoning_effort') == value
 
-    def test_xhigh_survives_as_high_end_to_end(self):
+    def test_xhigh_survives_end_to_end(self):
         from agent_cascade.llm.oai import ALLOWED_LLM_PARAMS
         ep = _make_endpoint('xhigh')
         merged = LLMCallMixin._build_merged_cfg(
             _FakeLLM(), _FakeInstance(), endpoint_cfg=ep.to_llm_cfg())
         filtered = {k: v for k, v in merged.items() if k in ALLOWED_LLM_PARAMS}
-        assert filtered.get('reasoning_effort') == 'high'
+        assert filtered.get('reasoning_effort') == 'xhigh'
 
 
 # ============================================================================
