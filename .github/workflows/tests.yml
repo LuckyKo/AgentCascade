@@ -3,6 +3,12 @@ name: Tests
 # Runs the REAL test suite (pytest.ini + tests/) on Linux CI — the same suite the
 # Windows dev machine runs. No parallel manifest, no divergent test list. See
 # docs/ci_testing.md for what runs, why, and how to reproduce locally.
+#
+# Optional flaky-test layer (tests/_flake_detect.py) — both flags default OFF, so CI
+# behavior is unchanged unless a job opts in:
+#   FLAKY_DETECTION_ENABLED=1   serially re-runs failures, writes tests/_flake_report.json
+#   FLAKY_QUARANTINE_ENABLED=1  TTL+owner isolation of flip-confirmed flakes only
+# Neither is set below: every job still runs the suite exactly once and expects green.
 on:
   push:
     branches:

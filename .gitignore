@@ -142,6 +142,11 @@ agents/global/skills/
 # xdist worker crash dumps (faulthandler diagnostics, see tests/conftest.py)
 tests/_crash_dumps/
 
+# BUG_0571 flaky-test detection artifacts (opt-in; created on demand when
+# FLAKY_DETECTION_ENABLED / FLAKY_QUARANTINE_ENABLED are set — never tracked)
+tests/_flake_report.json
+tests/_flaky_ledger.json
+
 # BUG_0357 per-worker xdist crash capture dir (sitecustomize vector; evidence logs)
 tmp_ac_iso/
 

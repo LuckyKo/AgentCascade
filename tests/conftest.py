@@ -382,6 +382,8 @@ def pytest_configure(config):
     else:
         print('\n[conftest] No local LLM server detected — integration tests will be skipped')
 
+    from tests import _flake_detect; _flake_detect.maybe_register_plugin(config)
+
 
 @pytest.hookimpl
 def pytest_xdist_auto_num_workers(config):
