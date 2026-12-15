@@ -68,6 +68,46 @@ def _build_app(cfg, ac):
     return build_application(cfg, ac)
 
 
+def _classify_bridge_error(e: Exception) -> str:
+    """Classify a bridge-run failure for the restart policy (BUG_0588).
+
+    Returns one of:
+      ``'closed-loop'`` - ``RuntimeError: Event loop is closed``. A loop-policy
+          defect (a stale closed loop was reused), NOT a network blip.
+          Non-retryable: retrying it is useless.
+      ``'transient'``   - a network-class blip (``telegram.error.TimedOut`` /
+          ``NetworkError`` / ``httpx.ConnectTimeout``) that a retry can recover
+          from.
+      ``'other'``       - anything else (config, logic, ...).
+
+    The ``telegram.error`` / ``httpx`` imports are defensive so the classifier
+    never raises and stays correct even when those modules are absent (e.g. a
+    test that fakes the failure with a plain exception).
+    """
+    if isinstance(e, RuntimeError) and 'Event loop is closed' in str(e):
+        return 'closed-loop'
+    try:
+        from telegram.error import NetworkError, BadRequest
+        # A network-class blip (TimedOut / raw NetworkError) is transient-retryable.
+        # BadRequest is a subclass of NetworkError but a DETERMINISTIC payload
+        # rejection (bad API request), NOT a transient blip — exclude it so it is
+        # not mislabeled as a recoverable network failure.
+        if isinstance(e, NetworkError) and not isinstance(e, BadRequest):
+            return 'transient'
+    except Exception:  # pragma: no cover - PTB is always present in the bridge
+        pass
+    try:
+        import httpx
+        if isinstance(e, httpx.ConnectTimeout):
+            return 'transient'
+    except Exception:  # pragma: no cover - httpx is a PTB dependency
+        pass
+    # Fallback: match by class name if the isinstance checks above were skipped.
+    if type(e).__name__ in ('TimedOut', 'NetworkError', 'ConnectTimeout'):
+        return 'transient'
+    return 'other'
+
+
 class TelegramBridgeSupervisor:
     """Run/own the Telegram bridge in-process (daemon thread) on behalf of AC.
 
@@ -451,6 +491,7 @@ class TelegramBridgeSupervisor:
                          self.project_root, e)
 
         attempts = 0
+        first_error_class: Optional[str] = None
         while True:
             # Import inside the loop so tests can patch these at their source.
             from .ac_client import ACClient
@@ -508,6 +549,15 @@ class TelegramBridgeSupervisor:
                     except Exception as e:
                         logger.debug('[TelegramBridge] post_init hook not supported: %s', e)
 
+                # BUG_0588: reset this thread's loop policy before each attempt so
+                # PTB's __run takes its fresh-loop branch. On Py3.12 a previous
+                # attempt's loop is returned by asyncio.get_event_loop() WITHOUT
+                # raising (PTB closes it in its finally but never calls
+                # set_event_loop(None)), so PTB's except-branch that creates a new
+                # loop is never taken and the next run_until_complete dies with
+                # 'Event loop is closed'. set_event_loop(None) makes get_event_loop()
+                # raise -> PTB builds a fresh loop. Mirrored in the finally below.
+                asyncio.set_event_loop(None)
                 logger.info('[TelegramBridge] Bridge starting (attempt %d)', attempts + 1)
                 app.run_polling(
                     allowed_updates=['message'],
@@ -528,13 +578,34 @@ class TelegramBridgeSupervisor:
                     logger.info('[TelegramBridge] Bridge run ended (stop in progress); not restarting')
                     break
 
+                # Remember the first error's class: it is the root cause that
+                # started the cascade (e.g. a network TimedOut), even when later
+                # attempts fail for a different reason. Surfaced in the give-up.
+                if first_error_class is None:
+                    first_error_class = type(e).__name__
+
+                # BUG_0588: a closed event loop is a loop-policy defect, NOT a
+                # network blip. Retrying it is useless (with the
+                # set_event_loop(None) fix above it should not occur at all), so
+                # it is non-retryable: stop immediately with a clear message
+                # instead of burning the restart budget on instant failures.
+                if _classify_bridge_error(e) == 'closed-loop':
+                    self._set_error(
+                        f'Telegram bridge hit a closed event loop ({type(e).__name__}: {e}); '
+                        'this is a loop-policy defect, not a transient network error, '
+                        'so it is not retried. Re-enable the toggle to restart cleanly.'
+                    )
+                    logger.error('[TelegramBridge] %s', self._error)
+                    break
+
                 # max_restart_attempts = TOTAL number of attempts (initial + retries).
                 # Once we've exhausted the budget, give up with a clear error.
                 if attempts + 1 >= self.max_restart_attempts:
                     self._set_error(
                         f'Telegram bridge failed to start {attempts + 1} times in a row '
-                        f'(last error: {e}); giving up to avoid a restart loop. '
-                        'Check AC reachability / logs, then re-enable the toggle to retry.'
+                        f'(first error: {first_error_class}; last error: {e}); giving up '
+                        'to avoid a restart loop. Check AC reachability / logs, then '
+                        're-enable the toggle to retry.'
                     )
                     logger.error('[TelegramBridge] %s', self._error)
                     break
@@ -542,12 +613,17 @@ class TelegramBridgeSupervisor:
                 attempts += 1
                 delay = min(self.backoff_cap, self.backoff_base * (2 ** (attempts - 1)))
                 logger.warning(
-                    '[TelegramBridge] Bridge run failed; retrying (attempt %d/%d): %s in %.1fs',
-                    attempts, self.max_restart_attempts, e, delay,
+                    '[TelegramBridge] Bridge run failed (%s); retrying (attempt %d/%d): %s in %.1fs',
+                    _classify_bridge_error(e), attempts, self.max_restart_attempts, e, delay,
                 )
                 if delay > 0:
                     time.sleep(delay)
             finally:
+                # BUG_0588: drop the closed loop from this thread's policy so the
+                # NEXT attempt's get_event_loop() raises and PTB builds a fresh
+                # one. Mirrors the pre-run_polling reset above and also covers the
+                # clean-return + config-stop paths that bypass the except handler.
+                asyncio.set_event_loop(None)
                 # Drop the published app reference once this attempt is over.
                 with self._lock:
                     if self._app is app:
