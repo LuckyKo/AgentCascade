@@ -3012,6 +3012,15 @@ class WsMessageHandler:
                 from agent_cascade import snapshot
                 save_session_name(strip_birth_stamp(loaded_root))
                 snapshot.register_active_stack(loaded_root)
+                # Import parked the live stack above (park_active_stack, trigger='import'),
+                # which sets the swap latch. register_active_stack (unlike activate_stack)
+                # does NOT clear it, so the imported root's turn-boundary gate
+                # (run_loop.py) would break on every turn and strand it — the session only
+                # "recovers" on a full server restart (boot's activate_stack clears it).
+                # Clear the latch here, mirroring handle_new_session.
+                _latch = getattr(self.agent_pool, '_pending_swap_event', None)
+                if _latch is not None:
+                    _latch.clear()
 
         inst = self.agent_pool.get_instance(loaded_root)
         if inst is None and mode != 'add':

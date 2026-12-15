@@ -167,6 +167,53 @@ class TestHandlerPreflight:
         assert not [b for b in broadcasts if b.get(WsEnvelope.TYPE) == MsgType.ERROR]
 
 
+# ── import clears the swap latch (stranded-session fix) ─────────────────────
+#
+# handle_load_session parks the live stack (park_active_stack, trigger='import') which
+# SETS the swap latch, then calls register_active_stack — which, unlike boot's
+# activate_stack, does NOT clear the latch. Left set, the imported root's turn-boundary
+# gate (run_loop.py) breaks on every turn and the session is stranded until a full
+# restart. handle_new_session clears the latch; import must too.
+
+class TestImportClearsSwapLatch:
+
+    def test_import_clears_pending_swap_latch(self, tmp_path, monkeypatch):
+        import agent_cascade.snapshot as snapshot
+        import agent_cascade.session_state_store as sss
+        log = _write_log(tmp_path / 'session.jsonl', 'Imported')
+        pool = _PathPool(tmp_path)
+        pool._pending_swap_event = threading.Event()
+        # park (called by the handler) sets the latch, as the real park_active_stack does
+        monkeypatch.setattr(snapshot, 'park_active_stack',
+                           lambda p, **kw: p._pending_swap_event.set())
+        monkeypatch.setattr(snapshot, 'register_active_stack', lambda *a, **kw: None)
+        monkeypatch.setattr(sss, 'save_session_name', lambda *a, **kw: None)
+        monkeypatch.setattr(wh, '_clear_caches_safely', lambda: None)
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+
+        h, _ = _make_handler(pool)
+        asyncio.run(h.handle_load_session({'path': str(log), 'mode': 'replace'}))
+
+        assert pool._pending_swap_event.is_set() is False, \
+            'import must clear the swap latch, else the imported root strands on every turn'
+
+    def test_import_without_latch_attr_is_noop(self, tmp_path, monkeypatch):
+        """A pool double with no latch attr must not crash the handler (getattr guard)."""
+        import agent_cascade.snapshot as snapshot
+        import agent_cascade.session_state_store as sss
+        log = _write_log(tmp_path / 'session.jsonl', 'Imported')
+        pool = _PathPool(tmp_path)  # no _pending_swap_event attr
+        monkeypatch.setattr(snapshot, 'park_active_stack', lambda *a, **kw: None)
+        monkeypatch.setattr(snapshot, 'register_active_stack', lambda *a, **kw: None)
+        monkeypatch.setattr(sss, 'save_session_name', lambda *a, **kw: None)
+        monkeypatch.setattr(wh, '_clear_caches_safely', lambda: None)
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+
+        h, _ = _make_handler(pool)
+        asyncio.run(h.handle_load_session({'path': str(log), 'mode': 'replace'}))
+        assert pool.loaded == [str(log)]
+
+
 # ── load_session_from_log: existing-but-invalid file message ─────────────────
 
 class TestInvalidLogMessage:
