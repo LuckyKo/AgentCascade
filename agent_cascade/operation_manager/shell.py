@@ -274,38 +274,79 @@ class ShellMixin:
     # `set-content`, `new-item`, `invoke-expression`/`iex`, ...) are deliberately
     # NOT listed and are refused by absence (rule 3), not by name matching.
     _SAFE_POWERSHELL_CMDLETS: set[str] = {
+        # File / content / path inspection
         'get-childitem',
         'get-content',
         'get-item',
         'get-itemproperty',
+        'get-itempropertyvalue',
+        'get-filehash',
+        'get-acl',
+        'test-path',
+        'resolve-path',
+        'convert-path',
+        'join-path',
+        'split-path',
+        # System / environment / process / service inspection
         'get-process',
         'get-service',
-        'test-path',
+        'get-hotfix',
+        'get-date',
+        'get-host',
+        'get-location',
+        'get-culture',
+        'get-uiculture',
+        'get-timezone',
+        'get-psdrive',
+        'get-psprovider',
+        'get-module',
+        'get-alias',
+        'get-executionpolicy',
+        # Networking / port inspection
+        'get-nettcpconnection',
+        'get-netudpendpoint',
+        'get-netipaddress',
+        'get-netadapter',
+        'get-dnsclientcache',
+        # Pipeline filters / formatting / read-only transforms. Script-block
+        # arguments cannot be passed to these because rule 2 denies { } $ (etc.).
         'select-string',
         'select-object',
+        'where-object',
         'measure-object',
         'sort-object',
-        'out-null',
+        'get-unique',
+        'group-object',
+        'compare-object',
         'format-table',
         'format-list',
+        'format-wide',
+        'out-string',
+        'out-null',
+        'convertto-json',
+        'convertto-csv',
         'get-command',
-        'get-hotfix',
+        'get-member',
     }
 
     # Matches a WHOLE `powershell|pwsh [-flags…] (-Command|-c) "<program>"` command
-    # and captures <program> in group 5, between matching quotes. The trailing
-    # `\s*$` rejects anything following the closing quote (a second command such as
-    # `'… "…" ; rm x'` → no match → not auto-approved). Group 4 is the opening
-    # quote; `\4` is the closing-quote backreference, so it must match the opening
-    # quote's type. NOTE: the ticket's example used `\3`, but group 3 is
+    # and captures <program> in group 5. The trailing `\Z` rejects anything after
+    # the closing quote (a second command such as `'… "…" ; rm x'` → no match →
+    # not auto-approved). Group 4 is the opening quote; `\4` is the closing-quote
+    # backreference. NOTE: the ticket's example used `\3`, but group 3 is
     # `(-Command|-c)`, so `\3` can never match a quoted program; `\4` is the
     # correct quote backreference and preserves the stated intent.
     # The flags group matches only a flag token — `-` then a letter then only word
     # chars / `:` / `-`. A broader `-\S+` let a shell metacharacter hide inside a
     # "flag" (e.g. `powershell -No|del -Command "…"` parses in cmd.exe as
     # `powershell -No | del …`, a destructive pipe stage), so we exclude `|`/`;`/`&`.
+    # The wrapper quote MUST be a double quote and the program may contain no
+    # double quote (`[^"]*`): cmd.exe does NOT honor single quotes, and an embedded
+    # `"` toggles cmd.exe's quote state, so a later `|` would be re-parsed by
+    # cmd.exe as a real cmd pipe (e.g. running a same-named .bat/.exe from cwd/PATH).
+    # Whitespace in the wrapper is spaces/tabs only (no CR/LF/control injection).
     _POWERSHELL_PROGRAM_RE = re.compile(
-        r'^(powershell|pwsh)\s+((?:-[A-Za-z][\w:-]*\s+)*)(-Command|-c)\s+(["\'])(.*)\4\s*$',
+        r'^(powershell|pwsh)[ \t]+((?:-[A-Za-z][\w:-]*[ \t]+)*)(-Command|-c)[ \t]+(")([^"]*)\4[ \t]*\Z',
         re.IGNORECASE,
     )
 
@@ -582,14 +623,29 @@ class ShellMixin:
              ``$ ( ) { } [ ] @ >`` nor a backtick nor a newline — the characters
              PowerShell needs for variables, subexpressions, script blocks, type
              accelerators, splatting, method calls, and redirection, any of which
-             can execute code or write to disk.
-          3. Read-only cmdlet allow-list: every ``|``-separated stage's first
-             token (lowercased) must be in ``_SAFE_POWERSHELL_CMDLETS``.
+             can execute code or write to disk — and none of the cmd.exe
+             metacharacters ``"``, ``%``, ``!``, ``^``; control chars are denied
+             across the whole command.
+          3. Read-only cmdlet allow-list: every non-empty ``|``-separated stage's
+             first token (lowercased) must be in ``_SAFE_POWERSHELL_CMDLETS``;
+             empty stages and an empty program are rejected.
 
-        Anything that does not match the anchored wrapper regex (unquoted program,
-        trailing content after the closing quote, missing ``-Command``/``-c``) is
-        rejected. Fail-closed: an unrecognised shape always returns False.
+        Anything that does not match the anchored wrapper regex (unquoted or
+        single-quoted program, embedded double quote, trailing content after the
+        closing quote, missing ``-Command``/``-c``) is rejected. Fail-closed: an
+        unrecognised shape always returns False.
         """
+        # Reject ANY control character / non-space/tab whitespace anywhere in the
+        # wrapper or program. Python's str.split() treats CR/VT/etc. as whitespace,
+        # so a CR between an allowed cmdlet and a write cmdlet would leave the
+        # stage's first token allow-listed while PowerShell may treat it as a line
+        # break. Also keeps cmd.exe-level line breaks out of the wrapper.
+        if any(
+            ch not in ' \t'
+            and (ch.isspace() or ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F)
+            for ch in cmd
+        ):
+            return False
         match = ShellMixin._POWERSHELL_PROGRAM_RE.match(cmd.strip())
         if not match:
             return False
@@ -598,14 +654,22 @@ class ShellMixin:
         if ';' in program or '&' in program:
             return False
         # Rule 2: reject any character that enables code execution, method calls,
-        # script blocks, type accelerators, subexpressions, splatting, or redirection.
-        if any(ch in program for ch in ('$', '(', ')', '{', '}', '[', ']', '@', '`', '\n', '>')):
+        # script blocks, type accelerators, subexpressions, splatting, or redirection,
+        # plus the cmd.exe metacharacters we don't need inside a quoted program:
+        # `"` (breaks cmd.exe quoting / `[^"]*` already excludes it), `%` (cmd.exe
+        # environment expansion happens inside double quotes), `!` (delayed
+        # expansion), `^` (cmd.exe escape).
+        if any(
+            ch in program
+            for ch in ('$', '(', ')', '{', '}', '[', ']', '@', '`', '\n', '\r', '>', '"', '%', '!', '^')
+        ):
             return False
         # Rule 3: every pipeline stage must begin with a known read-only cmdlet.
-        for stage in program.split('|'):
-            stage = stage.strip()
-            if not stage:
-                continue
+        # Reject empty programs and empty stages (`|`, `||`, leading/trailing `|`).
+        stages = program.split('|')
+        if not program.strip() or any(not stage.strip() for stage in stages):
+            return False
+        for stage in stages:
             if stage.split()[0].lower() not in ShellMixin._SAFE_POWERSHELL_CMDLETS:
                 return False
         return True
@@ -716,10 +780,13 @@ class ShellMixin:
             "  or target a non-writable/unresolvable path ($VAR, globs, ~, quoted or glued '>' as in \"a>b\"),",
             "  cmd/command.com wrappers, chained '&&'/'||'/';' beyond the cd prefix.",
             "  PowerShell — a single read-only pipeline IS auto-approved: 'powershell/pwsh -Command \"<program>\"'",
-            "  where every '|'-separated stage begins with a known read-only cmdlet and the quoted program",
-            "  contains no ';', '&', '$', '>', '(', ')', '{', '}', '[', ']', '@' or a backtick (and nothing after the",
-            '  closing quote). Any other PowerShell — aliases (del/ni/ri), write cmdlets, script blocks,',
-            '  subexpressions, or a second command after the quote — still requires approval.',
+            "  (double quotes only; no embedded '\"' and no cmd metacharacters '%', '!', '^' or control chars).",
+            "  Every '|'-separated stage must begin with an allow-listed read-only cmdlet and the program must",
+            "  contain none of ';', '&', '$', '>', '(', ')', '{', '}', '[', ']', '@' or a backtick (and nothing",
+            '  after the closing quote). Allowed PowerShell cmdlets:',
+            f"    {_join(ShellMixin._SAFE_POWERSHELL_CMDLETS)}",
+            '  Any other PowerShell — aliases (del/ni/ri), write cmdlets, script blocks, subexpressions,',
+            '  embedded quotes, single-quoted wrapper, or a second command after the quote — still requires approval.',
         ]
         return '\n'.join(lines)
 

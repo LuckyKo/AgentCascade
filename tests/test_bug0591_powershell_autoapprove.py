@@ -19,6 +19,23 @@ def test_powershell_auto_approved():
         "powershell -Command \"Get-ChildItem 'N:\\x' -Recurse | Select-Object Name,Length\"",
         # pwsh alias works.
         'pwsh -Command "Get-Content C:\\x"',
+        # Extended read-only cmdlets (filters, transforms, info, paths, networking).
+        "powershell -Command \"Get-Process | Where-Object ProcessName -eq 'explorer' | Select-Object Name,Id\"",
+        "powershell -Command \"Get-ChildItem C:/Windows -Filter win.ini | Get-FileHash -Algorithm SHA256 | Select-Object Hash\"",
+        "powershell -Command \"Get-ChildItem C:/Windows -Filter win.ini | Get-Acl | Select-Object Owner\"",
+        "powershell -Command \"Get-ChildItem C:/Windows -Filter win.ini | Select-Object Name,Length | ConvertTo-Json\"",
+        "powershell -Command \"Get-ChildItem C:/Windows -Filter win.ini | Select-Object Name | ConvertTo-Csv -NoTypeInformation\"",
+        "powershell -Command \"Get-ChildItem C:/Windows -Filter win.ini | Select-Object Name | Out-String\"",
+        "powershell -Command \"Get-Date -Format yyyy-MM-dd\"",
+        "powershell -NoProfile -Command \"Get-NetTCPConnection -State Listen | Select-Object LocalPort\"",
+        "powershell -Command \"Get-NetAdapter | Select-Object Name,Status\"",
+        "powershell -Command \"Get-Process | Group-Object ProcessName | Sort-Object Count -Descending | Select-Object -First 5 Name,Count\"",
+        "powershell -Command \"Get-Process | Measure-Object WorkingSet64 -Sum\"",
+        "powershell -Command \"Get-ChildItem C:/Windows | Get-Unique | Select-Object -First 1 Name\"",
+        "powershell -Command \"Join-Path C:/Windows win.ini\"",
+        "powershell -Command \"Split-Path C:/Windows/win.ini -Parent\"",
+        "powershell -Command \"Resolve-Path C:/Windows/win.ini\"",
+        "powershell -Command \"Get-ItemPropertyValue -Path HKCU:/Software -Name Foo\"",
     ]
     print('\n=== BUG_0591: auto-approved (should all be True) ===')
     failed = []
@@ -63,6 +80,27 @@ def test_powershell_rejected():
         'powershell -No|del -Command "Get-ChildItem C:\\x"',
         # Review Finding 2 — file-write redirection inside the quoted program.
         'powershell -Command "Get-ChildItem C:\\x > out.txt"',
+        # Review follow-up — embedded double quote or a single-quoted wrapper: cmd.exe
+        # re-parses the `|` as a REAL cmd pipe, so a later same-named cwd/PATH
+        # executable (e.g. get-content.bat) would run without approval.
+        'powershell -Command "Get-ChildItem C:/x " | get-content "',
+        "powershell -Command 'Get-ChildItem C:/x | get-content '",
+        # Review follow-up — control chars / line breaks: Python's split() treats CR/VT
+        # as whitespace, so a denied cmdlet could hide after one.
+        'powershell -Command "Get-ChildItem C:/x' + chr(13) + 'Remove-Item C:/y"',
+        'powershell -NoProfile' + chr(10) + '-Command "Get-ChildItem"',
+        'powershell -Command "Get-ChildItem' + chr(11) + 'Remove-Item C:/x"',
+        'powershell -Command "Get-ChildItem' + chr(0x85) + 'Remove-Item C:/x"',
+        # Review follow-up — cmd.exe expansion/escape characters inside the program.
+        'powershell -Command "Get-ChildItem %PATH%"',
+        'powershell -Command "Get-ChildItem ^x"',
+        'powershell -Command "Get-ChildItem !x"',
+        # Review follow-up — empty program / empty pipeline stages (`|`, `||`).
+        'powershell -Command ""',
+        'powershell -Command "Get-ChildItem |"',
+        'powershell -Command "| Get-ChildItem"',
+        'powershell -Command "Get-ChildItem || Get-Process"',
+        'powershell -Command "Get-ChildItem | | Get-Process"',
     ]
     print('\n=== BUG_0591: rejected (should all be False) ===')
     failed = []
@@ -106,6 +144,12 @@ def test_classify_powershell_rules_are_independent():
         ('powershell', 'shape-bare'),
         ('powershell -Command "Get-ChildItem" ; rm x', 'shape-trailing'),
         ('cmd /c dir', 'shape-cmd'),
+        # Review follow-up — cmd.exe quote/expansion/control-char hardenings.
+        ('powershell -Command "Get-ChildItem C:/x " | get-content "', 'shape-embedded-quote'),
+        ("powershell -Command 'Get-ChildItem C:/x | get-content '", 'shape-single-quote'),
+        ('powershell -Command "Get-ChildItem C:/x' + chr(13) + 'Remove-Item C:/y"', 'shape-control-char'),
+        ('powershell -Command "Get-ChildItem %PATH%"', 'shape-percent'),
+        ('powershell -Command "Get-ChildItem | | Get-Process"', 'shape-empty-stage'),
     ]
     print('\n=== BUG_0591: classifier rules independent (should all be False) ===')
     failed = []
@@ -121,6 +165,15 @@ def test_classify_powershell_rules_are_independent():
     positive = [
         'powershell -Command "Get-Process"',
         "pwsh -NoProfile -Command \"Get-Service | Format-Table\"",
+        "powershell -Command \"Get-Process | Where-Object ProcessName -eq 'explorer'\"",
     ]
     wrong = [c for c in positive if not ShellMixin._classify_powershell_command(c)]
     assert not wrong, f'classifier wrongly rejected read-only pipelines: {wrong}'
+
+
+def test_help_lists_powershell_cmdlets():
+    """__help must document every auto-approved PowerShell cmdlet."""
+    help_text = ShellMixin._format_help()
+    missing = [c for c in sorted(ShellMixin._SAFE_POWERSHELL_CMDLETS) if c not in help_text]
+    assert not missing, f'PowerShell cmdlets missing from __help: {missing}'
+    assert 'double quotes only' in help_text
