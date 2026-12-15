@@ -73,6 +73,9 @@ from agent_cascade.utils.media_utils import save_media_to_media
 from agent_cascade.tools.media_backends import resolve_backend
 from agent_cascade.tools.media_backends import manifest_ids
 from agent_cascade.tools.media_backends import BACKEND_MANIFEST
+from agent_cascade.tools.media_backends.comfyui_server import (
+    resolve_launch_timeout, should_auto_launch,
+)
 from agent_cascade.tools.schema_common import tool_params
 from agent_cascade.tools.media_backends.base import (
     MAX_SEED, MediaRequest, resolve_media_timeout, resolve_release_model_around_call,
@@ -534,7 +537,14 @@ class MediaGen(BaseTool):
             batch_size = max(1, len(self._parse_batch(params)))
         except Exception:
             batch_size = 1
-        return resolve_media_timeout(config, block) * batch_size + headroom
+        base = resolve_media_timeout(config, block) * batch_size + headroom
+        # Auto-launch adds a cold-boot window (up to launch_timeout) AHEAD of the
+        # render, but the DMS marker is stamped at dispatch, before preflight runs.
+        # A launch happens once per cold boot and the server then serves the whole
+        # batch, so this adds a flat launch_timeout (not per render).
+        if backend_id == 'comfyui' and should_auto_launch(block):
+            base += resolve_launch_timeout(block)
+        return base
 
     def call(self, params, **kwargs) -> List[ContentItem]:
         try:

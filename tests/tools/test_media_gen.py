@@ -1151,6 +1151,37 @@ class TestMediaGenDmsBound:
         assert result[0].image == '/tmp/media/out.png'
         assert inst._in_blocking_tool == 'SENTINEL', 'call() must not mutate the marker'
 
+    def test_dms_bound_comfyui_autolaunch_adds_launch_window(self):
+        """AC9: with ComfyUI auto-launch ON, the DMS bound must cover the cold-boot
+        launch window IN ADDITION to the render budget, because the holder marker is
+        stamped at dispatch, before preflight ever launches the server. Launch is one
+        cold boot per batch, so the launch window is added FLAT (not per render)."""
+        cfg = {'comfyui': {
+            'url': 'http://127.0.0.1:8188', 'workflow_dir': r'C:\wf',
+            'default_workflow': 'flux', 'timeout': 900,
+            'auto_launch': True, 'launch_command': r'N:\comfy\run_nvidia_gpu.bat',
+            'launch_timeout': 600,
+        }}
+        tool = MediaGen()
+        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg):
+            bound = tool.dms_bound({'prompt': 'a', 'backend': 'comfyui'}, MagicMock())
+        # 900 render budget + 600 launch window = 1500, and it must be at least that.
+        assert bound >= 1500.0, f"auto_launch bound must cover boot, got {bound!r}"
+        assert bound == 900.0 + 600.0
+
+    def test_dms_bound_comfyui_autolaunch_off_is_unchanged(self):
+        """AC9 regression (other arm): with auto_launch absent/False, dms_bound must
+        equal today's plain resolved-timeout value EXACTLY — no launch window added.
+        Guards against ever stamping a boot window when the server is always-on."""
+        cfg_off = {'comfyui': {'url': 'http://127.0.0.1:8188', 'timeout': 900}}
+        cfg_false = {'comfyui': {'url': 'http://127.0.0.1:8188', 'timeout': 900,
+                                 'auto_launch': True, 'launch_command': '   '}}
+        tool = MediaGen()
+        for cfg in (cfg_off, cfg_false):
+            with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg):
+                bound = tool.dms_bound({'prompt': 'a', 'backend': 'comfyui'}, MagicMock())
+            assert bound == 900.0, f"autolaunch-off bound must be plain timeout, got {bound!r}"
+
 
 # ── reference_file security seam (resolve BEFORE upload/subprocess) ───────────
 

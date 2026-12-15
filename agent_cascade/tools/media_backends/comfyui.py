@@ -36,6 +36,7 @@ from pathlib import Path
 
 from .base import MediaBackend, MediaRequest, MediaResult, resolve_media_timeout
 from .manifest import BackendManifest, FieldSpec
+from . import comfyui_server
 
 from agent_cascade.tools.image_gen import (
     _load_workflow,
@@ -298,7 +299,8 @@ class ComfyUIBackend(MediaBackend):
 
     manifest = BackendManifest(
         label='ComfyUI',
-        note='ComfyUI server — image / video / music. Needs the server running.',
+        note='ComfyUI server — image / video / music. Runs with an always-on '
+             'server, or auto-launch + idle-unload via settings.',
         connection_fields=(
             FieldSpec(key='url', label='Server URL', kind='url', required=True,
                       placeholder='http://localhost:8188'),
@@ -310,6 +312,19 @@ class ComfyUIBackend(MediaBackend):
                       min=30, max=1800, step=5),
             FieldSpec(key='release_model_around_call',
                       label='Free VRAM around the call', kind='checkbox'),
+            FieldSpec(key='launch_command', label='ComfyUI launch .bat', kind='path',
+                      placeholder='N:\\…\\run_nvidia_gpu.bat',
+                      help='On-demand launch command. Cold boot takes minutes.'),
+            FieldSpec(key='auto_launch', label='Auto-launch server when down',
+                      kind='checkbox', default=False,
+                      help='Slower first render; uses the .bat above.'),
+            FieldSpec(key='launch_timeout', label='Launch timeout (s)', kind='number',
+                      min=120, max=1800, step=30),
+            FieldSpec(key='idle_unload', label='Unload models after idle',
+                      kind='checkbox', default=False,
+                      help='Frees ComfyUI VRAM (process stays up).'),
+            FieldSpec(key='idle_unload_seconds', label='Idle unload delay (s)',
+                      kind='number', min=60, max=3600, step=30),
         ),
         availability='workflow_dir',
         agent_args=('config', 'negative_prompt', 'media_size', 'reference_file',
@@ -427,6 +442,14 @@ class ComfyUIBackend(MediaBackend):
             except ValueError as e:
                 raise RuntimeError(str(e)) from e
 
+        # Bring the ComfyUI server up on demand: a no-op probe when it is already
+        # running, a launch + ready-wait only when auto_launch is on. Runs AFTER
+        # load/injection (a config or workflow error must never pay boot time) and
+        # BEFORE the reference-file upload (which needs a live server). When the
+        # server is down and auto_launch is off this returns silently, so today's
+        # "not reachable" error still surfaces from run() unchanged.
+        comfyui_server.ensure_ready(block)
+
         # ── Optional reference_file: resolve (SECURITY) + upload + wire LoadImage ──
         # Applies to image-edit and i2v video first-frame. Music has no LoadImage.
         reference_file = req.reference_file
@@ -457,10 +480,13 @@ class ComfyUIBackend(MediaBackend):
                     'reference_file supports exactly one LoadImage node, but the workflow '
                     f'has {len(load_nodes)}.'
                 )
+            comfyui_server.activity_start()
             try:
                 image_ref = _upload_image(url, local_path)
             except RuntimeError as e:
                 raise RuntimeError(str(e)) from e
+            finally:
+                comfyui_server.activity_end()
             workflow[load_nodes[0]]['inputs']['image'] = image_ref
             report.append(f"reference_file → {load_nodes[0]} (LoadImage)")
 
@@ -499,16 +525,20 @@ class ComfyUIBackend(MediaBackend):
         req.prepared = prepared
 
     def run(self, req: MediaRequest) -> MediaResult:
-        if req.prepared.get('fetch') == 'server_file':
-            # VIDEO / MUSIC: read the file the save node wrote to disk.
-            data, ext, meta = _comfyui_generate_to_file(
-                req.prepared['url'], req.prepared['workflow'],
-                req.prepared['output_dir'], req.prepared['timeout'],
-            )
-            return MediaResult(data=data, ext=ext, meta=meta or {})
+        comfyui_server.activity_start()
+        try:
+            if req.prepared.get('fetch') == 'server_file':
+                # VIDEO / MUSIC: read the file the save node wrote to disk.
+                data, ext, meta = _comfyui_generate_to_file(
+                    req.prepared['url'], req.prepared['workflow'],
+                    req.prepared['output_dir'], req.prepared['timeout'],
+                )
+                return MediaResult(data=data, ext=ext, meta=meta or {})
 
-        # IMAGE: byte-identical to image_gen's ComfyUI output extraction.
-        image_bytes, meta = _comfyui_generate(
-            req.prepared['url'], req.prepared['workflow'], timeout=req.prepared['timeout']
-        )
-        return MediaResult(data=image_bytes, ext='png', meta=meta or {})
+            # IMAGE: byte-identical to image_gen's ComfyUI output extraction.
+            image_bytes, meta = _comfyui_generate(
+                req.prepared['url'], req.prepared['workflow'], timeout=req.prepared['timeout']
+            )
+            return MediaResult(data=image_bytes, ext='png', meta=meta or {})
+        finally:
+            comfyui_server.activity_end()

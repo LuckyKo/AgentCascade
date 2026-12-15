@@ -29,6 +29,11 @@ class FieldSpec:
     min: int | None = None
     max: int | None = None
     step: int | None = None
+    default: bool | None = None
+        # Checkbox-only: the effective OFF/ON default when the config key is
+        # absent. None means "legacy true" (release_model_around_call and any
+        # checkbox added before this field). The UI hydrate uses
+        # ``spec.default ?? true`` so default-OFF toggles render OFF and persist.
 
 
 @dataclass(frozen=True)

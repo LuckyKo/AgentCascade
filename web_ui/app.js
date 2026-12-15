@@ -9063,7 +9063,11 @@ function _mgHydrateFields(backendId, manifestEntry, block) {
     if (!el) continue;
     const raw = block[spec.key];
     if (spec.kind === 'checkbox') {
-      el.checked = raw !== false; // absent -> default ON
+      // Checkbox default comes from the spec (auto_launch/idle_unload default
+      // OFF); None means legacy ON (release_model_around_call and any checkbox
+      // added before FieldSpec.default). Normalise an absent/null value to the
+      // effective default so the UI and the Python resolver agree on OFF.
+      el.checked = (typeof raw === 'boolean') ? raw : (spec.default ?? true);
     } else if (spec.kind === 'number') {
       el.value = (raw != null) ? String(raw) : '';
     } else if (typeof raw === 'string' && raw !== '') {
@@ -9106,10 +9110,15 @@ async function saveMediaGenSettings() {
       const el = document.getElementById(_mgFieldId(id, spec.key));
       if (!el) continue;
       if (spec.kind === 'checkbox') {
-        // C3/F3: write only when the user turned it OFF; keep an existing key
-        // (e.g. an explicit true the user turned back ON), never stamp defaults.
-        if (!el.checked) block[spec.key] = false;
-        else if (loaded[spec.key] != null) block[spec.key] = true;
+        // Round-trip against the LOADED effective value, never the spec default:
+        // write el.checked only when it differs from what is on disk today, so a
+        // default-OFF toggle persists its first enable AND an explicit false can
+        // revert to true, while an untouched field is never stamped (server-side
+        // merge-preserve fills absent keys only, so an omitted key keeps its value).
+        const effDefault = spec.default ?? true;
+        const eff = (loaded[spec.key] !== undefined && loaded[spec.key] !== null)
+          ? loaded[spec.key] : effDefault;
+        if (el.checked !== eff) block[spec.key] = el.checked;
         continue;
       }
       if (spec.kind === 'number') {
