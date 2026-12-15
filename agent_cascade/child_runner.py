@@ -141,6 +141,25 @@ def _sum_subtree_tokens_and_cost(pool, inst) -> tuple[int, float]:
     return (generated, cost)
 
 
+def _completion_generated_tokens(after_generated, baseline_generated, after_own, own_baseline):
+    """Per-call generated tokens with a monotonic own-output floor (BUG_0590).
+
+    The subtree delta can go negative when the child's ``_child_instances``
+    tree shrinks between the baseline and post-read (instance-reuse
+    ``.clear()``, mid-run dismissal) — clamping a real-output child to 0.
+    The child's own lifetime accumulator is monotonic (never reset in
+    process), so its per-run delta is a floor on the child's real output.
+
+    Pure function over four ints so it is unit-testable without a pool.
+    When telemetry is absent both own values are 0, so the floor is 0 and
+    the result equals the bare subtree delta (byte-identical to the old
+    ``max(0, after_generated - baseline_generated)``).
+    """
+    subtree_delta = max(0, after_generated - baseline_generated)
+    own_delta = max(0, after_own - own_baseline)
+    return max(subtree_delta, own_delta)
+
+
 def _format_result(
     instance_name: str,
     result: str,
@@ -416,6 +435,16 @@ def run_child_core(
     # lifetime total (call_agent reuses instances by name, so the accumulator
     # persists across calls). Fresh instances read 0 here.
     baseline_generated, baseline_cost = _sum_subtree_tokens_and_cost(pool, instance_name)
+    # BUG_0590: also capture the child's OWN lifetime generated-token accumulator
+    # baseline. Its per-run delta is a monotonic floor applied at the post-read, so a
+    # shrinking _child_instances tree (reuse .clear() / mid-run dismissal) cannot clamp
+    # a real-output child to 0. Best-effort: telemetry must never break result
+    # formatting, so a missing/half-built collector yields own_baseline=0 (floor 0).
+    _telem = getattr(pool, 'telemetry', None) if pool is not None else None
+    try:
+        own_baseline = int(_telem.get_instance_generated_tokens(instance_name)) if _telem is not None else 0
+    except Exception:  # noqa: BLE001 - observability must not fail the run
+        own_baseline = 0
     try:
         inst, conv = engine._create_and_run_agent(
             agent_class,
@@ -499,7 +528,15 @@ def run_child_core(
     # (completion-only) tokens and total cost — INCLUDING all sub-agents (walked
     # recursively via _child_instances).
     _after_generated, _after_cost = _sum_subtree_tokens_and_cost(pool, instance_name)
-    generated_tokens = max(0, _after_generated - baseline_generated)
+    try:
+        after_own = int(_telem.get_instance_generated_tokens(instance_name)) if _telem is not None else 0
+    except Exception:  # noqa: BLE001 - observability must not fail the run
+        after_own = 0
+    # BUG_0590: floor the subtree delta with the child's own per-run output so a
+    # shrinking tree (baseline walked a bigger tree than the post-read) cannot clamp
+    # a report-producing child to 0. Intact-tree case is unchanged (floor ≤ subtree).
+    generated_tokens = _completion_generated_tokens(
+        _after_generated, baseline_generated, after_own, own_baseline)
     total_cost = max(0.0, _after_cost - baseline_cost)
     elapsed_s = time.monotonic() - _child_start
 
