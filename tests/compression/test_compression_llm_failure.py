@@ -170,43 +170,110 @@ class TestF3_TruncationFallback:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# F2b — endpoint cursor advanced between compression retry rounds
+# F2b / BUG_0608 — same-endpoint retry before advancing (pool rotation)
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-class TestF2b_EndpointCursorAdvanced:
-    """BUG_0203 (F2b): the compressor's endpoint cursor is advanced between
-    retry rounds so each round tries a different endpoint."""
+class TestF2b_SameEndpointRetryBeforeAdvance:
+    """BUG_0608: the compressor retries the SAME endpoint ``COMPRESSION_MAX_RETRIES``
+    times before advancing the endpoint cursor; it advances only after a round is spent
+    (and only when a next endpoint exists), and fails only once the whole endpoint pool
+    is exhausted. (Previously every retryable miss advanced the cursor — pool thrashing.)"""
 
-    def test_compressor_endpoint_is_advanced_between_rounds(self):
-        """advance_instance_endpoint IS called for the compressor between rounds."""
-        from unittest.mock import MagicMock, patch
+    def _make_router(self, pool_size: int) -> MagicMock:
+        """Mock router: fixed pool size, records advance_instance_endpoint calls."""
+        router = MagicMock()
+        router.get_endpoint_pool_size = MagicMock(return_value=pool_size)
+        router.advance_instance_endpoint = MagicMock(return_value=1)
+        return router
+
+    def _run(self, *, router: MagicMock, comp_instance: MagicMock,
+             max_retries: int, side_effect):
+        """Run invoke_compression_agent with the heavy collaborators stubbed.
+
+        The caller owns ``router`` (created via _make_router) and ``comp_instance`` so it
+        can assert on their interactions even when the loop raises. ``side_effect`` is the
+        side_effect for _execute_compressor_and_extract_summary — either a callable/exception
+        that fails every attempt, or a list of return-values / exceptions per attempt.
+        Any RuntimeError raised by the loop propagates to the caller.
+        """
+        from unittest.mock import patch
         from agent_cascade.compression.agent_invoker import invoke_compression_agent
 
         pool = MagicMock()
         pool.stopped = False
-        pool.api_router = MagicMock()
-        pool.api_router.advance_instance_endpoint = MagicMock()
-        # Make the compression agent fail with a retryable error so the loop continues.
-        pool.invoke_compression_agent = MagicMock(
-            side_effect=RuntimeError('missing end marker'))
-        # Minimal attributes the function needs.
-        pool.get_instance = MagicMock(return_value=None)
         pool.instance_state = {}
-        pool.active_stack_remove = MagicMock()
-        pool._execution = MagicMock()
-        pool._execution._state_lock = MagicMock()
+        pool.api_router = router
 
-        with patch('agent_cascade.compression.agent_invoker.invoke_compression_agent',
-                   side_effect=RuntimeError('missing end marker')):
-            try:
-                invoke_compression_agent(
-                    agent_pool=pool,
-                    target_messages=[Message(role='user', content='test')],
-                    caller_name='TestAgent',
-                )
-            except RuntimeError:
-                pass
+        with patch('agent_cascade.compression.agent_invoker._ensure_compressor_loaded'), \
+                patch('agent_cascade.compression.agent_invoker.compressor_reuse.acquire_compressor_agent',
+                      return_value=(comp_instance, False, 'Compressor_test')), \
+                patch('agent_cascade.compression.agent_invoker._configure_compressor_instance'), \
+                patch('agent_cascade.compression.agent_invoker._reset_terminated_compressor_for_retry'), \
+                patch('agent_cascade.execution_engine.ExecutionEngine'), \
+                patch('agent_cascade.compression.agent_invoker.COMPRESSION_MAX_RETRIES', max_retries), \
+                patch('agent_cascade.compression.agent_invoker._execute_compressor_and_extract_summary',
+                      side_effect=side_effect):
+            return invoke_compression_agent(
+                agent_pool=pool,
+                target_messages=[Message(role='user', content='test')],
+                caller_name='TestAgent',
+            )
 
-        # The endpoint cursor must have been advanced at least once.
-        pool.api_router.advance_instance_endpoint.assert_called()
+    def test_transient_miss_retried_on_same_endpoint_no_advance(self):
+        """(a) A single transient miss is retried on the SAME endpoint: the cursor is
+        NOT advanced and the retry succeeds."""
+        router = self._make_router(pool_size=3)
+        comp_instance = MagicMock()
+        comp_instance.rebuild_conversation = MagicMock()
+        side_effect = [
+            RuntimeError('missing end marker'),
+            ('This is the recovered summary.', ''),
+        ]
+
+        result = self._run(router=router, comp_instance=comp_instance,
+                           max_retries=3, side_effect=side_effect)
+
+        assert result == ('This is the recovered summary.', '')
+        # Same-instance retry: conversation rebuilt exactly once (before the resend).
+        assert comp_instance.rebuild_conversation.call_count == 1
+        # No endpoint advance yet — only the first attempt failed, not the whole round.
+        router.advance_instance_endpoint.assert_not_called()
+
+    def test_exhausted_round_advances_until_pool_spent_then_fails(self):
+        """(b)+(c) With max_retries=2 and 3 endpoints, every endpoint spends its 2
+        attempts: the cursor advances once per spent endpoint EXCEPT the last (so 2 times),
+        and the loop fails after all 6 attempts with the exhaustion message."""
+        router = self._make_router(pool_size=3)
+        comp_instance = MagicMock()
+        comp_instance.rebuild_conversation = MagicMock()
+
+        def _always_fail(*a, **k):
+            raise RuntimeError('missing end marker')
+
+        with pytest.raises(RuntimeError) as exc_info:
+            self._run(router=router, comp_instance=comp_instance,
+                      max_retries=2, side_effect=_always_fail)
+
+        msg = str(exc_info.value)
+        assert 'Compression failed after 6 attempts' in msg
+        # Advances after endpoint 1 and endpoint 2, never after the last (3rd) endpoint.
+        assert router.advance_instance_endpoint.call_count == 2
+        router.advance_instance_endpoint.assert_called_with('Compressor_test')
+
+    def test_single_endpoint_pool_retries_without_advancing(self):
+        """(c-edge) With pool_size=1 there is nowhere to advance: all ``max_retries``
+        attempts run on the sole endpoint, zero advances happen, then exhaustion error."""
+        router = self._make_router(pool_size=1)
+        comp_instance = MagicMock()
+        comp_instance.rebuild_conversation = MagicMock()
+
+        def _always_fail(*a, **k):
+            raise RuntimeError('empty summary')
+
+        with pytest.raises(RuntimeError) as exc_info:
+            self._run(router=router, comp_instance=comp_instance,
+                      max_retries=3, side_effect=_always_fail)
+
+        assert 'Compression failed after 3 attempts' in str(exc_info.value)
+        router.advance_instance_endpoint.assert_not_called()

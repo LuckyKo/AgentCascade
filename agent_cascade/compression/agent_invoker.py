@@ -756,73 +756,100 @@ def invoke_compression_agent(
         with comp_instance._compression_lock:
             initial_conversation = copy.deepcopy(list(comp_instance.conversation))
 
-        for attempt in range(1, max_retries + 1):
-            # Stop-check before each retry: after a user Stop, do not re-invoke
-            # the compressor (each re-entry would trip the L1 race guard if the
-            # previous run's generator was abandoned mid-flight). Abort cleanly.
-            if agent_pool.stopped:
-                raise AgentTerminatedError(comp_state_key)
+        # BUG_0608: retry the SAME endpoint N times before advancing. The old flat loop
+        # advanced the endpoint cursor on every retryable miss, thrashing the pool (one
+        # miss = a different endpoint). Now each endpoint in the rotating pool gets a full
+        # budget of `max_retries` attempts; the cursor advances only after a round is spent,
+        # and only when a next endpoint exists. We fail only once the whole pool is exhausted.
+        _router = getattr(agent_pool, 'api_router', None)
+        pool_size = _router.get_endpoint_pool_size(comp_state_key) if _router is not None else 1
 
-            try:
-                summary, caption = _execute_compressor_and_extract_summary(
-                    agent_pool, engine, comp_instance, comp_state_key, caller_name,
-                    timeout_label='Compression',
-                )
-                # Warm-session hand-off: when keep_warm_session was requested AND the warm
-                # fixed-name instance (not the fresh per-op fallback) served the request, return
-                # the still-held session so the caller can thread L2 onto this instance's warm
-                # KV prefix instead of re-acquiring. The claim transfers to the caller; the
-                # finally below skips its release. Any other path stays a plain 2-tuple.
-                if (keep_warm_session and reuse_name is not None
-                        and comp_state_key == COMPRESSOR_WARM_NAME):
-                    from agent_cascade.compressor_reuse import WarmCompressorSession
-                    _l1_session = WarmCompressorSession(
-                        comp_instance, comp_state_key, rid, engine, agent_pool, caller_name)
-                    return summary, caption, _l1_session
-                return summary, caption
+        total_attempts = 0
+        last_err = None
 
-            except RuntimeError as e:
-                # Only RuntimeError with validation-specific messages are retryable.
-                # Non-RuntimeError exceptions (infrastructure, network, etc.) propagate
-                # immediately without retry — same behavior as the previous outer loop in core.py.
-                err_msg = str(e).lower()
-                is_retryable = ('missing end marker' in err_msg or 'empty summary' in err_msg)
+        for ep_index in range(pool_size):
+            for attempt in range(1, max_retries + 1):
+                # Stop-check before each retry: after a user Stop, do not re-invoke
+                # the compressor (each re-entry would trip the L1 race guard if the
+                # previous run's generator was abandoned mid-flight). Abort cleanly.
+                if agent_pool.stopped:
+                    raise AgentTerminatedError(comp_state_key)
 
-                if not is_retryable:
-                    # Hard failure (timeout, infra error, etc.) — do not retry
-                    raise RuntimeError(f"Compression failed: {e}") from e
-
-                if attempt >= max_retries:
-                    logger.error(
-                        f"Compression Agent failed after {max_retries} attempts "
-                        f"(instance '{comp_state_key}' reused): {e}"
+                total_attempts += 1
+                try:
+                    summary, caption = _execute_compressor_and_extract_summary(
+                        agent_pool, engine, comp_instance, comp_state_key, caller_name,
+                        timeout_label='Compression',
                     )
-                    raise RuntimeError(
-                        f"Compression failed after {max_retries} attempts: {e}"
-                    ) from e
+                    # Warm-session hand-off: when keep_warm_session was requested AND the warm
+                    # fixed-name instance (not the fresh per-op fallback) served the request, return
+                    # the still-held session so the caller can thread L2 onto this instance's warm
+                    # KV prefix instead of re-acquiring. The claim transfers to the caller; the
+                    # finally below skips its release. Any other path stays a plain 2-tuple.
+                    if (keep_warm_session and reuse_name is not None
+                            and comp_state_key == COMPRESSOR_WARM_NAME):
+                        from agent_cascade.compressor_reuse import WarmCompressorSession
+                        _l1_session = WarmCompressorSession(
+                            comp_instance, comp_state_key, rid, engine, agent_pool, caller_name)
+                        return summary, caption, _l1_session
+                    return summary, caption
 
-                # Retryable validation failure — reset conversation and retry on same instance
-                logger.warning(
-                    f"Compression attempt {attempt}/{max_retries} failed: {e} — "
-                    f"retrying on same compressor instance '{comp_state_key}'."
-                )
-                # BUG_0001 FIX: if the previous attempt loop-terminated the compressor,
-                # it is still TERMINATED (the run() exit-finally does not reset it), and
-                # re-running it would trip the L1 race guard. Reset it to IDLE first so
-                # the retry can actually execute. No-op unless state == TERMINATED.
-                _reset_terminated_compressor_for_retry(agent_pool, comp_instance, comp_state_key)
+                except RuntimeError as e:
+                    # Only RuntimeError with validation-specific messages are retryable.
+                    # Non-RuntimeError exceptions (infrastructure, network, etc.) propagate
+                    # immediately without retry — same behavior as the previous outer loop in core.py.
+                    err_msg = str(e).lower()
+                    is_retryable = ('missing end marker' in err_msg or 'empty summary' in err_msg)
 
-                # Reset conversation back to initial [system_msg, task_msg] state.
-                # rebuild_conversation() also invalidates message caches so _setup_turn
-                # will rebuild the working set from scratch on the next engine.run().
-                comp_instance.rebuild_conversation(initial_conversation)
+                    if not is_retryable:
+                        # Hard failure (timeout, infra error, etc.) — do not retry
+                        raise RuntimeError(f"Compression failed: {e}") from e
 
-                # BUG_0203 (F2b): advance the endpoint cursor between compression retry rounds
-                # so each round tries a DIFFERENT endpoint — a down class-pinned `compressor`
-                # endpoint does not block all rounds. No-op if the router is absent/mocked.
-                _router = getattr(agent_pool, 'api_router', None)
-                if _router is not None:
-                    _router.advance_instance_endpoint(comp_state_key)
+                    last_err = e
+
+                    if attempt < max_retries:
+                        # Same-endpoint retry: reset and resend the original prompt on the
+                        # SAME instance, cursor unchanged. A transient miss may recover on a
+                        # resend — advancing here would skip past a merely flaky endpoint.
+                        logger.warning(
+                            f"Compression attempt {attempt}/{max_retries} on endpoint "
+                            f"{ep_index + 1}/{pool_size} failed: {e} — retrying on the SAME "
+                            f"compressor instance '{comp_state_key}'."
+                        )
+                        # BUG_0001 FIX: if the previous attempt loop-terminated the compressor,
+                        # it is still TERMINATED (the run() exit-finally does not reset it), and
+                        # re-running it would trip the L1 race guard. Reset it to IDLE first so
+                        # the retry can actually execute. No-op unless state == TERMINATED.
+                        _reset_terminated_compressor_for_retry(agent_pool, comp_instance, comp_state_key)
+                        # Reset conversation back to initial [system_msg, task_msg] state.
+                        # rebuild_conversation() also invalidates message caches so _setup_turn
+                        # will rebuild the working set from scratch on the next engine.run().
+                        comp_instance.rebuild_conversation(initial_conversation)
+
+                    elif ep_index < pool_size - 1:
+                        # N failures spent on THIS endpoint — rotate to the next one ONCE.
+                        # The cursor increment is what get_endpoint_chain rotates around, so the
+                        # next engine.run() picks up the following endpoint. Reset conversation
+                        # first so the next endpoint sees a clean prompt, not the failed one.
+                        logger.warning(
+                            f"Compression exhausted {max_retries} attempts on endpoint "
+                            f"{ep_index + 1}/{pool_size}: {e} — advancing to the next endpoint."
+                        )
+                        _reset_terminated_compressor_for_retry(agent_pool, comp_instance, comp_state_key)
+                        comp_instance.rebuild_conversation(initial_conversation)
+                        if _router is not None:
+                            _router.advance_instance_endpoint(comp_state_key)
+                    # else: last attempt on the LAST endpoint — fall through to the exhaustion
+                    # raise below (conversation left dirty; it is discarded anyway).
+
+        # Every endpoint in the rotating pool has spent its full attempt budget.
+        logger.error(
+            f"Compression Agent failed after {total_attempts} attempts across "
+            f"{pool_size} endpoint(s) (instance '{comp_state_key}' reused): {last_err}"
+        )
+        raise RuntimeError(
+            f"Compression failed after {total_attempts} attempts: {last_err}"
+        ) from last_err
 
     finally:
         # Always clean up compression agent state when done (runs exactly once).

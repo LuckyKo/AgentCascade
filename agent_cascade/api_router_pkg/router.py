@@ -1839,6 +1839,31 @@ class APIRouter:
                 logger.debug(f"[APIRouter] Endpoint cursor reset for '{instance_name}': "
                              f"position {old_pos} → 0 (cleaned up).")
 
+    def get_endpoint_pool_size(self, instance_name: str, agent_type: str = 'Compressor') -> int:
+        """Number of DISTINCT rotating endpoints available to an instance's class.
+
+        The rotating pool is the endpoint chain minus the always-last general default
+        (Tier 4), floored at 1 (an agent with only the default still has one endpoint to
+        use). Callers such as the compressor retry loop use this to know how many endpoints
+        they may cycle through before the pool is exhausted — the compressor retries the
+        SAME endpoint N times per round and only advances once a round is spent, so it needs
+        the pool size up front to decide when to stop advancing.
+
+        Read-only: it builds the chain but never mutates the cursor or endpoint state.
+        ``get_endpoint_chain`` acquires ``self._lock`` internally for its whole body, so we
+        deliberately do NOT re-acquire it here (that would self-deadlock). ``instance_name``
+        is forwarded only so the rotation view is consistent with the instance's cursor; the
+        returned count does not depend on the cursor. Any failure (chain build error, no
+        endpoints) degrades to 1 — a single endpoint is always the safe answer.
+        """
+        try:
+            chain = self.get_endpoint_chain(agent_type, instance_name=instance_name or None)
+        except Exception as exc:
+            logger.debug(f"[APIRouter] get_endpoint_pool_size for '{instance_name}': "
+                         f"could not build chain for '{agent_type}' ({exc}); defaulting to 1.")
+            return 1
+        return max(1, len(chain) - 1)
+
     @staticmethod
     def _is_context_exceeded_error(error: Exception) -> bool:
         """Check if an error indicates the input exceeded the model's context window.

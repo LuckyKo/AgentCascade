@@ -1478,6 +1478,12 @@ class TestCompressionRetryReuse:
         pool._execution = MagicMock()
         pool.instance_state = {}
         pool.active_stack_remove = MagicMock()
+        # No endpoint router: the retry loop reads api_router and calls
+        # get_endpoint_pool_size for the rotation budget. An auto-generated MagicMock
+        # attribute is truthy and non-int, which crashes the endpoint-comparison
+        # arithmetic. None drives the loop's single-endpoint fallback (max_retries
+        # attempts on one endpoint), which is exactly what these instance-reuse tests model.
+        pool.api_router = None
         return pool
 
     def test_same_instance_reused_on_missing_end_marker(self):
@@ -1966,6 +1972,9 @@ class TestTerminatedCompressorRetryReset:
         # BUG_0001: the reset helper needs a real terminated_instances set + _pool_lock.
         pool.terminated_instances = set()
         pool._pool_lock = threading.Lock()
+        # No endpoint router: see TestCompressionRetryReuse._make_mock_pool — a truthy
+        # MagicMock api_router would crash the retry loop's endpoint-rotation arithmetic.
+        pool.api_router = None
         return pool
 
     def _make_terminated_instance(self):
