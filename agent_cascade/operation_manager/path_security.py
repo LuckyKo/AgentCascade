@@ -4,11 +4,35 @@ import os
 import threading
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 # Thread-local storage for current instance name during tool execution.
 # Set by execution_engine before each tool call so _resolve_path can queue warnings.
 _thread_locals = threading.local()
+
+
+# ─── Path-resolution exceptions ──────────────────────────────────────────────
+
+
+class AmbiguousPathError(ValueError):
+    """Raised when a MUTATING operation resolves an ambiguous relative path.
+
+    A relative path is ambiguous when it resolves under ``base_dir`` AND a
+    same-named entry also exists under an extra work folder. The resolver would
+    otherwise return the base-dir guess, which the caller may not own; a bulk
+    delete then escalates that single non-owned guess into one aggregate approval
+    that can block forever (BUG_0610).
+
+    Mutating tools (``delete_file``/``write_file``/``edit_file``) opt in via
+    ``_resolve_path(..., ambiguous_fail_fast=True)`` so they abort fast with an
+    actionable error instead. Read tools keep the advisory warn-and-proceed
+    contract (BUG_0087). ``candidates`` holds the two roots in order
+    ``[base_guess, shadow]``.
+    """
+
+    def __init__(self, message: str, candidates: Optional[List['Path']] = None) -> None:
+        super().__init__(message)
+        self.candidates: List['Path'] = list(candidates) if candidates else []
 
 # ─── Module-level cached helpers ──────────────────────────────────────────
 
@@ -172,7 +196,8 @@ class PathSecurityMixin:
 
         return folders[idx], remaining
 
-    def _resolve_path(self, path: str, mode: str = 'ro', instance_name: Optional[str] = None) -> Path:
+    def _resolve_path(self, path: str, mode: str = 'ro', instance_name: Optional[str] = None,
+                      ambiguous_fail_fast: bool = False) -> Path:
         """Resolve a path to be within the allowed directories (security).
 
         Args:
@@ -181,9 +206,19 @@ class PathSecurityMixin:
             instance_name: Agent instance name for queuing warnings when paths
                 resolve from extra work folders instead of base_dir. If None,
                 falls back to the thread-local current instance name.
+            ambiguous_fail_fast: When True (mutating tools only, BUG_0610), an
+                ambiguous relative path (base-dir guess + same-named shadow under
+                an extra folder) raises :class:`AmbiguousPathError` instead of
+                returning the base guess with an advisory warning. Default False
+                keeps the BUG_0087 warn-and-proceed contract for every existing
+                and read-only caller.
 
         Returns:
             Resolved Path object within allowed directories.
+
+        Raises:
+            AmbiguousPathError: only when ``ambiguous_fail_fast`` is True and the
+                path is ambiguous (see above).
         """
         # Resolve instance name: explicit param > thread-local > None
         if instance_name is None:
@@ -280,6 +315,15 @@ class PathSecurityMixin:
                 for extra in self.extra_work_folders_rw + self.extra_work_folders_ro:
                     shadow = extra / clean_path
                     if shadow.exists():
+                        if ambiguous_fail_fast:
+                            # Mutating caller (BUG_0610): fail fast instead of returning a
+                            # base-dir guess the caller may not own — that guess escalates a
+                            # bulk delete into one aggregate approval that can stall forever.
+                            raise AmbiguousPathError(
+                                f"'{path}' is ambiguous: candidate under base {resolved}; same "
+                                f"name also exists under {shadow}. Use an absolute path.",
+                                candidates=[resolved, shadow],
+                            )
                         _queue_tool_warning(self.agent_pool, instance_name,
                                             f"relative path '{path}' resolved to {resolved}; an entry with "
                                             f"the same name also exists under {shadow}. Use an absolute path to disambiguate.")

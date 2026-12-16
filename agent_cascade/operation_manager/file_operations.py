@@ -19,6 +19,7 @@ from typing import Callable, List, Optional, Tuple
 from agent_cascade.operation_manager import file_mutation
 from agent_cascade.operation_manager.approval_provenance import APPROVER_REASON_LABEL
 from agent_cascade.operation_manager.grep_ignore import DEFAULT_IGNORED_DIRS
+from agent_cascade.operation_manager.path_security import AmbiguousPathError
 from agent_cascade.tool_utils import truncate_with_spillover
 
 # ─── list_dir filter helpers ──────────────────────────────────────────────
@@ -2342,7 +2343,7 @@ class FileOpsMixin:
         backup, ownership change, or approval request. Off (default) keeps every path as before.
         """
         try:
-            resolved = self._resolve_path(path, mode='rw')
+            resolved = self._resolve_path(path, mode='rw', ambiguous_fail_fast=True)
         except Exception as e:
             return f"ERROR: {str(e)}"
         is_new = not resolved.exists()
@@ -2403,6 +2404,7 @@ class FileOpsMixin:
                     f"Remove the offending content and retry.")
 
         try:
+            # Advisory by design: the pre-approval resolve above is the BUG_0610 gate; re-gating here would launder ambiguity into "execution failed".
             resolved = self._resolve_path(path, mode='rw')
 
             # Commit region (guard → backup → write → own) serialized by the process-global
@@ -2933,7 +2935,7 @@ class FileOpsMixin:
         up, changing ownership, or requesting approval. Off (default) keeps every path as before.
         """
         try:
-            resolved = self._resolve_path(path, mode='rw')
+            resolved = self._resolve_path(path, mode='rw', ambiguous_fail_fast=True)
         except Exception as e:
             return f"ERROR: {str(e)}"
 
@@ -3099,6 +3101,7 @@ class FileOpsMixin:
                     f"Remove the offending content and retry.")
 
         try:
+            # Advisory by design: the pre-approval resolve above is the BUG_0610 gate; re-gating here would launder ambiguity into "execution failed".
             resolved = self._resolve_path(path, mode='rw')
 
             # The commit region (re-read → guard → backup → write → own) is serialized by a
@@ -3438,7 +3441,9 @@ class FileOpsMixin:
                   justification: str = '') -> str:
         """Re-indents a block of code in a file."""
         try:
-            resolved = self._resolve_path(path, mode='rw')
+            # BUG_0610: pre-approval gate — an ambiguous relative path would resolve to a
+            # base-dir guess the caller may not own and escalate into a blocking approval.
+            resolved = self._resolve_path(path, mode='rw', ambiguous_fail_fast=True)
         except Exception as e:
             return f"ERROR: {str(e)}"
 
@@ -3648,6 +3653,7 @@ class FileOpsMixin:
             approver_reason = ''
 
         try:
+            # Advisory by design: the pre-approval resolve above is the BUG_0610 gate; re-gating here would launder ambiguity into "execution failed".
             resolved = self._resolve_path(path, mode='rw')
 
             # Re-read file after approval to avoid stale-content race condition
@@ -3851,6 +3857,9 @@ class FileOpsMixin:
         targets: List[Path] = []
         seen: set = set()
         errors: List[str] = []
+        # BUG_0610: ambiguous relative paths (base-dir guess + shadow under an extra folder).
+        # Collected for one actionable error; any entry aborts the WHOLE batch before approval/deletion.
+        ambiguous: List[Tuple[str, List[Path]]] = []
 
         def _add_target(resolved: Path) -> None:
             key = os.path.normcase(str(resolved))
@@ -3860,7 +3869,10 @@ class FileOpsMixin:
 
         for p in explicit:
             try:
-                resolved = self._resolve_path(p, mode='rw')
+                resolved = self._resolve_path(p, mode='rw', ambiguous_fail_fast=True)
+            except AmbiguousPathError as e:
+                ambiguous.append((p, e.candidates))
+                continue
             except Exception as e:
                 errors.append(f"{p}: {e}")
                 continue
@@ -3875,6 +3887,18 @@ class FileOpsMixin:
                     _add_target(m)
             else:
                 _add_target(resolved)
+
+        # BUG_0610: an ambiguous relative path resolves to a base-dir guess the caller may not
+        # own, which escalates the whole batch into ONE aggregate approval that can block forever.
+        # Fail fast: abort BEFORE building the approval request or deleting anything, and name
+        # every ambiguous entry + its candidate roots. Clean entries are NOT deleted (batch aborted).
+        if ambiguous:
+            detail = '; '.join(
+                f"'{p}' (candidates: {' | '.join(str(c) for c in cands)})"
+                for p, cands in ambiguous
+            )
+            return (f"ERROR: delete aborted — {len(ambiguous)} ambiguous relative path(s): "
+                    f"{detail}. No files were deleted. Use an absolute path to disambiguate.")
 
         # ── B6: empty resolved set → return BEFORE any approval prompt. ──────────
         if not targets:
@@ -4283,9 +4307,13 @@ class FileOpsMixin:
         """
         try:
             src_path = self._resolve_path(source, mode='ro')
-            self._resolve_path(destination, mode='rw')  # validate destination is writable (side effect)
+            # BUG_0610: pre-approval gate on the WRITE destination — an ambiguous relative path
+            # would resolve to a base-dir guess the caller may not own and escalate into a blocking
+            # approval. (Source stays mode='ro': reads keep the BUG_0087 advisory contract.)
+            self._resolve_path(destination, mode='rw', ambiguous_fail_fast=True)  # validate destination is writable (side effect)
         except Exception as e:
             return f"ERROR: {str(e)}"
+
         if not src_path.exists():
             return f"Source not found: {source}"
 
@@ -4327,6 +4355,7 @@ class FileOpsMixin:
                     f"Remove the offending content and retry.")
 
         try:
+            # Advisory by design: the pre-approval resolve above is the BUG_0610 gate; re-gating here would launder ambiguity into "execution failed".
             dest_path = self._resolve_path(destination, mode='rw')
 
             scope_info = self._compute_scope_info(src_path)
@@ -4402,8 +4431,12 @@ class FileOpsMixin:
         backing up, unlinking, or requesting approval. Off (default) is unchanged.
         """
         try:
-            src_path = self._resolve_path(source, mode='rw')
-            self._resolve_path(destination, mode='rw')  # validate destination is writable (side effect)
+            # BUG_0610: pre-approval gate on BOTH rw resolves. Move mutates the source (unlinks/moves
+            # it) and the approval is keyed on source ownership (_is_auto_approved(source)), so an
+            # ambiguous source OR destination would escalate into a blocking approval on a non-owned
+            # base guess. Fail fast on either.
+            src_path = self._resolve_path(source, mode='rw', ambiguous_fail_fast=True)
+            self._resolve_path(destination, mode='rw', ambiguous_fail_fast=True)  # validate destination is writable (side effect)
         except Exception as e:
             return f"ERROR: {str(e)}"
         if not src_path.exists():
@@ -4447,6 +4480,7 @@ class FileOpsMixin:
                     f"Remove the offending content and retry.")
 
         try:
+            # Advisory by design: the pre-approval resolve above is the BUG_0610 gate; re-gating here would launder ambiguity into "execution failed".
             dest_path = self._resolve_path(destination, mode='rw')
 
             backup_path_str = ''

@@ -1106,3 +1106,56 @@ def test_cleanup_backups_archives_orphan_manifest():
         with _zipfile.ZipFile(archive) as zf:
             assert 'orphan.bak.manifest.json' in zf.namelist()
     print('[PASS] test_cleanup_backups_archives_orphan_manifest')
+
+
+# ── BUG_0610: ambiguous relative path fails fast (no approval stall) ──────────
+
+
+def test_delete_aborts_fast_on_ambiguous_relative_path():
+    """An ambiguous relative path aborts the WHOLE batch with a fast ERROR (no blocking
+    approval) naming the entry + both candidate roots; clean targets are NOT deleted."""
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as extra:
+        om = _make_om(d)
+        om.extra_work_folders_rw = [Path(extra).resolve()]
+        base_copy = Path(d) / 'ambig.txt'
+        shadow = Path(extra) / 'ambig.txt'
+        base_copy.write_text('base guess')          # non-owned base guess
+        shadow.write_text('shadow')                 # same name under extra RW
+        clean = Path(d) / 'clean.txt'
+        clean.write_text('keep me')
+        om._own(clean.resolve(), 'coder')           # pre-owned so ONLY ambiguity can block
+
+        t0 = time.time()
+        res = om.delete_file(None, 'coder', paths=['ambig.txt', 'clean.txt'],
+                             justification='bulk cleanup')
+        elapsed = time.time() - t0
+
+        assert res.startswith('ERROR: delete aborted'), f'Expected fast abort, got: {res}'
+        assert elapsed < 5.0, f'Abort must be immediate, took {elapsed:.1f}s (approval stall?)'
+        assert 'ambig.txt' in res, f'Error must name the ambiguous entry:\n{res}'
+        assert 'absolute path' in res, f'Error must advise absolute path:\n{res}'
+        # Both candidate roots named: base guess + extra shadow.
+        assert os.path.normcase(str(base_copy.resolve())) in os.path.normcase(res)
+        assert os.path.normcase(str(shadow)) in os.path.normcase(res)
+        # Batch aborted BEFORE any deletion → nothing deleted, clean target survives.
+        assert base_copy.exists(), 'Ambiguous base guess must NOT be deleted (batch aborted)'
+        assert clean.exists(), 'Clean target must NOT be deleted (batch aborted)'
+    print('[PASS] test_delete_aborts_fast_on_ambiguous_relative_path')
+
+
+def test_delete_absolute_path_bypasses_ambiguity_abort():
+    """Escape hatch: an ABSOLUTE path to the real extra-folder copy resolves unambiguously
+    and deletes normally (auto-approved), leaving the same-named base guess untouched."""
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as extra:
+        om = _make_om(d)
+        om.extra_work_folders_rw = [Path(extra).resolve()]
+        (Path(d) / 'ambig.txt').write_text('base guess')  # would be ambiguous if relative
+        ef = Path(extra) / 'ambig.txt'
+        ef.write_text('real')
+        om._own(ef.resolve(), 'coder')                # own the absolute extra copy
+
+        res = om.delete_file(str(ef), 'coder', justification='cleanup')
+        assert res.startswith('OK: Deleted'), f'Absolute delete should succeed, got: {res}'
+        assert not ef.exists(), 'Absolute target must be deleted'
+        assert (Path(d) / 'ambig.txt').exists(), 'Absolute delete must not touch the base guess'
+    print('[PASS] test_delete_absolute_path_bypasses_ambiguity_abort')
