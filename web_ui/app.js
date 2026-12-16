@@ -92,6 +92,12 @@ const _THINK_BLOCK_ANCHORED_RE = new RegExp('^\\s*<(' + _TAG_THINK + '|' + _TAG_
 const _THINK_BLOCK_BRACKET_ANCHORED_RE = new RegExp('^\\s*\\[(' + _TAG_THINK.toUpperCase() + '|' + _TAG_THOUGHT.toUpperCase() + ')\\]([\\s\\S]*?)(\\[/\\1\\]|$)', 'i');
 const _GEMMA_THOUGHT_ANCHORED_RE = /^\s*<\|channel>thought([\s\S]*?)(<channel\|>|$)/i;
 
+// Matches a drained <system-notification>…</system-notification> fence emitted by the
+// backend (_SYSTEM_NOTE_OPEN / _SYSTEM_NOTE_CLOSE in compression/handler.py). Used to pull
+// system notes out of raw tool-result text (renderToolResult) and to rewrite them to a
+// whitelisted <section> before markdown sanitization (renderMarkdown).
+const _SYS_NOTE_RE = /<system-notification>\n?([\s\S]*?)\n?<\/system-notification>/g;
+
 // ── State ────────────────────────────────────────────────────────────────────
 const state = {
   // Root agent messages stored in subAgents under session name (e.g., 'Maine')
@@ -4246,6 +4252,11 @@ function updateBubbleContent(bubble, msg, config) {
 function renderMarkdown(text, allowThinking = true) {
   if (!text || !text.trim()) return '';
 
+  // Rewrite drained <system-notification> fences to a whitelisted <section> so the note
+  // renders as its own visual section. Without this, DOMPurify would strip the unknown tag
+  // and render the warning as ordinary prose ('section'/'class' are already in ALLOWED_TAGS/ATTR).
+  text = text.replace(_SYS_NOTE_RE, (_, inner) => `<section class="system-notification">${inner.trim()}</section>`);
+
   // PERFORMANCE OPTIMIZATION: Only perform expensive thinking-block parsing
   // on final messages or if specifically requested. During streaming, we skip
   // O(N^2) regex work to keep the UI responsive.
@@ -4422,7 +4433,22 @@ function renderToolResult(msg) {
     // markdown-like syntax in outputs ([verse], <tags>, JSON) is never mangled.
     // Truncate before escaping to keep <pre><code> from bloating.
     const truncated = (shouldTruncate && content.length > 2000) ? content.substring(0, 2000) + '\n\n... (truncated)' : content;
-    contentHtml = `<pre class="tool-plain-text"><code>${escapeHtml(truncated)}</code></pre>`;
+    // Pull <system-notification> fences out so a drained system note reads as its own styled
+    // section instead of literal escaped tags. Split the RAW text first, then escape each
+    // segment once — escaping the whole string up front turns '<' into '&lt;' and the fence
+    // no longer matches (and its body would double-escape). Empty body segments are skipped
+    // so a pure-note result emits no empty <pre> boxes.
+    _SYS_NOTE_RE.lastIndex = 0;
+    let sysNoteHtml = '', sysLast = 0, snMatch;
+    while ((snMatch = _SYS_NOTE_RE.exec(truncated))) {
+      const body = truncated.slice(sysLast, snMatch.index);
+      if (body.trim()) sysNoteHtml += `<pre class="tool-plain-text"><code>${escapeHtml(body)}</code></pre>`;
+      sysNoteHtml += `<div class="system-notification"><span class="sys-note-label">System</span>${escapeHtml(snMatch[1].trim())}</div>`;
+      sysLast = _SYS_NOTE_RE.lastIndex;
+    }
+    const tail = truncated.slice(sysLast);
+    if (tail.trim()) sysNoteHtml += `<pre class="tool-plain-text"><code>${escapeHtml(tail)}</code></pre>`;
+    contentHtml = sysNoteHtml;
   }
 
   return `
