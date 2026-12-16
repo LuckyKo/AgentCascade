@@ -6,6 +6,80 @@ from agent_cascade.tools.base import BaseTool, register_tool
 from agent_cascade.tools.schema_common import PATH_PROP, tool_params
 from agent_cascade.tools.custom import cpp_lex
 
+# Language -> pattern-set registry, built once at import (was re-allocated on every
+# _map_generic call). No code path mutates these lists, so a shared module constant
+# is safe. `c` reuses the C++ set (C is a structural subset); `python` is a small
+# def/class heuristic used only when _map_python's AST parse fails.
+_CPP_PATTERNS = [
+    (r'^\s*(?:class|struct|enum|namespace)\s+(\w+)', 'class'),
+    (r'^\s*(?:[\w:*&<>]+)\s+(\w+)\s*\([^)]*\)\s*(?:const|override|final)?\s*(?:[:{]|$)', 'func'),
+    # 1) definition with the body opener on the same line (accepts
+    #    indentation). The lazy return-type prefix is word-boundary-
+    #    guarded by (?<![\w:]) so the qualified name is not truncated
+    #    (e.g. SessionHasher::SessionHasher must not capture as
+    #    essionHasher::SessionHasher).
+    (r'^\s*(?:[\w:*&<>,\s]*?)(?<![\w:])(\w+(?:::\w+)+)\s*\([^)]*\)\s*'
+     r'(?:const|noexcept|override|final|volatile)*\s*(?:\{|:|$)', 'member'),
+    # 2) column-0 qualified definition (optional return type) whose
+    #    signature continues on the next line. Deduped against
+    #    pattern 1 per line below. The (?<![\w:]) guard keeps the
+    #    optional return-type prefix from truncating the name.
+    #    NOTE (OQ-2): multi-line *indented* member definitions are
+    #    out of scope — a continuation-line heuristic measured 5
+    #    false positives on the fixtures, so only the tight
+    #    same-line / column-0 patterns are shipped.
+    (r'^(?:[\w:*&<>]+\s+)?(?<![\w:])(\w+(?:::\w+)+)\s*\(', 'member_open'),
+]
+
+_LANG_PATTERNS = {
+    'javascript': [
+        (r'^\s*class\s+(\w+)', 'class'),
+        (r'^\s*(?:async\s+)?function\s+(\w+)', 'func'),
+        (r'^\s*(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[\w$]+)\s*=>', 'arrow'),
+    ],
+    'typescript': [
+        (r'^\s*(?:export\s+)?class\s+(\w+)', 'class'),
+        (r'^\s*(?:export\s+)?interface\s+(\w+)', 'interface'),
+        (r'^\s*(?:export\s+)?type\s+(\w+)', 'type'),
+        (r'^\s*(?:async\s+)?function\s+(\w+)', 'func'),
+    ],
+    'java': [
+        (r'^\s*(?:public|protected|private)?\s*(?:static\s+)?(?:class|interface|enum)\s+(\w+)', 'class'),
+        (r'^\s*(?:public|protected|private)?\s*(?:static\s+)?[\w<>[\]]+\s+(\w+)\s*\(', 'method'),
+    ],
+    'cpp': _CPP_PATTERNS,
+    'c': _CPP_PATTERNS,  # alias: C maps with the C++ set
+    'csharp': [
+        (r'^\s*(?:public|protected|private|internal|partial)?\s*(?:static|abstract|sealed|partial)?\s*(?:class|interface|struct|enum|record)\s+(\w+)',
+         'class'),
+        (r'^\s*(?:public|protected|private|internal)?\s*(?:static|virtual|override|async|abstract|extern)?\s*(?:[\w<>[\]]+|void)\s+(\w+)\s*\(',
+         'method'),
+    ],
+    'go': [
+        (r'^\s*type\s+(\w+)\s+(?:struct|interface)', 'type'),
+        (r'^\s*func\s+(?:\([^)]+\)\s+)?(\w+)\s*\(', 'func'),
+    ],
+    'rust': [
+        (r'^\s*(?:pub(?:\([^)]+\))?\s+)?(?:struct|enum|trait|type)\s+(\w+)', 'type'),
+        (r'^\s*(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?fn\s+(\w+)', 'func'),
+        (r'^\s*impl(?:\s+[\w:<>, ]+)?\s+for\s+(\w+)', 'impl'),
+    ],
+    'html': [
+        (r'<\w+[^>]*\bid=["\']([^"\']+)["\']', 'id'),
+        (r'<\w+[^>]*\bclass=["\']([^"\']+)["\']', 'class'),
+        (r'<h([1-6])[^>]*>(.*?)<\/h\1>', 'heading'),
+    ],
+    'css': [
+        (r'^@media\s+([^\{]+)', 'media'),
+        (r'^([.#\w][\w\.-]+)\s*\{?', 'rule'),
+    ],
+    'markdown': [(r'^\s*(\#{1,6})\s+(.+)', 'heading'),],
+    'python': [
+        (r'^\s*class\s+(\w+)', 'class'),
+        (r'^\s*(?:async\s+)?def\s+(\w+)', 'func'),
+    ],
+}
+
 
 @register_tool('code_map')
 class CodeMap(BaseTool):
@@ -135,80 +209,8 @@ class CodeMap(BaseTool):
             content = cpp_lex.neutralize(content)
         lines = content.splitlines()
 
-        # Regex patterns for common languages
-        patterns = {
-            'javascript': [
-                (r'^\s*class\s+(\w+)', 'class'),
-                (r'^\s*(?:async\s+)?function\s+(\w+)', 'func'),
-                (r'^\s*(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[\w$]+)\s*=>', 'arrow'),
-            ],
-            'typescript': [
-                (r'^\s*(?:export\s+)?class\s+(\w+)', 'class'),
-                (r'^\s*(?:export\s+)?interface\s+(\w+)', 'interface'),
-                (r'^\s*(?:export\s+)?type\s+(\w+)', 'type'),
-                (r'^\s*(?:async\s+)?function\s+(\w+)', 'func'),
-            ],
-            'java': [
-                (r'^\s*(?:public|protected|private)?\s*(?:static\s+)?(?:class|interface|enum)\s+(\w+)', 'class'),
-                (r'^\s*(?:public|protected|private)?\s*(?:static\s+)?[\w<>[\]]+\s+(\w+)\s*\(', 'method'),
-            ],
-            'cpp': [
-                (r'^\s*(?:class|struct|enum|namespace)\s+(\w+)', 'class'),
-                (r'^\s*(?:[\w:*&<>]+)\s+(\w+)\s*\([^)]*\)\s*(?:const|override|final)?\s*(?:[:{]|$)', 'func'),
-                # 1) definition with the body opener on the same line (accepts
-                #    indentation). The lazy return-type prefix is word-boundary-
-                #    guarded by (?<![\w:]) so the qualified name is not truncated
-                #    (e.g. SessionHasher::SessionHasher must not capture as
-                #    essionHasher::SessionHasher).
-                (r'^\s*(?:[\w:*&<>,\s]*?)(?<![\w:])(\w+(?:::\w+)+)\s*\([^)]*\)\s*'
-                 r'(?:const|noexcept|override|final|volatile)*\s*(?:\{|:|$)', 'member'),
-                # 2) column-0 qualified definition (optional return type) whose
-                #    signature continues on the next line. Deduped against
-                #    pattern 1 per line below. The (?<![\w:]) guard keeps the
-                #    optional return-type prefix from truncating the name.
-                #    NOTE (OQ-2): multi-line *indented* member definitions are
-                #    out of scope — a continuation-line heuristic measured 5
-                #    false positives on the fixtures, so only the tight
-                #    same-line / column-0 patterns are shipped.
-                (r'^(?:[\w:*&<>]+\s+)?(?<![\w:])(\w+(?:::\w+)+)\s*\(', 'member_open'),
-            ],
-            'csharp': [
-                (r'^\s*(?:public|protected|private|internal|partial)?\s*(?:static|abstract|sealed|partial)?\s*(?:class|interface|struct|enum|record)\s+(\w+)',
-                 'class'),
-                (r'^\s*(?:public|protected|private|internal)?\s*(?:static|virtual|override|async|abstract|extern)?\s*(?:[\w<>[\]]+|void)\s+(\w+)\s*\(',
-                 'method'),
-            ],
-            'go': [
-                (r'^\s*type\s+(\w+)\s+(?:struct|interface)', 'type'),
-                (r'^\s*func\s+(?:\([^)]+\)\s+)?(\w+)\s*\(', 'func'),
-            ],
-            'rust': [
-                (r'^\s*(?:pub(?:\([^)]+\))?\s+)?(?:struct|enum|trait|type)\s+(\w+)', 'type'),
-                (r'^\s*(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?fn\s+(\w+)', 'func'),
-                (r'^\s*impl(?:\s+[\w:<>, ]+)?\s+for\s+(\w+)', 'impl'),
-            ],
-            'html': [
-                (r'<\w+[^>]*\bid=["\']([^"\']+)["\']', 'id'),
-                (r'<\w+[^>]*\bclass=["\']([^"\']+)["\']', 'class'),
-                (r'<h([1-6])[^>]*>(.*?)<\/h\1>', 'heading'),
-            ],
-            'css': [
-                (r'^@media\s+([^\{]+)', 'media'),
-                (r'^([.#\w][\w\.-]+)\s*\{?', 'rule'),
-            ],
-            'markdown': [(r'^\s*(\#{1,6})\s+(.+)', 'heading'),]
-        }
-        # C is a structural subset of C++ for this heuristic (struct/enum + plain
-        # functions; no class/namespace/`::`), so it reuses the C++ patterns verbatim.
-        # Python gets a small def/class heuristic, used only when _map_python's AST
-        # parse fails (null bytes, deep nesting, huge files) — never the JS fallback.
-        patterns['c'] = patterns['cpp']
-        patterns['python'] = [
-            (r'^\s*class\s+(\w+)', 'class'),
-            (r'^\s*(?:async\s+)?def\s+(\w+)', 'func'),
-        ]
-
-        active_patterns = patterns.get(lang, patterns.get('javascript'))  # Use JS as fallback for many C-like
+        # Unknown languages fall back to the JavaScript pattern set.
+        active_patterns = _LANG_PATTERNS.get(lang, _LANG_PATTERNS['javascript'])
 
         # Markdown-specific state tracking (CommonMark-style fence state machine)
         in_code_block = False
