@@ -7,7 +7,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from agent_cascade.settings import ASYNC_SHELL_DEFAULT_TIMEOUT
 
@@ -108,3 +108,19 @@ class AsyncShellTask:
     # watchdog's silence measurement is meaningless for them and they are exempted
     # from the stall kill — only the hard timeout can stop them.
     redirect_target: Optional[str] = None
+
+    # BUG_0606: descendant PIDs captured EARLY (at spawn, while they were still visible
+    # children of the wrapper), mapped ``pid -> (creation_time, name)``. A grandchild the
+    # wrapper backgrounds (e.g. a ``start /b`` worker) leaves the wrapper's live descendant
+    # closure once it detaches, so at __kill time ``taskkill /T`` and the survivor sweep can
+    # no longer see it — this early snapshot is the only handle on such a stray. ``creation_time``
+    # (WMI ``Win32_Process.CreationDate``) is the recycling-safety fingerprint: ``_kill_process_tree``
+    # kills a stored PID ONLY when its current creation time still matches this value, so a PID
+    # recycled by an unrelated process (different start time) is never touched. Written once under
+    # ``_lock`` at spawn; read under ``_lock`` in the kill path. Empty on POSIX (which uses killpg).
+    tracked_pids: Dict[int, Tuple[str, str]] = field(default_factory=dict)
+
+    # Human-readable descriptions (e.g. "PID 2000 (worker.exe)") of reparented strays that
+    # survived BOTH the tree-kill and the creation-time-gated auto-reap. Populated by
+    # ``_kill_process_tree`` and surfaced in the agent-facing __kill/timeout/stall result.
+    surviving_strays: List[str] = field(default_factory=list)

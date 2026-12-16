@@ -799,6 +799,23 @@ class AsyncShellTracker:
             task.pid = proc.pid
             task.process = proc
 
+        # BUG_0606: snapshot the descendant (pid, creation_time, name) closure NOW — this is
+        # the one moment a grandchild the wrapper backgrounds (e.g. a ``start /b`` worker) is
+        # still a visible descendant. After it detaches it disappears from the live PPID tree,
+        # so ``_kill_process_tree``'s ``taskkill /T`` and survivor sweep can no longer reach it;
+        # this early set (fingerprinted by creation time) is the only handle. Runs here on the
+        # background tracking thread (not in launch()), so the PowerShell round-trip adds no
+        # latency to the caller; best-effort — a capture failure must never fail the launch.
+        if ON_WINDOWS:
+            try:
+                captured = self._get_windows_descendant_pids_ctimes(proc.pid)
+                if captured:
+                    with task._lock:
+                        task.tracked_pids.update(captured)
+            except Exception as e:
+                logger.debug(f"[AsyncShell] Early PID capture failed for {agent_name} "
+                             f"tool_id={tool_id}: {e}")
+
         logger.debug(f"[AsyncShell] Launched tool_id={tool_id} for {agent_name}, "
                      f"PID={proc.pid}, cmd='{original_command[:80]}'")
 
@@ -1357,6 +1374,118 @@ class AsyncShellTracker:
         return alive
 
     # ────────────────────────────────────────────────────────────────
+    @staticmethod
+    def _parse_pid_csv_rows(stdout: str, require_parent: bool) -> Dict[int, List[Tuple[int, Tuple[str, str]]]]:
+        """Parse a PowerShell ``ConvertTo-Csv`` dump of ``Win32_Process`` into records.
+
+        Locates the ``ProcessId`` / (``ParentProcessId``) / ``CreationDate`` / ``Name``
+        columns by header name (order-agnostic, so a localized header still parses), and
+        skips malformed rows. ``require_parent`` additionally rejects the result if the
+        ``ParentProcessId`` column is absent (the descendant-closure query needs it).
+        Returns ``{ppid: [(child_pid, (creation_time, name)), ...]}`` for the closure
+        caller; the subset caller ignores the key grouping. Creation time is kept as an
+        opaque string: it is only ever compared against a value captured by the SAME kind
+        of query on the SAME host, so locale/format variance is irrelevant.
+        """
+        reader = csv.reader(io.StringIO(stdout))
+        header = next(reader, None)
+        if not header:
+            return {}
+        cols = {c.strip().lower(): i for i, c in enumerate(header)}
+        if 'processid' not in cols or (require_parent and 'parentprocessid' not in cols):
+            return {}
+        i_pid = cols['processid']
+        i_ppid = cols['parentprocessid'] if require_parent else None
+        i_date = cols.get('creationdate')
+        i_name = cols.get('name')
+        out: Dict[int, List[Tuple[int, Tuple[str, str]]]] = {}
+        for row in reader:
+            if i_pid >= len(row):
+                continue
+            try:
+                pid = int(row[i_pid])
+            except (ValueError, IndexError):
+                continue
+            if require_parent:
+                if i_ppid >= len(row):
+                    continue
+                try:
+                    ppid = int(row[i_ppid])
+                except (ValueError, IndexError):
+                    continue
+            else:
+                ppid = pid
+            ctime = row[i_date].strip() if (i_date is not None and i_date < len(row)) else ''
+            name = row[i_name].strip() if (i_name is not None and i_name < len(row)) else ''
+            out.setdefault(ppid, []).append((pid, (ctime, name)))
+        return out
+
+    def _get_windows_descendant_pids_ctimes(self, parent_pid: int) -> Dict[int, Tuple[str, str]]:
+        """Descendant closure of ``parent_pid`` as ``{pid: (creation_time, name)}``.
+
+        Windows-only (returns ``{}`` elsewhere); the POSIX path reaps via ``killpg`` and
+        needs no fingerprint. Same WMI/PowerShell PPID-closure walk as
+        ``_get_windows_descendant_pids`` but additionally projects ``CreationDate`` and
+        ``Name``. Used for the EARLY capture at spawn, the one moment a not-yet-detached
+        grandchild is visible in the closure. The creation time is the recycling-safety
+        fingerprint later required by ``_kill_process_tree``; the name is best-effort for
+        the survivor report.
+        """
+        if not ON_WINDOWS:
+            return {}
+        try:
+            ps_cmd = ('Get-CimInstance Win32_Process | '
+                      'Select-Object ProcessId, ParentProcessId, CreationDate, Name | '
+                      'ConvertTo-Csv -NoTypeInformation')
+            result = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd],
+                                    capture_output=True, text=True, timeout=10)
+            if result.returncode != 0 or not result.stdout.strip():
+                return {}
+            ppid_to_children = self._parse_pid_csv_rows(result.stdout, require_parent=True)
+            descendants: Dict[int, Tuple[str, str]] = {}
+            visited = {parent_pid}
+            to_visit = [parent_pid]
+            while to_visit:
+                current = to_visit.pop()
+                for child, val in ppid_to_children.get(current, []):
+                    if child != parent_pid and child not in visited:  # exclude root, prevent cycles
+                        visited.add(child)
+                        descendants[child] = val
+                        to_visit.append(child)
+            return descendants
+        except Exception as e:
+            logger.debug(f"[AsyncShell] Failed to capture descendant PID/ctime for {parent_pid}: {e}")
+            return {}
+
+    def _get_windows_pid_ctimes(self, pids: List[int]) -> Dict[int, Tuple[str, str]]:
+        """``{pid: (creation_time, name)}`` for exactly those PIDs that are alive right now.
+
+        Windows-only (returns ``{}`` when off-Windows or ``pids`` is empty). A single
+        ``Get-CimInstance ... -Filter "ProcessId IN (...)"`` query, mirroring
+        ``_check_windows_pids_alive`` but also projecting ``CreationDate`` and ``Name``.
+        PIDs absent from the returned map have exited. Comparing each PID's creation time
+        against the value captured at spawn is what lets ``_kill_process_tree`` reject a
+        recycled PID before killing it.
+        """
+        if not ON_WINDOWS or not pids:
+            return {}
+        try:
+            pid_list = ','.join(str(p) for p in pids)
+            ps_cmd = (f'Get-CimInstance Win32_Process -Filter "ProcessId IN ({pid_list})" | '
+                      'Select-Object ProcessId, CreationDate, Name | ConvertTo-Csv -NoTypeInformation')
+            result = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd],
+                                    capture_output=True, text=True, timeout=10)
+            if result.returncode != 0 or not result.stdout.strip():
+                return {}
+            # require_parent=False: the ProcessId IS the grouping key for this per-PID
+            # snapshot (no closure walk needed here).
+            grouped = self._parse_pid_csv_rows(result.stdout, require_parent=False)
+            return {pid: val for pid_vals in grouped.values() for pid, val in pid_vals}
+        except Exception as e:
+            logger.debug(f"[AsyncShell] Failed to get PID/ctime for {pids}: {e}")
+            return {}
+
+    # ────────────────────────────────────────────────────────────────
     def _kill_process_tree(self, proc: subprocess.Popen, agent_name: str, tool_id: int,
                            expect_root_exited: bool = False) -> None:
         """Kill the main process tree and its associated viewer process (if any).
@@ -1460,6 +1589,78 @@ class AsyncShellTracker:
                                        f"for tool_id={tool_id}: {still_alive}. They will be orphaned.")
                 except Exception as e:
                     logger.debug(f"[AsyncShell] Second-pass kill escalation failed for tool_id={tool_id}: {e}")
+
+            # ── BUG_0606: re-parented (detached) grandchild auto-reap ────────────
+            # A stray the wrapper backgrounds leaves the live descendant closure once it
+            # detaches, so ``taskkill /T`` and the survivor sweep above cannot reach it. We
+            # instead reap from the (pid, creation_time) set captured EARLY at spawn (see
+            # ``AsyncShellTask.tracked_pids``), re-checking liveness + start time right now.
+            # A stored PID is killed ONLY when it is alive AND its current creation time still
+            # equals the captured one — a PID recycled by an unrelated process has a different
+            # start time and is skipped. This creation-time gate is what makes kill-by-stored-PID
+            # safe; a false kill of an innocent process is the #1 risk here. Deliberately NOT
+            # merged with the kill-time descendant closure: live descendants are already reaped
+            # by the two-pass sweep above, and adding newly-seen PIDs (with no prior creation
+            # time to compare) to the kill-by-PID path would either double-kill or weaken the
+            # gate. Restricting to the early set guarantees every killed PID has a known
+            # creation-time baseline. Best-effort: never raises into the kill flow.
+            task = self._get_task(agent_name, tool_id)
+            if task is not None:
+                with task._lock:
+                    stored = dict(task.tracked_pids)
+                if stored:
+                    try:
+                        current = self._get_windows_pid_ctimes(list(stored.keys()))
+                        to_kill: List[int] = []
+                        recycled: List[int] = []
+                        for p, (cur_ct, _name) in current.items():
+                            if p == pid:
+                                continue  # root is handled by the tree kill above
+                            # No usable creation-time baseline on either side means we cannot
+                            # prove this PID is still the process we captured — treat it as
+                            # ungatatable and skip, rather than letting an empty ``'' == ''``
+                            # pass the gate. (Win32_Process always projects CreationDate, so
+                            # this is defensive; skipping is the kill-safe default.)
+                            if not stored[p][0] or not cur_ct:
+                                logger.debug(f"[AsyncShell] Stray gate: PID {p} for tool_id={tool_id} "
+                                             f"has no creation-time baseline (stored={stored[p][0]!r}, "
+                                             f"current={cur_ct!r}) — skipping (cannot prove identity).")
+                                continue
+                            if cur_ct != stored[p][0]:
+                                recycled.append(p)  # PID reused by an unrelated process — never kill
+                                continue
+                            to_kill.append(p)
+                        if recycled:
+                            logger.info(f"[AsyncShell] __kill: {len(recycled)} tracked PID(s) for "
+                                        f"tool_id={tool_id} are alive but now have a DIFFERENT "
+                                        f"creation time (PID recycled): {recycled}. Skipping to "
+                                        f"avoid killing unrelated processes.")
+                        for p in to_kill:
+                            try:
+                                subprocess.run(['taskkill', '/F', '/PID', str(p)],
+                                               capture_output=True, timeout=5, text=True)
+                            except Exception as e:
+                                logger.debug(f"[AsyncShell] Stray taskkill for PID {p} failed: {e}")
+                        if to_kill:
+                            time.sleep(0.3)  # Let the process table settle before the re-check.
+                            after = self._get_windows_pid_ctimes(to_kill)
+                            survivors: List[str] = []
+                            for p in to_kill:
+                                rec = after.get(p)
+                                # Survived only if still alive with the SAME creation time; a
+                                # changed ctime here means it died and the PID was reused.
+                                if rec is not None and rec[0] == stored[p][0]:
+                                    survivors.append(f"PID {p} ({rec[1]})" if rec[1] else f"PID {p}")
+                            if survivors:
+                                with task._lock:
+                                    task.surviving_strays = survivors
+                                logger.warning(f"[AsyncShell] __kill: {len(survivors)} stray "
+                                               f"process(es) survived the tree-kill and auto-reap "
+                                               f"for tool_id={tool_id}: {survivors}. They may need "
+                                               f"to be stopped by name.")
+                    except Exception as e:
+                        logger.debug(f"[AsyncShell] Stray-reap for tool_id={tool_id} failed "
+                                     f"(non-critical): {e}")
 
         else:
             try:
@@ -1583,6 +1784,24 @@ class AsyncShellTracker:
         return output_text or None
 
     # ────────────────────────────────────────────────────────────────
+    def _surviving_strays_suffix(self, task: Optional['AsyncShellTask']) -> str:
+        """One-line report of reparented strays that survived the auto-reap, or ``''``.
+
+        Single source of truth for the BUG_0606 survivor message: read by both the merged
+        completion message (timeout / stall / external-kill) and ``kill_task``'s synchronous
+        ``__kill`` reply so the wording cannot drift between the two seams. Returns ``''`` when
+        there are no strays, so callers can append unconditionally.
+        """
+        if task is None:
+            return ''
+        with task._lock:
+            strays = list(task.surviving_strays)
+        if not strays:
+            return ''
+        return (f"{len(strays)} stray process(es) survived the tree-kill and auto-reap: "
+                f"{', '.join(strays)}. You may need to stop them by name.")
+
+    # ────────────────────────────────────────────────────────────────
     def _build_completion_message(
         self,
         agent_name: str,
@@ -1605,6 +1824,9 @@ class AsyncShellTracker:
             hint = self._timeout_hint(task)
             if hint:
                 msg += f"\n\n{hint}"
+        strays = self._surviving_strays_suffix(task)
+        if strays:
+            msg += f"\n\n{strays}"
         return msg
 
     # ────────────────────────────────────────────────────────────────
@@ -1800,11 +2022,17 @@ class AsyncShellTracker:
                     time.sleep(0.1)
 
                 elapsed = _elapsed_for_task(task)
+                # BUG_0606: report any re-parented strays that survived the tree-kill +
+                # auto-reap so the agent can stop them by name (the async completion message
+                # carries the same line; both read the one _surviving_strays_suffix source).
+                strays = self._surviving_strays_suffix(task)
                 if proc.poll() is not None:
-                    return f"{self._RUN_NOUN} killed [Tool ID: {tool_id}, PID: {pid}] (elapsed {elapsed:.0f}s)."
+                    return f"{self._RUN_NOUN} killed [Tool ID: {tool_id}, PID: {pid}] (elapsed {elapsed:.0f}s)." + (
+                        f" {strays}" if strays else '')
                 else:
                     logger.warning(f"[AsyncShell] kill_task timed out waiting for PID {pid} to die")
-                    return f"{self._RUN_NOUN} kill requested but process PID {pid} did not terminate within {constants.KILL_WAIT_TIMEOUT}s (elapsed {elapsed:.0f}s)."
+                    return f"{self._RUN_NOUN} kill requested but process PID {pid} did not terminate within {constants.KILL_WAIT_TIMEOUT}s (elapsed {elapsed:.0f}s)." + (
+                        f" {strays}" if strays else '')
             else:
                 with task._lock:
                     rc = task.return_code
