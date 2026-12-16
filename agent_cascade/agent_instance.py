@@ -549,7 +549,8 @@ class AgentInstance:
     # _pre_llm_checks pass. GIL-atomic simple fields (same pattern as the
     # cooldown flag above); turn source = _current_turn (set every iteration in
     # engine/core.py before _pre_llm_checks). All three are reset on the
-    # post-compression cooldown path.
+    # post-compression cooldown path, at every run start (_run_preflight), and
+    # at the session boundary (reset_conversation).
     _fuzzy_warn_armed: bool = field(
         default=True)  # Warning may be injected right now (throttle gate; True after re-arm, False after issuing one)
     _fuzzy_warn_last_turn: int = field(
@@ -935,6 +936,11 @@ class AgentInstance:
             self._last_force_compress_time = 0.0
             self._force_compress_count = 0
             self._current_turn = 0
+            # Session boundary clears the Tier-2 fuzzy detector state (its turn
+            # stamps are relative to _current_turn, which reset above).
+            self._fuzzy_warn_armed = True
+            self._fuzzy_escalation_armed = False
+            self._fuzzy_warn_last_turn = -10**9
             self._pending_notifications = []
             self._tool_warnings = []
             self._last_compression_warning_turn = -1

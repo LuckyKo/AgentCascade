@@ -188,7 +188,8 @@ class LLMCallMixin:
         #   an exact hit returns before Tier 2, so it has priority.
         # Tier 2 (fuzzy): loop_fuzzy_warning_enabled AND tool_loop_detection_enabled
         #   (legacy kill switch) → detect_tool_loop → warning-first; full rollback only
-        #   via the escalation branch behind tool_loop_fuzzy_rollback_enabled.
+        #   via the escalation branch behind tool_loop_fuzzy_rollback_enabled AND
+        #   auto_rollback_on_loop (a disabled rollback toggle means warning-only).
         # Both tiers are skipped on the turn after compression: compressed state has
         # concentrated patterns that false-positive easily (_suppress_loop_detection_next_turn).
         if not getattr(instance, '_suppress_loop_detection_next_turn', False):
@@ -310,6 +311,7 @@ class LLMCallMixin:
                     reason, pop_count = info
                     current_turn = getattr(instance, '_current_turn', 0)
                     if (getattr(self.pool.settings, 'tool_loop_fuzzy_rollback_enabled', False) and
+                            getattr(self.pool.settings, 'auto_rollback_on_loop', True) and
                             getattr(instance, '_fuzzy_escalation_armed', False) and
                         (current_turn - getattr(instance, '_fuzzy_warn_last_turn', -10**9)) >= FUZZY_ESCALATION_TURNS):
                         # Escalation: the nudge demonstrably failed → FULL ROLLBACK
@@ -412,9 +414,12 @@ class LLMCallMixin:
 
                     instance._fuzzy_warn_armed = False
                     instance._fuzzy_warn_last_turn = current_turn
-                    # Escalation countdown is only active when the toggle allows it.
+                    # Escalation countdown is only active when both toggles allow it:
+                    # tool_loop_fuzzy_rollback_enabled opts into fuzzy rollback, and
+                    # auto_rollback_on_loop is the global rollback off-switch.
                     instance._fuzzy_escalation_armed = bool(
-                        getattr(self.pool.settings, 'tool_loop_fuzzy_rollback_enabled', False))
+                        getattr(self.pool.settings, 'tool_loop_fuzzy_rollback_enabled', False)
+                        and getattr(self.pool.settings, 'auto_rollback_on_loop', True))
 
                     logger.warning(f"[LOOP_WARNING] {inst_name}: {reason} (pop_hint={pop_count}) — "
                                    f"injected advisory, no rollback")

@@ -761,6 +761,14 @@ class RunLoopMixin:
         # stale markers
         clear_truncation_state()
         instance._loop_rollback_count = 0
+        # Per-run loop-detection state: _current_turn restarts at 1 each run, so a
+        # stale _fuzzy_warn_last_turn from the previous run would yield a negative
+        # turn delta (silently throttling new-run warnings) and a stale
+        # _fuzzy_escalation_armed could misfire escalation. Mirror the compression
+        # cooldown reset in engine/llm_call.py::_pre_llm_checks.
+        instance._fuzzy_warn_armed = True
+        instance._fuzzy_escalation_armed = False
+        instance._fuzzy_warn_last_turn = -10**9
         # Sticky slot plan change #7: a non-None _slot_release at run() entry means a
         # previous run leaked its permit without going through a release point. The
         # original implementation CLEARED it without releasing, which converted a

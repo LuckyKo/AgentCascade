@@ -1246,6 +1246,57 @@ class TestPreLlmChecksIntegration:
         assert inst._fuzzy_warn_armed is True
         assert inst._fuzzy_escalation_armed is False
 
+    def test_auto_rollback_off_blocks_fuzzy_escalation(self):
+        # tool_loop_fuzzy_rollback_enabled=True but auto_rollback_on_loop=False:
+        # Tier 2 must stay warning-only (no escalation countdown, no rollback).
+        pool = self._make_fake_pool(tool_loop_fuzzy_rollback_enabled=True,
+                                    auto_rollback_on_loop=False)
+        engine = self._make_engine(pool)
+        inst = self._make_fake_instance()
+        msgs = self._tool_loop_msgs()
+
+        # Turn T: warning injected; escalation countdown NOT armed.
+        inst._current_turn = 10
+        result = engine._pre_llm_checks(inst, msgs, [], [], [50])
+        assert result is False
+        engine._append_and_log.assert_called_once()
+        assert inst._fuzzy_escalation_armed is False, \
+            'auto_rollback_on_loop=False must not arm the escalation countdown'
+
+        # Turns T+1..T+4: pattern persists, but no rollback may ever fire.
+        for turn in (11, 12, 13, 14):
+            inst._current_turn = turn
+            turns = [50]
+            result = engine._pre_llm_checks(inst, msgs, [], [], turns)
+            assert result is False, f'turn {turn}: must proceed to LLM call, not rollback'
+            assert turns[0] == 50, f'turn {turn}: no turn consumed without rollback'
+        engine._inline_rollback_and_hint.assert_not_called()
+        pool.terminate_instance.assert_not_called()
+        tel = engine._telemetry.return_value
+        assert all(call.kwargs.get('loop_type') != 'fuzzy_rollback'
+                   for call in tel.record_loop_detected.call_args_list), \
+            'auto_rollback_on_loop=False: no fuzzy_rollback telemetry'
+
+    def test_auto_rollback_off_blocks_prearmed_escalation(self):
+        # Defensive gate: a stale/restored armed countdown must not bypass the
+        # global auto_rollback_on_loop off-switch.
+        pool = self._make_fake_pool(tool_loop_fuzzy_rollback_enabled=True,
+                                    auto_rollback_on_loop=False)
+        engine = self._make_engine(pool)
+        inst = self._make_fake_instance()
+        inst._fuzzy_warn_armed = False
+        inst._fuzzy_warn_last_turn = 10
+        inst._fuzzy_escalation_armed = True
+
+        inst._current_turn = 12
+        turns = [50]
+        result = engine._pre_llm_checks(inst, self._tool_loop_msgs(), [], [], turns)
+        assert result is False
+        assert turns[0] == 50
+        engine._inline_rollback_and_hint.assert_not_called()
+        pool.terminate_instance.assert_not_called()
+        assert inst._loop_rollback_count == 0
+
     def test_max_auto_rollbacks_enforced_for_fuzzy_escalation(self):
         # max_auto_rollbacks=0: first fuzzy ESCALATION rollback (1 > 0) → then terminate.
         pool = self._make_fake_pool(max_auto_rollbacks=0, tool_loop_fuzzy_rollback_enabled=True)
@@ -1273,6 +1324,59 @@ class TestPreLlmChecksIntegration:
         assert hasattr(inst, '_terminated_reason') and inst._terminated_reason
         assert '1 rollbacks' in inst._terminated_reason
         assert 'max_auto_rollbacks=0' in inst._terminated_reason
+
+
+def test_reset_conversation_clears_fuzzy_loop_state():
+    """Session boundary (reset_conversation) must clear the Tier-2 fuzzy state."""
+    from agent_cascade.agent_instance import AgentInstance
+
+    inst = AgentInstance(
+        instance_name='fuzzy_reset', agent_class='orchestrator', conversation=[],
+        created_at=0.0, last_activity=0.0, latest_marker_index=-1,
+    )
+    expected_never = inst._fuzzy_warn_last_turn
+    inst._fuzzy_warn_armed = False
+    inst._fuzzy_warn_last_turn = 42
+    inst._fuzzy_escalation_armed = True
+
+    inst.reset_conversation()
+
+    assert inst._fuzzy_warn_armed is True
+    assert inst._fuzzy_escalation_armed is False
+    assert inst._fuzzy_warn_last_turn == expected_never
+
+
+def test_run_preflight_resets_fuzzy_state_per_run():
+    """Every run restarts _current_turn at 1, so _run_preflight must reset the
+    fuzzy state machine (stale last-turn stamps would suppress warnings)."""
+    from agent_cascade.agent_instance import AgentInstance, AgentState
+    from agent_cascade.execution_engine import ExecutionEngine
+
+    inst = AgentInstance(
+        instance_name='fuzzy_preflight', agent_class='orchestrator', conversation=[],
+        created_at=0.0, last_activity=0.0, latest_marker_index=-1,
+    )
+    expected_never = inst._fuzzy_warn_last_turn
+    inst.state = AgentState.IDLE
+    inst._loop_rollback_count = 3
+    inst._fuzzy_warn_armed = False
+    inst._fuzzy_warn_last_turn = 50
+    inst._fuzzy_escalation_armed = True
+
+    engine = MagicMock(spec=ExecutionEngine)
+    engine._run_preflight = ExecutionEngine._run_preflight.__get__(engine, ExecutionEngine)
+    engine.pool = MagicMock()
+    engine.pool._run_generation = 0
+    engine._last_user_task_text = MagicMock(return_value='')
+    engine._discard_stale_permit = MagicMock()
+
+    engine._run_preflight(inst)
+
+    assert inst.state == AgentState.RUNNING
+    assert inst._loop_rollback_count == 0
+    assert inst._fuzzy_warn_armed is True
+    assert inst._fuzzy_escalation_armed is False
+    assert inst._fuzzy_warn_last_turn == expected_never
 
 
 def test_fuzzy_warning_template_removed():

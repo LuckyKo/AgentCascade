@@ -910,10 +910,12 @@ Agents can get stuck in repetitive behavior patterns — requesting the same too
 - `detect_tool_loop(messages)` scans trailing runs of (function_call, function_output) pairs. Pairs are extracted FIFO from the recent message window: consecutive ASSISTANT `function_call` messages (parallel tool calls) each enter a pending queue and FUNCTION outputs pair with the oldest pending call; interleaved prose / USER / SYSTEM messages are ignored.
   - **Layer 1:** ≥5 trailing same-action pairs with byte-identical or terminal-error outputs (e.g. async-shell polling loops).
   - **Layer 2:** ≥6 trailing same-tool failing pairs whose argument cores are near-duplicate (similarity ≥ `tool_loop_sim_threshold`, default 0.95 from `TOOL_LOOP_SIM_THRESHOLD`) and share an identical failure class.
-- This tier is **advisory**: it emits a warning by default. After a warning, Tier 2 re-arms when the fuzzy pattern stops matching or after `FUZZY_WARNING_COOLDOWN_TURNS` (3) turns. A full rollback happens only when `tool_loop_fuzzy_rollback_enabled` is set (**default off**, `settings.py`), escalating after the pattern persists for `FUZZY_ESCALATION_TURNS` (2) turns.
+- This tier is **advisory**: it emits a warning by default. After a warning, Tier 2 re-arms when the fuzzy pattern stops matching or after `FUZZY_WARNING_COOLDOWN_TURNS` (3) turns. A full rollback happens only when `tool_loop_fuzzy_rollback_enabled` is set (**default off**, `settings.py`) **and** the global `auto_rollback_on_loop` toggle is on, escalating after the pattern persists for `FUZZY_ESCALATION_TURNS` (2) turns. With `auto_rollback_on_loop=False` Tier 2 stays warning-only (no escalation countdown is armed and no escalation rollback can fire).
 - Gated by `loop_fuzzy_warning_enabled` AND the legacy kill switch `tool_loop_detection_enabled`.
 
 Both tiers are skipped on the turn immediately after a compression, because compressed state concentrates patterns that false-positive easily.
+
+**Loop-detection state lifecycle:** The per-run state (`_loop_rollback_count` and the Tier-2 fuzzy fields `_fuzzy_warn_armed` / `_fuzzy_warn_last_turn` / `_fuzzy_escalation_armed`) is reset at every run start in `RunLoopMixin._run_preflight`, because `_current_turn` restarts each run (a stale `_fuzzy_warn_last_turn` would otherwise yield a negative turn delta and silently suppress new-run warnings). `AgentInstance.reset_conversation()` clears the fuzzy state at the session boundary, the post-compression suppression branch in `_pre_llm_checks` resets the rollback counter and all fuzzy fields, and fleet snapshots persist/restore these fields.
 
 **Recovery (exact tier):**
 
