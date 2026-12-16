@@ -538,6 +538,19 @@ class GrepMixin:
             raise ValueError('Invalid glob pattern: absolute paths are not allowed')
 
         if not allow_traversal:
+            # BUG_0592: a path-prefixed (directory-scoped) glob like ".agent_lessons/*.md"
+            # is NOT a file-name glob. The ripgrep/GNU backends match include/exclude
+            # against the bare filename, so a directory component silently filters every
+            # candidate out — a confident false-zero that reads as evidence of absence.
+            # Reject it loudly and point callers to `path` for directory scoping.
+            # `**`-prefixed recursive globs (e.g. "**/*.py") match on every backend and
+            # stay allowed.
+            if '/' in cleaned and not cleaned.startswith('**'):
+                raise ValueError(
+                    'path separators are not allowed in a file-name glob '
+                    "(e.g. '*.py'); use the 'path' argument to scope to a directory "
+                    "instead of a path-prefixed glob like '.agent_lessons/*.md'"
+                )
             parts = cleaned.split('/')
             for part in parts:
                 if part == '..':
