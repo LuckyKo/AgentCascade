@@ -76,6 +76,8 @@ def _make_engine():
         compression_context_reserve_tokens = RESERVE
         compression_max_attempts = 100
         compression_force_cooldown = 0.0
+        compression_warning_band_dedup = True  # BUG_0605: once-per-band limiter ON so the dedup tests exercise the band path
+        compression_warning_band_size = 10
 
     pool.settings = Settings()
     engine = ExecutionEngine(pool)

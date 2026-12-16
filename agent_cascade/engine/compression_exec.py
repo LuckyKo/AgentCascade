@@ -312,24 +312,32 @@ class CompressionExecMixin:
         (``_current_turn``, set once per run-loop iteration) is the cycle marker — if a warning
         was already injected this turn, skip.
 
-        Cross-cycle dedup (BUG_0605): the banner also fires at most once per escalation band
-        (``usage_pct`` floored to a 10% step, tracked in ``_last_compression_warning_bucket``)
+        Cross-cycle dedup (BUG_0605), gated by ``compression_warning_band_dedup``: when ON, the
+        banner also fires at most once per escalation band (``usage_pct`` floored to the
+        ``compression_warning_band_size`` step, tracked in ``_last_compression_warning_bucket``)
         across turns, so a long stretch pinned above the threshold does not re-fire the banner
         every turn; it re-fires when the band changes (e.g. crossing to a higher band), preserving
-        escalation urgency.
+        escalation urgency. When OFF (the default) the limiter is skipped and the banner re-fires
+        every turn the context stays over the threshold.
         The first banner shown to an instance uses the full advisory text (``Consider saving…``);
         every later banner uses the terse form. Both forms begin with
         ``CONTEXT_WINDOW_WARNING_PREFIX`` so the stale-banner purge/replace filters keep matching.
         """
         turn = getattr(instance, '_current_turn', 0)
-        # Escalation band: usage percentage floored to a 10% step (90, 100, ...). The banner fires
-        # once per band across cycles and re-fires when the band changes (BUG_0605).
-        bucket = int(usage_pct // 10) * 10
+        band_dedup = self._get_pool_setting('compression_warning_band_dedup', False)
+        # Escalation-band width (pct points) for the dedup limiter; min 1 guards a zero-modulo
+        # band. Only gates when band_dedup is ON, but always read so the bucket stays well-defined.
+        band_size = max(1, int(self._get_pool_setting('compression_warning_band_size', 10)))
+        # Escalation band: usage percentage floored to the band step (step 10 -> 90, 100, ...).
+        # When band-dedup is ON the banner fires once per band across cycles and re-fires when the
+        # band changes (BUG_0605); when OFF (the default) the bucket is computed but unused, so the
+        # banner re-fires every turn (per-turn gate only).
+        bucket = int(usage_pct // band_size) * band_size
         first = False
         with instance._compression_lock:
             if getattr(instance, '_last_compression_warning_turn', -1) == turn:
                 return
-            if getattr(instance, '_last_compression_warning_bucket', None) == bucket:
+            if band_dedup and getattr(instance, '_last_compression_warning_bucket', None) == bucket:
                 return
             instance._last_compression_warning_bucket = bucket
             instance._last_compression_warning_turn = turn

@@ -1208,6 +1208,20 @@ def _handle_compression_size_trigger_enabled(ui_cfg: dict, agent_pool: Optional[
         agent_pool.settings.compression_size_trigger_enabled = bool(ui_cfg['compression_size_trigger_enabled'])
 
 
+@register_config_handler('compression_warning_band_dedup')
+def _handle_compression_warning_band_dedup(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Toggle once-per-band context-warning dedup (default OFF = re-fire the banner every turn)."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.compression_warning_band_dedup = bool(ui_cfg['compression_warning_band_dedup'])
+
+
+@register_config_handler('compression_warning_band_size')
+def _handle_compression_warning_band_size(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Set the escalation-band width (pct points) for context-warning dedup; min 1 guards a zero-modulo band."""
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.compression_warning_band_size = max(1, int(ui_cfg['compression_warning_band_size']))
+
+
 @register_config_handler('compression_count_trigger_enabled')
 def _handle_compression_count_trigger_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Toggle the marker-count L2 consolidation trigger (default ON; OFF = size-trigger-only)."""

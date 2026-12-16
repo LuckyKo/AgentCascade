@@ -278,6 +278,8 @@ const POOL_SETTINGS_MAP = [
   { id: '#setting-compression-consolidation-threshold', prop: 'value', key: 'compression_consolidation_threshold' },
   { id: '#setting-compression-count-trigger-enabled', prop: 'checked', key: 'compression_count_trigger_enabled' },
   { id: '#setting-compression-marker-pile-min-tokens', prop: 'value', key: 'compression_marker_pile_min_tokens' },
+  { id: '#setting-compression-warning-band-dedup', prop: 'checked', key: 'compression_warning_band_dedup' },
+  { id: '#setting-compression-warning-band-size', prop: 'value', key: 'compression_warning_band_size' },
   { id: '#setting-skill-bandit-weight', prop: 'value', key: 'skill_bandit_weight' },
   { id: '#setting-compression-fraction', prop: 'value', key: 'compression_fraction' },
   // Image caption mode (auto/always/off) — stored under the underscore key written by saveSettings()/getGenerateCfg()
@@ -7328,6 +7330,8 @@ function getGenerateCfg() {
   if ($('#setting-compression-consolidation-threshold')) { const _cct = parseInt($('#setting-compression-consolidation-threshold').value, 10); cfg.compression_consolidation_threshold = Number.isNaN(_cct) ? 8 : Math.min(100, Math.max(3, _cct)); }
   if ($('#setting-compression-count-trigger-enabled')) cfg.compression_count_trigger_enabled = $('#setting-compression-count-trigger-enabled').checked;
   if ($('#setting-compression-marker-pile-min-tokens')) { const _mpm = parseInt($('#setting-compression-marker-pile-min-tokens').value, 10); cfg.compression_marker_pile_min_tokens = Number.isNaN(_mpm) ? 65000 : Math.max(0, _mpm); }
+  if ($('#setting-compression-warning-band-dedup')) cfg.compression_warning_band_dedup = $('#setting-compression-warning-band-dedup').checked;
+  if ($('#setting-compression-warning-band-size')) { const _bwbs = parseInt($('#setting-compression-warning-band-size').value, 10); cfg.compression_warning_band_size = Number.isNaN(_bwbs) ? 10 : Math.min(100, Math.max(1, _bwbs)); }
 
   // Skill bandit weight (BUG_0417): 0.0 = off (byte-identical precision path); >0 enables the
   // rank-only bandit re-rank. Clamp to [0,1]; empty/NaN input → 0.0 (off).

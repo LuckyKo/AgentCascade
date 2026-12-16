@@ -46,15 +46,24 @@ def _inst():
     )
 
 
-def _engine_and_inst():
+def _engine_and_inst(band_dedup=True, band_size=10):
     """Bare engine with only ``.pool`` bound; ``_inject_compression_warning`` uses nothing else.
 
     ``pool.get_instance`` hands back the SAME instance so the real ``_queue_tool_warning`` path
     appends to ``inst._tool_warnings`` — the queue we then drain via ``CompressionHandler``.
+    ``pool.settings`` carries the band-dedup knobs the gate live-reads; ``band_dedup`` defaults True
+    so the once-per-band tests exercise the band path, and the default-off / band-width tests
+    override it explicitly.
     """
     inst = _inst()
     engine = ExecutionEngine.__new__(ExecutionEngine)
-    engine.pool = SimpleNamespace(get_instance=lambda name: inst)
+    engine.pool = SimpleNamespace(
+        get_instance=lambda name: inst,
+        settings=SimpleNamespace(
+            compression_warning_band_dedup=band_dedup,
+            compression_warning_band_size=band_size,
+        ),
+    )
     return engine, inst
 
 
@@ -130,6 +139,47 @@ class TestContextWarningBucketDedup:
         for msg in inst.conversation:
             assert msg.role != USER, 'a system notification must never land as a USER message'
             assert msg.role == SYSTEM, 'the BUG_0604 surface is SYSTEM-role only'
+
+
+class TestBandDedupKnob:
+    """The band-dedup limiter is gated by pool.settings.compression_warning_band_dedup, with the
+    band width read from pool.settings.compression_warning_band_size. Both are live reads."""
+
+    def test_default_off_surfaces_every_turn(self):
+        """Knob OFF (the production default): a long stretch pinned in one band re-fires the banner
+        every turn — the pre-BUG_0605 'keep popping' behavior the user wants."""
+        engine, inst = _engine_and_inst(band_dedup=False)
+        surfaced = []
+        for turn in range(1, 11):
+            msg = _inject_and_surface(engine, inst, 92.0 + turn * 0.05, turn)  # all inside band 90
+            if msg is not None:
+                surfaced.append(msg)
+        assert len(surfaced) == 10, (
+            f'band dedup OFF must surface the banner every turn, got {len(surfaced)}')
+        assert 'Consider saving' in surfaced[0].content, 'first banner shown is the full advisory form'
+        assert all('Consider saving' not in m.content for m in surfaced[1:]), (
+            'later banners are terse even with the limiter off')
+
+    def test_band_size_controls_the_dedup_band(self):
+        """Band width is honored: two readings in one 10%-band collapse to one banner, but the same
+        pair straddles two 4%-bands and must re-fire — proving compression_warning_band_size is live-read."""
+        # band_size 10: 101 (band 100) and 109 (band 100) are one band -> one banner.
+        engine, inst = _engine_and_inst(band_dedup=True, band_size=10)
+        narrow = sum(1 for t, p in [(1, 101.0), (2, 109.0)]
+                     if _inject_and_surface(engine, inst, p, t) is not None)
+        assert narrow == 1, f'size=10 bands 100/100 must dedup to one banner, got {narrow}'
+
+        # band_size 4: 101 (band 100) and 109 (band 108) are different bands -> two banners.
+        engine, inst = _engine_and_inst(band_dedup=True, band_size=4)
+        wide = sum(1 for t, p in [(1, 101.0), (2, 109.0)]
+                   if _inject_and_surface(engine, inst, p, t) is not None)
+        assert wide == 2, f'size=4 bands 100/108 must fire twice, got {wide}'
+
+    def test_band_size_min_one_is_defensive(self):
+        """A degenerate band size (0) is clamped to 1 so the band modulo never raises ZeroDivisionError.
+        The producer reads pool.settings.compression_warning_band_size; band_size=0 seeds it directly."""
+        engine, inst = _engine_and_inst(band_dedup=True, band_size=0)
+        assert _inject_and_surface(engine, inst, 91.0, 1) is not None, 'a zero band size must not crash the producer'
 
 
 class TestDeclaredSlotsFields:
