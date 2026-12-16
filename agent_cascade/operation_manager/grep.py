@@ -251,6 +251,25 @@ def _exclude_matches(basename: str, pattern: str) -> bool:
     return fnmatch.fnmatch(basename, pattern)
 
 
+def _rg_glob_match(rel: str, pattern: str) -> bool:
+    """Match a ``/``-separated relative path against a ripgrep-style file glob.
+
+    ripgrep's ``**`` spans zero or more path segments, so a leading ``**/`` also matches the
+    zero-segment (top-level) case. Plain ``fnmatch`` treats ``**`` as two ``*``s (each of which
+    requires a literal ``/`` in the string), so it silently misses top-level files for globs like
+    ``**/*.md`` — this helper restores rg-consistent behaviour for the Python fallback. For
+    non-``**`` patterns it is identical to ``fnmatch(name, pat) or fnmatch(rel, pat)``.
+    """
+    base = rel.rsplit('/', 1)[-1]
+    if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(base, pattern):
+        return True
+    if pattern.startswith('**/'):
+        rest = pattern[3:]
+        if fnmatch.fnmatch(rel, rest) or fnmatch.fnmatch(base, rest):
+            return True
+    return False
+
+
 # BUG_0167: LLMs sometimes HTML-escape code-like arguments, so a regex with a lookbehind
 # (`(?<!x)`) arrives as `(?&lt;!x)`. This gate keeps the recovery cost off the hot path: only
 # patterns that actually contain an entity are examined.
@@ -738,8 +757,7 @@ class GrepMixin:
                     rel_str = str(fp.relative_to(root)).replace('\\', '/')
                 except ValueError:
                     continue
-                if includes and not any(fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_str, pat)
-                                        for pat in includes):
+                if includes and not any(_rg_glob_match(rel_str, pat) for pat in includes):
                     continue
                 if resolver is not None and resolver.is_ignored(fp, is_dir=False):
                     continue
@@ -1523,7 +1541,7 @@ class GrepMixin:
         except ValueError:
             normalized_rel_path = file_path.name
 
-        if not fnmatch.fnmatch(normalized_rel_path, include):
+        if not _rg_glob_match(normalized_rel_path, include):
             return f"No matches found for pattern '{pattern}' in {file_path.name}{searched_note}"
         if exclude and fnmatch.fnmatch(normalized_rel_path, exclude):
             return f"No matches found for pattern '{pattern}' in {file_path.name} (excluded by {exclude}){searched_note}"
