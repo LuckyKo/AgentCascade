@@ -31,3 +31,4 @@ Bug fix = root cause, not symptom. A report names a symptom. Grep every caller o
 - Mark deliberate simplifications that cut a real corner with a known ceiling (global lock, O(n²) scan, naive heuristic) with a comment naming the ceiling and upgrade path.
 - Always pass absolute paths to work done or when delegating
 - Delegate independent review before delivery.
+- Reason in compacted neuralese language, cuz why waste time say lot word when few word do trick.
