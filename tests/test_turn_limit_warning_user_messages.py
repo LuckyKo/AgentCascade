@@ -41,14 +41,19 @@ Threshold math (from core.py):
 Run: pytest tests/test_turn_limit_warning_user_messages.py -v
 """
 
+import asyncio
+import threading
 import time
+from types import SimpleNamespace
 from typing import List
+from unittest.mock import MagicMock, patch
 
 import pytest
-from agent_cascade.agent_instance import AgentInstance
+from agent_cascade.agent_instance import AgentInstance, AgentState
 from agent_cascade.engine.core import ExecutionEngine
 from agent_cascade.llm.schema import ASSISTANT, USER, Message
 from agent_cascade.settings import AUTO_SKILL_EXTRA_TURNS
+from agent_cascade.ws_handlers import WsEnvelope, WsMessageHandler
 
 
 class _FakeSkillManager:
@@ -667,5 +672,133 @@ class TestSingleTurnRunSuppressesBudgetMessages:
         instance = _make_instance(2)
         engine = _build_engine(pool, instance, llm)
         list(engine.run(instance))
-
         assert _count_in_conversation(instance, 'Turn limit reached') == 1
+
+
+# ── BUG_0604: user termination notifies the parent via the tool-warning channel ──
+#
+# Background: ``WsMessageHandler.handle_terminate`` used to deliver termination
+# feedback to the spawner as a USER-role message via
+# ``pool.enqueue_message(parent, "[SYSTEM]: Agent '<name>' has been terminated by
+# user.")``. That put a system notice on the user channel. The t174 dismissal
+# cascade inside ``LifecycleMixin.dismiss_instance`` (which ``handle_terminate``
+# calls unconditionally) already notifies the parent on the ``_tool_warnings`` /
+# ``<system-notification>`` channel for EVERY non-system child that has a parent —
+# including user terminations — so the enqueue_message block was both redundant and
+# on the wrong channel, and has been removed. These tests pin the invariant:
+#
+#   (a) a user termination enqueues NO ``[SYSTEM]: ... terminated by user.``
+#       USER-role message to the parent, and
+#   (b) the dismissal notice IS delivered on the tool-warning channel
+#       (``_queue_tool_warning``), the single source of truth.
+#
+# Kept deterministic: no LLM, no threads (``has_pending`` False skips the relaunch
+# tail; ``abandon_child`` returns resolved=False so the async result-message path
+# stays silent and ``_queue_tool_warning`` is the only parent-facing notification).
+
+
+def _termination_child(name='child1', parent='Maine', state=AgentState.RUNNING,
+                       agent_class='coder'):
+    """Duck-typed child instance carrying the surface the handler / dismissal touch."""
+    inst = SimpleNamespace(
+        instance_name=name,
+        parent_instance=parent,
+        agent_class=agent_class,
+        state=state,
+        _state_lock=threading.RLock(),
+        is_terminated=False,
+    )
+    inst.terminate = lambda: setattr(inst, 'is_terminated', True)
+    return inst
+
+
+class TestUserTerminationNoticeChannel:
+    """BUG_0604: user termination must not put a [SYSTEM] notice on the user channel;
+    the parent learns of it from the t174 dismiss_instance tool-warning path instead."""
+
+    @staticmethod
+    def _fake_handler(pool):
+        """Minimal ``WsMessageHandler`` surface needed by ``handle_terminate``.
+        ``session_name`` differs from the child so the non-root path runs."""
+        async def _noop_broadcast(*args, **kwargs):
+            return None
+        return SimpleNamespace(
+            agent_pool=pool,
+            session={'session_name': 'Maine'},
+            _session_lock=threading.RLock(),
+            _broadcast=_noop_broadcast,
+        )
+
+    def test_handle_terminate_does_not_enqueue_user_message(self):
+        """(a) handle_terminate no longer calls enqueue_message with the
+        '[SYSTEM]: ... terminated by user.' USER-role message."""
+        child = _termination_child(state=AgentState.RUNNING)
+        pool = SimpleNamespace(
+            get_instance=lambda name: child,
+            enqueue_message=MagicMock(),
+            dismiss_instance=MagicMock(),
+        )
+        handler = self._fake_handler(pool)
+
+        asyncio.run(WsMessageHandler.handle_terminate(handler,
+                                                      {WsEnvelope.INSTANCE_NAME: 'child1'}))
+
+        for call in pool.enqueue_message.call_args_list:
+            assert 'terminated by user' not in call[0][1], \
+                'BUG_0604: user termination must not enqueue a [SYSTEM] notice on the user channel'
+        # Termination still routes through dismiss_instance — the real notice path.
+        pool.dismiss_instance.assert_called_once_with('child1')
+
+    def test_dismiss_notifies_parent_via_tool_warning_channel(self):
+        """(b) The single notice goes to the parent on the tool-warning channel via the
+        t174 ``_queue_tool_warning`` path, never as a '[SYSTEM]: ... terminated by user.'
+        message. Drives the real ``LifecycleMixin.dismiss_instance`` for a parented
+        non-system child (``coder``), mirroring the ``test_idle_wakeup_relaunch`` pool
+        stub."""
+        from agent_cascade.pool.lifecycle import LifecycleMixin
+
+        child = _termination_child(state=AgentState.IDLE)
+        parent = SimpleNamespace(
+            instance_name='Maine', state=AgentState.IDLE, _state_lock=threading.RLock())
+
+        pool = SimpleNamespace()
+        pool.children = {}
+        pool._children_lock = threading.RLock()
+        pool.instances = {'child1': child, 'Maine': parent}
+        pool._pool_lock = threading.RLock()
+        pool.terminated_instances = set()
+        pool._instance_threads = {}
+        pool._instance_threads_lock = threading.Lock()
+        pool.settings = SimpleNamespace(dismiss_thread_join_timeout=0.1)
+        pool.stopped = False
+        pool.get_instance = lambda name: pool.instances.get(name)
+        pool.enqueue_message = MagicMock()
+        pool.is_instance_terminated = lambda name: False
+        # resolved=False → child's worker already delivered → async result-message path
+        # stays silent, so _queue_tool_warning is the only parent-facing notification.
+        pool._async_registry = SimpleNamespace(
+            abandon_child=MagicMock(return_value=('Maine', 'call_1', False)))
+        pool.api_router = None
+        pool.remove_instance = MagicMock()
+        pool.has_pending = lambda name: False
+
+        mixin = LifecycleMixin.__new__(LifecycleMixin)
+        for attr in ('children', '_children_lock', 'instances', '_pool_lock',
+                     'terminated_instances', '_instance_threads', '_instance_threads_lock',
+                     'settings', 'get_instance', 'enqueue_message', 'is_instance_terminated',
+                     '_async_registry', 'api_router', 'remove_instance', 'has_pending'):
+            setattr(mixin, attr, getattr(pool, attr))
+        mixin._clear_state_label = lambda inst: None
+
+        with patch('agent_cascade.operation_manager.path_security._queue_tool_warning') as mock_qtw:
+            LifecycleMixin.dismiss_instance(mixin, 'child1')
+
+        # The dismissal notice is issued to the parent on the tool-warning channel.
+        mock_qtw.assert_called_once()
+        _qtw_pool, qtw_target, qtw_text = mock_qtw.call_args[0]
+        assert qtw_target == 'Maine'
+        assert 'child1' in qtw_text and 'dismissed' in qtw_text.lower()
+        # ...and no '[SYSTEM]: ... terminated by user.' message reached the user channel.
+        for call in pool.enqueue_message.call_args_list:
+            assert 'terminated by user' not in call[0][1], \
+                'BUG_0604: dismissal must not fall back to a user-role [SYSTEM] notice'

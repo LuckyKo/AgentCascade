@@ -1885,15 +1885,9 @@ class WsMessageHandler:
                 await self._broadcast('done')
                 return
 
-            # Get parent instance name for feedback BEFORE dismissal
-            parent_instance = getattr(inst, 'parent_instance', None) if inst else None
-
-            if parent_instance and parent_instance != instance_name:
-                feedback_msg = f"[SYSTEM]: Agent '{instance_name}' has been terminated by user."
-                self.agent_pool.enqueue_message(parent_instance, feedback_msg)
-                logger.info(f"Enqueued termination feedback to {parent_instance}: {feedback_msg}")
-
             # dismiss_instance() handles recursive dismissal + state transition + removal
+            # (and notifies the spawner via the _tool_warnings / <system-notification>
+            # channel — the single source of the dismissal notice).
             self.agent_pool.dismiss_instance(instance_name)
 
             await self._broadcast()
