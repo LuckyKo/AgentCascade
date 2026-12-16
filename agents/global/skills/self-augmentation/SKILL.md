@@ -2,7 +2,7 @@
 name: self-augmentation
 description: "Protocol for discovering, loading, and creating specialized skills at runtime — scan for and load relevant skills before tasks needing domain expertise, pass skills to sub-agents, and capture recurring patterns as new skills."
 source: auto-generated
-version: 1.1.1
+version: "1.2.0"
 triggers:
   - "skill discovery"
   - "loading skills"
@@ -56,6 +56,8 @@ The hint system matches your **assistant text and reasoning only** — tool call
 `propose_skill` validates before it accepts, and the checks only surface on **rejection** — budget for them up front:
 
 - **Preview before editing:** `scan_skills preview="<name>"` returns the exact current file. Never rewrite an existing skill from memory — you will silently drop its tables and examples, and a rewrite that shrinks the file is indistinguishable from an improvement.
+- **Diff your reproduction against the preview before submitting.** Repeated numeric literals in one paragraph are the top corruption risk: reference runs: an update transcribed "≠ 28,677" as "≠ 66,965" (the neighboring claimed-total appearing twice in the same example) and shipped it twice. After composing the new file, re-read every region you did NOT intend to change character-by-character against the preview; an update that silently alters existing content is not an additive edit.
+- **Disclose every non-additive change in the justification.** If your submitted text differs from the preview anywhere — even as a "fix" of an original slip — say exactly what changed and why in the justification. A false "additive-only" claim, or blaming a slip that does not exist in the original, gets rejected on process grounds even when the content itself is right.
 - **Frontmatter parses as strict YAML first.** Quote any value containing `:` or `#`, quote `version`, quote every `triggers` entry, block-style lists, spaces not tabs. A "mapping values are not allowed here" warning is almost always an unquoted `description: "X: does Y"`.
 - **Hard cap ≈ 15 KB of SKILL.md content.** A skill already near the cap cannot be *appended* to: adding 3 KB to a 13 KB skill is rejected repeatedly until you cut existing text in the same pass. Trim redundancy (duplicate tips, over-long examples) as you add, and leave ~1 KB of headroom.
 - **Rejected ≠ wrong.** Read the reported byte count and cut that amount; do not re-argue the content.
