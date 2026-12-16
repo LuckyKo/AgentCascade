@@ -1132,7 +1132,7 @@ class PoolSettings:
     # settings.loop_fuzzy_warning_enabled AND tool_loop_detection_enabled,
     # evaluated in _pre_llm_checks. Removed in a later cleanup release.
     tool_loop_detection_enabled: bool = TOOL_LOOP_DETECTION_ENABLED  # Legacy kill switch for the fuzzy tier
-    tool_loop_sim_threshold: float = TOOL_LOOP_SIM_THRESHOLD  # Tier 2 (fuzzy) similarity floor for near-duplicate cores (default 0.85)
+    tool_loop_sim_threshold: float = TOOL_LOOP_SIM_THRESHOLD  # Tier 2 (fuzzy) similarity floor for near-duplicate cores (default from TOOL_LOOP_SIM_THRESHOLD, 0.95)
     # Loop-recovery toggles (persisted; consumed via getattr in engine/llm_call.py).
     loop_exact_rollback_enabled: bool = LOOP_EXACT_ROLLBACK_ENABLED  # Roll back on an exact (Tier 1) loop
     loop_fuzzy_warning_enabled: bool = LOOP_FUZZY_WARNING_ENABLED  # Warn on a fuzzy (Tier 2) loop

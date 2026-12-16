@@ -323,7 +323,8 @@ class TestExactTierPopCountAccuracy:
             _msg(USER, 'q'),
             _msg(ASSISTANT, 'a'),
         ]
-        # Interleave system messages (they get filtered but still count toward window)
+        # Interleave system messages (they are skipped from the feature window and
+        # do not count toward its EXACT_WINDOW limit).
         msgs = []
         for i in range(3):
             msgs.append(_msg(SYSTEM, f"system_{i}"))

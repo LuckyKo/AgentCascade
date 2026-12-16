@@ -29,11 +29,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from difflib import SequenceMatcher
 from typing import List, Optional, Tuple, Union
 
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, ROLE, Message
 from agent_cascade.operation_manager.approval_provenance import APPROVER_REASON_LABEL
+from agent_cascade.settings import TOOL_LOOP_SIM_THRESHOLD
 
 # ── Tunables (validated against real failure samples) ───────────────────────
 # NOTE: the regex constants below serve a different algorithm than the patterns
@@ -247,26 +249,32 @@ def _extract_pairs(
     Interleaved non-FC messages are ignored when pairing (this defeats
     Sample 1's "prose shield"). Outputs are normalized at extraction time so
     both layers operate on noise-stripped content only.
+
+    Pairing is FIFO: parallel tool calls appear in the conversation as
+    consecutive ASSISTANT function_call messages followed by their FUNCTION
+    outputs in the same execution order, so every FC waits in a queue and each
+    output pairs with the oldest pending call. A single pending slot would
+    silently drop all but the first parallel call.
     """
     if not messages:
         return []
 
     window_start = max(0, len(messages) - _WINDOW_SIZE)
     pairs: List[Tuple[int, int, str, str, str]] = []
-    pending: Optional[Tuple[int, str, str]] = None  # (fc_idx, name, args)
+    pending: deque = deque()  # queue of (fc_idx, name, args)
 
     for i in range(window_start, len(messages)):
         m = _as_dict(messages[i])
         role = m.get(ROLE) or ''
         if role == ASSISTANT:
             info = _fc_info(m)
-            if info and pending is None:
-                pending = (i, info[0], info[1])
+            if info:
+                pending.append((i, info[0], info[1]))
         elif role == FUNCTION:
-            if pending is not None:
-                pairs.append((pending[0], i, pending[1], pending[2],
+            if pending:
+                fc_idx, name, args = pending.popleft()
+                pairs.append((fc_idx, i, name, args,
                               _normalize_output(_text_of(m.get('content', '')))))
-                pending = None
 
     return pairs
 
@@ -448,7 +456,8 @@ def _layer1_trailing_run(
 
 
 def _layer2_trailing_run(
-    pairs: List[Tuple[int, int, str, str, str]], min_fuzzy: int = 6, sim_threshold: float = 0.85
+    pairs: List[Tuple[int, int, str, str, str]], min_fuzzy: int = 6,
+    sim_threshold: float = TOOL_LOOP_SIM_THRESHOLD
 ) -> Optional[Tuple[str, int]]:
     """Layer 2: trailing run of ≥min_fuzzy same-tool failing pairs whose cores are
     near-duplicate (similarity ≥sim_threshold) and share an identical failure class.
@@ -535,7 +544,7 @@ def detect_tool_loop(
     messages: List[Union[dict, Message]],
     min_stable: int = 5,
     min_fuzzy: int = 6,
-    sim_threshold: float = 0.85,
+    sim_threshold: float = TOOL_LOOP_SIM_THRESHOLD,
 ) -> Optional[Tuple[str, int]]:
     """Detect tool-call loops invisible to the exact contiguous matcher.
 

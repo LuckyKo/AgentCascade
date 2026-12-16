@@ -199,6 +199,14 @@ class TestMaxCharsGuard:
         result = det.feed('Normal text that is well below the limit.')
         assert result is None
 
+    def test_max_chars_counts_whitespace_only_chunks(self):
+        """Whitespace output is still generated output and counts toward the cap."""
+        det = make_detector(max_chars=10)
+        assert det.feed(' ' * 5) is None
+        result = det.feed('\n' * 5)
+        assert result is not None
+        assert 'max chars exceeded' in result['reason'].lower()
+
 
 # ===================================================================
 # 6. Multiple feed calls with state accumulation

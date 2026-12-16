@@ -827,11 +827,18 @@ LOOP_FUZZY_WARNING_ENABLED: bool = os.getenv('AGENT_CASCADE_LOOP_FUZZY_WARNING',
 # Tier 2 escalation: fuzzy loop persisting FUZZY_ESCALATION_TURNS turns after the warning → full rollback. Off by default.
 TOOL_LOOP_FUZZY_ROLLBACK_ENABLED: bool = os.getenv('AGENT_CASCADE_TOOL_LOOP_FUZZY_ROLLBACK',
                                                    '0') == '1'  # Escalation off by default
+# Tier 2 warning throttle: after an advisory warning is injected, Tier 2 re-arms
+# when the fuzzy pattern stops matching OR at least this many LLM turns pass.
+FUZZY_WARNING_COOLDOWN_TURNS: int = 3
+# Tier 2 escalation: with TOOL_LOOP_FUZZY_ROLLBACK_ENABLED on, a fuzzy loop still
+# matching this many LLM turns after the warning escalates to full rollback.
+FUZZY_ESCALATION_TURNS: int = 2
 # DEPRECATED — legacy kill switch: can DISABLE the fuzzy tier (LOOP_FUZZY_WARNING_ENABLED AND this) but never enable it.
 TOOL_LOOP_DETECTION_ENABLED: bool = os.getenv('AGENT_CASCADE_TOOL_LOOP_DETECTION',
                                               '1') == '1'  # Legacy kill switch for the fuzzy tier
 # Tier 2 (fuzzy) similarity floor: minimum difflib SequenceMatcher.ratio() between
-# consecutive near-duplicate cores for a Layer 2 run to chain. Applies to all tools.
+# each candidate pair's core and the trailing (tail) core for a Layer 2 run to
+# chain. Applies to all tools.
 TOOL_LOOP_SIM_THRESHOLD: float = float(os.getenv('AGENT_CASCADE_TOOL_LOOP_SIM_THRESHOLD',
                                                  '0.95'))  # Default 0.95 (unchanged behavior unless opted in)
 AGENT_MAX_NESTING_DEPTH: int = int(os.getenv('AGENT_CASCADE_MAX_NESTING_DEPTH', 10))  # Max depth of nested agent calls
@@ -1374,7 +1381,7 @@ class InnerLoopSettings:
 
     # Activation thresholds
     default_min_chars: int = 4000  # Min chars to accumulate before full detection (kept for compatibility)
-    default_max_chars: int = 40960  # Hard character limit — force-trigger detection if exceeded (~8K tokens)
+    default_max_chars: int = 40960  # Hard character limit — force-trigger detection if exceeded (~8K tokens). Production uses PoolSettings.loop_max_chars (default 60960) via llm_call.
 
     # Max chars guard toggle — controls the hard character limit detection guard.
     loop_max_chars_enabled: bool = True  # Enable max chars hard limit guard

@@ -898,18 +898,19 @@ Agents can get stuck in repetitive behavior patterns — requesting the same too
 
 **Tier 1 — Exact matcher (rollback):** `agent_cascade/exact_loop_detect.py`
 
-- `detect_exact_loop(messages)` scans a window of the last **60** non-SYSTEM messages (minimum 6) for a contiguous, byte-for-byte repeating period of length **1 up to 12**.
-- Features are role + content signatures; FUNCTION features are wrapper-stripped so tool calls compare on their canonical content. SYSTEM messages are excluded from the window.
+- `detect_exact_loop(messages)` scans a window of the last **60** non-SYSTEM messages (minimum 6) for a contiguous, byte-for-byte repeating period of length **1 up to 12**. SYSTEM messages are skipped while collecting the window and do not count toward the 60-message limit; collected messages keep their absolute indices into the full list so `pop_count` stays aligned.
+- Features are role + content signatures; FUNCTION features are wrapper-stripped so tool calls compare on their canonical content.
+- Starts are scanned **newest-first** from the end of the window; at a given start the shortest matching period wins, so the most recent loop is reported and popped (an older shorter-period match cannot pre-empt a newer longer-period loop at the tail).
 - Guards carried over from the old detector: skip length-1 FUNCTION/USER periods, skip all-FUNCTION periods, contiguity required.
 - On a hit it returns `(reason, pop_count)` — the number of trailing messages to remove so that exactly one occurrence of the period remains.
 - Gated by `loop_exact_rollback_enabled`. An exact hit returns **before** Tier 2 runs, so it has priority.
 
 **Tier 2 — Fuzzy tool-call detector (warning-first):** `agent_cascade/tool_loop_detect.py`
 
-- `detect_tool_loop(messages)` scans trailing runs of (function_call, function_output) pairs:
+- `detect_tool_loop(messages)` scans trailing runs of (function_call, function_output) pairs. Pairs are extracted FIFO from the recent message window: consecutive ASSISTANT `function_call` messages (parallel tool calls) each enter a pending queue and FUNCTION outputs pair with the oldest pending call; interleaved prose / USER / SYSTEM messages are ignored.
   - **Layer 1:** ≥5 trailing same-action pairs with byte-identical or terminal-error outputs (e.g. async-shell polling loops).
-  - **Layer 2:** ≥6 trailing same-tool failing pairs with near-duplicate argument cores and an identical failure class.
-- This tier is **advisory**: it emits a warning by default. A full rollback happens only when `tool_loop_fuzzy_rollback_enabled` is set (**default off**, `settings.py`).
+  - **Layer 2:** ≥6 trailing same-tool failing pairs whose argument cores are near-duplicate (similarity ≥ `tool_loop_sim_threshold`, default 0.95 from `TOOL_LOOP_SIM_THRESHOLD`) and share an identical failure class.
+- This tier is **advisory**: it emits a warning by default. After a warning, Tier 2 re-arms when the fuzzy pattern stops matching or after `FUZZY_WARNING_COOLDOWN_TURNS` (3) turns. A full rollback happens only when `tool_loop_fuzzy_rollback_enabled` is set (**default off**, `settings.py`), escalating after the pattern persists for `FUZZY_ESCALATION_TURNS` (2) turns.
 - Gated by `loop_fuzzy_warning_enabled` AND the legacy kill switch `tool_loop_detection_enabled`.
 
 Both tiers are skipped on the turn immediately after a compression, because compressed state concentrates patterns that false-positive easily.
@@ -958,11 +959,13 @@ While inter-turn detection catches repetitive patterns across completed turns, t
 
 | Mode | Mechanism | Trigger |
 |------|-----------|---------|
-| Max-chars guard | Counts total characters fed | Total chars ≥ `default_max_chars` (default 40960, ~8K tokens) — force-triggers |
+| Max-chars guard | Counts total characters fed (including whitespace-only chunks) | Total chars ≥ `default_max_chars` (default 40960; production uses pool `loop_max_chars`, default 60960) — force-triggers when `loop_max_chars_enabled` |
 | Character run | Consecutive identical characters | A run longer than `char_run_limit` (default 129) — strong signal, returns immediately |
 | Two-phase semantic loop | `TwoPhaseLoopDetector` (`two_phase_loop_detect.py`) | An n-gram occurrence count reaching `loop_suspicion_threshold` (default 7) confirmed by `loop_confirm_required` exact matches (default 5); a `loop_cooldown_feeds` (default 50) cooldown follows a failed confirmation |
 
 The two-phase detector only starts evaluating once accumulated output reaches `default_min_chars` (default 4000); the character-run and max-chars guards run from the first chunk.
+
+During a two-phase cooldown, only the n-gram suspicion scan is suppressed: each feed's text is still appended to `tail_buffer` and tokenized/offset-tracked so the buffers remain contiguous and a later confirmation sees the full output stream.
 
 **How It Works:**
 
@@ -994,7 +997,7 @@ LLM Streaming Delta Arrives
 
 **Separate safety net:** independently of the detector, a max-output-token guard aborts the stream and raises `MaxTokenExceeded` if generated output exceeds the configured token budget — a backstop if the detector misses a loop.
 
-**Configuration:** all tunables live in the `InnerLoopSettings` dataclass in `settings.py` (character-run limit, max-chars guard, two-phase suspicion / confirm / cooldown thresholds, min-chars activation). The `inner_loop_detect_enabled` toggle gates the whole feature and takes effect on the next streaming chunk.
+**Configuration:** all tunables live in the `InnerLoopSettings` dataclass in `settings.py` (character-run limit, max-chars guard, two-phase suspicion / confirm / cooldown thresholds, min-chars activation). The `inner_loop_detect_enabled` toggle gates the whole feature (all detection modes) and takes effect on the next streaming chunk.
 
 On terminal inner-loop exhaustion (`inner_loop_exhausted`) the engine fires a max (0.99) forced compression as a last-resort fallback before yielding the terminal error message — bounded by the forced-compression cooldown and cap, and the message is annotated only when that compression actually ran.
 

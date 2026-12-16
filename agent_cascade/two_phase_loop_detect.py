@@ -116,7 +116,7 @@ class TwoPhaseLoopDetector:
 
         # Confirmation phase parameters
         self.confirmed_matches_required = confirmed_matches_required or int(
-            os.environ.get('AGENT_CASCADE_LOOP_CONFIRM_REQUIRED', '3'))
+            os.environ.get('AGENT_CASCADE_LOOP_CONFIRM_REQUIRED', '5'))
 
         # Cooldown state
         self.cooldown_active = False
@@ -231,17 +231,15 @@ class TwoPhaseLoopDetector:
         max_interval = len(self.tail_buffer) // self.confirmed_matches_required if self.tail_buffer else 10000
         return max(1, min(min_gap, max_interval))
 
-    def _check_suspicion(self, new_text: str) -> Suspicion | None:
-        """Lightweight heuristic: track n-gram frequencies over persistent token buffer, flag when pattern repeats."""
+    def _ingest_text(self, new_text: str) -> int:
+        """Append text to the tail buffer and tokenize/offset-track it.
 
-        # Skip if cooldown active
-        if self.cooldown_active:
-            self.cooldown_remaining_feeds -= 1
-            if self.cooldown_remaining_feeds <= 0:
-                self.cooldown_active = False
-            return None
-
-        # Update tail buffer — no truncation needed (see class docstring)
+        Always runs — including during cooldown — so the tail/token buffers stay
+        contiguous with the generated stream. Cooldown only suppresses the n-gram
+        suspicion scan, never ingestion (a later confirmation must see all text).
+        Returns the token-buffer index of the first token added by this chunk
+        (adjusted for any buffer trim).
+        """
         chars_before_new = len(self.tail_buffer)
         self.tail_buffer += new_text
 
@@ -269,6 +267,22 @@ class TwoPhaseLoopDetector:
             trim_count = len(self.token_buffer) - self.max_token_buffer
             self.token_buffer = self.token_buffer[trim_count:]
             self.token_char_offsets = self.token_char_offsets[trim_count:]
+            first_new_token_idx = max(0, first_new_token_idx - trim_count)
+
+        return first_new_token_idx
+
+    def _check_suspicion(self, new_text: str) -> Suspicion | None:
+        """Lightweight heuristic: track n-gram frequencies over persistent token buffer, flag when pattern repeats."""
+
+        # Ingest first so cooldown never drops generated text or desyncs token offsets.
+        first_new_token_idx = self._ingest_text(new_text)
+
+        # Skip suspicion scan if cooldown active (text above is still ingested)
+        if self.cooldown_active:
+            self.cooldown_remaining_feeds -= 1
+            if self.cooldown_remaining_feeds <= 0:
+                self.cooldown_active = False
+            return None
 
         # Slide ngram window over the END of token_buffer (where new tokens are)
         # Only scan recently added region to avoid re-scanning everything each feed

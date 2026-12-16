@@ -65,6 +65,13 @@ class TestFeatureFlagGating:
         assert len(d.tail_buffer) == 0, 'Disabled detector should not accumulate tail'
 
 
+def test_default_confirmed_matches_matches_inner_loop_settings(monkeypatch):
+    """Standalone default must match InnerLoopSettings.loop_confirm_required."""
+    from agent_cascade.settings import InnerLoopSettings
+    monkeypatch.delenv('AGENT_CASCADE_LOOP_CONFIRM_REQUIRED', raising=False)
+    assert TwoPhaseLoopDetector().confirmed_matches_required == InnerLoopSettings().loop_confirm_required
+
+
 class TestBasicSuspicionConfirmationFlow:
     """Test the core suspicion → confirmation flow (Scenario 1)."""
 
@@ -225,6 +232,39 @@ class TestCooldownBehavior:
         # Verify cooldown decremented and deactivated after duration exceeded
         assert d.cooldown_remaining_feeds <= 0, \
             'Cooldown remaining feeds should reach 0 or below after enough feeds'
+
+    def test_cooldown_still_ingests_text_and_tokens(self):
+        """Feeds during cooldown must append to tail/token buffers without scanning."""
+        d = make_detector(cooldown_duration=3)
+        d._apply_cooldown()
+
+        chunk = 'alpha beta gamma '
+        assert d.feed(chunk) is None
+
+        assert d.tail_buffer == chunk, 'text fed during cooldown must be ingested'
+        assert d.token_buffer == ['alpha', 'beta', 'gamma']
+        assert len(d.token_char_offsets) == len(d.token_buffer)
+        assert d.cooldown_remaining_feeds == d.cooldown_duration - 1
+        # Suspicion n-gram tracking must stay untouched during cooldown.
+        assert len(d.ngram_counter) == 0
+        assert len(d.ngram_positions) == 0
+
+    def test_cooldown_ingestion_keeps_token_offsets_aligned(self):
+        """Token char offsets stay aligned with tail_buffer across cooldown feeds."""
+        d = make_detector(cooldown_duration=2)
+        d._apply_cooldown()
+
+        chunk = 'The system needs to validate input '
+        d.feed(chunk)
+        d.feed(chunk)
+
+        assert d.cooldown_active is False
+        assert d.tail_buffer == chunk * 2
+        assert len(d.token_buffer) == len(d.token_char_offsets)
+        assert d.token_char_offsets[-1] == len(d.tail_buffer) - 1
+        # No suspicion scan ran while cooling down.
+        assert len(d.ngram_counter) == 0
+        assert len(d.ngram_positions) == 0
 
     def test_cooldown_expires_and_detection_resumes(self):
         """After cooldown duration expires → detection resumes normally.

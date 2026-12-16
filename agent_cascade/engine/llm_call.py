@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Iterator, List, Optional
 
 from agent_cascade import settings
-from agent_cascade.agent_instance import AgentInstance
+from agent_cascade.agent_instance import AgentInstance, PoolSettings
 from agent_cascade.error_reporting import (TB_DEDUP, build_terminal_message, is_rate_limited,
                                            summarize_exhaustion)
 from agent_cascade.exact_loop_detect import detect_exact_loop as _detect_exact_loop
@@ -33,22 +33,18 @@ from agent_cascade.llm.schema import ASSISTANT, USER, Message
 from agent_cascade.log import logger
 from agent_cascade.prompts.dna import FUZZY_LOOP_FEEDBACK_MESSAGES
 from agent_cascade.retry_policy import RetryPolicy, calculate_backoff, classify_error
-from agent_cascade.settings import (LLM_CALL_DEADLINE_SECONDS, STREAM_MAX_SILENCE_SECONDS, STREAM_MAX_TOTAL_SECONDS,
-                                    TOKEN_ESTIMATE_CHAR_DIVISOR)
+from agent_cascade.settings import (FUZZY_ESCALATION_TURNS, FUZZY_WARNING_COOLDOWN_TURNS,
+                                    LLM_CALL_DEADLINE_SECONDS, STREAM_MAX_SILENCE_SECONDS,
+                                    STREAM_MAX_TOTAL_SECONDS, TOKEN_ESTIMATE_CHAR_DIVISOR,
+                                    TOOL_LOOP_SIM_THRESHOLD)
 from agent_cascade.settings import InnerLoopSettings as _InnerLoopSettings
 from agent_cascade.tool_loop_detect import detect_tool_loop as _detect_tool_loop
 from agent_cascade.utils.utils import get_message_stats, msg_field
 
 # ── Two-tier loop detection tunables (plan §1) ───────────────────────────────
-#: Tier 2 throttle: after a warning is injected, the detector re-arms only when
-#: the fuzzy pattern stops matching OR at least this many LLM turns have passed.
-#: One well-worded nudge per detected run; spamming every turn would burn tokens
-#: and itself break Tier-1 contiguity.
-FUZZY_WARNING_COOLDOWN_TURNS = 3
-#: Tier 2 escalation: with TOOL_LOOP_FUZZY_ROLLBACK_ENABLED=True, a fuzzy loop
-#: still matching this many LLM turns after the warning escalates to full
-#: rollback (the nudge demonstrably failed).
-FUZZY_ESCALATION_TURNS = 2
+# FUZZY_WARNING_COOLDOWN_TURNS / FUZZY_ESCALATION_TURNS are defined in settings.py
+# (single source of truth; imported above). Tier 2 throttles one advisory warning
+# per detected run and optionally escalates after the countdown.
 
 # ── Streaming UI update throttle (burst-aware) ───────────────────────────────
 #: Time floor between _streaming_responses refreshes. Time alone fails during GPU
@@ -296,7 +292,8 @@ class LLMCallMixin:
                     getattr(self.pool.settings, 'tool_loop_detection_enabled', True)):
                 info = _detect_tool_loop(
                     messages,
-                    sim_threshold=getattr(self.pool.settings, 'tool_loop_sim_threshold', 0.85),
+                    sim_threshold=getattr(self.pool.settings, 'tool_loop_sim_threshold',
+                                          TOOL_LOOP_SIM_THRESHOLD),
                 )
                 if info is None:
                     # Pattern not matching → run broken / no loop: re-arm the
@@ -702,15 +699,15 @@ class LLMCallMixin:
         # (last line of defense) and optional two-phase semantic detection.
         _ps = self.pool.settings
         _inner_settings = _InnerLoopSettings(
-            default_min_chars=getattr(_ps, 'loop_min_chars', 4000),
-            default_max_chars=getattr(_ps, 'loop_max_chars', 40960),
-            char_run_enabled=getattr(_ps, 'loop_char_run_enabled', True),
-            char_run_limit=getattr(_ps, 'loop_char_run_limit', 129),
-            loop_max_chars_enabled=getattr(_ps, 'loop_max_chars_enabled', True),
-            loop_two_phase_enabled=getattr(_ps, 'loop_two_phase_enabled', False),
-            loop_suspicion_threshold=getattr(_ps, 'loop_suspicion_threshold', 7),
-            loop_confirm_required=getattr(_ps, 'loop_confirm_required', 3),
-            loop_cooldown_feeds=getattr(_ps, 'loop_cooldown_feeds', 50),
+            default_min_chars=getattr(_ps, 'loop_min_chars', PoolSettings.loop_min_chars),
+            default_max_chars=getattr(_ps, 'loop_max_chars', PoolSettings.loop_max_chars),
+            char_run_enabled=getattr(_ps, 'loop_char_run_enabled', PoolSettings.loop_char_run_enabled),
+            char_run_limit=getattr(_ps, 'loop_char_run_limit', PoolSettings.loop_char_run_limit),
+            loop_max_chars_enabled=getattr(_ps, 'loop_max_chars_enabled', PoolSettings.loop_max_chars_enabled),
+            loop_two_phase_enabled=getattr(_ps, 'loop_two_phase_enabled', PoolSettings.loop_two_phase_enabled),
+            loop_suspicion_threshold=getattr(_ps, 'loop_suspicion_threshold', PoolSettings.loop_suspicion_threshold),
+            loop_confirm_required=getattr(_ps, 'loop_confirm_required', PoolSettings.loop_confirm_required),
+            loop_cooldown_feeds=getattr(_ps, 'loop_cooldown_feeds', PoolSettings.loop_cooldown_feeds),
         )
         _inner_detector = InnerLoopDetector(settings=_inner_settings)
         _prev_text_len = 0  # Tracks accumulated text length for delta extraction (delta_stream=False)

@@ -74,14 +74,13 @@ class InnerLoopDetector:
         2. Character run detection — catches degenerate single-char repetition.
         3. Two-phase semantic loop detector — catches real semantic loops.
         """
-        # Guard against empty or whitespace-only chunks (no-op, avoids accumulating junk).
-        if not chunk or not chunk.strip():
-            # Reset char_run so characters separated by whitespace don't falsely accumulate
-            # into a run (e.g., "/" + "\n\n" + "/" → should not trigger char loop).
+        # Empty chunk: reset char_run (preserves the old whitespace-gap behavior).
+        if not chunk:
             self.char_run = 0
             return None
 
-        # Accumulate and check max chars guard
+        # Accumulate and check max chars guard (whitespace counts too: max_chars
+        # is a total-output cap, not a token/word guard).
         self._chars_fed += len(chunk)
 
         # Max char guard: force-trigger if output exceeds limit (gated by toggle).
@@ -91,6 +90,13 @@ class InnerLoopDetector:
                 'reason': f"max chars exceeded ({self._chars_fed}/{self.max_chars})",
                 'score': 100,
             }
+
+        # Guard against whitespace-only chunks: no token content for two-phase,
+        # and reset char_run so characters separated by whitespace don't falsely
+        # accumulate into a run (e.g., "/" + "\n\n" + "/" → no char loop).
+        if not chunk.strip():
+            self.char_run = 0
+            return None
 
         # Character repetition (per-char scan — always runs to maintain state)
         for ch in chunk:

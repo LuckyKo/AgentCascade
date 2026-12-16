@@ -23,6 +23,7 @@ import pytest
 
 from agent_cascade.exact_loop_detect import detect_exact_loop
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, SYSTEM, USER, FunctionCall, Message
+from agent_cascade.settings import TOOL_LOOP_SIM_THRESHOLD
 from agent_cascade.tool_loop_detect import detect_tool_loop
 
 # ──────────────────────────────────────────────
@@ -386,11 +387,33 @@ class TestFalsePositiveBattery:
         else:
             assert result is not None
 
-    def test_similarity_just_below_threshold(self):
-        # Core-command similarity just below 0.85 (min pairwise ≈ 0.84) — no detection.
+    def test_default_threshold_matches_tool_loop_sim_threshold(self):
+        # Cores with pairwise similarity between 0.85 and TOOL_LOOP_SIM_THRESHOLD:
+        # the function default must enforce TOOL_LOOP_SIM_THRESHOLD (0.95), not
+        # the legacy 0.85 default, while an explicit lower threshold still fires.
+        from difflib import SequenceMatcher
         base = 'python -m pytest tests/test_x.py::test_y -x --timeout=30 --maxfail=1 -q'
-        # ~27-char unique tail per command → min pairwise sim ≈ 0.84 < 0.85
+        tokens = [chr(97 + i) * 8 for i in range(6)]
+        cmds = [f'{base} --tag={tok}' for tok in tokens]
+        min_sim = min(SequenceMatcher(None, a, b).ratio() for i, a in enumerate(cmds) for b in cmds[i + 1:])
+        assert 0.85 < min_sim < TOOL_LOOP_SIM_THRESHOLD, \
+            f"fixture premise broken: min pairwise sim {min_sim:.4f}"
+        out = 'APPROVED: Command exited with return code 1. (elapsed 11.3s)'
+        msgs = [Message(role=USER, content='run')]
+        for cmd in cmds:
+            msgs += _pytest_pair(cmd, out)
+        assert detect_tool_loop(msgs) is None
+        assert detect_tool_loop(msgs, sim_threshold=min_sim) is not None
+
+    def test_similarity_just_below_threshold(self):
+        # Core-command similarity well below the default threshold — no detection.
+        base = 'python -m pytest tests/test_x.py::test_y -x --timeout=30 --maxfail=1 -q'
         suffixes = [f"--filter-token={chr(97 + i)}{'z' * (i * 6)}" for i in range(6)]
+        cmds = [base + ' ' + sfx for sfx in suffixes]
+        from difflib import SequenceMatcher
+        min_sim = min(SequenceMatcher(None, a, b).ratio() for i, a in enumerate(cmds) for b in cmds[i + 1:])
+        assert min_sim < TOOL_LOOP_SIM_THRESHOLD, \
+            f"fixture premise broken: min pairwise sim {min_sim:.4f} ≥ {TOOL_LOOP_SIM_THRESHOLD}"
         out = 'APPROVED: Command exited with return code 1. (elapsed 11.3s)'
         msgs = [Message(role=USER, content='run')]
         for sfx in suffixes:
@@ -398,21 +421,22 @@ class TestFalsePositiveBattery:
         assert detect_tool_loop(msgs) is None
 
     def test_similarity_at_threshold_fires(self):
-        # Identical core commands (sim 1.0 ≥ 0.85) — detection.
+        # Identical core commands (sim 1.0 ≥ threshold) — detection.
         msgs = identical_pytest_pairs(6, 'APPROVED: Command exited with return code 1. (elapsed 11.3s)')
         assert detect_tool_loop(msgs) is not None
 
     def test_similarity_just_above_threshold(self):
-        # Core-command similarity just above 0.85 — detection fires. Robustness (review
-        # finding #5): asserts on the ACTUALLY COMPUTED difflib ratio rather than trusting
-        # fixed suffix lengths to stay above threshold if the base command ever changes.
+        # Core-command similarity just above the default threshold — detection fires.
+        # Robustness (review finding #5): asserts on the ACTUALLY COMPUTED difflib
+        # ratio rather than trusting fixed suffix lengths.
         from difflib import SequenceMatcher
         base = 'python -m pytest tests/test_x.py::test_y -x --timeout=30 --maxfail=1 -q'
-        # ~4-char unique tail per command → pairwise sim ≈ 0.98 > 0.85
+        # ~4-char unique tail per command → pairwise sim ≈ 0.98
         suffixes = [f"-t{chr(97 + i)}" for i in range(6)]
         cmds = [base + ' ' + sfx for sfx in suffixes]
         min_sim = min(SequenceMatcher(None, a, b).ratio() for i, a in enumerate(cmds) for b in cmds[i + 1:])
-        assert min_sim > 0.85, f"fixture premise broken: min pairwise sim {min_sim:.4f} ≤ 0.85"
+        assert min_sim >= TOOL_LOOP_SIM_THRESHOLD, \
+            f"fixture premise broken: min pairwise sim {min_sim:.4f} < {TOOL_LOOP_SIM_THRESHOLD}"
         out = 'APPROVED: Command exited with return code 1. (elapsed 11.3s)'
         msgs = [Message(role=USER, content='run')]
         for sfx in suffixes:
@@ -548,6 +572,31 @@ class TestRobustness:
             msgs.append(Message(role=SYSTEM, content=f"system note {i}"))
             msgs += _poll_pair(justification=f"Check {i}")
         assert detect_tool_loop(msgs) is not None
+
+    def test_parallel_tool_calls_pair_fifo(self):
+        # Parallel tool calls appear as consecutive ASSISTANT FC messages followed
+        # by their FUNCTION outputs in execution order. FIFO pairing must keep
+        # every pair; a single pending slot would keep only one pair per batch
+        # (4 < min_stable=5) and miss the loop.
+        from agent_cascade.tool_loop_detect import _extract_pairs
+
+        err = "FileNotFoundError: [Errno 2] No such file or directory: 'missing.txt'"
+        msgs = [Message(role=USER, content='read it twice')]
+        for _ in range(4):
+            msgs.append(_fc_msg('read_file', {'path': 'missing.txt'}))
+            msgs.append(_fc_msg('read_file', {'path': 'missing.txt'}))
+            msgs.append(_fn_msg('read_file', err))
+            msgs.append(_fn_msg('read_file', err))
+
+        pairs = _extract_pairs(msgs)
+        assert len(pairs) == 8, f"expected all 8 parallel pairs, got {len(pairs)}"
+        assert all(fn_idx > fc_idx for fc_idx, fn_idx, *_ in pairs)
+
+        result = detect_tool_loop(msgs)
+        assert result is not None, 'parallel batches must accumulate pairs FIFO'
+        reason, pop_count = result
+        assert 'stable/terminal output' in reason
+        assert pop_count > 0
 
 
 # ══════════════════════════════════════════════

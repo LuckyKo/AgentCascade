@@ -196,23 +196,25 @@ def _build_window(
 
     Returns (features, abs_idx) oldest→newest.
     """
-    start = max(0, len(messages) - EXACT_WINDOW)
-    # Precompute each message's own combined text once (used both for the FC
-    # own-text branch and to feed a preceding sibling into a bare FC feature).
-    pre: List[Tuple[dict, str]] = []
-    for m in messages[start:]:
-        d = _as_dict(m)
-        pre.append((d, _combined_text(d, _text_of(d.get('content', '')))))
+    collected: List[Tuple[int, dict]] = []
+    for idx in range(len(messages) - 1, -1, -1):
+        d = _as_dict(messages[idx])
+        if (d.get(ROLE) or '') == SYSTEM:
+            continue
+        collected.append((idx, d))
+        if len(collected) >= EXACT_WINDOW:
+            break
+    collected.reverse()
+
     feats: List[str] = []
     abs_idx: List[int] = []
     prev_sib: str = ''  # combined text of the last collected ASSISTANT-without-FC msg
-    for j, (d, own) in enumerate(pre):
+    for idx, d in collected:
         role = d.get(ROLE) or ''
-        if role == SYSTEM:
-            continue
+        own = _combined_text(d, _text_of(d.get('content', '')))
         sibling = prev_sib if d.get('function_call') else ''
-        feats.append(_get_feature(messages[start + j], sibling))
-        abs_idx.append(start + j)
+        feats.append(_get_feature(messages[idx], sibling))
+        abs_idx.append(idx)
         # A bare FC message (no own text) does NOT refresh the sibling pointer,
         # so a later FC can still borrow the reasoning that preceded it.
         if role == ASSISTANT and not d.get('function_call'):
@@ -250,14 +252,18 @@ def detect_exact_loop(
     if n < EXACT_MIN_WINDOW:
         return None
 
-    for L in range(1, min(EXACT_MAX_PERIOD, n // 2) + 1):
-        K = _repeats_for_period(L)
-        if n < L * K:
-            continue
+    max_period = min(EXACT_MAX_PERIOD, n // 2)
 
-        # Tail-anchored search: newest start position first (most recent loop
-        # wins), exactly like the old detector.
-        for i in range(n - L * K, -1, -1):
+    # Newest-start-first scan: check start positions from the tail backwards; at
+    # each start, prefer the shortest period that fits. Position has priority
+    # over period length so a recent loop (e.g. L=2 at the tail) always beats a
+    # stale older loop (e.g. L=1 earlier in the window) whose smaller start
+    # index would otherwise pop the newer legitimate tail messages.
+    for i in range(n - 1, -1, -1):
+        for L in range(1, max_period + 1):
+            K = _repeats_for_period(L)
+            if i + L * K > n:
+                continue
             pattern = feats[i:i + L]
             is_loop = all(
                 feats[i + k * L:i + (k + 1) * L] == pattern
