@@ -299,7 +299,7 @@ class CompressionExecMixin:
         """Queue a context-limit warning on the shared system-notification channel.
 
         Rides the canonical ``_tool_warnings`` queue (``_queue_tool_warning``), drained
-        into the next tool result as a trailing ``[SYSTEM NOTIFICATIONS]`` block — the same
+        into the next tool result as a trailing fenced ``<system-notification>`` block — the same
         path as truncation, path-safety, safe-mode, MCP-unload, and memory-hint notices.
         The warning is therefore delivered to the model AND persisted with the tool result
         (so it survives a JSONL reload) instead of mutating the last LLM message in place,
@@ -311,12 +311,30 @@ class CompressionExecMixin:
         exact-string dedup in ``_queue_tool_warning`` does not collapse them. The turn counter
         (``_current_turn``, set once per run-loop iteration) is the cycle marker — if a warning
         was already injected this turn, skip.
+
+        Cross-cycle dedup (BUG_0605): the banner also fires at most once per escalation band
+        (``usage_pct`` floored to a 10% step, tracked in ``_last_compression_warning_bucket``)
+        across turns, so a long stretch pinned above the threshold does not re-fire the banner
+        every turn; it re-fires when the band changes (e.g. crossing to a higher band), preserving
+        escalation urgency.
+        The first banner shown to an instance uses the full advisory text (``Consider saving…``);
+        every later banner uses the terse form. Both forms begin with
+        ``CONTEXT_WINDOW_WARNING_PREFIX`` so the stale-banner purge/replace filters keep matching.
         """
         turn = getattr(instance, '_current_turn', 0)
+        # Escalation band: usage percentage floored to a 10% step (90, 100, ...). The banner fires
+        # once per band across cycles and re-fires when the band changes (BUG_0605).
+        bucket = int(usage_pct // 10) * 10
+        first = False
         with instance._compression_lock:
             if getattr(instance, '_last_compression_warning_turn', -1) == turn:
                 return
+            if getattr(instance, '_last_compression_warning_bucket', None) == bucket:
+                return
+            instance._last_compression_warning_bucket = bucket
             instance._last_compression_warning_turn = turn
+            first = not getattr(instance, '_context_warning_full_shown', False)
+            instance._context_warning_full_shown = True
             # Replace any prior compression warning so they don't pile up across turns:
             # each turn's warning has a different percentage (91.0%, 92.0%, …) so the
             # exact-string dedup in _queue_tool_warning does not collapse them.
@@ -324,11 +342,17 @@ class CompressionExecMixin:
                 w for w in instance._tool_warnings if not w.startswith(CONTEXT_WINDOW_WARNING_PREFIX)
             ]
 
-        warning = (
-            f"[SYSTEM WARNING: Context window at {usage_pct:.1f}% capacity "
-            f"({current_tokens}/{max_tokens} tokens). "
-            f"Consider saving your progress notes before forced compression kicks in.]"
-        )
+        if first:
+            warning = (
+                f"[SYSTEM WARNING: Context window at {usage_pct:.1f}% "
+                f"({current_tokens}/{max_tokens} tok). "
+                f"Consider saving progress notes before forced compression.]"
+            )
+        else:
+            warning = (
+                f"[SYSTEM WARNING: Context window at {usage_pct:.1f}% "
+                f"({current_tokens}/{max_tokens} tok)]"
+            )
         from agent_cascade.operation_manager.path_security import _queue_tool_warning
         _queue_tool_warning(self.pool, instance.instance_name, warning)
 
@@ -366,9 +390,15 @@ class CompressionExecMixin:
                     return
                 if post_compression_usage_pct > float(threshold):
                     return
+            before = len(instance._tool_warnings)
             instance._tool_warnings = [
                 w for w in instance._tool_warnings if not w.startswith(CONTEXT_WINDOW_WARNING_PREFIX)
             ]
+            if len(instance._tool_warnings) < before:
+                # A banner was actually dropped (stale or same-turn-now-moot). Clear the
+                # escalation band so a later same-band reading is not swallowed by the
+                # once-per-band gate even though this warning never reached the model (BUG_0605).
+                instance._last_compression_warning_bucket = None
 
 
     def _inline_rollback_and_hint(

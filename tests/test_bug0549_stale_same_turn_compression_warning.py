@@ -25,8 +25,8 @@ from agent_cascade.engine.compression_exec import CONTEXT_WINDOW_WARNING_PREFIX
 from agent_cascade.execution_engine import ExecutionEngine
 
 SAME_TURN_WARNING = (
-    f'{CONTEXT_WINDOW_WARNING_PREFIX} 96.1% capacity (112488/117000 tokens). '
-    f'Consider saving your progress notes before forced compression kicks in.]'
+    f'{CONTEXT_WINDOW_WARNING_PREFIX} 96.1% (112488/117000 tok). '
+    f'Consider saving progress notes before forced compression.]'
 )
 OTHER_WARNING = '[MEMORY HINT] Suggested skill: something'
 

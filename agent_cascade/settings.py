@@ -1776,7 +1776,7 @@ except (TypeError, ValueError):
 # BUG_0416 Lever 2 (the real fix, default OFF): surface undrained tool warnings (memory
 # hints) that were queued but never reached the model because the run's next/last turn had
 # no tool result to drain them. When True, run-loop finalize drains instance._tool_warnings
-# into a SYSTEM-role [SYSTEM NOTIFICATIONS] note on the persistent conversation (NEVER a
+# into a SYSTEM-role <system-notification> note on the persistent conversation (NEVER a
 # user message — R1) so the next model call sees it. False → the method is never called →
 # byte-identical to today. Set AGENT_CASCADE_MEMORY_HINT_SURFACE_ON_TEXT_TURN=1 to enable.
 MEMORY_HINT_SURFACE_ON_TEXT_TURN: bool = os.getenv(

@@ -23,8 +23,8 @@ from agent_cascade.engine.compression_exec import CONTEXT_WINDOW_WARNING_PREFIX
 from agent_cascade.execution_engine import ExecutionEngine
 
 STALE_WARNING = (
-    f'{CONTEXT_WINDOW_WARNING_PREFIX} 94.1% capacity (110097/117000 tokens). '
-    f'Consider saving your progress notes before forced compression kicks in.]'
+    f'{CONTEXT_WINDOW_WARNING_PREFIX} 94.1% (110097/117000 tok). '
+    f'Consider saving progress notes before forced compression.]'
 )
 
 

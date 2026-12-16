@@ -609,6 +609,17 @@ class AgentInstance:
     # cannot collapse them. -1 sentinel = none injected yet, so the first turn always fires.
     _last_compression_warning_turn: int = field(default=-1)
 
+    # Escalation band (usage_pct floored to a 10% step) at which a context-window warning was
+    # last injected. Once-per-band cross-cycle dedup (BUG_0605): within a band the banner fires
+    # at most once across turns/cycles; crossing to a HIGHER band re-fires to preserve escalation
+    # urgency. None = none injected yet (first over-threshold reading always fires).
+    _last_compression_warning_bucket: Optional[int] = field(default=None)
+
+    # Whether the full (advisory "Consider saving...") context-window warning has ever been shown
+    # to this instance. The first banner uses the full text; later banners use the terse form.
+    # Per-instance (not per-drain): the advisory clause is a one-time heads-up, not a promise.
+    _context_warning_full_shown: bool = field(default=False)
+
     # ── Memory-Hint State (feature: memory_hint) ──────────────────────────────
     # Vault-relative paths of lessons already read via read_file; never re-hint a
     # memory in this set. All six fields below are mutated under _compression_lock; all
@@ -944,6 +955,8 @@ class AgentInstance:
             self._pending_notifications = []
             self._tool_warnings = []
             self._last_compression_warning_turn = -1
+            self._last_compression_warning_bucket = None
+            self._context_warning_full_shown = False
             self._cache_notifications = []
             # Memory-hint state resets with the session (feature: memory_hint).
             self._memories_read = set()

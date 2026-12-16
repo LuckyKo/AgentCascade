@@ -1287,8 +1287,7 @@ class TestManagerSkillHints:
         # Exact combined shape: memory block first, skill section appended.
         mem_block = mgr._build_hint([mgr._display_path('compression-debug.md')])
         expected = (mem_block + '\n'
-                    + 'Suggested skill:\n'
-                    + '  - docker-best-practices')
+                    + 'Suggested skill: docker-best-practices')
         assert hint == expected, f'combined hint shape mismatch:\n{hint!r}\nvs\n{expected!r}'
 
     def test_memory_only_output_byte_identical(self, tmp_path):
@@ -1399,7 +1398,7 @@ class TestSkillHintRecurrence:
     "hinted Nth time recently, not loaded" suffix on its hint line — that suffix was pure
     per-tool-call noise and the repetition→load signal it made visible is fully carried by
     the auto-load gate (BUG_0263/0469), not by hint text. ``_skill_block`` now always renders
-    ``Suggested skill:\n  - <top>``.
+    ``Suggested skill: <top>``.
 
     Consequence (pinned here): without the marker, repeated hints of the SAME skill that land
     in one undrained drain window are byte-identical and collapse to a single queued warning
@@ -1499,7 +1498,7 @@ class TestSkillHintRecurrence:
 
     def test_noise_suffix_removed(self, tmp_path):
         """Direct _skill_block test: the recurrence suffix is gone for ANY count — the hint
-        line is exactly 'Suggested skill:\\n  - <top>' regardless of counts/loaded."""
+        line is exactly 'Suggested skill: <top>' regardless of counts/loaded."""
         mgr, _inst = self._mgr_for(tmp_path)
         out = mgr._skill_block(['re-derive-line-ranges'],
                                {'re-derive-line-ranges': 4}, {'re-derive-line-ranges'})
@@ -1507,7 +1506,7 @@ class TestSkillHintRecurrence:
         assert 'not loaded' not in out
         assert 'autoload threshold' not in out
         assert 'Suggested skill:' in out
-        assert out == 'Suggested skill:\n  - re-derive-line-ranges'
+        assert out == 'Suggested skill: re-derive-line-ranges'
 
 
 # ── Worker lifecycle: respawn after stop (todo162 regression) ───────────────

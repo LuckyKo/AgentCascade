@@ -86,7 +86,7 @@ class MemoryHintMixin:
         Outcomes (exactly one delivery, per §3.1):
           - ready + non-empty text → claim 'inline' and queue the hint onto the
             instance's _tool_warnings via _queue_tool_warning (BUG_0410) — the SAME
-            [SYSTEM NOTIFICATIONS] drain the deferred path uses. NEVER a user message (R1).
+            <system-notification> drain the deferred path uses. NEVER a user message (R1).
           - ready + empty text → claim 'inline' (no queue) so the worker won't re-queue.
           - not ready → mark abandoned; the worker queues it to the next turn (turn B).
           - already owned / no handle / stale instance → no-op.
@@ -133,7 +133,7 @@ class MemoryHintMixin:
             if claim_text:
                 # Queue OUTSIDE h.lock — never couple h.lock to _compression_lock (§8.3).
                 # BUG_0410: ride the existing notification queue (the deferred path's
-                # [SYSTEM NOTIFICATIONS] drain) instead of a standalone SYSTEM message.
+                # <system-notification> drain) instead of a standalone SYSTEM message.
                 from agent_cascade.operation_manager.path_security import _queue_tool_warning
                 _queue_tool_warning(self.pool, instance.instance_name, claim_text)
                 mgr = getattr(self.pool, 'memory_hint_manager', None)

@@ -1364,7 +1364,7 @@ class ShellCmd(BaseTool):
         ``[safe] NOTE``, never a VOID.
 
         Delivery: the assembled ``[safe]`` note is queued onto the instance's ``_tool_warnings``
-        via ``_queue_tool_warning`` — drained as a trailing ``[SYSTEM NOTIFICATIONS]`` block by
+        via ``_queue_tool_warning`` — drained as a trailing ``<system-notification>`` block by
         ``CompressionHandler``, NOT pre-pended to the command output. It reports both the command
         window (``elapsed``) and the full safe-mode cost (``total_s``: save + gate + unload +
         command + KV restore), plus conditional low-RAM advice when free RAM is below the floor.
@@ -1592,7 +1592,7 @@ class ShellCmd(BaseTool):
                     logger.warning('[shell_cmd] safe-mode guarantee broken (%s): %s',
                                    violation_kind, violation_text)
         if note:
-            # Canonical notification channel — drained as a trailing [SYSTEM NOTIFICATIONS] block
+            # Canonical notification channel — drained as a trailing <system-notification> block
             # by CompressionHandler._assemble_tool_result (Step 5), so it is appended after the
             # body and can never be cut by the 2000-char shell truncation. Never pre-pended to the
             # command output: it is metadata about the tool call, not part of it.

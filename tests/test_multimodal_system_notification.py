@@ -12,7 +12,7 @@ while ``content`` is a ``str``; when the last message is multimodal, ``content``
 The context warning now rides the shared system-notification queue (``_tool_warnings``)
 instead of mutating the last message, so that specific crash vector is gone; these tests
 still pin:
-1. The context warning is queued (deduped) and drains as a ``[SYSTEM NOTIFICATIONS]``
+1. The context warning is queued (deduped) and drains as a fenced ``<system-notification>``
    block, never by mutating the multimodal last message.
 2. ``_append_system_notification`` (a general helper) appends a ``ContentItem`` (never a
    dict) to list content, and de-duplicates against ContentItem-borne notifications.
@@ -133,7 +133,8 @@ class TestInjectCompressionWarning:
         assembled = handler._drain_tool_warnings(inst, 'OK: tool output')
 
         assert assembled.startswith('OK: tool output')
-        assert '[SYSTEM NOTIFICATIONS]' in assembled
+        assert '<system-notification>' in assembled
+        assert '</system-notification>' in assembled
         assert GUARD in assembled
         assert inst._tool_warnings == []      # drained exactly once
 

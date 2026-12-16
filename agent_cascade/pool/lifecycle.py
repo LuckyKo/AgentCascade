@@ -609,7 +609,7 @@ class LifecycleMixin:
 
         # ── t174: in_tool_result dismissal notification to the spawner ──
         # Independent of the async abandon_child branch above: tell the spawner its child is gone,
-        # via the same _tool_warnings / [SYSTEM NOTIFICATIONS] channel used for truncation warnings
+        # via the same _tool_warnings / <system-notification> channel used for truncation warnings
         # & memory hints. Fires for EVERY non-system child that has a parent, regardless of whether
         # an async handle resolved (this covers the idle-completed case the branch above misses).
         # NOTE: when a child has a live async handle, the parent intentionally receives BOTH the

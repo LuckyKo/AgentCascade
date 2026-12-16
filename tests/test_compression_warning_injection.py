@@ -208,23 +208,31 @@ class TestWarningDedupPerTurn:
             'The first warning of the turn must be retained; the duplicate is dropped, not '
             'the original')
 
-    def test_warning_reinjected_on_new_turn(self):
-        """Control: the gate is turn-scoped, not a permanent off-switch. After the turn advances,
-        a still-over-threshold context injects again, replacing the prior warning so only the
-        latest survives in the queue."""
+    def test_warning_reinjects_on_band_change_not_within_band(self):
+        """BUG_0605: the dedup gate is escalation-band-scoped, not turn-scoped. A still-over-
+        threshold reading in the SAME band must NOT re-inject on a new turn; crossing to a HIGHER
+        band must re-inject, replacing the prior banner so only the latest survives (no pile-up)."""
         engine, pool, instance, patcher = _make_engine()
 
-        with patch.multiple(engine, **patcher), \
-             patch.object(engine, '_force_compression') as force:
-            engine._proactive_compression_check(
-                instance, _msgs_at(94), _msgs_at(94), None, check_label='post-tool')
-            assert _warning_count(instance) == 1
+        # Turn 0: 94% -> band 90. First banner shown to the instance: full advisory text, queued.
+        instance._current_turn = 0
+        engine._inject_compression_warning(instance, 94.0, 94000, 100000)
+        assert _warning_count(instance) == 1
+        assert _has_warning(instance, 94)
 
-            instance._current_turn += 1  # simulate the run loop advancing to the next turn
-            engine._check_and_trigger_compression(
-                instance, _msgs_at(95), _msgs_at(95), None)
-
-        # Only the latest warning survives: the prior one is replaced, not accumulated.
+        # New turn, SAME band (95% still floors to 90): suppressed by the once-per-band gate.
+        # (The per-turn gate alone would have let this through, since the turn advanced.)
+        instance._current_turn += 1
+        engine._inject_compression_warning(instance, 95.0, 95000, 100000)
         assert _warning_count(instance) == 1, (
-            'A new turn re-injects the warning, replacing the prior one so only the '
-            'latest survives in the queue (no cross-turn pile-up)')
+            'A same-band reading on a new turn must NOT re-inject the banner (once per band)')
+        assert _has_warning(instance, 94), (
+            'The original banner must survive; the same-band duplicate is dropped, not replaced')
+
+        # Band change (101% -> band 100): re-injects, replacing the prior banner (no pile-up).
+        instance._current_turn += 1
+        engine._inject_compression_warning(instance, 101.0, 101000, 100000)
+        assert _warning_count(instance) == 1, (
+            'Crossing to a higher band re-injects, replacing the prior banner (no cross-band pile-up)')
+        assert _has_warning(instance, 101), (
+            'The escalation banner for the new band must be the one that survives')

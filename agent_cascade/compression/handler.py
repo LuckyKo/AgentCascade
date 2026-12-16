@@ -40,6 +40,13 @@ from agent_cascade.utils.utils import VISION_MODEL_TYPES, is_multimodal_content,
 # load cycle.
 MCP_TOOLS_UNLOADED_MARKER = '[SYSTEM] MCP_TOOLS_UNLOADED'
 
+# Open/close fences for the drained system-notification block. Replaces the old
+# `[SYSTEM NOTIFICATIONS]` header line so the block reads unmistakably as a system-side
+# injection (open AND closed, self-describing tag) rather than tool output. Centralized here
+# and applied via _wrap_system_note so all four _tool_warnings emit sites cannot drift.
+_SYSTEM_NOTE_OPEN = '<system-notification>'
+_SYSTEM_NOTE_CLOSE = '</system-notification>'
+
 # Tools whose full output remains accessible on disk via their own pagination
 # (start_line/limit). For these, the outer safety net:
 #   - skips writing a redundant spillover copy (the file IS the spillover)
@@ -366,6 +373,16 @@ class CompressionHandler:
         except Exception:  # noqa: BLE001 — telemetry never breaks a drain
             pass
 
+    @staticmethod
+    def _wrap_system_note(block: str) -> str:
+        """Fence a drained system-notification block so it reads as a system-side injection.
+
+        Single source of truth for the open/close tags (_SYSTEM_NOTE_OPEN / _SYSTEM_NOTE_CLOSE);
+        every ``_tool_warnings`` drain routes its joined block through here. Only the wrapper text
+        is added — the entry join and prepend/append ordering are the caller's responsibility.
+        """
+        return f'{_SYSTEM_NOTE_OPEN}\n{block}\n{_SYSTEM_NOTE_CLOSE}'
+
     def _drain_tool_warnings(
         self,
         instance: 'AgentInstance',
@@ -384,9 +401,9 @@ class CompressionHandler:
                 text = str(text)
             block = '\n\n'.join(str(i) for i in items)
             if prepend:
-                text = f"[SYSTEM NOTIFICATIONS]\n{block}\n\n{text}"
+                text = f"{self._wrap_system_note(block)}\n\n{text}"
             else:
-                text = f"{text}\n\n[SYSTEM NOTIFICATIONS]\n{block}"
+                text = f"{text}\n\n{self._wrap_system_note(block)}"
         return text
 
     @staticmethod
@@ -475,7 +492,7 @@ class CompressionHandler:
         if warnings:
             self._count_hint_drain(warnings)
             block = '\n\n'.join(str(w) for w in warnings)
-            text = f"[SYSTEM NOTIFICATIONS]\n{block}"
+            text = self._wrap_system_note(block)
             text_item = ContentItem(text=text)
             if prepend:
                 items.insert(0, text_item)
@@ -490,7 +507,8 @@ class CompressionHandler:
         result is being assembled (or an external USER message is injected). A hint queued
         after the run's last turn — a text-only final answer — is therefore never drained and
         silently discarded. This method is the end-of-run / text-turn flush: it drains the
-        queue and appends a single ``[SYSTEM NOTIFICATIONS]`` block as a **SYSTEM**-role note
+        queue and appends a single fenced ``<system-notification>`` block (via
+        ``_wrap_system_note``) as a **SYSTEM**-role note
         to the persistent working set so the NEXT model call (next run) sees it.
 
         R1: never user-role. System notes do not break USER/ASSISTANT alternation, so this is
@@ -513,7 +531,7 @@ class CompressionHandler:
         # Same surfacing telemetry as the tool-result drains: a hint that reaches model-visible
         # conversation counts, even if this flush is the only path that surfaced it.
         self._count_hint_drain(drained)
-        note = '[SYSTEM NOTIFICATIONS]\n' + '\n\n'.join(str(w) for w in drained)
+        note = self._wrap_system_note('\n\n'.join(str(w) for w in drained))
 
         try:
             with instance._compression_lock:
@@ -588,7 +606,7 @@ class CompressionHandler:
         Layout (in order):
           1. [CACHE INFO] block (if any) — prepended (appears at top)
           2. Main tool output (possibly truncated to char_limit)
-          3. [SYSTEM NOTIFICATIONS] block (if any) — appended after body
+          3. <system-notification> block (if any) — appended after body
           4. Pending compression notifications (if any) — appended after warnings
           5. [TRUNCATED ...] footer (if truncation occurred)
 

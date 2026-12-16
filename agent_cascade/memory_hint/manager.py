@@ -1906,7 +1906,7 @@ class MemoryHintManager:
         if not names:
             return ''
         n = names[0]
-        return f"Suggested skill:\n  - {n}"
+        return f"Suggested skill: {n}"
 
     def _build_combined(self, memory_display: List[str], skill_names: List[str],
                         skill_counts: Optional[Dict[str, int]] = None,
