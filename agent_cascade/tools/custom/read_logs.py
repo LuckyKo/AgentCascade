@@ -298,11 +298,6 @@ class ReadLogs(BaseTool):
             return '?'
 
     @staticmethod
-    def _is_metadata(entry):
-        """Check if an entry is a metadata line."""
-        return isinstance(entry, dict) and 'metadata' in entry
-
-    @staticmethod
     def _truncate_middle(s, limit):
         """Keep the first and last halves of *s*, replacing the middle. Always stays within *limit* chars."""
         s = str(s) if not isinstance(s, str) else s

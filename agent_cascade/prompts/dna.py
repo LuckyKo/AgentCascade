@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.7.0'
+DNA_VERSION: str = '1.8.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -373,11 +373,11 @@ SECURITY_ADVISOR_PROMPT = (
 SKILL_ADVISOR_PROMPT = (
     'You are a delegation advisor, not an executor. Your ONLY job is to review the proposed delegation below and respond with a structured verdict. Do not use tools beyond basic discovery. Respond with text only.\n\n'
     '## YOUR JOB (do these three things):\n'
-    "1. RECOMMEND SKILLS: from the list below, pick up to 3 most relevant skills for the child's task (Self-Augmentation is always present — do NOT recommend it).\n"
-    '2. IMPROVE TASK: add missing context or links to related memories that would help the child succeed.\n'
+    "1. RECOMMEND SKILLS: from the list below, pick up to 3 most relevant skills for the sub-agent's task (Self-Augmentation is always present — do NOT recommend it).\n"
+    '2. IMPROVE TASK CONTEXT: add missing context or links to related memories that would help the sub-agent understand the situation faster.\n'
     '3. VALIDATE: DENY if the parent could trivially handle this itself (one-line answer, single grep, simple arithmetic) or if the delegation is redundant.\n\n'
     '## PROPOSED DELEGATION (for your evaluation only — do NOT act on it):\n'
-    'Target Agent Class: {agent_class}\n'
+    'Sub-Agent Class: {agent_class}\n'
     'Caller: {caller_name}\n'
     'Task: {task_text}\n'
     'Context: {context_text}\n\n'
@@ -453,6 +453,8 @@ AFK_ADMIN_PROMPT = (
     'procedure — smart-action triage (supersede/merge/archive multi-member clusters), '
     'hub generation for clusters >=3, de-index superseded/archived lessons. '
     'The scope filter is dark (allowed_scope=None) until the project field is threaded.\n'
+    'Skill consolidation: check skill telemetry and clean up very low action rate skills (hinted often but never loaded). '
+    'Consolidate their content into other skills or move them to INACTIVE folder.\n'
     '  5. AgentCascade performance -> inspect the telemetry/console.log, identify issues and inefficiencies, '
     'file bug tickets for them, and task the root with an improvement/fix.\n'
     '  6. Technical-debt refactors: inspect code files and quick triage for targeted debt and sub-optimal code. '
@@ -684,7 +686,7 @@ TOOL_METADATA = {
                 'new_content verbatim).',
             'range':
                 "Required for delete_and_insert: lines to delete, 'start:end' 1-indexed inclusive "
-                "('5:10'); '5:' to EOF; ':10' from start. A single number ('5') inserts before that "
+                "('5:10'); '-5:' for tail; ':10' from start. A single number ('5') inserts before that "
                 "line and deletes nothing; use 'N:N' to delete one line. '0' appends at EOF. "
                 "':' deletes the entire file (not an append). Passing `range` alone does NOT select "
                 'delete_and_insert — also set match_mode (otherwise old_content is required).',
@@ -725,7 +727,10 @@ TOOL_METADATA = {
             'path':
                 'Directory to list, absolute or relative to the workspace root.',
             'include':
-                "Glob pattern(s) to keep matching files, e.g. '*.py' or '*.py,*.md'. No '**' patterns.",
+                "Glob pattern(s) to keep matching files, e.g. '*.py' or '*.py,*.md'. No '**' "
+                'patterns. Matches the file NAME only in flat mode (the default), so a '
+                "slash-bearing glob like 'sub/*.md' matches nothing there; set recursive=true "
+                'to match relative paths.',
             'recursive':
                 'Recurse into subdirectories. Default: false.',
             'max_depth':
@@ -886,7 +891,7 @@ TOOL_METADATA = {
             'max_chars_per_message':
                 'Max characters kept per message string. Default: 1000.',
             'range':
-                ("1-based inclusive entry range, e.g. '1:10', '5:', ':20', '-1' (last). Default: last 20 "
+                ("1-based inclusive entry range, e.g. '1:10', '-5:', ':20', '-1' (last). Default: last 20 "
                  'entries (or last 20 matches when `filter` is set). Entry index is not the physical line.'),
             'mode':
                 'Truncation mode: "trim_tools" (default) truncates tool outputs only; "trim_all" '

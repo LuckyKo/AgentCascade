@@ -95,11 +95,10 @@ _KNOWN_DNA_PAIRS = {
     # PROMPT_HASH-INVISIBLE, so the hash is UNCHANGED from 1.6.0 (documented "bump DNA_VERSION,
     # hash unchanged" case; see dna.py _compute_prompt_hash docstring).
     ('1.7.0', '31ec68173d9f7fdc'): 'BUG_0573 param removals/exposures (hash-invisible dict; hash unchanged)',
-    # 1.8.0: local dna.py content drifted (an uppercase constant / tool-name edit) so
-    # PROMPT_HASH moved 31ec68173d9f7fdc -> 592f036099a841c4. MINOR bump 1.7.0 -> 1.8.0;
-    # register the new live pair (dna.py is a never-staged local file, so the bump rides
-    # the working tree, not a commit).
-    ('1.8.0', '592f036099a841c4'): 'local dna.py content drift (new hash; version-excluded)',
+    # 1.8.0: SKILL_ADVISOR_PROMPT reword (child -> sub-agent; "IMPROVE TASK CONTEXT")
+    # + AFK_ADMIN_PROMPT skill-consolidation duty. Both are uppercase str constants, so
+    # PROMPT_HASH moved 31ec68173d9f7fdc -> f8561d1276507c5d. MINOR bump 1.7.0 -> 1.8.0.
+    ('1.8.0', 'f8561d1276507c5d'): 'SKILL_ADVISOR + AFK_ADMIN prompt tuning (uppercase-constant edit; hash changed)',
 }
 
 
