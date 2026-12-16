@@ -239,13 +239,16 @@ def _over_cap_partial_note(budget_s: float) -> str:
             f"for; treat the count as a lower bound]")
 
 
-def _exclude_matches(basename: str, rel_path: str, pattern: str) -> bool:
-    """grep exclude semantics: no separator → basename; separator → relative path."""
+def _exclude_matches(basename: str, pattern: str) -> bool:
+    """grep exclude semantics: exclude is a file-name (basename) glob.
+
+    Path-prefixed exclude globs are rejected upstream by ``_sanitize_glob_pattern``
+    (BUG_0592), so only bare filename globs reach this matcher — the former
+    separator→relative-path branch was dead and is removed.
+    """
     if not pattern:
         return False
-    if '/' not in pattern and '\\' not in pattern:
-        return fnmatch.fnmatch(basename, pattern)
-    return fnmatch.fnmatch(rel_path, pattern)
+    return fnmatch.fnmatch(basename, pattern)
 
 
 # BUG_0167: LLMs sometimes HTML-escape code-like arguments, so a regex with a lookbehind
@@ -740,7 +743,7 @@ class GrepMixin:
                     continue
                 if resolver is not None and resolver.is_ignored(fp, is_dir=False):
                     continue
-                if any(_exclude_matches(name, rel_str, exc) for exc in excludes):
+                if any(_exclude_matches(name, exc) for exc in excludes):
                     continue
                 yield fp, rel_str
 
