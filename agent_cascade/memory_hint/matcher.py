@@ -88,12 +88,12 @@ class MemoryMatcher:
     def set_documents(self, documents: Dict[str, tuple]) -> None:
         """(Re)build the full index from ``{rel_path: doc_tuple}``.
 
-        Each doc is a 4-tuple ``(identity_text, body_text, scope_set, hub_slug)``
+        Each doc is a 4-tuple ``(identity_text, body_text, scope_set, hub_slugs)``
         produced by :class:`VaultIndex`. Kept tolerant of the legacy 2-tuple
         ``(identity_text, body_text)`` (and 3-tuple) shapes via positional
         unpacking, so a mixed/rescan-partial tree can never crash the worker: a
         doc with no scope defaults to ``{'global'}`` (always eligible). The
-        ``hub_slug`` 4th element is intentionally IGNORED here — the matcher scores
+        ``hub_slugs`` 4th element is intentionally IGNORED here — the matcher scores
         on text and filters on scope only; hub breadcrumbs are rendered from the
         manager's ``_hubs`` map, not the matcher (no dead state kept in _docs).
 

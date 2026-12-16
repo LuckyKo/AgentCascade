@@ -253,11 +253,12 @@ class MemoryHintManager:
 
         self._matcher = MemoryMatcher()
         self._vault_indexes: Dict[Path, VaultIndex] = {}
-        # rel_path -> hub cluster slug for hinted-leaf breadcrumbs (Feature B).
+        # rel_path -> hub cluster slug(s) for hinted-leaf breadcrumbs (Feature B).
         # Rebuilt in full under _index_lock on every rescan_vaults(); a worker only
         # reads it via .get() (never iterates), so a rebind between rescan and render
         # can only make a breadcrumb one rescan late — display-only, never a crash.
-        self._hubs: Dict[str, str] = {}
+        # Multi-hub: a leaf in >=2 clusters maps to a list of slugs (additive).
+        self._hubs: Dict[str, List[str]] = {}
         # rel → vault root, for absolute hint paths / sidecar routing. Rebuilt in
         # full under _index_lock on every rescan; read via .get() only, same
         # display-only discipline as _hubs above.
@@ -1910,7 +1911,7 @@ class MemoryHintManager:
     def _build_combined(self, memory_display: List[str], skill_names: List[str],
                         skill_counts: Optional[Dict[str, int]] = None,
                         loaded: Optional[set] = None,
-                        memory_hubs: Optional[List[Optional[str]]] = None,
+                        memory_hubs: Optional[List[Optional[List[str]]]] = None,
                         autoload_threshold: int = 3) -> str:
         """Merge the two sub-pipelines into ONE hint string (plan §D5).
 
@@ -1967,7 +1968,7 @@ class MemoryHintManager:
             logger.debug('[MEMORY_HINT] _display_path failed for %s: %s', rel, e)
         return rel
 
-    def _build_hint(self, paths: List[str], hubs: Optional[List[Optional[str]]] = None) -> str:
+    def _build_hint(self, paths: List[str], hubs: Optional[List[Optional[List[str]]]] = None) -> str:
         """Deterministic hint text listing the matched memory paths (plan §3.3).
 
         ``paths`` are ABSOLUTE display paths (resolved from vault-relative identities
@@ -1977,12 +1978,13 @@ class MemoryHintManager:
         vault-relative — only the displayed text here is absolute.
 
         ``hubs`` (Feature B) is an optional list index-aligned with ``paths`` giving
-        each hinted leaf's cluster-hub slug (or ``None``/empty for a non-clustered
-        leaf). When provided, a breadcrumb `` (hub: #<slug>)`` is appended to that
-        leaf's line — a navigation aid only, never a scoring/gate change. When
-        ``hubs`` is omitted or every entry is empty, output is BYTE-IDENTICAL to the
-        legacy render. The breadcrumb is appended AFTER clipping so a long path can
-        never truncate it.
+        each hinted leaf's cluster-hub slug(s) (a ``List[str]``, or ``None``/empty for a
+        non-clustered leaf). When provided, a breadcrumb `` (hub: #s1, #s2)`` is
+        appended to that leaf's line — a navigation aid only, never a
+        scoring/gate change. A single-hub leaf renders `` (hub: #s1)``, byte-identical
+        to the legacy form. When ``hubs`` is omitted or every entry is empty, output
+        is BYTE-IDENTICAL to the legacy render. The breadcrumb is appended AFTER
+        clipping so a long path can never truncate it.
         """
         if not paths:
             return ''
@@ -1999,7 +2001,9 @@ class MemoryHintManager:
             line = f"  - {_clip(p)}"
             hub = hubs[i] if hubs is not None and i < len(hubs) else None
             if hub:
-                line += f" (hub: #{hub})"
+                slugs = [s.strip() for s in hub if s and s.strip()]
+                if slugs:
+                    line += ' (hub: ' + ', '.join('#%s' % s for s in slugs) + ')'
             lines.append(line)
         return header + '\n' + '\n'.join(lines)
 

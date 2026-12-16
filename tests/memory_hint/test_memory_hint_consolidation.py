@@ -28,7 +28,7 @@ import pytest
 from agent_cascade.memory_hint import MemoryHintManager, MemoryMatcher
 from agent_cascade.memory_hint.vault import (
     _DEINDEX_STATUSES,
-    _hub_slug,
+    _hub_slugs,
     _is_deindexed,
     VaultIndex,
     normalize_scope,
@@ -195,11 +195,14 @@ class TestScopeFilter:
 
 class TestHubBreadcrumb:
     def test_hub_slug_parsing(self):
-        assert _hub_slug({'hub': 'media-gen'}) == 'media-gen'
-        assert _hub_slug({'hub': '  media-gen  '}) == 'media-gen'
-        assert _hub_slug({'hub': ''}) is None
-        assert _hub_slug({}) is None
-        assert _hub_slug({'hub': None}) is None
+        assert _hub_slugs({'hub': 'media-gen'}) == ['media-gen']
+        assert _hub_slugs({'hub': '  media-gen  '}) == ['media-gen']
+        assert _hub_slugs({'hub': ''}) is None
+        assert _hub_slugs({}) is None
+        assert _hub_slugs({'hub': None}) is None
+        # additive multi-hub: the frontmatter parser delivers a comma string; split into a list
+        assert _hub_slugs({'hub': 'ac-server, crash-forensics'}) == ['ac-server', 'crash-forensics']
+        assert _hub_slugs({'hub': 'a, , b'}) == ['a', 'b']    # blank entries dropped
 
     def test_rescan_populates_hubs_map(self, tmp_path):
         """rescan_vaults captures hub: slugs (only for leaves that carry them)."""
@@ -216,13 +219,25 @@ class TestHubBreadcrumb:
         )
         mgr = MemoryHintManager(pool)
         mgr.rescan_vaults()
-        assert mgr._hubs.get('media-leaf.md') == 'media-gen'
+        assert mgr._hubs.get('media-leaf.md') == ['media-gen']
         assert 'plain-leaf.md' not in mgr._hubs
 
     def test_build_hint_appends_breadcrumb(self):
         mgr = MemoryHintManager(MagicMock())
-        text = mgr._build_hint(['/vault/media-leaf.md'], ['media-gen'])
+        text = mgr._build_hint(['/vault/media-leaf.md'], [['media-gen']])
         assert '  - /vault/media-leaf.md (hub: #media-gen)' in text
+
+    def test_build_hint_multi_hub_breadcrumb(self):
+        mgr = MemoryHintManager(MagicMock())
+        text = mgr._build_hint(['/vault/a.md', '/vault/b.md'], [['ac-server', 'crash-forensics'], None])
+        assert '  - /vault/a.md (hub: #ac-server, #crash-forensics)' in text
+        assert text.endswith('  - /vault/b.md')  # non-hubbed leaf: no breadcrumb
+
+    def test_build_hint_single_hub_byte_identical(self):
+        # A single-hub leaf renders the EXACT legacy form (no change vs scalar hub).
+        mgr = MemoryHintManager(MagicMock())
+        text = mgr._build_hint(['/v/x.md'], [['solo']])
+        assert '  - /v/x.md (hub: #solo)' in text
 
     def test_build_hint_without_hub_is_unchanged(self):
         mgr = MemoryHintManager(MagicMock())
@@ -233,7 +248,7 @@ class TestHubBreadcrumb:
 
     def test_build_hint_mixes_hubbed_and_plain(self):
         mgr = MemoryHintManager(MagicMock())
-        text = mgr._build_hint(['/a.md', '/b.md'], [None, 'foo-cluster'])
+        text = mgr._build_hint(['/a.md', '/b.md'], [None, ['foo-cluster']])
         lines = text.splitlines()
         assert '  - /a.md' in lines[1] and '(hub:' not in lines[1]
         assert lines[2] == '  - /b.md (hub: #foo-cluster)'

@@ -58,17 +58,24 @@ def normalize_scope(meta: dict) -> frozenset:
     return frozenset(tokens) or frozenset({'global'})
 
 
-def _hub_slug(meta: dict) -> Optional[str]:
-    """Return the leaf's ``hub:`` cluster slug, or None if absent/blank.
+def _hub_slugs(meta: dict) -> Optional[List[str]]:
+    """Return the leaf's ``hub:`` cluster slugs, or None if absent/blank.
 
-    Feature B: a hinted leaf carrying ``hub: <slug>`` renders a breadcrumb to its
-    hub note (`` (hub: #<slug>)``). Case is preserved — display-only.
+    Feature B: a hinted leaf carrying ``hub: <slug>`` (single hub) or
+    ``hub: [s1, s2]`` (a leaf in >=2 clusters) renders a breadcrumb to each hub
+    note (`` (hub: #s1, #s2)``). The frontmatter parser delivers the value as a
+    STRING (it strips ``[ ]`` and keeps the inner ``a, b``), so a multi-hub leaf
+    arrives as ``"s1, s2"`` — split on commas. Case is preserved (display-only).
+    A single-hub leaf yields a 1-element list so the render stays byte-identical
+    to the legacy scalar form.
     """
-    hub = meta.get('hub', '')
-    if not isinstance(hub, str):
+    hub = meta.get('hub')
+    if hub is None:
         return None
-    hub = hub.strip()
-    return hub or None
+    # parse_frontmatter always yields a str (it strips ``[ ]`` and keeps the inner
+    # ``"a, b"``), so a multi-hub leaf arrives as a comma string — split on commas.
+    slugs = [s.strip() for s in str(hub).split(',')]
+    return [s for s in slugs if s] or None
 
 
 def discover_vaults(om) -> List[Path]:
@@ -161,21 +168,21 @@ class VaultIndex:
     """Holds one vault's documents plus an mtime map for targeted rebuilds.
 
     ``documents`` maps vault-relative path →
-    ``(identity_text, body_text, scope_set, hub_slug)`` where ``scope_set`` is a
+    ``(identity_text, body_text, scope_set, hub_slugs)`` where ``scope_set`` is a
     lowercase namespace token set (Feature C, default ``{'global'}``) and
-    ``hub_slug`` is the leaf's ``hub:`` cluster or ``None`` (Feature B).
+    ``hub_slugs`` is the leaf's ``hub:`` cluster slug(s) or ``None`` (Feature B).
     ``mtimes`` maps the same relative path → file mtime, so :meth:`rescan` can
     rebuild only changed files and drop deleted ones (plan §3.3).
     """
 
     def __init__(self, vault_root: Path):
         self.vault_root = Path(vault_root)
-        self.documents: Dict[str, Tuple[str, str, frozenset, Optional[str]]] = {}
+        self.documents: Dict[str, Tuple[str, str, frozenset, Optional[List[str]]]] = {}
         self.mtimes: Dict[str, float] = {}
 
     def rescan(self) -> bool:
         """(Re)build the index for this vault. Returns True if anything changed."""
-        new_docs: Dict[str, Tuple[str, str, frozenset, Optional[str]]] = {}
+        new_docs: Dict[str, Tuple[str, str, frozenset, Optional[List[str]]]] = {}
         new_mtimes: Dict[str, float] = {}
         try:
             files = sorted(self.vault_root.rglob('*.md'))
@@ -200,7 +207,7 @@ class VaultIndex:
             # the no-frontmatter default stay active.
             if _is_deindexed(meta):
                 continue
-            new_docs[rel] = (identity_text(meta), body, normalize_scope(meta), _hub_slug(meta))
+            new_docs[rel] = (identity_text(meta), body, normalize_scope(meta), _hub_slugs(meta))
             new_mtimes[rel] = mtime
 
         changed = (new_docs != self.documents) or (new_mtimes != self.mtimes)
@@ -209,14 +216,14 @@ class VaultIndex:
             self.mtimes = new_mtimes
         return changed
 
-    def all_vaults(self, vault_indexes: Dict[Path, 'VaultIndex']) -> Dict[str, Tuple[str, str, frozenset, Optional[str]]]:
+    def all_vaults(self, vault_indexes: Dict[Path, 'VaultIndex']) -> Dict[str, Tuple[str, str, frozenset, Optional[List[str]]]]:
         """Return the union of documents across all vaults (for the matcher).
 
         Keys are BARE vault-relative paths so they agree with the dedup set, cooldown
         map and stats sidecar (plan §3.1/§3.4). Cross-vault filename collisions resolve
         to first-vault-wins; that is acceptable for this feature's small vault sizes.
         """
-        merged: Dict[str, Tuple[str, str, frozenset, Optional[str]]] = {}
+        merged: Dict[str, Tuple[str, str, frozenset, Optional[List[str]]]] = {}
         for _root, idx in vault_indexes.items():
             for rel, doc in idx.documents.items():
                 # First vault wins on collision; deterministic (sorted insertion).
