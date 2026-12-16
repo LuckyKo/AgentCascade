@@ -556,10 +556,14 @@ class TestSystemInfoVersion:
         assert f"AgentCascade Version: {agent_cascade.__version__}" in out
 
     def test_version_matches_import(self, monkeypatch):
-        """The reported version equals the imported __version__ (single source of truth)."""
+        """The reported version equals the imported __version__ (single source of truth).
+
+        system_info surfaces the version via get_version(), which must read the
+        live package constant (not a frozen import-time alias).
+        """
         import agent_cascade
-        from agent_cascade.tools.custom.system_info import AC_VERSION
-        assert AC_VERSION == agent_cascade.__version__
+        from agent_cascade.tools.custom.system_info import get_version
+        assert get_version() == agent_cascade.__version__
 
 
 class TestRestApiHelpDrift:

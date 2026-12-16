@@ -12,7 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-__version__ = '0.64.4'
+__version__ = '0.64.5'
+
+
+def get_version() -> str:
+    """Live AgentCascade version, read at call time.
+
+    Single source of truth for any displayed version string. Read the module
+    global here rather than binding an ``__version__`` import alias, so the
+    value always tracks the running tree (and is patchable in tests).
+    """
+    return __version__
 
 
 # Lazy imports to avoid circular dependency deadlocks when importing submodules

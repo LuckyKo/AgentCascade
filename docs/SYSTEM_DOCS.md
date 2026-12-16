@@ -1,6 +1,6 @@
 # Agent Cascade — System Documentation
 
-**Version:** 0.42.0 (keep in sync with `agent_cascade.__version__`)
+**Version:** 0.64.4 (keep in sync with `agent_cascade.__version__`)
 **Last Updated:** 2026-11-30
 **Architecture:** Unified Single-Instance Model
 

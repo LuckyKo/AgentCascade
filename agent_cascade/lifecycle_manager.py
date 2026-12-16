@@ -170,6 +170,14 @@ def _inject_metadata_into_message(sys_msg: Message, pool: 'AgentPool', instance:
                 sys_msg.content = upsert_section(
                     sys_msg.content, SECTION_SESSION_METADATA, meta_block,
                     insert=insert_after_identity)
+        else:
+            # A restored conv[0] already carries the block, but the version token
+            # inside it was baked by a prior run and can be pre-upgrade. Re-stamp
+            # only that token to the running version (per-session timestamp
+            # preserved) before the prompt freezes, so the restored header reflects
+            # the live version. Idempotent / KV-safe when the version already matches.
+            from agent_cascade.engine.helpers import refresh_system_version_line
+            sys_msg.content = refresh_system_version_line(sys_msg.content)
 
 
 def _stamp_identity_to_instance_name(sys_msg, instance_name: str) -> None:

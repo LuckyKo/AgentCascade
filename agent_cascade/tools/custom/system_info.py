@@ -6,7 +6,7 @@ import platform
 import sys
 from pathlib import Path
 
-from agent_cascade import __version__ as AC_VERSION
+from agent_cascade import get_version
 from agent_cascade.prompts.dna import TOOL_METADATA
 from agent_cascade.settings import (DEFAULT_MAX_TURNS, DEFAULT_WORKSPACE, EFFORT_LEVEL_DEFAULT,
                                     effective_turn_cap, normalize_effort_level)
@@ -1289,7 +1289,7 @@ class SystemInfo(BaseTool):
                 f"\n--- System Resources ---\n"
                 f"{self._render_system_resources()}\n"
                 f"\n--- AgentCascade Server ---\n"
-                f"  AgentCascade Version: {AC_VERSION}\n"
+                f"  AgentCascade Version: {get_version()}\n"
                 f"  Server Address: {ac_server_str}\n"
                 f"  Help Topics: {', '.join(self._available_help_topics())}\n"
                 f"\n--- MCP Servers ---\n"

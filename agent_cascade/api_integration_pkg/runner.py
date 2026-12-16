@@ -208,6 +208,24 @@ def create_main_agent_instance(
                                 m0.content = healed
                 except Exception as e:
                     logger.warning(f"[PROMPT] restore metadata self-heal failed for main agent '{instance_name}': {e}")
+            else:
+                # Restored conv[0] already carries the block, but its version token
+                # is baked from a prior run and can be pre-upgrade. Re-stamp only that
+                # token to the running version (per-session timestamp preserved) so the
+                # restored header reflects the live version. Idempotent / KV-safe when
+                # the version already matches. Same lock/write pattern as the absent-block heal.
+                from agent_cascade.engine.helpers import refresh_system_version_line
+                try:
+                    with instance._compression_lock:
+                        m0 = instance.conversation[0]
+                        content_key = m0.get('content', '') if isinstance(m0, dict) else m0.content
+                        healed = refresh_system_version_line(content_key)
+                        if isinstance(m0, dict):
+                            m0['content'] = healed
+                        else:
+                            m0.content = healed
+                except Exception as e:
+                    logger.warning(f"[PROMPT] restore version self-heal failed for main agent '{instance_name}': {e}")
 
     # FIX: Log initial messages to JSONL so index-based sync in _log_messages_to_jsonl() works correctly.
     # Load existing history from file first (for session restore) so we don't double-log.

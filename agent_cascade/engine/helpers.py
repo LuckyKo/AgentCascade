@@ -15,7 +15,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any, List, Optional
 
-from agent_cascade import __version__ as AC_VERSION
+from agent_cascade import get_version
 from agent_cascade.engine.system_prompt import (SECTION_ACTIVE_SKILLS, SESSION_METADATA_TRAILER,
                                                 upsert_section)
 from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER, Message
@@ -1091,6 +1091,27 @@ def _with_run_identity(pool: Any, task_msg: Message, caller: str) -> Message:
     return Message(role=task_msg.role, content=rebuilt)
 
 
+# The '- System:' header line, anchored so only the version token is replaced.
+# Group 1 preserves the ' — <per-session timestamp>' suffix verbatim. re.MULTILINE
+# so the '^'/'$' bind to the single line, not the whole block.
+_SYSTEM_VERSION_RE = re.compile(r'^- System: AgentCascade v[\d.]+( — .*)$', re.MULTILINE)
+
+
+def refresh_system_version_line(content: str) -> str:
+    """Re-stamp only the version token of the '- System:' line to the live version.
+
+    The per-session timestamp (the `` — <ts>`` suffix) is preserved untouched:
+    version is a live attribute, the timestamp is a session-start fact. Idempotent
+    and KV-safe: byte-identical when the running version already matches, and a
+    no-op when the line is absent or content is not a string. Mirrors the identity
+    self-heal pattern in lifecycle_manager.
+    """
+    if not isinstance(content, str) or not content:
+        return content
+    return _SYSTEM_VERSION_RE.sub(
+        lambda m: f"- System: AgentCascade v{get_version()}{m.group(1)}", content)
+
+
 def _build_session_metadata(pool, instance) -> str:
     """Build the '## Session Metadata' section reflecting current workspace state.
 
@@ -1134,7 +1155,7 @@ def _build_session_metadata(pool, instance) -> str:
     ts = getattr(instance, 'system_started_at', None)
     if not isinstance(ts, str) or not ts:
         ts = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
-    meta_lines.append(f"- System: AgentCascade v{AC_VERSION} — {ts}")
+    meta_lines.append(f"- System: AgentCascade v{get_version()} — {ts}")
 
     working_dir = 'Unknown'
     extra_ro: list[str] = []
