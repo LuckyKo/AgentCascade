@@ -1,9 +1,9 @@
 """BUG_0605 wiring for the context-warning band-dedup knobs.
 
 Two pool-backed, UI-editable settings that gate the context-window warning banner:
-- ``compression_warning_band_dedup`` (bool, default OFF): ON dedups the banner to once per
-  escalation band; OFF (default) re-fires it every turn the context stays over the threshold.
-- ``compression_warning_band_size`` (int, default 10): the band width (pct points) used by the
+- ``compression_warning_band_dedup`` (bool, default ON): ON (default) dedups the banner to once
+  per escalation band; OFF re-fires it every turn the context stays over the threshold.
+- ``compression_warning_band_size`` (int, default 1): the band width (pct points) used by the
   limiter above; only consulted when band dedup is ON, clamped to a minimum of 1.
 
 The registry is the single source of truth for pool settings, so each key must appear in every
@@ -58,18 +58,18 @@ class TestKeysPresentInEverySurface:
 
 class TestDefaults:
 
-    def test_band_dedup_dataclass_default_is_false(self):
-        """OFF by default: the banner re-fires every turn unless the limiter is explicitly enabled."""
-        assert PoolSettings().compression_warning_band_dedup is False
+    def test_band_dedup_dataclass_default_is_true(self):
+        """ON by default: the banner dedups to once per band unless the limiter is explicitly disabled."""
+        assert PoolSettings().compression_warning_band_dedup is True
 
     def test_band_dedup_registry_default_matches_dataclass(self):
-        assert SETTINGS_REGISTRY[BOOL_KEY].default is False
+        assert SETTINGS_REGISTRY[BOOL_KEY].default is True
 
-    def test_band_size_dataclass_default_is_ten(self):
-        assert PoolSettings().compression_warning_band_size == 10
+    def test_band_size_dataclass_default_is_one(self):
+        assert PoolSettings().compression_warning_band_size == 1
 
     def test_band_size_registry_default_matches_dataclass(self):
-        assert SETTINGS_REGISTRY[SIZE_KEY].default == 10
+        assert SETTINGS_REGISTRY[SIZE_KEY].default == 1
 
 
 class TestHandlers:

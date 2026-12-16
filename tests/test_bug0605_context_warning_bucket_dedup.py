@@ -46,13 +46,13 @@ def _inst():
     )
 
 
-def _engine_and_inst(band_dedup=True, band_size=10):
+def _engine_and_inst(band_dedup=True, band_size=1):
     """Bare engine with only ``.pool`` bound; ``_inject_compression_warning`` uses nothing else.
 
     ``pool.get_instance`` hands back the SAME instance so the real ``_queue_tool_warning`` path
     appends to ``inst._tool_warnings`` — the queue we then drain via ``CompressionHandler``.
-    ``pool.settings`` carries the band-dedup knobs the gate live-reads; ``band_dedup`` defaults True
-    so the once-per-band tests exercise the band path, and the default-off / band-width tests
+    ``pool.settings`` carries the band-dedup knobs the gate live-reads; the defaults mirror the
+    production defaults (dedup ON, band width 1), and tests that need a different knob value
     override it explicitly.
     """
     inst = _inst()
@@ -145,9 +145,10 @@ class TestBandDedupKnob:
     """The band-dedup limiter is gated by pool.settings.compression_warning_band_dedup, with the
     band width read from pool.settings.compression_warning_band_size. Both are live reads."""
 
-    def test_default_off_surfaces_every_turn(self):
-        """Knob OFF (the production default): a long stretch pinned in one band re-fires the banner
-        every turn — the pre-BUG_0605 'keep popping' behavior the user wants."""
+    def test_knob_off_surfaces_every_turn(self):
+        """Knob OFF (explicitly set): a long stretch pinned in one band re-fires the banner every
+        turn — the pre-BUG_0605 'keep popping' behavior. The production default is now ON, so this
+        must disable the limiter explicitly to exercise the off path."""
         engine, inst = _engine_and_inst(band_dedup=False)
         surfaced = []
         for turn in range(1, 11):
@@ -180,6 +181,17 @@ class TestBandDedupKnob:
         The producer reads pool.settings.compression_warning_band_size; band_size=0 seeds it directly."""
         engine, inst = _engine_and_inst(band_dedup=True, band_size=0)
         assert _inject_and_surface(engine, inst, 91.0, 1) is not None, 'a zero band size must not crash the producer'
+
+    def test_size_one_dedups_within_a_whole_percent(self):
+        """The production default (dedup ON, band width 1): a banner fires once per whole-percent
+        step. Readings within one percent (across turns) collapse to one banner; crossing a percent
+        boundary re-fires it."""
+        engine, inst = _engine_and_inst()  # defaults: band_dedup=True, band_size=1
+        in_band = sum(1 for turn, p in [(1, 92.1), (2, 92.5), (3, 92.9)]
+                      if _inject_and_surface(engine, inst, p, turn) is not None)
+        assert in_band == 1, f'readings inside the 92% band must dedup to one banner, got {in_band}'
+        crossed = _inject_and_surface(engine, inst, 93.0, 4)  # 93.0 is a new band
+        assert crossed is not None, 'crossing to the 93% band must re-fire the banner'
 
 
 class TestDeclaredSlotsFields:

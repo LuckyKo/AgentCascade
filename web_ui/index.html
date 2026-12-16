@@ -494,12 +494,12 @@
                     <input autocomplete="off" type="checkbox" id="setting-compression-count-trigger-enabled" checked />
                     </label>
                     <label class="setting-field toggle-field">
-                    <span title="Dedup the context-window warning banner to once per escalation band. Off (default) = the banner re-fires every turn the context stays over the threshold. On = it fires once per band and only re-fires when a higher band is crossed.">Band-Dedup Context Warning</span>
-                    <input autocomplete="off" type="checkbox" id="setting-compression-warning-band-dedup" />
+                    <span title="Dedup the context-window warning banner to once per escalation band. On (default) = it fires once per band and only re-fires when a higher band is crossed. Off = the banner re-fires every turn the context stays over the threshold.">Band-Dedup Context Warning</span>
+                    <input autocomplete="off" type="checkbox" id="setting-compression-warning-band-dedup" checked />
                     </label>
                     <label class="setting-field">
-                    <span title="Width (percentage points) of the escalation band used when band-dedup is on (10 = bands at 90/100/…). Only used when band-dedup is on. Minimum 1.">Context Warning Band Width (%)</span>
-                    <input autocomplete="off" type="number" id="setting-compression-warning-band-size" min="1" max="100" step="1" value="10" />
+                    <span title="Width (percentage points) of the escalation band used when band-dedup is on (1 = once per whole-percent step). Only used when band-dedup is on. Minimum 1.">Context Warning Band Width (%)</span>
+                    <input autocomplete="off" type="number" id="setting-compression-warning-band-size" min="1" max="100" step="1" value="1" />
                     </label>
                     <label class="setting-field">
                     <span title="Floor (tokens) for the marker-pile token budget used by the size trigger. The pile is consolidated once its tokens exceed this floor OR the window-percentage budget, whichever is larger. 0 = no floor. Ignored while the size trigger is off.">Marker-Pile Size Trigger Floor (tokens)</span>

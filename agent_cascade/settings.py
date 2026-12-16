@@ -738,20 +738,20 @@ COMPRESSION_SIZE_TRIGGER_ENABLED: bool = os.getenv('AGENT_CASCADE_COMPRESSION_SI
 COMPRESSION_COUNT_TRIGGER_ENABLED: bool = os.getenv('AGENT_CASCADE_COMPRESSION_COUNT_TRIGGER_ENABLED',
                                                     'true').lower() in ('1', 'true', 'yes',
                                                         'on')  # Enable the marker-count L2 consolidation trigger (default ON)
-# Band-dedup limiter for the context-window warning banner. ON dedups the banner to once per
-# escalation band (see COMPRESSION_WARNING_BAND_SIZE); OFF (the default) re-fires the banner every
-# turn the context stays over the threshold (first full, later terse). Pool-backed
+# Band-dedup limiter for the context-window warning banner. ON (the default) dedups the banner to
+# once per escalation band (see COMPRESSION_WARNING_BAND_SIZE); OFF re-fires the banner every turn
+# the context stays over the threshold (first full, later terse). Pool-backed
 # (compression_warning_band_dedup) and UI-editable; the gate live-reads pool.settings so a UI save
 # applies without restart.
 COMPRESSION_WARNING_BAND_DEDUP: bool = os.getenv('AGENT_CASCADE_COMPRESSION_WARNING_BAND_DEDUP',
-                                                  'false').lower() in ('1', 'true', 'yes',
-                                                      'on')  # Once-per-band context warning (default OFF = re-fire every turn)
+                                                  'true').lower() in ('1', 'true', 'yes',
+                                                      'on')  # Once-per-band context warning (default ON)
 # Width (percentage points) of the escalation band used by the band-dedup limiter above; the band
-# is usage floored to this step (10 -> bands 90/100/…). Only consulted when
+# is usage floored to this step (1 -> a banner once per whole-percent step). Only consulted when
 # COMPRESSION_WARNING_BAND_DEDUP is ON. Minimum 1 guards against a zero-modulo band. Pool-backed
 # (compression_warning_band_size) and UI-editable; the gate live-reads pool.settings.
 COMPRESSION_WARNING_BAND_SIZE: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_WARNING_BAND_SIZE',
-                                                   10))  # Escalation-band width (pct points) for the warning dedup (min 1)
+                                                   1))  # Escalation-band width (pct points) for the warning dedup (min 1)
 COMPRESSION_MAX_CONSOLIDATION_TOKENS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_MAX_CONSOLIDATION_TOKENS',
                                                           100000))  # Max tokens for consolidation input before aborting
 
