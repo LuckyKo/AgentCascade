@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.8.0'
+DNA_VERSION: str = '1.8.1'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -839,6 +839,9 @@ TOOL_METADATA = {
             'else blocking), sync, async, safe. Async returns a tool_id immediately and delivers the '
             'result later; control it with __help / __wait / __status / __kill / __ctrl_c / __heartbeat=N '
             '(no justification required). Do not use async for redirects, pipes, or filters — use sync. '
+            'A truly silent async job (no console output) can trip the stall watchdog and be killed — '
+            'emit periodic output or run sync. A file-redirected async run ("> f") is exempt from the '
+            'watchdog: only the hard timeout stops it and __status shows no progress. '
             'For GPU/RAM-heavy commands use safe mode and check system load first. On Windows the shell is '
             'cmd.exe: no grep/ls/wc or PowerShell cmdlets — use findstr, Python, or powershell -Command.'
         ),

@@ -9,13 +9,14 @@ re-exported from the sub-package.
 module-attribute access, so tests can patch it at ``..._pkg.constants.KILL_WAIT_TIMEOUT``.
 """
 
-from agent_cascade.async_shell_pkg.tracker import AsyncShellTracker  # noqa: F401
+from agent_cascade.async_shell_pkg.tracker import AsyncShellTracker, _detect_file_redirect  # noqa: F401
 from agent_cascade.async_shell_pkg.task import AsyncShellTask, _elapsed_for_task  # noqa: F401
 from agent_cascade.async_shell_pkg.constants import KILL_WAIT_TIMEOUT  # noqa: F401
 
 __all__ = [
     'AsyncShellTracker',
     'AsyncShellTask',
+    '_detect_file_redirect',
     '_elapsed_for_task',
     'KILL_WAIT_TIMEOUT',
 ]

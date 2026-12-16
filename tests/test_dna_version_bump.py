@@ -99,6 +99,10 @@ _KNOWN_DNA_PAIRS = {
     # + AFK_ADMIN_PROMPT skill-consolidation duty. Both are uppercase str constants, so
     # PROMPT_HASH moved 31ec68173d9f7fdc -> f8561d1276507c5d. MINOR bump 1.7.0 -> 1.8.0.
     ('1.8.0', 'f8561d1276507c5d'): 'SKILL_ADVISOR + AFK_ADMIN prompt tuning (uppercase-constant edit; hash changed)',
+    # 1.8.1: BUG_0607 — two sentences of stall-watchdog guidance added to the
+    # shell_cmd TOOL_METADATA description. TOOL_METADATA-only edit; PROMPT_HASH
+    # UNCHANGED (dict is hash-invisible, same case as 1.4.2–1.4.5).
+    ('1.8.1', 'f8561d1276507c5d'): 'shell_cmd: stall-watchdog guidance (hash-invisible dict; hash unchanged)',
 }
 
 

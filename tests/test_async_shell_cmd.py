@@ -934,6 +934,60 @@ class TestOptionalJustification:
 
 
 # ============================================================================
+# BUG_0607: file-redirected async launch advisory (watchdog is disabled, not killed)
+# ============================================================================
+
+
+class TestAsyncRedirectWatchdogNote:
+    """A file-redirected async run is EXEMPT from the stall watchdog (BUG_0486). The
+    launched result must tell the agent that, so it does not poll __status expecting
+    console progress. Non-redirect async runs must NOT carry the note."""
+
+    def _tool_with_mock_launch(self, shell_cmd_tool, tracker=None):
+        if tracker is None:
+            tracker = AsyncShellTracker(pool=None)
+        # launch() signature: (tool_id, pid, early_output, completed_early, return_code)
+        # completed_early=False → still-running → launched_msg (Case 2/3).
+        tracker.launch = MagicMock(return_value=(1, 12345, None, False, None))
+        mock_pool = MagicMock()
+        mock_pool._async_shell_tracker = tracker
+        mock_pool.llm_cfg = {}
+        mock_pool.operation_manager.request_user_approval.return_value = (True, '')
+        shell_cmd_tool.agent_pool = mock_pool
+        shell_cmd_tool.agent_name = 'test_agent'
+        return tracker
+
+    def test_launched_result_carries_redirect_watchdog_note(self, shell_cmd_tool):
+        """A file-redirected async launch's result carries the [note] and launches anyway
+        (nudge, not a block)."""
+        tracker = self._tool_with_mock_launch(shell_cmd_tool)
+        result = shell_cmd_tool.call(
+            '{"command": "python build.py > build.log", "execution_mode": "async", "justification": "test"}')
+        tracker.launch.assert_called_once()  # still launches — advisory only
+        assert '⟨shell_cmd launched⟩' in result
+        assert '[note]' in result
+        assert 'stall watchdog is disabled' in result
+        assert 'only the hard timeout' in result
+        assert 'build.log' in result
+
+    def test_launched_result_omits_note_for_non_redirect(self, shell_cmd_tool):
+        """A non-redirect async launch must NOT carry the redirect-watchdog note."""
+        tracker = self._tool_with_mock_launch(shell_cmd_tool)
+        result = shell_cmd_tool.call(
+            '{"command": "echo hello", "execution_mode": "async", "justification": "test"}')
+        tracker.launch.assert_called_once()
+        assert '⟨shell_cmd launched⟩' in result
+        assert 'stall watchdog is disabled' not in result
+
+    def test_note_present_for_gt_and_append_cases(self, shell_cmd_tool):
+        """The note is gated on _detect_file_redirect: present for '>' and '>>', absent otherwise."""
+        from agent_cascade.tools.custom.shell_cmd import ShellCmd
+        assert 'stall watchdog is disabled' in ShellCmd._redirect_watchdog_note('cmd > out.log', 300)
+        assert 'stall watchdog is disabled' in ShellCmd._redirect_watchdog_note('cmd >> out.log', 300)
+        assert ShellCmd._redirect_watchdog_note('echo hello', 300) == ''
+
+
+# ============================================================================
 # __wait in _CONTROL_COMMANDS
 # ============================================================================
 

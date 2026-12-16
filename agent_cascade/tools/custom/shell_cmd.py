@@ -4,7 +4,7 @@ import re
 import time
 from typing import Optional, Union
 
-from agent_cascade.async_shell import _elapsed_for_task
+from agent_cascade.async_shell import _detect_file_redirect, _elapsed_for_task
 from agent_cascade.operation_manager.shell import (MAX_SHELL_TIMEOUT, ON_WINDOWS,
                                                   RESTRICTED_OUTSIDE_MSG, ShellMixin)
 from agent_cascade.prompts.dna import TOOL_METADATA
@@ -788,6 +788,25 @@ class ShellCmd(BaseTool):
         return ShellCmd._strip_note(was_stripped) + ShellCmd._curl_format_hint(command)
 
     @staticmethod
+    def _redirect_watchdog_note(command: str, effective_timeout: Union[int, float]) -> str:
+        """Advisory for a file-redirected async launch (advisory only; never a block).
+
+        A file-redirected async run is exempt from the stall watchdog — only the hard
+        timeout stops it and ``__status`` shows no console progress. Detection-only via
+        ``_detect_file_redirect`` (the SAME detector the tracker's exemption uses, so the
+        note can never drift from what actually runs). Returns a single-line ``[note]``
+        (with trailing newline) when a file redirect is detected, ``''`` otherwise.
+        """
+        target = _detect_file_redirect(command)
+        if not target:
+            return ''
+        return (
+            f'[note] Output is redirected to {target!r}, so the stall watchdog is '
+            f'disabled for this run and __status will show no console progress; only '
+            f'the hard timeout ({effective_timeout}s), or a manual __kill, can stop it.\n'
+        )
+
+    @staticmethod
     def _strip_head_tail_pipes(command: str) -> tuple[str, bool]:
         """Strip post-``|`` ``head``/``tail`` stages from a shell command.
 
@@ -1081,10 +1100,12 @@ class ShellCmd(BaseTool):
         if not is_safe and justification_text:
             approval_line += f"Security Justification: {justification_text}\n"
         strip_note = ShellCmd._execution_notes(command, was_stripped)
+        redirect_note = ShellCmd._redirect_watchdog_note(command, effective_timeout)
         launched_msg = (
             f"⟨shell_cmd launched⟩ Tool ID: {tool_id} | PID: {pid}\n"
             f"{approval_line}"
             f"{strip_note}"
+            f"{redirect_note}"
             f"Command running in background.\n"
             f"Command: `{command[:200]}`\n"
             f"Heartbeat interval: {heartbeat_interval}s\n"
