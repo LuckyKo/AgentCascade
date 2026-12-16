@@ -89,6 +89,10 @@ class CodeMap(BaseTool):
         try:
             tree = ast.parse(content)
             result = ['# Python Code Map\n']
+            # Identity set of the module's direct children, so the "is this a
+            # top-level def?" test below is O(1) instead of a per-function O(n)
+            # scan of tree.body (ast nodes compare by identity, so id() is exact).
+            top_level_ids = {id(stmt) for stmt in tree.body}
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.ClassDef):
@@ -100,10 +104,9 @@ class CodeMap(BaseTool):
                         elif isinstance(item, ast.AsyncFunctionDef):
                             result.append(f"  L{item.lineno}: async def {item.name}")
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    # Check if it's a top-level function (parent is Module)
-                    # Note: ast.walk doesn't maintain hierarchy easily,
-                    # so we just check if it's in the top-level body of the module.
-                    if any(node == top for top in tree.body):
+                    # A module-level function is one whose node object is a direct
+                    # child of the Module body (identity test via top_level_ids).
+                    if id(node) in top_level_ids:
                         prefix = 'async def' if isinstance(node, ast.AsyncFunctionDef) else 'def'
                         result.append(f"L{node.lineno}: {prefix} {node.name}")
 
@@ -112,8 +115,13 @@ class CodeMap(BaseTool):
             return '\n'.join(result)
         except SyntaxError as e:
             return f"Syntax Error parsing Python file: {e.msg} (Line {e.lineno})"
-        except Exception:
-            return self._map_generic(content, 'python')  # Fallback
+        except Exception as e:
+            # AST failed for a non-SyntaxError reason (null bytes -> ValueError,
+            # deep nesting -> RecursionError, huge file -> MemoryError). Surface it
+            # and fall back to the Python-shaped heuristic map (never the JS fallback).
+            note = (f"[note] AST parse failed ({type(e).__name__}: {e}); "
+                    f"showing a heuristic Python map instead.\n")
+            return note + self._map_generic(content, 'python')
 
     def _map_generic(self, content: str, lang: str) -> str:
         if lang == 'markdown':
@@ -190,6 +198,15 @@ class CodeMap(BaseTool):
             ],
             'markdown': [(r'^\s*(\#{1,6})\s+(.+)', 'heading'),]
         }
+        # C is a structural subset of C++ for this heuristic (struct/enum + plain
+        # functions; no class/namespace/`::`), so it reuses the C++ patterns verbatim.
+        # Python gets a small def/class heuristic, used only when _map_python's AST
+        # parse fails (null bytes, deep nesting, huge files) — never the JS fallback.
+        patterns['c'] = patterns['cpp']
+        patterns['python'] = [
+            (r'^\s*class\s+(\w+)', 'class'),
+            (r'^\s*(?:async\s+)?def\s+(\w+)', 'func'),
+        ]
 
         active_patterns = patterns.get(lang, patterns.get('javascript'))  # Use JS as fallback for many C-like
 
