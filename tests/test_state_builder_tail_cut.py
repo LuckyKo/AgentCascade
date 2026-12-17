@@ -58,7 +58,7 @@ def _make_pool(inst):
     return pool
 
 
-def _serialize(inst, pool, streaming=True, responses=None):
+def _serialize(inst, pool, streaming=True, responses=None, force_non_partial=False):
     """Drive ``_serialize_instance`` with a controlled flag value."""
     saved = sb.STREAM_DELTA_ENABLED
     try:
@@ -69,6 +69,7 @@ def _serialize(inst, pool, streaming=True, responses=None):
             include_messages=True,
             streaming=streaming,
             streaming_responses=responses if responses is not None else inst._streaming_responses,
+            force_non_partial=force_non_partial,
         )
     finally:
         sb.STREAM_DELTA_ENABLED = saved
@@ -237,6 +238,22 @@ def test_streaming_false_full_send_flag_on():
     assert result['messages'][0]['index'] == 0
     # is_partial still reflects the live _streaming_responses (independent of `streaming`)
     assert result['is_partial'] is True
+
+
+def test_force_non_partial_overrides_is_partial_on_shrink():
+    """A shrink/force_full frame (force_non_partial=True) forces is_partial=False even with a
+    live streaming partial, so the client wholesale-replaces the trimmed history instead of
+    discarding it via the count-delta stale guard. Default (force_non_partial=False) keeps the
+    live-partial is_partial=True behavior."""
+    committed = [_msg('user', 'q'), _msg('assistant', 'a')]
+    partial = _msg('assistant', 'partial')
+    inst = _make_inst(committed, streaming_responses=[partial])
+    pool = _make_pool(inst)
+
+    # Default: live partial in flight => is_partial True.
+    assert _serialize(inst, pool, streaming=False)['is_partial'] is True
+    # Shrink/force_full: is_partial forced False (client wholesale-replaces).
+    assert _serialize(inst, pool, streaming=False, force_non_partial=True)['is_partial'] is False
 
 
 # ---------------------------------------------------------------------------

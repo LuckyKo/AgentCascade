@@ -1470,6 +1470,18 @@ class LLMCallMixin:
                         f"compressed pool (possibly half-written) — recovery/reload could "
                         f"re-inflate it. Continuing retry.")
 
+                # Push a UI stream update so the trimmed (compressed) working set paints in the
+                # browser. Mirrors the manual/forced/tool paths (compression/handler.py:1241),
+                # which already call push_periodic_update; the automatic in-loop fallback path
+                # previously pushed nothing, so the UI stayed frozen on the pre-compression
+                # history until the turn committed. Best-effort: a push failure must not abort
+                # the retry loop.
+                try:
+                    self.stream_publisher.push_periodic_update(
+                        instance.parent_instance or inst_name)
+                except Exception:
+                    pass
+
                 # Post-compression check: does compressed payload fit next endpoint?
                 try:
                     chain = self.pool.api_router.get_endpoint_chain(agent_type, instance_name=inst_name)

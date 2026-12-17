@@ -317,6 +317,7 @@ def _serialize_instances_incremental(
                         streaming=(not full_this_frame),  # False => no tail cut + is_partial from responses
                         streaming_responses=inst_streaming_responses,
                         all_instances=instance_snapshot_data,
+                        force_non_partial=full_this_frame,  # shrink/force_full => client wholesale-replaces, not stale-discards
                     )
                     _cache_mgr.stream_versions[name] = current_version
                     _cache_mgr.cached_instances[name] = all_instances[name]
@@ -1295,6 +1296,7 @@ def _serialize_instance(
     streaming: bool = False,
     streaming_responses: Optional[List[Message]] = None,
     all_instances: Optional[Dict[str, Any]] = None,
+    force_non_partial: bool = False,
 ) -> dict:
     """Serialize an AgentInstance for UI state display.
 
@@ -1437,7 +1439,12 @@ def _serialize_instance(
     # Set is_partial=True when there are active streaming responses so the frontend uses
     # the partial merge path (smart splice with history_count), which properly handles
     # growing content with same message count and avoids stale reference bugs.
-    result['is_partial'] = len(stream_responses or []) > 0
+    # EXCEPTION (compression shrink): when the frame was forced full because the
+    # conversation SHRANK (prefix_shrank) or a force_full refresh fired, the client no
+    # longer holds a valid prefix — it must wholesale-replace, not splice. Force
+    # is_partial=False in that case so the trimmed history actually paints mid-turn
+    # instead of being discarded by the client's count-delta stale guard.
+    result['is_partial'] = (len(stream_responses or []) > 0) and not force_non_partial
 
     # ── Streaming UI Content Update Fix: Append partial LLM content ────────
     num_streaming = 0
