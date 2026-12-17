@@ -1384,3 +1384,142 @@ class TestSafeModeWarningChannel:
             self._safe(tool)
         assert len(target._tool_warnings) == 1
         assert decoy._tool_warnings == []
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# 14. BUG_0603 — the catch-all except must carry a real diagnostic.
+#
+# The old handler returned f"ERROR: Approved but execution failed: {str(e)}" —
+# when str(e) is empty (e.g. MemoryError while joining a multi-GB output
+# stream) that collapsed to a bare colon: no exit code, no output, no guard.
+# These tests guard BOTH sides: the normal non-zero-exit path (already good,
+# must stay untouched) and the catch-all except (now enriched by
+# ShellMixin._shell_failure_diagnostic).
+# ────────────────────────────────────────────────────────────────────────────
+
+
+class _DiagFakeProc:
+    """Minimal Popen stand-in: pipes drain cleanly, wait() returns the fixed rc."""
+
+    def __init__(self, *, stdout='', stderr='', returncode=0):
+        self.stdout = io.StringIO(stdout)
+        self.stderr = io.StringIO(stderr)
+        self.returncode = returncode
+        self.pid = 4242
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def _make_diag_om(monkeypatch, popen_side_effect):
+    """Real ShellMixin.execute_shell_command with ONLY the OS transport faked
+    (mirrors tests/test_bug_0425_dry_run_preview.py::_make_shell_om)."""
+    import agent_cascade.operation_manager.shell as shell_mod
+    om = OperationManager.__new__(OperationManager)
+    om.base_dir = '/tmp'
+    om.agent_pool = MagicMock()
+    monkeypatch.setattr(shell_mod, 'ON_WINDOWS', False)
+    monkeypatch.setattr(shell_mod.ShellMixin, 'evaluate_shell_command_safety',
+                        lambda self, *a, **k: (True, []))
+    monkeypatch.setattr('agent_cascade.utils.tool_path_resolver.resolve_tool_path',
+                        lambda *a, **k: '/tmp')
+    # Drain-thread join timeout to 0 so the sync path never sleeps.
+    monkeypatch.setattr(shell_mod, 'DRAIN_THREAD_JOIN_TIMEOUT', 0)
+    monkeypatch.setattr(shell_mod.subprocess, 'Popen', popen_side_effect)
+    return om
+
+
+class TestShellFailureDiagnostic:
+
+    def test_nonzero_exit_still_reports_returncode_and_stderr(self, monkeypatch):
+        """Regression guard for the SUCCESS-side path (must NOT be changed): a
+        clean non-zero exit reports the return code and the stderr text."""
+        om = _make_diag_om(
+            monkeypatch,
+            lambda *a, **k: _DiagFakeProc(stderr='type: NUL: No such file or directory\n',
+                                          returncode=1))
+        result = om.execute_shell_command(command='type missing.txt',
+                                          justification='inspect', agent_name='agent-1')
+        assert 'Command exited with return code 1.' in result, repr(result)
+        assert 'No such file or directory' in result, repr(result)
+
+    def test_spawn_failure_reports_type_exit_code_guard_and_budget(self, monkeypatch):
+        """Popen itself raises (spawn failure / MemoryError at spawn): the except
+        must not collapse to a bare colon — type name, exit-code state, MemoryError
+        guard wording, wall-clock budget and the command must all appear."""
+        def _boom(*a, **k):
+            raise MemoryError  # exception with NO message — the old bare-colon case
+        om = _make_diag_om(monkeypatch, _boom)
+        result = om.execute_shell_command(command='type huge.bin',
+                                          justification='inspect', agent_name='agent-1',
+                                          timeout=45)
+        assert result.startswith('ERROR: '), repr(result)
+        assert 'Approved but execution failed — MemoryError (no message)' in result, repr(result)
+        assert 'exit code: unknown (process not spawned)' in result, repr(result)
+        assert 'guard: output-size limit' in result, repr(result)
+        assert 'wall-clock budget: 45s' in result, repr(result)
+        assert "command: 'type huge.bin'" in result, repr(result)
+
+    def test_exception_after_drain_reports_captured_output_and_rc(self, monkeypatch):
+        """Fault injected AFTER the pipe drain (the realistic 18-GB-stream shape):
+        proc has a real rc and both streams have content; the diagnostic must carry
+        the exit code, each stream's first-500-byte head, and the MemoryError guard.
+        """
+        import agent_cascade.operation_manager.shell as shell_mod
+
+        def _boom_after_drain(text):  # signature of git_autogc_hint_for_output(text)
+            raise MemoryError
+        monkeypatch.setattr(shell_mod, 'git_autogc_hint_for_output', _boom_after_drain)
+        om = _make_diag_om(
+            monkeypatch,
+            lambda *a, **k: _DiagFakeProc(stdout='A' * 600,
+                                          stderr='B' * 600,
+                                          returncode=1))
+        result = om.execute_shell_command(command='type huge.bin',
+                                          justification='inspect', agent_name='agent-1',
+                                          timeout=30)
+        assert 'Approved but execution failed — MemoryError (no message)' in result, repr(result)
+        assert 'exit code: 1' in result, repr(result)
+        assert 'stdout (first 500 bytes): ' + repr('A' * 500) in result, repr(result)
+        assert 'stderr (first 500 bytes): ' + repr('B' * 500) in result, repr(result)
+        assert 'guard: output-size limit' in result, repr(result)
+        assert 'wall-clock budget: 30s' in result, repr(result)
+
+    def test_diagnostic_never_rejoins_the_whole_stream(self):
+        """The handler runs precisely where an unbounded join may have just failed, so it
+        must not attempt one again. Simulate the OOM halfway through materializing the
+        stream: a chunk list that raises once more than the head prefix is consumed.
+        `''.join(chunks)` hits it (join materializes everything); the bounded head
+        collector stops early and still returns a full diagnostic.
+        """
+        class _OomHalfwayList(list):
+            def __iter__(self):
+                for i, chunk in enumerate(super().__iter__()):
+                    if i == 3:
+                        raise MemoryError  # models dying on the multi-GB copy
+                    yield chunk
+
+        chunks = _OomHalfwayList(['A' * 200] * 10)
+        text = ShellMixin()._shell_failure_diagnostic(
+            MemoryError(), None, chunks, [], 30, 'type huge.bin')
+        assert 'Approved but execution failed — MemoryError (no message)' in text, repr(text)
+        assert 'stdout (first 500 bytes): ' + repr('A' * 500) in text, repr(text)
+        assert 'guard: output-size limit' in text, repr(text)
+        assert 'wall-clock budget: 30s' in text, repr(text)
+
+    def test_killed_process_reports_unknown_exit_code(self, monkeypatch):
+        """Exception raised AFTER the wait but with rc cleared (process killed /
+        not finished): the exit-code line must say so instead of lying about a code."""
+        def _boom(self, proc, *a, **k):
+            proc.returncode = None  # model terminate() having cleared the code
+            raise RuntimeError('tree-kill hook exploded')
+        monkeypatch.setattr(ShellMixin, '_terminate_shell_process', _boom)
+        om = _make_diag_om(
+            monkeypatch,
+            lambda *a, **k: _DiagFakeProc(stderr='partial\n', returncode=0))
+        result = om.execute_shell_command(command='sleep 100',
+                                          justification='inspect', agent_name='agent-1')
+        assert 'Approved but execution failed — RuntimeError: tree-kill hook exploded' in result, repr(result)
+        assert 'exit code: unknown (process killed / not finished)' in result, repr(result)
+        assert "stderr (first 500 bytes): 'partial\\n'" in result, repr(result)
+        assert 'guard:' not in result, 'non-MemoryError failures must not name the guard'

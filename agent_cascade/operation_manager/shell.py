@@ -99,6 +99,25 @@ def _sync_shell_superseded(pool, generation) -> bool:
     return isinstance(current, int) and isinstance(generation, int) and current != generation
 
 
+def _head_of_chunks(chunks: List[str], limit: int) -> str:
+    """BUG_0603: first `limit` characters of a chunk list WITHOUT joining it whole.
+
+    The failure diagnostic runs inside the except handler of a failure that is very
+    plausibly a MemoryError from `''.join(stdout_chunks)` on a multi-GB stream, so
+    repeating that join there would re-raise the same OOM *inside* the handler and
+    escape `execute_shell_command` with no result at all. Accumulate just enough
+    chunks to cover `limit` instead.
+    """
+    parts: List[str] = []
+    size = 0
+    for chunk in chunks:
+        parts.append(chunk)
+        size += len(chunk)
+        if size >= limit:
+            break
+    return ''.join(parts)[:limit]
+
+
 # ─── Mixin: Shell methods for OperationManager ─────────────────────────
 
 
@@ -1526,6 +1545,53 @@ class ShellMixin:
         return preview
 
     # ------------------------------------------------------------------
+    def _shell_failure_diagnostic(self, e: Exception, proc, stdout_chunks: List[str],
+                                  stderr_chunks: List[str], effective_timeout,
+                                  command: str) -> str:
+        """BUG_0603: build a self-contained failure report for the catch-all handler of
+        execute_shell_command.
+
+        The old one-liner (`... execution failed: {str(e)}`) degenerated to a bare colon
+        when the exception carried no message (e.g. a MemoryError while joining a huge
+        output stream), leaving the agent with no exit code, no output and no clue which
+        guard fired. Each fact gets its own line; captured streams are read through
+        `_head_of_chunks` so the report stays bounded in BOTH context size and memory
+        (this handler runs where an unbounded join is exactly what just failed).
+        """
+        _DIAG_OUTPUT_BYTES = 500   # cap per stream (local constant, not configurable)
+        _DIAG_CMD_CHARS = 200      # cap on the echoed command
+
+        msg = str(e)
+        header = (f'Approved but execution failed — {type(e).__name__}'
+                  f"{': ' + msg if msg else ' (no message)'}")
+        lines = [header]
+
+        if proc is None:
+            lines.append('  exit code: unknown (process not spawned)')
+        else:
+            rc = getattr(proc, 'returncode', None)
+            if rc is None:
+                lines.append('  exit code: unknown (process killed / not finished)')
+            else:
+                lines.append(f'  exit code: {rc}')
+
+        out = _head_of_chunks(stdout_chunks, _DIAG_OUTPUT_BYTES)
+        err = _head_of_chunks(stderr_chunks, _DIAG_OUTPUT_BYTES)
+        if out:
+            lines.append(f'  stdout (first {_DIAG_OUTPUT_BYTES} bytes): {out!r}')
+        if err:
+            lines.append(f'  stderr (first {_DIAG_OUTPUT_BYTES} bytes): {err!r}')
+
+        if isinstance(e, MemoryError):
+            lines.append("  guard: output-size limit — the command's output likely "
+                         'exceeded available memory (the sync pipe drain has no hard cap); '
+                         'retry with a narrower command (e.g. read header-only, not a multi-GB stream).')
+        lines.append(f'  wall-clock budget: {effective_timeout}s')
+        lines.append(f'  command: {command[:_DIAG_CMD_CHARS]!r}')
+
+        return '\n'.join(lines)
+
+    # ------------------------------------------------------------------
     def execute_shell_command(
         self,
         command: str,
@@ -1648,6 +1714,13 @@ class ShellMixin:
             if not approved:
                 return f"REJECTED: {reason}"
             justification_text = reason
+
+        # BUG_0603: sentinels so the catch-all except below can report exit code,
+        # captured output and the budget even when the exception fires before the
+        # real assignments (e.g. before_execute raising, or a Popen spawn failure).
+        proc = None
+        stdout_chunks: List[str] = []
+        stderr_chunks: List[str] = []
 
         try:
             # ── Pre-execution hook (safe mode): runs only after approval, before spawn. ──
@@ -1891,4 +1964,4 @@ class ShellMixin:
             return timeout_msg
 
         except Exception as e:
-            return f"ERROR: Approved but execution failed: {str(e)}"
+            return (f"ERROR: {self._shell_failure_diagnostic(e, proc, stdout_chunks, stderr_chunks, effective_timeout, command)}")
