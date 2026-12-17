@@ -2331,7 +2331,7 @@ class FileOpsMixin:
 
             return result
         except Exception as e:
-            return f"ERROR: {str(e)}"
+            return f"ERROR: {self._file_failure_diagnostic(e, 'read_file', f'path={path}', header='Read failed')}"
 
     # ─── Write file ──────────────────────────────────────────────────────
 
@@ -2345,7 +2345,7 @@ class FileOpsMixin:
         try:
             resolved = self._resolve_path(path, mode='rw', ambiguous_fail_fast=True)
         except Exception as e:
-            return f"ERROR: {str(e)}"
+            return f"ERROR: {self._file_failure_diagnostic(e, 'write_file', f'path={path}', header='Path resolution failed')}"
         is_new = not resolved.exists()
 
         if dry_run:
@@ -2937,7 +2937,7 @@ class FileOpsMixin:
         try:
             resolved = self._resolve_path(path, mode='rw', ambiguous_fail_fast=True)
         except Exception as e:
-            return f"ERROR: {str(e)}"
+            return f"ERROR: {self._file_failure_diagnostic(e, 'edit_file', f'path={path}', header='Path resolution failed')}"
 
         if not resolved.exists():
             return f"File not found for surgical edit: {path}"
@@ -3445,7 +3445,7 @@ class FileOpsMixin:
             # base-dir guess the caller may not own and escalate into a blocking approval.
             resolved = self._resolve_path(path, mode='rw', ambiguous_fail_fast=True)
         except Exception as e:
-            return f"ERROR: {str(e)}"
+            return f"ERROR: {self._file_failure_diagnostic(e, 're_indent', f'path={path}', header='Path resolution failed')}"
 
         if not resolved.exists():
             return f"File not found for re-indentation: {path}"
@@ -4312,7 +4312,7 @@ class FileOpsMixin:
             # approval. (Source stays mode='ro': reads keep the BUG_0087 advisory contract.)
             self._resolve_path(destination, mode='rw', ambiguous_fail_fast=True)  # validate destination is writable (side effect)
         except Exception as e:
-            return f"ERROR: {str(e)}"
+            return f"ERROR: {self._file_failure_diagnostic(e, 'copy_file', f'{source} → {destination}', header='Path resolution failed')}"
 
         if not src_path.exists():
             return f"Source not found: {source}"
@@ -4438,7 +4438,7 @@ class FileOpsMixin:
             src_path = self._resolve_path(source, mode='rw', ambiguous_fail_fast=True)
             self._resolve_path(destination, mode='rw', ambiguous_fail_fast=True)  # validate destination is writable (side effect)
         except Exception as e:
-            return f"ERROR: {str(e)}"
+            return f"ERROR: {self._file_failure_diagnostic(e, 'move_file', f'{source} → {destination}', header='Path resolution failed')}"
         if not src_path.exists():
             return f"Source not found: {source}"
 
@@ -4537,9 +4537,14 @@ class FileOpsMixin:
         """Get the owner of a file (normalized lookup)."""
         return self._get_owner(path)
 
-    def _file_failure_diagnostic(self, e: Exception, operation: str, context: str) -> str:
-        """BUG_0614: build a self-contained failure report for the catch-all handler of
-        the file-operation tools.
+    def _file_failure_diagnostic(self, e: Exception, operation: str, context: str,
+                                 header: str = 'Approved but execution failed') -> str:
+        """Build a self-contained failure report for the failure-return paths of the
+        file-operation tools.
+
+        `header` names the phase that failed — it defaults to BUG_0614's
+        'Approved but execution failed' (post-approval catch-alls); the pre-approval
+        resolve gates and read_file's catch-all pass their own header instead.
 
         The old one-liner (`... execution failed: {str(e)}`) degenerated to a bare colon
         when the exception carried no message (e.g. a message-less OSError from a bad path,
@@ -4549,7 +4554,7 @@ class FileOpsMixin:
         'source → destination' string — so no bounded collector is needed.
         """
         msg = str(e)
-        lines = [f'Approved but execution failed — {type(e).__name__}'
+        lines = [f'{header} — {type(e).__name__}'
                  f"{': ' + msg if msg else ' (no message)'}",
                  f'  operation: {operation}']
         if context:
