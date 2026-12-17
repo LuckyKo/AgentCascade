@@ -2482,7 +2482,7 @@ class FileOpsMixin:
 
             return msg
         except Exception as e:
-            return f"ERROR: Approved but execution failed: {str(e)}"
+            return f"ERROR: {self._file_failure_diagnostic(e, 'write_file', f'path={path}')}"
 
     # ─── Edit file (with nested helpers) ──────────────────────────────────
 
@@ -3160,7 +3160,7 @@ class FileOpsMixin:
                 norm_kind=norm_kind,
             )
         except Exception as e:
-            return f"ERROR: Approved but execution failed: {str(e)}"
+            return f"ERROR: {self._file_failure_diagnostic(e, 'edit_file', f'path={path}, mode={match_mode}')}"
 
     def _edit_file_delete_and_insert(self, *, file_content, range_param,
                                          new_content) -> tuple:
@@ -3802,7 +3802,7 @@ class FileOpsMixin:
 
             return res_msg
         except Exception as e:
-            return f"ERROR: Approved but execution failed: {str(e)}"
+            return f"ERROR: {self._file_failure_diagnostic(e, 're_indent', f'path={path}')}"
 
     # ─── Delete file ──────────────────────────────────────────────────────
 
@@ -4419,7 +4419,7 @@ class FileOpsMixin:
 
             return msg
         except Exception as e:
-            return f"ERROR: Approved but execution failed: {str(e)}"
+            return f"ERROR: {self._file_failure_diagnostic(e, 'copy_file', f'{source} → {destination}')}"
 
     # ─── Move file ────────────────────────────────────────────────────────
 
@@ -4529,10 +4529,29 @@ class FileOpsMixin:
 
             return msg
         except Exception as e:
-            return f"ERROR: Approved but execution failed: {str(e)}"
+            return f"ERROR: {self._file_failure_diagnostic(e, 'move_file', f'{source} → {destination}')}"
 
     # ─── Utilities ────────────────────────────────────────────────────────
 
     def get_file_owner(self, path: str) -> Optional[str]:
         """Get the owner of a file (normalized lookup)."""
         return self._get_owner(path)
+
+    def _file_failure_diagnostic(self, e: Exception, operation: str, context: str) -> str:
+        """BUG_0614: build a self-contained failure report for the catch-all handler of
+        the file-operation tools.
+
+        The old one-liner (`... execution failed: {str(e)}`) degenerated to a bare colon
+        when the exception carried no message (e.g. a message-less OSError from a bad path,
+        a permission fault, or an encoding fault), leaving the agent with no exception type,
+        no operation name and no target file. Each fact gets its own line. Unlike shell_cmd
+        there are no unbounded output streams here — `context` is a short path or
+        'source → destination' string — so no bounded collector is needed.
+        """
+        msg = str(e)
+        lines = [f'Approved but execution failed — {type(e).__name__}'
+                 f"{': ' + msg if msg else ' (no message)'}",
+                 f'  operation: {operation}']
+        if context:
+            lines.append(f'  target: {context}')
+        return '\n'.join(lines)
