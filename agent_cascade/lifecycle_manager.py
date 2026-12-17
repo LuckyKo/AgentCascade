@@ -17,6 +17,7 @@ from agent_cascade.constants import DEFAULT_NEW_AGENT_DISABLED_TOOLS, NON_LLM_KE
 from agent_cascade.llm.schema import SYSTEM, USER, Message
 from agent_cascade.exceptions import LogFileNotFoundError
 from agent_cascade.log import logger
+from agent_cascade import message_outbox, settings
 from agent_cascade.settings import (DEFAULT_MAX_TURNS, DEFAULT_TOKEN_BUDGET,
                                     EFFORT_LEVEL_DEFAULT, effective_effort_level,
                                     effort_budgeting_forced_off)
@@ -483,6 +484,22 @@ class AgentLifecycleManager:
         # old_parent under _children_lock before re-pointing ownership and drops the stale link.
         if caller is not None and caller != instance_name:
             self.pool._update_child_relationship(caller, instance_name, add=True)
+
+        # Drain any durable messages sent to this name while it was absent from the
+        # pool (a reaped / dismissed destination). Runs on BOTH the reuse and fresh-create
+        # paths — the instance is now registered, so a same-named recipient can receive
+        # them. Mirrors the log_file load below (a drain-on-registration step). The rename
+        # in drain_into_pool is consume-once, so a message never double-fires. Best-effort:
+        # an outbox failure must never abort instance creation.
+        if settings.DURABLE_MESSAGE_OUTBOX_ENABLED:
+            try:
+                drained = message_outbox.drain_into_pool(self.pool, instance_name)
+                if drained:
+                    logger.info(
+                        f"[OUTBOX] Drained {drained} durable message(s) into '{instance_name}' "
+                        f"on {'reuse' if is_reuse else 'fresh'} registration.")
+            except Exception as e:
+                logger.warning(f"[OUTBOX] Drain failed for '{instance_name}': {e}", exc_info=True)
 
         # Load session history from log_file if provided
         session_was_loaded = False

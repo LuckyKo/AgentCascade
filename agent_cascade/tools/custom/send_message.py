@@ -7,6 +7,7 @@ from agent_cascade.tools.base import BaseTool, register_tool
 from agent_cascade.tools.schema_common import tool_params
 
 logger = _AppLoggerProxy()
+from agent_cascade import message_outbox, settings
 from agent_cascade.agent_instance import ACTIVE_STATES, AgentState
 from agent_cascade.operation_manager.path_security import _get_current_instance_name
 from agent_cascade.prompts.dna import TOOL_METADATA
@@ -154,11 +155,21 @@ class SendMessage(BaseTool):
                 else:
                     is_idle_target = False
 
-        # Drop-on-miss: the target instance no longer exists. No behavior change —
-        # the message is still dropped; we only make the drop observable (the
-        # recurring AFK report-channel gap). Handled OUTSIDE the pool lock so the
-        # telemetry JSONL write never serializes with pool instance operations.
+        # The target instance no longer exists (reaped / dismissed). When the
+        # durable-outbox flag is ON, persist the message so it is delivered on the
+        # destination's next (re)registration instead of being dropped. The flag-OFF
+        # (or persist-failed) path below is byte-identical to the legacy lossy
+        # behavior. Handled OUTSIDE the pool lock so the outbox write never
+        # serializes with pool instance operations.
         if target_instance is None:
+            if settings.DURABLE_MESSAGE_OUTBOX_ENABLED and message_outbox.record_message(destination, sender, message):
+                logger.info(
+                    f"[SEND_MESSAGE] durably queued message to '{destination}': "
+                    f"no live instance exists; will deliver on next start (sender={sender})")
+                return (f"Message queued durably for '{destination}'. "
+                        'It will be delivered on their next start.')
+            # Flag OFF, or persistence failed: message is dropped — make the drop
+            # observable (the recurring AFK report-channel gap).
             logger.warning(
                 f"[SEND_MESSAGE] dropped message to '{destination}': "
                 f"no agent instance with that name exists (sender={sender})")

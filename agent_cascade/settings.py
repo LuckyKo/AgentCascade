@@ -351,6 +351,16 @@ MCP_LAZY_CONNECT_TIMEOUT_S: float = float(os.getenv('AGENT_CASCADE_MCP_LAZY_CONN
 # tools surface once metadata is cached (next boot with the flag on).
 MCP_LAZY_COLD_INTERROGATE: bool = os.getenv('AGENT_CASCADE_MCP_LAZY_COLD_INTERROGATE', '1').strip().lower() not in ('0', 'false', '')
 
+# ── Durable message outbox ──────────────────────────────────────────────────
+# Master switch for delivering messages sent to a reaped/dismissed destination
+# (one not present in pool.instances). ON (default): such a message is persisted
+# to logs/outbox/<name>.jsonl and drained into the queue when a same-named
+# instance is (re)registered — closing the recurring report-loss gap. OFF: send
+# to a nonexistent destination returns the legacy lossy error and writes nothing.
+# Kill-switch via AGENT_CASCADE_DURABLE_MESSAGE_OUTBOX=0. Gated sites read this
+# module attribute (not an imported name) so tests can monkeypatch it.
+DURABLE_MESSAGE_OUTBOX_ENABLED: bool = os.getenv('AGENT_CASCADE_DURABLE_MESSAGE_OUTBOX', '1').strip().lower() not in ('0', 'false', '')
+
 # ── AFK nudge mode (basic | admin) ─────────────────────────────────────────────
 # 'basic' keeps the current AFK behavior (auto-reject + canned idle nudge). 'admin'
 # spawns a read-only Admin agent that reviews the idle session and hands back the
