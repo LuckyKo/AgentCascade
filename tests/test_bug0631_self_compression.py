@@ -518,6 +518,26 @@ def test_compress_tool_threads_engine_into_compress_context():
         assert mock_cc.call_args.kwargs['engine'] is None, 'no engine → inert default (None)'
 
 
+def test_handle_compress_tool_threads_engine():
+    """handle_compress_tool (the agent-tool launch path) threads self.engine into compress_context
+    so the BUG_0631 self-compression gate is consistent on this path too, not just the forced path.
+    A regression dropping `engine=self.engine` here would make self-compression inert for the
+    agent compress_context tool even with the toggle on."""
+    from agent_cascade.compression.handler import CompressionHandler
+    from agent_cascade.compression.result import CompressResult
+
+    engine = object()
+    handler = CompressionHandler.__new__(CompressionHandler)  # bypass __init__
+    handler.pool = MockAgentPool()
+    handler.set_engine(engine)  # engine is a read-only property; set via set_engine
+    _fail = CompressResult(success=False, summary_text=None, marker_message=None,
+                           messages_discarded=0, tail_count=0, error='x', mode='auto')
+    with patch('agent_cascade.compression.core.compress_context', return_value=_fail) as mock_cc:
+        handler.handle_compress_tool({'fraction': 0.5, 'mode': 'auto'}, instance=None,
+                                     target_agent_name='X')
+        assert mock_cc.call_args.kwargs['engine'] is engine, 'handle_compress_tool must thread self.engine'
+
+
 def test_self_compress_prompt_is_distinct_from_compressor_prompt():
     """SELF_COMPRESS_PROMPT is an INDEPENDENT prompt (a single instruction appended to the
     KV-cached working view), NOT a variant of COMPRESSION_PROMPT: it must not re-embed the
