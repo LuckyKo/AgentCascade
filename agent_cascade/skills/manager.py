@@ -187,8 +187,8 @@ REASON_CACHE = 'cache_evicted'
 def _default_metrics_entry(status: str = 'active') -> dict:
     """Fresh per-skill metrics record (schema 1.3). Single source for the default shape so
     a future field addition happens in one place instead of being copy-pasted at every
-    ``setdefault`` site. NOTE: two fresh-entry sites (``_migrate_metrics_to_v13`` near :537 and
-    ``_increment_load_count``) build a bare dict by hand and bypass this helper, so every
+    ``setdefault`` site. NOTE: the buffered mutators and a few read/eval sites use the bare
+    counter skeleton from ``_fresh_metrics_entry()`` (which bypasses this helper), so every
     reader of these fields must use ``.get(field, default)`` — never assume this shape."""
     return {'total_loads': 0, 'by_version': {}, 'status': status,
             'last_activity_turn': None, 'last_load_turn': None, 'hints': 0,
@@ -209,6 +209,18 @@ def _default_metrics_entry(status: str = 'active') -> dict:
             # longer games the "shown-often-but-not-loaded" penalty. Additive: readers use
             # .get('agent_selected_loads', 0).
             'agent_selected_loads': 0}
+
+
+def _fresh_metrics_entry() -> dict:
+    """Minimal fresh ledger entry for the buffered mutators (load / hint / rating).
+
+    The bare counter skeleton, deliberately BYPASSING ``_default_metrics_entry`` (which
+    seeds a full ``status``-bearing registry entry) so a skill the registry does not know
+    about is not given a fabricated ``status``. Readers of the optional fields must use
+    ``.get(field, default)``. Returns a fresh dict each call (never a shared mutable
+    object, so ``setdefault`` sites cannot alias one entry onto many skills).
+    """
+    return {'total_loads': 0, 'by_version': {}}
 
 
 def _priority_for_root(root: Path) -> int:
@@ -377,6 +389,25 @@ class SkillManager:
         except Exception as e:
             logger.warning('[SKILLS] Failed to load metrics file: %s — starting fresh', e)
             self._metrics = {}
+
+    def _maybe_flush_metrics(self) -> bool:
+        """Decide whether the buffered metrics store must flush to disk.
+
+        MUST be called while holding ``self._metrics_lock`` — it reads/writes the shared
+        ``_pending_flush_count`` / ``_last_flush_time``. Callers bump ``_pending_flush_count``
+        once per buffered mutation FIRST (``bump_skill_hints`` bumps it once per name, then
+        decides once). Returns True when a flush is due (the pending count hit
+        ``_FLUSH_THRESHOLD`` OR ``_FLUSH_INTERVAL`` seconds have elapsed); on flush it
+        resets the pending counter and the last-flush stamp. The caller runs the actual
+        ``_flush_metrics_to_disk()`` I/O OUTSIDE the lock.
+        """
+        now = time.monotonic()
+        if (self._pending_flush_count >= self._FLUSH_THRESHOLD or
+                (now - self._last_flush_time) >= self._FLUSH_INTERVAL):
+            self._pending_flush_count = 0
+            self._last_flush_time = now
+            return True
+        return False
 
     def _flush_metrics_to_disk(self) -> None:
         """Atomically write buffered metrics to disk with file-level locking.
@@ -1369,7 +1400,7 @@ class SkillManager:
         """
         promoted = False
         with self._metrics_lock:
-            entry = self._metrics.setdefault(skill_name, {'total_loads': 0, 'by_version': {}})
+            entry = self._metrics.setdefault(skill_name, _fresh_metrics_entry())
             entry['total_loads'] += 1
             if agent_selected:
                 # .get() so a legacy hand-built fresh-entry lacking the additive field
@@ -1399,17 +1430,7 @@ class SkillManager:
             entry['last_used'] = _iso_utc(time.time())
 
             self._pending_flush_count += 1
-            now = time.monotonic()
-            should_flush = (self._pending_flush_count >= self._FLUSH_THRESHOLD or
-                            (now - self._last_flush_time) >= self._FLUSH_INTERVAL)
-
-            if should_flush:
-                self._pending_flush_count = 0
-                self._last_flush_time = now
-                # Flush outside lock to avoid holding it during I/O
-                flush_needed = True
-            else:
-                flush_needed = False
+            flush_needed = self._maybe_flush_metrics()
 
         # Deferred outside the metrics lock: the telemetry leaf must never be nested under
         # _metrics_lock. A deliberate load that promoted probation→demand is recorded here.
@@ -1442,20 +1463,11 @@ class SkillManager:
             return
         with self._metrics_lock:
             for skill_name in names:
-                entry = self._metrics.setdefault(skill_name, {'total_loads': 0, 'by_version': {}})
+                entry = self._metrics.setdefault(skill_name, _fresh_metrics_entry())
                 entry['hints'] = entry.get('hints', 0) + 1
                 self._pending_flush_count += 1
 
-            now = time.monotonic()
-            should_flush = (self._pending_flush_count >= self._FLUSH_THRESHOLD or
-                            (now - self._last_flush_time) >= self._FLUSH_INTERVAL)
-
-            if should_flush:
-                self._pending_flush_count = 0
-                self._last_flush_time = now
-                flush_needed = True
-            else:
-                flush_needed = False
+            flush_needed = self._maybe_flush_metrics()
 
         if flush_needed:
             self._flush_metrics_to_disk()
@@ -1472,7 +1484,7 @@ class SkillManager:
         lock + pending-flush counter.
         """
         with self._metrics_lock:
-            entry = self._metrics.setdefault(skill_name, {'total_loads': 0, 'by_version': {}})
+            entry = self._metrics.setdefault(skill_name, _fresh_metrics_entry())
             ratings = entry.get('ratings') or {'count': 0, 'sum': 0.0, 'latest': None, 'last_version': ''}
             ratings['count'] += 1
             ratings['sum'] = round(ratings['sum'] + rating, 4)
@@ -1497,16 +1509,7 @@ class SkillManager:
             entry['last_activity_turn'] = self._global_activity_turns
 
             self._pending_flush_count += 1
-            now = time.monotonic()
-            should_flush = (self._pending_flush_count >= self._FLUSH_THRESHOLD or
-                            (now - self._last_flush_time) >= self._FLUSH_INTERVAL)
-
-            if should_flush:
-                self._pending_flush_count = 0
-                self._last_flush_time = now
-                flush_needed = True
-            else:
-                flush_needed = False
+            flush_needed = self._maybe_flush_metrics()
 
         if flush_needed:
             self._flush_metrics_to_disk()
@@ -1522,15 +1525,7 @@ class SkillManager:
         with self._metrics_lock:
             self._global_activity_turns += 1
             self._pending_flush_count += 1
-            now = time.monotonic()
-            should_flush = (self._pending_flush_count >= self._FLUSH_THRESHOLD or
-                            (now - self._last_flush_time) >= self._FLUSH_INTERVAL)
-            if should_flush:
-                self._pending_flush_count = 0
-                self._last_flush_time = now
-                flush_needed = True
-            else:
-                flush_needed = False
+            flush_needed = self._maybe_flush_metrics()
 
         if flush_needed:
             self._flush_metrics_to_disk()
@@ -2119,7 +2114,7 @@ class SkillManager:
         """
         with self._metrics_lock:
             if skill_name:
-                return self._metrics.get(skill_name, {'total_loads': 0, 'by_version': {}})
+                return self._metrics.get(skill_name, _fresh_metrics_entry())
             return dict(self._metrics)
 
     def get_pruned_total(self) -> int:
@@ -2960,7 +2955,7 @@ class SkillManager:
                 # Never-rated skill (no metrics entry at all): create the container so the
                 # incumbent's per-version baseline below can exist. Deliberately NO aggregate
                 # `ratings` block — inventing one would fabricate evidence (BUG_0121).
-                entry = {'total_loads': 0, 'by_version': {}}
+                entry = _fresh_metrics_entry()
                 self._metrics[name] = entry
             if 'ratings_by_version' not in entry:
                 by_version_ratings = {}
@@ -3063,7 +3058,7 @@ class SkillManager:
             if entry is None:
                 # Never-rated skill: create the container so BOTH version keys below can be
                 # written. No aggregate `ratings` block is invented (BUG_0121).
-                entry = {'total_loads': 0, 'by_version': {}}
+                entry = _fresh_metrics_entry()
                 self._metrics[name] = entry
             by_version = entry.setdefault('ratings_by_version', {})
             # The incumbent's key must exist explicitly (even when it is unrated). A MISSING
