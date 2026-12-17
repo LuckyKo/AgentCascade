@@ -45,7 +45,7 @@ def _make_pool(inst, skill_bodies):
     found" so the tool routes it to the failed list. Returns ``(pool, enqueued)`` where
     ``enqueued`` records every ``(agent_name, content)`` passed to ``enqueue_message``.
     """
-    def _load_full(name, agent_selected=False):
+    def _load_full(name, count_load=True, agent_selected=False):
         """Mirror SkillManager.load_full_instructions: exact match first, then a
         case-insensitive fallback (manager.py:716-723). Returns the body for the
         canonical registry name, or None if not found."""
@@ -227,7 +227,7 @@ def _make_self_aug_pool(load_result='SELF-AUG-BODY', load_skill_mode='AUTO'):
     """
     skill_manager = SimpleNamespace(
         _ensure_discovered=lambda: None,
-        load_full_instructions=lambda name: load_result if name == 'self-augmentation' else None,
+        load_full_instructions=lambda name, count_load=True: load_result if name == 'self-augmentation' else None,
         # Stub must expose every attribute the real LoadSkill.call path touches (see _make_pool).
         is_skill_disabled=lambda name: False,
     )

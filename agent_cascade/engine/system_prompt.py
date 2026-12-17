@@ -431,7 +431,8 @@ def build_instance_system_prompt(
     creation path (``helpers._inject_skills_to_system_message``).
     """
     from agent_cascade.engine.helpers import (_build_resources_block, _build_session_metadata,
-                                              _build_skills_block, _order_self_augmentation_first)
+                                              _build_skills_block, _order_self_augmentation_first,
+                                              mark_resident_skill_names)
     from agent_cascade.engine.turn_setup import _resolve_untrusted_wrapper_flag
     from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
     from agent_cascade.settings import MAX_ACTIVE_SKILLS_PER_SESSION
@@ -481,6 +482,10 @@ def build_instance_system_prompt(
             max_skills = int(MAX_ACTIVE_SKILLS_PER_SESSION or 0)  # 0 = count cap disabled
             if max_skills > 0 and len(skill_pairs) > max_skills:
                 skill_pairs = _order_self_augmentation_first(skill_pairs)[:max_skills]
+            # BUG_0618: record the kept-after-cap set as resident so skills truncated out above
+            # are dropped from the resident set; the next rebuild's resolver filters by this set,
+            # so they do not silently oscillate back in. Selection order is unchanged.
+            mark_resident_skill_names(instance, skill_pairs)
             skills_block = _build_skills_block(skill_pairs)
 
     # 5. Trust boundary — gated on the resolved wrapper flag (env override → pool setting → OFF).
@@ -517,6 +522,15 @@ def _resolve_instance_skill_bodies(pool, instance) -> list:
             m0_content = m0.get('content', '') if isinstance(m0, dict) else getattr(m0, 'content', '')
             skills_section = extract_section(m0_content, SECTION_ACTIVE_SKILLS)
             names = parse_active_skill_names(skills_section)
+
+    # BUG_0618: when the residency set has been established by a prior cap (spawn or rebuild),
+    # only re-home skills that are still RESIDENT. A skill truncated out of the cap was dropped
+    # from this set, so it stays out instead of silently re-appearing on the next rebuild. This
+    # keeps the EXISTING selection order (self-augmentation first, then leading N) untouched — it
+    # only filters out explicitly-evicted names. Untracked (None) = no filtering (legacy).
+    resident = getattr(instance, '_resident_skill_names', None)
+    if resident is not None:
+        names = [n for n in (names or []) if str(n).lower() in resident]
 
     pairs = []
     for name in names or []:

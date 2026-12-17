@@ -401,6 +401,9 @@ class AgentInstance:
         default=False)  # True when the in-loop trigger fired via the LAST-TURN-TOOL-CALL path — i.e. the run did not end on a clean no-tool answer before reflecting. extract_instance_output returns the LAST reflection message (not the pre-reflection snapshot) when this is set. Reset alongside _auto_skill_proposed/_auto_skill_task_output on instance reuse/recall (lifecycle_manager.py).
     _loaded_skill_names: Optional[List[str]] = field(
         default=None)  # This run's resolved skill names, set in _create_and_run_agent so the in-loop auto-skill trigger can render them in the reflection prompt
+    _resident_skill_names: Optional[set] = field(
+        default=None
+    )  # Lowercased skill names CURRENTLY resident in the `## Active Skills` block (BUG_0618). Written by both cap sites (spawn + rebuild) to the kept-after-cap set, so skills truncated out of the cap are dropped from this set and do NOT resurrect on the next rebuild; the resolver filters the name list by it. None = untracked (no filtering). Cleared on fresh load via inject_skill when re-injected.
     # TG-STREAM F4: per-run stream-time push state. Replaces the old _tg_pushed bool
     # (which structurally could not express "pushed pre, must still push post"). Set only when
     # notify_user returns True; reset at every run start — main-agent path in

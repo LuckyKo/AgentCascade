@@ -283,6 +283,13 @@ class AgentLifecycleManager:
         inst._auto_skill_proposed = False
         inst._auto_skill_dirty_stop = False
 
+        # BUG_0618: reset the derived residency set. Unlike _loaded_skill_names (which survives
+        # reuse and is re-merged from the conversation), _resident_skill_names GATES the rebuild
+        # resolver — a stale set carried onto a reused/recalled instance would silently filter
+        # skills out of the block. None = untracked, so the next rebuild re-derives residency
+        # cleanly from the live block (no filtering, legacy behavior) until a cap site re-seeds it.
+        inst._resident_skill_names = None
+
         # TG-STREAM F4: clear the stream-time push flags too — a reused
         # instance must not carry its previous run's "already pushed" state forward,
         # or the first text output / final answer of the new run would be suppressed.

@@ -1223,9 +1223,21 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
             logger.warning("[SKILLS] inject_skill: could not find instance '%s'", agent_name)
             return ('failed', False)
 
+        # Dedup guard membership is resolved BEFORE the load so a skipped re-load of an
+        # already-active skill does NOT bump the durable load counters (BUG_0618). The
+        # body load below is passed count_load=False for an already-loaded name, so
+        # total_loads / agent_selected_loads stay flat on a no-op re-load. Re-enable
+        # (below) is independent of dedup and is still performed. Compare case-
+        # insensitively against inst._loaded_skill_names (which may carry mixed casing).
+        loaded_lower = {
+            str(x).lower() for x in (getattr(inst, '_loaded_skill_names', None) or []) if isinstance(x, str)
+        }
+        already_loaded = skill_name.lower() in loaded_lower
+
         # Load instructions (mirrors load_skill: exact match then case-insensitive fallback).
         try:
-            body = skill_manager.load_full_instructions(skill_name, agent_selected=agent_selected)
+            body = skill_manager.load_full_instructions(
+                skill_name, count_load=not already_loaded, agent_selected=agent_selected)
         except Exception as e:  # noqa: BLE001 — surface as failed, never crash the caller
             logger.warning("[SKILLS] inject_skill: error loading skill '%s': %s", skill_name, e)
             return ('failed', False)
@@ -1258,13 +1270,11 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                 logger.warning("[SKILLS] inject_skill: could not re-enable '%s': %s", skill_name, msg)
 
         # Dedup guard: a skill is injected as a USER message at most once per instance.
-        # Compare case-insensitively against inst._loaded_skill_names (which may carry mixed
-        # casing). Because this method updates that list immediately after a successful
-        # enqueue, repeated names within one load_skill call dedup naturally.
-        loaded_lower = {
-            str(x).lower() for x in (getattr(inst, '_loaded_skill_names', None) or []) if isinstance(x, str)
-        }
-        if skill_name.lower() in loaded_lower:
+        # Membership was resolved up front (``already_loaded``) so the body load above
+        # could skip counting a no-op re-load (BUG_0618). Because this method updates
+        # that list immediately after a successful enqueue, repeated names within one
+        # load_skill call dedup naturally.
+        if already_loaded:
             logger.info("[SKILLS] inject_skill: skill '%s' already loaded for instance '%s', "
                         'skipping re-injection', skill_name, agent_name)
             return ('already_loaded', re_enabled)
@@ -1287,6 +1297,19 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
             inst._loaded_skill_names = list(dict.fromkeys(existing + [skill_name]))
         except Exception as e:  # noqa: BLE001 — best-effort recording
             logger.warning('[SKILLS] inject_skill: failed to record _loaded_skill_names for '
+                           "'%s': %s", agent_name, e)
+
+        # BUG_0618: mark this freshly-injected skill resident so the rebuild resolver
+        # keeps it in the ## Active Skills block. Only the inject_skill path touches this
+        # (an explicit re-load); best-effort — never break injection on a marker failure.
+        try:
+            resident = getattr(inst, '_resident_skill_names', None)
+            if not isinstance(resident, set):
+                resident = set()
+                inst._resident_skill_names = resident
+            resident.add(skill_name.lower())
+        except Exception as e:  # noqa: BLE001 — best-effort residency marker
+            logger.warning('[SKILLS] inject_skill: failed to mark residency for '
                            "'%s': %s", agent_name, e)
 
         # Telemetry: capture runtime (mid-task) skill loads. Only successfully-loaded names

@@ -5459,3 +5459,116 @@ class TestSkillCacheCommitAndWiring:
         stop2.wait.side_effect = [False, True]
         AgentPool._skill_cache_idle_loop(SimpleNamespace(skill_manager=sm2, _skill_cache_idle_stop=stop2), 0.0)
         assert sm2.cache_evict_tick.call_args.kwargs['commit'] is False
+
+
+# ===========================================================================
+# BUG_0618 — active-skill-block residency flag + no-op re-load counter fix
+# ===========================================================================
+
+class TestActiveSkillResidencyBug0618:
+    """BUG_0618: (a) no-op re-load does not inflate durable counters;
+    (b) a skill truncated out of the cap stays out across rebuilds;
+    (c) eviction clears residency and an explicit re-load re-injects + counts once."""
+
+    def test_noop_reload_does_not_inflate_counters(self, hermetic_skill_manager, tmp_path):
+        """FIX A: re-loading an already-active skill leaves total_loads /
+        agent_selected_loads UNCHANGED (pre-fix they were bumped by the no-op)."""
+        m = hermetic_skill_manager
+        root = tmp_path / 'skills'
+        _write_skill_file(root, 'b618-a')
+        m._cache_ttl = 0.0
+        m.discover([root])
+
+        inst = SimpleNamespace(_loaded_skill_names=None, _resident_skill_names=None,
+                               agent_class='coder')
+        pool, enqueued = _make_load_pool(m, inst)
+        tool = LoadSkill(agent_pool=pool)
+
+        tool.call({'skill_names': 'b618-a'}, agent_instance_name='Main')   # fresh load
+        with m._metrics_lock:
+            entry = m._metrics['b618-a']
+            first = (entry['total_loads'], entry.get('agent_selected_loads', 0))
+        assert first == (1, 1), f'fresh load should count once, got {first}'
+
+        tool.call({'skill_names': 'b618-a'}, agent_instance_name='Main')   # no-op re-load
+        with m._metrics_lock:
+            entry = m._metrics['b618-a']
+            second = (entry['total_loads'], entry.get('agent_selected_loads', 0))
+        assert second == first, f'no-op re-load inflated counters: {first} -> {second}'
+        assert len(enqueued) == 1, 'only the fresh load should enqueue a USER message'
+
+    def test_truncated_skill_stays_out_across_rebuilds(self, hermetic_skill_manager,
+                                                        tmp_path, monkeypatch):
+        """FIX B load-bearing for the resolver FILTER: with the count cap DISABLED (MAX=0, so
+        the `[:max_skills]` slice is a no-op and can NEVER drop a skill), seed the resident set
+        to EXCLUDE s3 (simulating it having been evicted earlier). Then the ONLY mechanism that
+        can keep s3 out of the rebuilt block is the `_resolve_instance_skill_bodies` residency
+        filter — so deleting that filter makes this test fail."""
+        import agent_cascade.settings as settings
+        from agent_cascade.engine.system_prompt import _resolve_instance_skill_bodies
+        from agent_cascade.engine.helpers import mark_resident_skill_names
+
+        m = hermetic_skill_manager
+        root = tmp_path / 'skills'
+        for name in ('b618-s1', 'b618-s2', 'b618-s3'):
+            _write_skill_file(root, name)
+        m._cache_ttl = 0.0
+        m.discover([root])
+
+        # Cap disabled → production applies NO `[:max_skills]` truncation here.
+        monkeypatch.setattr(settings, 'MAX_ACTIVE_SKILLS_PER_SESSION', 0)
+        pool = SimpleNamespace(skill_manager=m,
+                               settings=SimpleNamespace(default_load_skill_mode='AUTO'))
+        # All three are in the name list (resolver re-derives runtime loads), but s3 is NOT
+        # resident — this is the simulated eviction. _loaded_skill_names keeps s3 on purpose.
+        inst = SimpleNamespace(_loaded_skill_names=['b618-s1', 'b618-s2', 'b618-s3'],
+                               _resident_skill_names={'b618-s1', 'b618-s2'},
+                               conversation=[], agent_class='coder')
+
+        def rebuild():
+            pairs = _resolve_instance_skill_bodies(pool, inst)   # filter is the ONLY remover
+            max_skills = int(settings.MAX_ACTIVE_SKILLS_PER_SESSION or 0)
+            if max_skills > 0 and len(pairs) > max_skills:       # matches production: no-op at MAX=0
+                pairs = _order_self_augmentation_first(pairs)[:max_skills]
+            mark_resident_skill_names(inst, pairs)
+            return {n for n, _ in pairs}
+
+        kept = rebuild()
+        # s3 is in the name list but absent from the resident set → the filter drops it.
+        assert 'b618-s3' in inst._loaded_skill_names            # it WAS re-derivable
+        assert 'b618-s3' not in kept                            # only the filter removed it
+        assert kept == {'b618-s1', 'b618-s2'}
+        assert 'b618-s3' not in inst._resident_skill_names
+    def test_eviction_clears_residency_and_reinject_counts_once(self, hermetic_skill_manager,
+                                                                  tmp_path):
+        """FIX B: cap eviction clears residency; a subsequent explicit load_skill
+        re-injects the skill AND counts exactly once, re-homing it into residency."""
+        from agent_cascade.engine.helpers import mark_resident_skill_names
+
+        m = hermetic_skill_manager
+        root = tmp_path / 'skills'
+        for name in ('b618-e1', 'b618-e2'):
+            _write_skill_file(root, name)
+        m._cache_ttl = 0.0
+        m.discover([root])
+
+        # e1 is resident in the block (spawn) but never USER-injected, so it is not
+        # dedup-blocked on the USER-message channel.
+        inst = SimpleNamespace(_loaded_skill_names=[], _resident_skill_names=None,
+                               agent_class='coder')
+        mark_resident_skill_names(inst, [('b618-e1', 'body')])
+        assert 'b618-e1' in inst._resident_skill_names
+
+        mark_resident_skill_names(inst, [('b618-e2', 'body')])   # cap keeps only e2
+        assert 'b618-e1' not in inst._resident_skill_names       # residency cleared
+
+        pool, enqueued = _make_load_pool(m, inst)
+        tool = LoadSkill(agent_pool=pool)
+        tool.call({'skill_names': 'b618-e1'}, agent_instance_name='Main')
+
+        assert len(enqueued) == 1, 'evicted skill must re-inject (not dedup-blocked)'
+        with m._metrics_lock:
+            entry = m._metrics['b618-e1']
+            assert entry['total_loads'] == 1
+            assert entry.get('agent_selected_loads', 0) == 1
+        assert 'b618-e1' in inst._resident_skill_names   # fresh load re-marked resident

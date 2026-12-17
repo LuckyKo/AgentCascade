@@ -797,6 +797,27 @@ def _order_self_augmentation_first(loaded_skills: list) -> list:
     return front + rest if front else loaded_skills
 
 
+def mark_resident_skill_names(instance, kept_skills):
+    """Record the kept-after-cap skill names as the instance's RESIDENT set (BUG_0618).
+
+    Assigns ``instance._resident_skill_names`` to the lowercased names of the ``(name, body)``
+    tuples actually kept in the ``## Active Skills`` block (plain-string entries have no name and
+    are skipped). ASSIGNED, never unioned, so skills that fell out of the ``[:max_skills]`` cap are
+    dropped from the set — that is what stops them silently re-appearing on the next rebuild. Only
+    acts on an ``AgentInstance`` (ignores a bare ``Message`` passed during creation and ``None``);
+    best-effort, never raises.
+    """
+    if instance is None or not hasattr(instance, '_resident_skill_names'):
+        return
+    try:
+        instance._resident_skill_names = {
+            str(item[0]).lower() for item in kept_skills
+            if isinstance(item, tuple) and len(item) == 2
+        }
+    except Exception:  # noqa: BLE001 — best-effort residency marker, never break assembly
+        logger.debug('[SKILLS] failed to mark resident skill names', exc_info=True)
+
+
 def _build_skills_block(loaded_skills: list) -> str:
     """Build the skills section for system prompt injection.
 
@@ -875,6 +896,9 @@ def _inject_skills_to_system_message(pool, instance_or_sysmsg, skills_to_inject=
         if not instance_or_sysmsg.conversation:
             return False
         sys_msg = instance_or_sysmsg.conversation[0]
+        # BUG_0618: record the kept-after-cap set as resident so skills truncated out above are
+        # dropped from the resident set and do not re-appear on the next rebuild.
+        mark_resident_skill_names(instance_or_sysmsg, skills_to_inject)
     else:
         sys_msg = instance_or_sysmsg
 
