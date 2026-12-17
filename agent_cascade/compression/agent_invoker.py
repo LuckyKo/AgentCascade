@@ -85,7 +85,15 @@ def _parse_compression_output(raw: str) -> Tuple[str, str]:
       - An empty summary body (nothing before the marker) raises RuntimeError so the
         existing retry/validation path still fires.
       - A missing end marker raises RuntimeError (same as the old ``endswith`` check).
-      - The tail after the marker:
+      - If the body still contains the marker (the model echoed it), the two echo shapes
+        are discriminated by the text between the FIRST (inline) and LAST (true) marker:
+          * inline marker in the CAPTION tail -> truncate at the first marker, dropping the
+            malformed tail (legacy behavior; keeps the body marker-free).
+          * inline marker inside the narrative body (BUG_0635, e.g. the summary quotes a
+            prior failure whose text contained the marker) -> recover the FULL body up to the
+            LAST marker and neutralize inline marker copies to ``[END SUMMARY]``, so the body
+            is complete AND marker-free (never truncate legitimate post-quote narrative).
+      - The tail after the (final) marker:
           * `` CAPTION: <text>``  -> caption = <text>.strip() (single line; multi-line
             input is rejected and treated as malformed, never leaked into the body).
           * empty/whitespace-only -> caption = "" (backward compatible with old output).
@@ -107,17 +115,43 @@ def _parse_compression_output(raw: str) -> Tuple[str, str]:
 
     summary_body = raw_stripped[:marker_idx].strip()
     # Defensive fallback: if the LAST marker leaves another copy of the marker in the body,
-    # the model echoed the marker string (e.g. the summarized content itself contained
-    # "--- END SUMMARY ---", or it leaked into the caption). Re-anchor on the FIRST marker so
-    # the summary body is guaranteed marker-free — a stray marker in the body would otherwise
-    # be mis-detected as a compression marker later. Rare but cheap to guard, and tested
-    # (see tests/test_session_caption.py); the normal single-marker case is unaffected.
+    # the model echoed the marker string. This happens in TWO distinct shapes that must be
+    # discriminated, because the correct action is the OPPOSITE for each (BUG_0635):
+    #   (1) Caption-tail echo — the inline marker sits in the CAPTION tail, i.e. AFTER the
+    #       real terminator. Truncate at the first marker so the (malformed) caption tail with
+    #       its echoed marker is dropped, never leaked into the body.
+    #   (2) Body-echo — the inline marker is INSIDE the narrative body (e.g. the summary quotes
+    #       a prior failure whose text was "output missing end marker '--- END SUMMARY ---'"),
+    #       and there is MORE narrative after it. Here truncating at the first marker DISCARDS
+    #       legitimate content. Recover the full body (up to the LAST marker) and neutralize the
+    #       inline marker occurrences so the body is complete AND marker-free (the invariant that
+    #       keeps a stray marker from being mis-detected as a compression boundary later).
+    # The discriminator: the text between the first (inline) marker and the last (true) marker.
+    # If it is exactly a well-formed ``CAPTION:`` tail -> shape (1); otherwise -> shape (2).
+    # The normal single-marker case never enters this block, so it is byte-for-byte unaffected.
     if COMPRESSION_END_MARKER in summary_body:
         first_idx = raw_stripped.find(COMPRESSION_END_MARKER)
-        alt_body = raw_stripped[:first_idx].strip()
-        if alt_body and COMPRESSION_END_MARKER not in alt_body:
-            marker_idx = first_idx
-            summary_body = alt_body
+        mid = raw_stripped[first_idx + len(COMPRESSION_END_MARKER):marker_idx]
+        mid_stripped = mid.strip()
+        is_caption_tail = (mid_stripped != '' and _CAPTION_TAIL_RE.match(mid_stripped) is not None)
+        if is_caption_tail:
+            # (1) Caption-tail echo: legacy truncate-at-first-marker behavior. INERT for
+            #     tests/test_session_caption.py::test_caption_containing_marker (it matches here).
+            alt_body = raw_stripped[:first_idx].strip()
+            if alt_body and COMPRESSION_END_MARKER not in alt_body:
+                marker_idx = first_idx
+                summary_body = alt_body
+        else:
+            # (2) Body-echo (BUG_0635): recover the full body up to the LAST marker (the true
+            #     boundary) and neutralize inline marker copies. marker_idx stays at the last
+            #     marker, so tail/caption parsing below is unchanged.
+            full_body = raw_stripped[:marker_idx]
+            summary_body = full_body.replace(COMPRESSION_END_MARKER, '[END SUMMARY]').strip()
+            logger.warning(
+                f"[COMPRESSION-RECOVER] summary body contained an echoed end marker; "
+                f"recovered {marker_idx - first_idx} chars (neutralized inline marker) "
+                f"instead of truncating (BUG_0635)"
+            )
 
     if not summary_body:
         raise RuntimeError('Agent returned an empty summary')

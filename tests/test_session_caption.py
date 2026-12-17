@@ -109,6 +109,40 @@ class TestParseCompressionOutput:
         assert 'CAPTION:' not in summary
         assert 'A session caption' not in summary
 
+    def test_body_echoed_marker_is_recovered(self):
+        """BUG_0635: a marker echoed INSIDE the narrative body (with more narrative after
+        it) must NOT truncate the summary. The parser recovers the full body (up to the last,
+        true marker) and neutralizes the inline marker copies, so the body is complete AND
+        marker-free. On the legacy code this truncated at the FIRST marker and lost the text
+        after the inline quote."""
+        narrative_after = 'Then the retry succeeded and the parser was verified end to end.'
+        raw = (
+            f"Summary start. The earlier attempt failed with text \"{COMPRESSION_END_MARKER}\" "
+            f"embedded here. {narrative_after}{COMPRESSION_END_MARKER} CAPTION: recovered body"
+        )
+        summary, caption = _parse_compression_output(raw)
+        # The post-quote narrative must survive (NOT truncated at the inline marker).
+        assert narrative_after in summary
+        # The inline marker copy is neutralized, so the body stays marker-free.
+        assert COMPRESSION_END_MARKER not in summary
+        assert '[END SUMMARY]' in summary
+        assert caption == 'recovered body'
+
+    def test_error_string_quoted_case(self):
+        """BUG_0635 real-world shape: the body quotes a parser error string that itself
+        contains the marker text (``output missing end marker '--- END SUMMARY ---'``).
+        The narrative after the quote must be recovered, not truncated."""
+        narrative_after = 'I then produced this clean summary of the session.'
+        raw = (
+            f"The previous attempt raised: output missing end marker "
+            f"'{COMPRESSION_END_MARKER}'. {narrative_after}{COMPRESSION_END_MARKER}"
+        )
+        summary, caption = _parse_compression_output(raw)
+        assert narrative_after in summary
+        assert COMPRESSION_END_MARKER not in summary
+        assert '[END SUMMARY]' in summary
+        assert caption == ''
+
 
 # ────────────────────────────────────────────────────────────────────────────
 # 2. Metadata: set_caption first-wins semantics
