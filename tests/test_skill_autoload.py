@@ -38,7 +38,7 @@ def _make_inject_pool(inst, enqueued, *, fail=False):
             raise RuntimeError('boom: inject_skill blew up')
         return SimpleNamespace(
             skill_manager=SimpleNamespace(
-                load_full_instructions=lambda n, agent_selected=False: 'BODY',
+                load_full_instructions=lambda n, count_load=True, agent_selected=False: 'BODY',
                 is_skill_disabled=lambda n: False,
             ),
             get_instance=lambda name: inst,
@@ -48,7 +48,7 @@ def _make_inject_pool(inst, enqueued, *, fail=False):
         )
     pool = SimpleNamespace(
         skill_manager=SimpleNamespace(
-            load_full_instructions=lambda n, agent_selected=False: 'BODY',
+            load_full_instructions=lambda n, count_load=True, agent_selected=False: 'BODY',
             is_skill_disabled=lambda n: False,
         ),
         get_instance=lambda name: inst,

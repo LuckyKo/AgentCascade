@@ -144,6 +144,9 @@ class LifecycleMixin:
         # Register instance atomically under _pool_lock to prevent race during creation
         with self._pool_lock:
             self.instances[instance_name] = instance
+            _known = getattr(self, '_known_instance_names', None)
+            if _known is not None:
+                _known.add(instance_name)
             self._instances_version += 1  # Fix #3: signal that instances changed
         # Track parent-child relationship for cascade termination (Fix Bug41, thread-safe via helper)
         if parent_instance:
@@ -158,6 +161,17 @@ class LifecycleMixin:
         This is intentional — callers often check existence before acting.
         """
         return self.instances.get(instance_name.strip())
+
+    def is_known_instance_name(self, name: str) -> bool:
+        """True if *name* is (or has been) a real instance this pool registered.
+
+        Used by the ``send_message`` durable-outbox gate (BUG_0094): a destination the
+        pool has never tracked is rejected rather than queued durably. Reaped /
+        dismissed names STAY in the set, so a re-created same-named agent still drains
+        its durable messages.
+        """
+        with self._pool_lock:
+            return name in self._known_instance_names
 
     def _forget_memory_hint_job(self, instance_name: str) -> None:
         """Best-effort drop of any pending memory-hint job for a removed/terminated

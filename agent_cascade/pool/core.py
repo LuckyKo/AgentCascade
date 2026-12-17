@@ -173,6 +173,12 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
 
         # ── Core registries (owned directly) ─────────────────────────────────
         self.instances: Dict[str, AgentInstance] = {}  # instance_name -> AgentInstance
+        # Persistent set of every instance name this pool has EVER registered. Kept
+        # across reaping/dismissal (only cleared on full shutdown) so the durable
+        # message-outbox gate can tell a reaped-but-real destination (queue it) from a
+        # name that was never an agent (reject it — the BUG_0094 resolver guard).
+        # Guarded by _pool_lock (declared below).
+        self._known_instance_names: set = set()
         self.templates: Dict[str, Assistant] = {}  # agent_class -> template
         # Soul-file bookkeeping for mtime-based template invalidation.
         # `templates` is a startup cache filled once by _discover_agents(); with no

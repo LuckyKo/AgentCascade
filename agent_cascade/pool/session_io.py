@@ -900,6 +900,9 @@ class SessionIOMixin:
             latest_marker_index=-1,
         )
         self.instances[instance_name] = new_inst
+        _known = getattr(self, '_known_instance_names', None)
+        if _known is not None:
+            _known.add(instance_name)
         # Carry the per-session KV birth TS from the PRIOR snapshot envelope — the
         # envelope is the single home for kv_birth_ts (E1b); the JSONL is NOT. Without
         # this the instance keeps its freshly-minted __post_init__ stamp and saves under

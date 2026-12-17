@@ -162,14 +162,23 @@ class SendMessage(BaseTool):
         # behavior. Handled OUTSIDE the pool lock so the outbox write never
         # serializes with pool instance operations.
         if target_instance is None:
-            if settings.DURABLE_MESSAGE_OUTBOX_ENABLED and message_outbox.record_message(destination, sender, message):
+            # BUG_0094 resolver guard: only persist durably for a destination the pool
+            # RECOGNIZES as a real (reaped / dismissed) agent. A name the pool has never
+            # tracked — a made-up name, a pasted log filename, ... — is rejected, not
+            # queued: the durable outbox must not loosen the resolver to accept
+            # arbitrary strings. Pools that don't track known names (minimal fakes
+            # without the method) default to the legacy durable-queue behavior.
+            is_known = (pool.is_known_instance_name(destination)
+                        if hasattr(pool, 'is_known_instance_name') else True)
+            if (settings.DURABLE_MESSAGE_OUTBOX_ENABLED and is_known
+                    and message_outbox.record_message(destination, sender, message)):
                 logger.info(
                     f"[SEND_MESSAGE] durably queued message to '{destination}': "
                     f"no live instance exists; will deliver on next start (sender={sender})")
                 return (f"Message queued durably for '{destination}'. "
                         'It will be delivered on their next start.')
-            # Flag OFF, or persistence failed: message is dropped — make the drop
-            # observable (the recurring AFK report-channel gap).
+            # Flag OFF, unknown destination, or persistence failed: message is dropped —
+            # make the drop observable (the recurring AFK report-channel gap).
             logger.warning(
                 f"[SEND_MESSAGE] dropped message to '{destination}': "
                 f"no agent instance with that name exists (sender={sender})")

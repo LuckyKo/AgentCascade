@@ -29,6 +29,12 @@ class _FakePool:
         self._queue_lock = threading.Lock()
         self.message_queues = {}
         self.instances = {}
+        # 'gone' is treated as a known (reaped) agent so the durable-outbox gate
+        # (BUG_0094) lets the write-side tests persist to it.
+        self._known_instance_names = {'gone'}
+
+    def is_known_instance_name(self, name):
+        return name in self._known_instance_names
 
     def enqueue_message(self, instance_name, text):
         with self._queue_lock:

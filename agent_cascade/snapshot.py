@@ -1705,6 +1705,9 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
         inst = _instantiate_instance(snap, pool, now_wall, now_mono)
         with pool._pool_lock:
             pool.instances[name] = inst
+            _known = getattr(pool, '_known_instance_names', None)
+            if _known is not None:
+                _known.add(name)
             pool._instances_version += 1
 
     # Phase 4 — pool topology. NO lock nesting: three separate single-lock passes,

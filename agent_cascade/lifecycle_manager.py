@@ -470,6 +470,9 @@ class AgentLifecycleManager:
 
         if not is_reuse:
             self.pool.instances[instance_name] = inst
+            _known = getattr(self.pool, '_known_instance_names', None)
+            if _known is not None:
+                _known.add(instance_name)
             # A freshly-created instance is, by definition, not terminated. A prior
             # same-named instance may have been terminated and then dismissed, leaving
             # a stale entry in pool.terminated_instances (terminate_instance adds the
