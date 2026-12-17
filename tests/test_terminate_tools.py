@@ -277,6 +277,9 @@ from types import SimpleNamespace
 from agent_cascade.pool.slots import SlotsMixin
 from agent_cascade.engine.tool_execution import ToolExecMixin
 from agent_cascade.llm.schema import FUNCTION
+import time
+
+from agent_cascade.operation_manager.approval import ApprovalMixin
 
 import os
 import subprocess
@@ -654,6 +657,141 @@ class TestTerminateMarkers:
         assert ToolExecMixin._consume_terminate_tools(bare, 'x') is False
         mocked = SimpleNamespace(pool=MagicMock())
         assert ToolExecMixin._consume_terminate_tools(mocked, 'x') is False
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Approval-wait cooperative terminate (BUG_0611) — unblock a blocked tool at once
+# ────────────────────────────────────────────────────────────────────────────
+
+
+class _TerminatePeekPool:
+    """Pool stand-in for the approval-wait loop: not stopped, not parked, and its
+    terminate-tools peek flips to True after ``flip_after`` polls — modelling the user
+    pressing "Terminate Tool" mid-wait. ``peek_log`` records every poll so a test can
+    prove the loop re-evaluates the peek inside the wait. ``release_slot_permit`` and
+    ``consume_terminate_tools`` are counting sentinels (D.4 / D.2): the approval path must
+    never release the sticky-slot permit nor consume the one-shot flag (that would drop
+    the engine's post-dispatch [TOOL TERMINATED] marker)."""
+
+    def __init__(self, flip_after=2):
+        self.stopped = False
+        self._pending_swap_event = None
+        self._flip_after = flip_after
+        self.peek_log = []
+        self.release_permit_calls = 0
+        self.consume_calls = 0
+
+    def has_terminate_tools_requested(self, agent_name):
+        self.peek_log.append(agent_name)
+        return len(self.peek_log) > self._flip_after
+
+    def consume_terminate_tools(self, *a, **k):  # pragma: no cover - guard sentinel
+        self.consume_calls += 1
+
+    def release_slot_permit(self, *a, **k):  # pragma: no cover - guard sentinel
+        self.release_permit_calls += 1
+
+
+class _ApprovalHost(ApprovalMixin):
+    """Minimal ``ApprovalMixin`` host to drive the REAL ``request_user_approval`` poll
+    loop without a full OperationManager. Only the attributes the wait path reads are
+    set; with ``auto_security`` absent (so it defaults True) the YOLO / AFK / Telegram
+    early-return branches are skipped and the loop runs to its cooperative-exit checks."""
+
+    def __init__(self, pool, timeout_seconds=30, enable_timeout=True):
+        self.agent_pool = pool
+        self.approval_timeout_seconds = timeout_seconds
+        self.enable_timeout = enable_timeout
+        self.afk_enabled = False
+        self._lock = threading.Lock()
+        self.pending = {}
+
+
+class TestApprovalTerminatePeek:
+    """BUG_0611 — a user tool-abort must unblock an in-flight approval wait at once
+    instead of stalling to the approval timeout (the BUG_0610 hold). The fix is a
+    non-consuming terminate peek in the ``request_user_approval`` poll loop; the engine's
+    existing post-dispatch latch then emits the schema-valid [TOOL TERMINATED] marker."""
+
+    def test_approval_wait_unblocks_on_terminate_peek(self):
+        """D.1 (the BUG_0610 repro): a blocked approval wait returns promptly — well under
+        the 30s timeout — once the terminate signal flips mid-poll, closing not-approved."""
+        pool = _TerminatePeekPool(flip_after=2)  # signal visible to the 3rd poll
+        host = _ApprovalHost(pool, timeout_seconds=30, enable_timeout=True)
+        t0 = time.monotonic()
+        approved, reason = host.request_user_approval('coder', 'delete_file', {'path': 'x'})
+        elapsed = time.monotonic() - t0
+        assert approved is False
+        assert reason == 'Tool terminated by user request'
+        assert elapsed < 1.0  # cooperative exit, not the 30s timeout
+        assert host.pending == {}  # approval cleanup ran — no leaked pending entry
+        assert pool.consume_calls == 0  # wait loop PEEKED, never consumed (marker survives)
+        assert len(pool.peek_log) >= 2  # peek re-evaluated INSIDE the loop (signal seen mid-wait)
+
+    def test_approval_peek_is_nonconsuming(self):
+        """D.2 (peek contract): the has_* peek the approval loop relies on must NOT clear
+        the flag — two peeks both see True, and the engine's post-dispatch consume still
+        returns True exactly once. If the wait loop consumed, the marker would be dropped."""
+        p = _SignalPool()
+        p.request_terminate_tools('X')
+        assert p.has_terminate_tools_requested('X') is True
+        assert p.has_terminate_tools_requested('X') is True  # peek does not consume
+        assert p.consume_terminate_tools('X') is True        # engine consume still fires
+        assert p.has_terminate_tools_requested('X') is False
+
+    def test_approval_terminated_reason_marked_at_post_dispatch(self):
+        """D.3 (composition): a blocking tool body that exits returning Fix 1's terminated
+        reason STILL yields the schema-valid [TOOL TERMINATED] marker via the engine's
+        post-dispatch consume — proving the approval-loop peek and the marker latch compose
+        and the prompt return releases resources without orphaning the function_call."""
+        h = _MarkerHarness([False])  # loop-head consume -> False -> we actually dispatch
+        # Body returns Fix-1's reason AND sets the terminate flag, exactly as
+        # request_user_approval does after its peek breaks. The post-dispatch consume
+        # (still set, we only peeked) then swaps the result for the canonical marker.
+        def body(tool_name):
+            h.pool.request_terminate()
+            return 'Tool terminated by user request'
+        h.on_execute = body
+        calls = _tool_calls(1, name='delete_file')
+        response = []
+        inst = SimpleNamespace()
+        h.pool.instances['coder'] = inst
+        used = h._execute_detected_tools(inst, 'coder', calls, list(calls), [], response)
+        assert used is True
+        fn = [m for m in response if m.role == FUNCTION]
+        assert len(fn) == 1
+        assert 'TOOL TERMINATED' in fn[0].content   # canonical marker stands
+        assert 'Tool terminated by user request' not in fn[0].content  # inner reason replaced
+        assert fn[0].extra['function_id'] == 'fc-0'
+        assert fn[0].extra['tool_success'] is False
+        assert len(h.appended) == 1
+
+    def test_approval_terminate_keeps_permit_and_run_alive(self):
+        """D.4: tool-abort via the approval path must NOT release the sticky-slot permit
+        nor trigger a run-level stop — it returns approved=False and closes the single
+        tool call, leaving the instance resumable (the turn stays alive, no exception)."""
+        pool = _TerminatePeekPool(flip_after=0)  # signal present at the first poll
+        host = _ApprovalHost(pool, timeout_seconds=30)
+        approved, reason = host.request_user_approval('coder', 'delete_file', {'path': 'x'})
+        assert approved is False
+        assert reason == 'Tool terminated by user request'
+        assert pool.release_permit_calls == 0  # sticky-slot permit held (resumable)
+        assert pool.stopped is False           # no run-level stop conflated in
+
+    def test_peek_inert_on_auto_fabricated_mock_pool(self):
+        """Guard (magicmock-pool-setting-truthy-default): the terminate peek uses an
+        ``is True`` identity check, so a MagicMock pool — whose auto-fabricated
+        ``has_terminate_tools_requested`` returns a truthy non-True Mock — must NOT
+        auto-terminate the approval wait. With .stopped pinned to the real False and no
+        park latch, the wait falls through to its timeout reason, NOT the terminate reason.
+        (Fails under a plain truthy check.)"""
+        pool = MagicMock()
+        pool.stopped = False               # real False, past the stop check
+        pool._pending_swap_event = None    # real None, past the park check
+        host = _ApprovalHost(pool, timeout_seconds=0.3, enable_timeout=True)
+        approved, reason = host.request_user_approval('coder', 'delete_file', {})
+        assert approved is False
+        assert reason != 'Tool terminated by user request'  # mock did NOT trigger the peek
 
 
 # ────────────────────────────────────────────────────────────────────────────

@@ -447,9 +447,12 @@ class SlotsMixin:
             return False
 
     def has_terminate_tools_requested(self, instance_name: str) -> bool:
-        """Introspection/test-only: non-consuming read of the terminate signal.
+        """Non-consuming peek of the terminate signal for an instance.
 
-        Does not clear it. No production/UI consumer today — kept for assertions.
+        Does not clear it. Used by the ``request_user_approval`` poll loop (BUG_0611) to
+        unblock an approval wait on a user tool-abort without stealing the one-shot flag
+        that the engine's post-dispatch consume (tool_execution.py) needs to emit the
+        schema-valid ``[TOOL TERMINATED]`` marker — the wait loop must peek, never consume.
         """
         instance_name = instance_name.strip()
         with self._terminate_tools_lock:

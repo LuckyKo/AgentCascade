@@ -272,6 +272,7 @@ class ApprovalMixin:
         start_time = time.time()
         got_response = False
         parked = False
+        terminated = False
 
         # A park latches ``_pending_swap_event`` so every run loop stops at its next turn
         # boundary. An approval wait is INSIDE a turn, so it must observe the same latch:
@@ -300,6 +301,20 @@ class ApprovalMixin:
                 parked = True
                 break
 
+            # BUG_0611: user "Terminate Tool" must unblock this wait immediately, not
+            # sit until timeout. Peek (non-consuming) so the engine's post-dispatch
+            # consume in tool_execution.py still owns the [TOOL TERMINATED] marker
+            # emission; returning "not approved" closes the tool call safely, mirroring
+            # the park return below. The `getattr` guard + `is True` identity check keep
+            # it correct — and inert — for a host whose pool predates the signal or is a
+            # MagicMock whose auto-fabricated method returns a truthy non-True Mock
+            # (magicmock-pool-setting-truthy-default): only a real True terminates.
+            peek_terminate = getattr(
+                self.agent_pool, 'has_terminate_tools_requested', None)
+            if peek_terminate is not None and peek_terminate(agent_name) is True:
+                terminated = True
+                break
+
             # MINOR-3 FIX: Reduce polling from 1s to 0.1s for more responsive stop detection
             if approval.event.wait(timeout=0.1):
                 got_response = True
@@ -308,6 +323,13 @@ class ApprovalMixin:
         # Clean up
         with self._lock:
             self.pending.pop(request_id, None)
+
+        if terminated:
+            # User pressed "Terminate Tool": the tool call is cancelled by request, not
+            # judged — approved stays False. The engine's post-dispatch consume (still set,
+            # we only peeked) then replaces the result with the schema-valid [TOOL
+            # TERMINATED] marker.
+            return False, 'Tool terminated by user request'
 
         if parked:
             # The caller's turn is being parked/swapped: the tool call is cancelled, not
