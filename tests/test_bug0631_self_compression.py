@@ -516,3 +516,24 @@ def test_compress_tool_threads_engine_into_compress_context():
         assert mock_cc.call_args.kwargs['engine'] is engine, 'tool must forward the live engine'
         tool.call('{"fraction": 0.5, "mode": "auto"}', agent_instance_name='X')
         assert mock_cc.call_args.kwargs['engine'] is None, 'no engine → inert default (None)'
+
+
+def test_self_compress_prompt_is_distinct_from_compressor_prompt():
+    """SELF_COMPRESS_PROMPT is an INDEPENDENT prompt (a single instruction appended to the
+    KV-cached working view), NOT a variant of COMPRESSION_PROMPT: it must not re-embed the
+    history (no {history_text} / --- START HISTORY --- block) and must point at the context
+    already present. COMPRESSION_PROMPT, by contrast, re-embeds the history."""
+    from agent_cascade.compression.self_compressor import build_self_summarize_instruction
+    from agent_cascade.prompts.dna import COMPRESSION_PROMPT, SELF_COMPRESS_PROMPT
+
+    # Self-compression: the history is already in the caller's KV — no re-embedding.
+    assert '{history_text}' not in SELF_COMPRESS_PROMPT
+    assert 'START HISTORY' not in SELF_COMPRESS_PROMPT
+    # It points at the conversation already in context.
+    assert 'already in your context' in SELF_COMPRESS_PROMPT
+    # The Compressor prompt, by contrast, re-embeds the history.
+    assert '{history_text}' in COMPRESSION_PROMPT
+    # build_self_summarize_instruction yields a single USER message with no history block.
+    msg = build_self_summarize_instruction(want_caption=False)
+    assert msg.role == USER
+    assert 'START HISTORY' not in msg.content

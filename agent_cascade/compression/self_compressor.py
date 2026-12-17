@@ -27,7 +27,6 @@ The primitive is *not* inert — ``_call_llm_with_injection`` overwrites
 reads. The helper snapshots those caches and restores them in a finally, so the fallback path starts
 from exactly the state a toggle-OFF run would see.
 """
-import re
 from typing import Any, List, Tuple
 
 from agent_cascade.compression.agent_invoker import _SUMMARY_PREFIXES, _parse_compression_output
@@ -37,22 +36,16 @@ from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER, Message
 from agent_cascade.log import _AppLoggerProxy
 from agent_cascade.pool.conversation import SPINE_TOC_HEADER
 from agent_cascade.prompts.dna import (CAPTION_INSTRUCTION, COMPRESSION_MARKER,
-                                       COMPRESSION_PROMPT, END_MARKER_INSTRUCTION)
+                                       END_MARKER_INSTRUCTION, SELF_COMPRESS_PROMPT)
 from agent_cascade.utils.thinking_block import strip_thinking_blocks
 from agent_cascade.utils.utils import extract_text_from_message
 
 logger = _AppLoggerProxy()
 
-# The COMPRESSION_PROMPT embeds the history between the START/END HISTORY delimiters. For
-# self-compression the history is already in the agent's KV, so we strip that block and point the
-# instruction at the conversation already present, keeping the summarization rules (and the DRY
-# single source) intact. Derived once at import from COMPRESSION_PROMPT so the rules cannot drift
-# from the Compressor prompt.
-_HISTORY_BLOCK_RE = re.compile(
-    r'--- START HISTORY ---\n.*?--- END HISTORY ---\n\n', re.DOTALL)
-_SELF_COMPRESS_TMPL = _HISTORY_BLOCK_RE.sub(
-    'Summarize the ENTIRE conversation already shown above (it is already in your context).\n\n',
-    COMPRESSION_PROMPT)
+# The self-compression prompt (SELF_COMPRESS_PROMPT, defined in prompts/dna.py) is a single USER
+# instruction appended to the retained working view, which is already in the caller's KV/prefix
+# cache. It is a distinct prompt from COMPRESSION_PROMPT (which re-embeds the history via
+# {history_text}), so it points at the conversation already in context and carries no history block.
 
 
 class SelfCompressionFailed(Exception):
@@ -81,12 +74,13 @@ def _is_spine_toc(msg) -> bool:
 def build_self_summarize_instruction(want_caption: bool) -> Message:
     """Build the single USER instruction message appended to the retained working view.
 
-    Mirrors the Compressor's end-instruction construction (agent_invoker.py:706-707) verbatim so
-    output validation is identical, but carries NO re-embedded history — the history lives in the
-    retained prefix. The ``--- START HISTORY ---`` block from ``COMPRESSION_PROMPT`` is stripped.
+    Uses SELF_COMPRESS_PROMPT (prompts/dna.py) — a distinct prompt from COMPRESSION_PROMPT that
+    points at the conversation already in the caller's KV/prefix cache, carrying NO re-embedded
+    history. Mirrors the Compressor's end-instruction construction (agent_invoker.py:706-707)
+    verbatim so output validation is identical.
     """
     end_instruction = ' ' + END_MARKER_INSTRUCTION + (CAPTION_INSTRUCTION if want_caption else '')
-    content = _SELF_COMPRESS_TMPL.format(end_instruction=end_instruction)
+    content = SELF_COMPRESS_PROMPT.format(end_instruction=end_instruction)
     return Message(role=USER, content=content)
 
 

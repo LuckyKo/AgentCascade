@@ -229,6 +229,22 @@ COMPRESSION_PROMPT = (
     '--- START HISTORY ---\n{history_text}\n--- END HISTORY ---\n\n'
     'Present the summary below.{end_instruction}')
 
+# Self-compression (BUG_0631): a single USER instruction message appended to the retained working
+# view, which is ALREADY in the caller's KV/prefix cache. It is deliberately a DIFFERENT prompt
+# from COMPRESSION_PROMPT, not a derived variant: COMPRESSION_PROMPT re-embeds the history via
+# {history_text}, which would duplicate the cached history and break the byte-alignment the
+# prefix-cache hit depends on. So this prompt points at the conversation already in context and
+# carries no history block. The summarization rules mirror COMPRESSION_PROMPT (keep them in sync).
+SELF_COMPRESS_PROMPT = (
+    'Summarize the ENTIRE conversation already in your context.\n'
+    'Focus strictly on key decisions, important facts, established context, and the current state of tasks.\n'
+    'CRITICAL RULES:\n'
+    '1. Output ONLY the summary — no intro/outro remarks, no meta-commentary, no thinking process.\n'
+    '2. Remain concise but comprehensive enough that future turns can proceed without the original messages.\n'
+    '3. Retain a compacted user requests in the summary.\n'
+    '4. Existing summary is just for reference, focus on summarizing the events after that.\n'
+    'Present the summary below.{end_instruction}')
+
 COMPRESSION_BASELINE_TEMPLATE = (COMPRESSION_MARKER + ' ({header}) ---\n'
                                  '<context_summary>\n'
                                  '{summary}\n'
