@@ -280,6 +280,83 @@ class TestIncremental:
         assert len(search_logs(index_path_for(log_dir), 'grape')) == 1
         assert _row_count(index_path_for(log_dir)) == 1
 
+    def test_append_ranges_multiple_passes_and_rescan_removes_all_old_rows(self, log_dir):
+        """Rowid ranges across interleaved append passes are all deleted on rescan.
+
+        Appending to ``a`` after ``b`` has rows gives ``a`` two disjoint rowid
+        ranges; a later full rescan must delete both old ranges (not just the
+        latest one) so stale entries never linger beside the new content.
+        """
+        a = log_dir / 'a.jsonl'
+        b = log_dir / 'b.jsonl'
+        _write_log(a, [json.dumps(METADATA), _entry('user', 'alpha one')])
+        _write_log(b, [json.dumps(METADATA), _entry('user', 'beta one')])
+        update_index(log_dir, sync=True)
+        _append_log(a, [_entry('user', 'alpha two')])
+        update_index(log_dir, sync=True)
+        _append_log(a, [_entry('user', 'alpha three')])
+        counts = update_index(log_dir, sync=True)
+        assert counts['indexed'] == 1
+        db = index_path_for(log_dir)
+        assert _row_count(db) == 4
+        # Rewrite ``a``: the old two-range row set must be removed completely.
+        _write_log(a, [json.dumps(METADATA), _entry('user', 'alpha fresh')])
+        update_index(log_dir, sync=True)
+        assert _row_count(db) == 2                       # beta one + alpha fresh
+        assert len(search_logs(db, 'alpha three')) == 0
+        assert len(search_logs(db, 'alpha fresh')) == 1
+        assert len(search_logs(db, 'beta one')) == 1
+
+    def test_prune_removes_rows_from_multiple_append_ranges(self, log_dir):
+        """Dead-file prune deletes every tracked range of an appended file."""
+        a = log_dir / 'a.jsonl'
+        b = log_dir / 'b.jsonl'
+        _write_log(a, [json.dumps(METADATA), _entry('user', 'alpha one')])
+        _write_log(b, [json.dumps(METADATA), _entry('user', 'beta one')])
+        update_index(log_dir, sync=True)
+        _append_log(a, [_entry('user', 'alpha two')])
+        update_index(log_dir, sync=True)
+        db = index_path_for(log_dir)
+        assert _row_count(db) == 3
+        a.unlink()
+        pruned = update_index(log_dir, sync=True, prune_dead_files=True)
+        assert pruned['pruned_log_files'] == 1
+        assert _row_count(db) == 1
+        assert len(search_logs(db, 'alpha one')) == 0
+        assert len(search_logs(db, 'alpha two')) == 0
+        assert len(search_logs(db, 'beta one')) == 1
+
+    def test_legacy_db_without_range_tracking_falls_back_and_rebuilds(self, log_dir):
+        """A DB predating ``log_file_ranges``/``log_index_state`` still appends correctly.
+
+        Missing ranges force a full rescan (delete via the scan-based file_path
+        fallback, not a partial append) and then record fresh ranges; no duplicate
+        or missing rows result.
+        """
+        f = log_dir / 'orch.jsonl'
+        _write_log(f, [json.dumps(METADATA), _entry('user', 'alpha')])
+        update_index(log_dir, sync=True)
+        db = index_path_for(log_dir)
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute('DELETE FROM log_file_ranges')
+            con.execute('DELETE FROM log_index_state')
+            con.commit()
+        finally:
+            con.close()
+        _append_log(f, [_entry('user', 'beta')])
+        counts = update_index(log_dir, sync=True)
+        assert counts['rescanned'] == 1
+        assert counts['indexed'] == 2                    # full rescan: alpha + beta
+        assert _row_count(db) == 2
+        assert len(search_logs(db, 'alpha')) == 1
+        assert len(search_logs(db, 'beta')) == 1
+        # Ranges rebuilt: pruning the now-dead file removes every row.
+        f.unlink()
+        pruned = update_index(log_dir, sync=True, prune_dead_files=True)
+        assert pruned['pruned_log_files'] == 1
+        assert _row_count(db) == 0
+
 
 class TestQuery:
 
@@ -358,6 +435,76 @@ class TestQuery:
         assert search_all(db, 'anything', source='memory') == []
         # The log corpus is untouched by the drop and still queries.
         assert len(search_logs(db, 'deploy')) >= 1
+
+
+class TestInstanceFilterPushdown:
+    """The instance filter runs as an FTS5 column filter plus the exact SQL filter.
+
+    Regression guards: pushing it into MATCH must not alter bm25 scores/ranking
+    (the double-NOT form excludes the filter term from scoring), must compose with
+    raw FTS5 expressions, and must fall back to SQL-only for values that tokenize
+    to an empty FTS5 phrase (e.g. punctuation-only instance names).
+    """
+
+    @pytest.fixture
+    def db(self, log_dir):
+        _write_log(log_dir / 'alpha.jsonl', [
+            json.dumps({'metadata': {'instance_name': 'alpha'}}),
+            _entry('user', 'quantum alpha alpha', ts='2026-01-01T00:00:00'),
+            _entry('user', 'quantum', ts='2026-01-01T00:00:01'),
+        ])
+        _write_log(log_dir / 'beta.jsonl', [
+            json.dumps({'metadata': {'instance_name': 'beta'}}),
+            _entry('user', 'quantum beta', ts='2026-01-01T00:00:00'),
+        ])
+        update_index(log_dir, sync=True)
+        return index_path_for(log_dir)
+
+    def test_instance_filter_preserves_bm25_scores(self, db):
+        all_hits = search_logs(db, 'quantum')
+        unfiltered_scores = {(h.file_path, h.line_no): h.score
+                             for h in all_hits if h.name == 'alpha'}
+        filtered = search_logs(db, 'quantum', instance='alpha')
+        assert len(filtered) == 2
+        assert all(h.name == 'alpha' for h in filtered)
+        for h in filtered:
+            assert h.score == pytest.approx(unfiltered_scores[(h.file_path, h.line_no)])
+
+    def test_instance_filter_composes_with_raw_or_query(self, db):
+        hits = search_logs(db, 'quantum OR beta', instance='beta')
+        assert len(hits) == 1 and hits[0].name == 'beta'
+        alpha_hits = search_logs(db, 'quantum OR beta', instance='alpha')
+        assert len(alpha_hits) == 2
+        assert all(h.name == 'alpha' for h in alpha_hits)
+
+    def test_punctuation_only_instance_falls_back_to_sql_filter(self, log_dir):
+        _write_log(log_dir / 'dash.jsonl', [
+            json.dumps({'metadata': {'instance_name': '---'}}),
+            _entry('user', 'needle in haystack'),
+        ])
+        update_index(log_dir, sync=True)
+        db = index_path_for(log_dir)
+        hits = search_logs(db, 'needle', instance='---')
+        assert len(hits) == 1 and hits[0].name == '---'
+
+    def test_instance_names_with_punctuation_and_quotes_filter_exactly(self, log_dir):
+        names = ['ACMainDev', 'a-b', 'a_b', 'x"y']
+        for i, name in enumerate(names):
+            _write_log(log_dir / f'inst{i}.jsonl', [
+                json.dumps({'metadata': {'instance_name': name}}),
+                _entry('user', f'needle for {name}'),
+            ])
+        update_index(log_dir, sync=True)
+        db = index_path_for(log_dir)
+        for name in names:
+            hits = search_logs(db, 'needle', instance=name)
+            assert [h.name for h in hits] == [name]
+
+    def test_instance_filter_composes_with_raw_not_query(self, db):
+        # 'beta' appears only in the beta instance's row (+ its instance_name).
+        hits = search_logs(db, 'quantum NOT beta', instance='alpha')
+        assert len(hits) == 2 and all(h.name == 'alpha' for h in hits)
+        assert search_logs(db, 'quantum NOT beta', instance='beta') == []
 
 
 class TestMetacharQueries:

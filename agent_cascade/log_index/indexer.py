@@ -81,6 +81,43 @@ CREATE TABLE IF NOT EXISTS log_index_meta(
 );
 """
 
+# Rowid ranges of each indexed log file: a JSON array of ``[first, last]`` pairs
+# covering the rows inserted from that file (one range per append pass, adjacent
+# ranges merged). file_path is UNINDEXED in the FTS5 table, so deleting by it
+# would scan every row; deleting by these rowid ranges is O(rows in the file).
+# A missing row means a DB predating this table: deletes fall back to the
+# scan-based file_path DELETE and an append is forced through a full rescan so
+# the ranges get rebuilt.
+_LOG_RANGES_DDL = """
+CREATE TABLE IF NOT EXISTS log_file_ranges(
+  file_path TEXT PRIMARY KEY,
+  ranges TEXT NOT NULL
+);
+"""
+
+# Small key/value store for indexer cursors. ``next_rowid`` is a strictly
+# monotonic log_entries rowid allocator: explicit rowids ensure that even after
+# size-cap eviction removes high rowids, a new insert never reuses a rowid that
+# a stored range still references (which would make a later range delete hit an
+# unrelated file's rows).
+_LOG_STATE_DDL = """
+CREATE TABLE IF NOT EXISTS log_index_state(
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+"""
+
+#: State key for the monotonic log_entries rowid allocator.
+_NEXT_ROWID_KEY = 'next_rowid'
+
+#: Bounded process-wide cache of resolved log pointers per session manifest,
+#: keyed by (manifest path, mtime_ns, size, inode, log_dir). Avoids re-reading
+#: and JSON-parsing every manifest (including its embedded ``stack_state``
+#: snapshot) on each search/update pass while the manifest is unchanged.
+_MANIFEST_CACHE_LOCK = threading.Lock()
+_MANIFEST_CACHE: dict[tuple, tuple[str, ...]] = {}
+_MANIFEST_CACHE_MAX = 1024
+
 # Knowledge corpus (memories + skills). Regular FTS5 so DELETE-by-path works.
 _KNOWLEDGE_DDL = """
 CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_entries USING fts5(
@@ -122,6 +159,43 @@ def is_fts5_available() -> bool:
 def index_path_for(log_dir: Path) -> Path:
     """Return the index DB path for ``log_dir`` (the DB lives inside the log dir)."""
     return Path(log_dir) / DEFAULT_DB_NAME
+
+
+def _manifest_log_pointers(manifest_path: Path, log_dir: Path) -> tuple[str, ...]:
+    """Resolved log pointers from one session manifest, cached by stat identity.
+
+    Returns the manifest's ``active_log_path`` plus every ``chapter_log_paths``
+    entry, resolved against ``log_dir`` (empty pointers dropped). The cache key
+    includes the manifest's stat identity so an atomic manifest rewrite (new
+    inode/mtime) misses the cache immediately; unreadable/corrupt manifests are
+    not cached so a transient failure is retried next pass.
+    """
+    try:
+        st = os.stat(manifest_path)
+    except OSError:
+        return ()
+    key = (os.path.normcase(str(manifest_path)), st.st_mtime_ns, st.st_size,
+           st.st_ino, os.path.normcase(str(log_dir)))
+    with _MANIFEST_CACHE_LOCK:
+        cached = _MANIFEST_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    from agent_cascade.session_file import (
+        load_session_file, resolve_active_log_path, resolve_log_pointer,
+    )
+    sf = load_session_file(manifest_path)
+    if sf is None:
+        return ()
+    pointers = [resolve_active_log_path(sf, log_dir)]
+    pointers += [resolve_log_pointer(cp, log_dir)
+                 for cp in (sf.chapter_log_paths or [])]
+    result = tuple(p for p in pointers if p)
+    with _MANIFEST_CACHE_LOCK:
+        if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX:
+            _MANIFEST_CACHE.pop(next(iter(_MANIFEST_CACHE)), None)
+        _MANIFEST_CACHE[key] = result
+    return result
 
 
 def _to_text(value) -> str:
@@ -272,7 +346,8 @@ class LogIndexer:
             # WAL lets readers query while a writer commits; persistent per-DB, so
             # re-setting it on every connection is idempotent and safe.
             con.execute('PRAGMA journal_mode=WAL')
-            con.executescript(_LOG_DDL + _LOG_META_DDL + _KNOWLEDGE_DDL + _KNOWLEDGE_META_DDL)
+            con.executescript(_LOG_DDL + _LOG_META_DDL + _LOG_RANGES_DDL
+                              + _LOG_STATE_DDL + _KNOWLEDGE_DDL + _KNOWLEDGE_META_DDL)
             # Backfill indexed_bytes on DBs created before the column existed
             # (CREATE TABLE IF NOT EXISTS leaves an existing table untouched). A
             # NULL value means the byte cursor is unknown and forces a full
@@ -317,12 +392,13 @@ class LogIndexer:
                     if full:
                         con.execute('DELETE FROM log_index_meta')
                         con.execute('DELETE FROM knowledge_meta')
-                    log_counts = self._index_logs(con)
+                    log_counts, live_log_paths = self._index_logs(con)
                     if include_knowledge:
-                        knowledge_counts = self._index_knowledge(con)
+                        knowledge_counts, live_knowledge_paths = self._index_knowledge(con)
                     else:
                         knowledge_counts = {'indexed': 0, 'skipped': 0, 'partial': False,
                                             'files_total': 0, 'files_done': 0}
+                        live_knowledge_paths = None
                     con.commit()
                 except Exception:
                     # Derived index: dropping the whole (uncommitted) pass loses
@@ -345,6 +421,8 @@ class LogIndexer:
                         prune_dead_files=self.prune_dead_files,
                         max_db_mb=self.max_db_mb,
                         scanned_knowledge=include_knowledge,
+                        live_log_paths=live_log_paths,
+                        live_knowledge_paths=live_knowledge_paths,
                     )
                     con.commit()
                 except Exception as e:  # noqa: BLE001 — best-effort; never undo the append
@@ -393,9 +471,15 @@ class LogIndexer:
     #: on-disk file may not shrink (no VACUUM), so this bounds the work rather
     #: than trusting the size test alone to terminate the loop.
     _PRUNE_MAX_ITER = 20
+    #: Files per batched DELETE statement during dead-file prune. Keeps bind
+    #: variables well under SQLite's default 999-parameter limit while turning
+    #: N scans of the UNINDEXED file_path column into one scan per chunk.
+    _PRUNE_DELETE_CHUNK = 500
 
     def _prune_stale(self, con: sqlite3.Connection, *, prune_dead_files: bool,
-                     max_db_mb: int, scanned_knowledge: bool) -> dict[str, int]:
+                     max_db_mb: int, scanned_knowledge: bool,
+                     live_log_paths: set[str] | None = None,
+                     live_knowledge_paths: set[str] | None = None) -> dict[str, int]:
         """One best-effort retention pass. Returns counts of removed rows/files.
 
         Two independent behaviours, both opt-in via arguments (the indexer stays
@@ -406,7 +490,11 @@ class LogIndexer:
           file's meta cursor row so a reappearing file re-scans from scratch.
           Operates on the ``*_meta`` tables (the single source of truth for what
           is indexed), NOT a re-glob of the filesystem — a glob would miss exactly
-          the deleted files we want to drop. Knowledge is pruned only when this
+          the deleted files we want to drop. ``live_*_paths`` are the paths the
+          index pass already confirmed present; meta entries in those sets skip
+          the duplicate ``Path.exists()`` stat, while every other entry still
+          gets the filesystem check (so a still-on-disk file whose manifest was
+          removed is conservatively kept). Knowledge is pruned only when this
           pass actually scanned it, so a log-only search never drops coverage it
           could not re-index.
         * **(C) size cap** — when ``max_db_mb > 0``, evict oldest-by-timestamp
@@ -426,25 +514,33 @@ class LogIndexer:
 
         # (A) dead-file prune — meta tables are the source of truth.
         if prune_dead_files:
+            dead_logs: list[str] = []
             for (fp,) in con.execute('SELECT file_path FROM log_index_meta'):
+                if live_log_paths is not None and fp in live_log_paths:
+                    continue
                 try:
                     gone = not Path(fp).exists()
                 except OSError:
                     gone = False  # cannot confirm → conservatively KEEP (transient FS)
                 if gone:
-                    con.execute('DELETE FROM log_entries WHERE file_path = ?', (fp,))
-                    con.execute('DELETE FROM log_index_meta WHERE file_path = ?', (fp,))
-                    stats['pruned_log_files'] += 1
+                    dead_logs.append(fp)
+            if dead_logs:
+                self._delete_log_files(con, dead_logs)
+                stats['pruned_log_files'] += len(dead_logs)
             if scanned_knowledge:
+                dead_knowledge: list[str] = []
                 for (kp,) in con.execute('SELECT path FROM knowledge_meta'):
+                    if live_knowledge_paths is not None and kp in live_knowledge_paths:
+                        continue
                     try:
                         gone = not Path(kp).exists()
                     except OSError:
                         gone = False
                     if gone:
-                        con.execute('DELETE FROM knowledge_entries WHERE path = ?', (kp,))
-                        con.execute('DELETE FROM knowledge_meta WHERE path = ?', (kp,))
-                        stats['pruned_knowledge_files'] += 1
+                        dead_knowledge.append(kp)
+                if dead_knowledge:
+                    self._delete_knowledge_files(con, dead_knowledge)
+                    stats['pruned_knowledge_files'] += len(dead_knowledge)
 
         # (C) size cap (opt-in; 0 = disabled). NEVER touches meta → permanent.
         if max_db_mb and max_db_mb > 0:
@@ -487,6 +583,123 @@ class LogIndexer:
 
         return stats
 
+    @staticmethod
+    def _parse_ranges(raw: str | None) -> list[tuple[int, int]] | None:
+        """Decode a stored ``log_file_ranges.ranges`` JSON value; None if absent/corrupt."""
+        if raw is None:
+            return None
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(data, list):
+            return None
+        ranges: list[tuple[int, int]] = []
+        for item in data:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                return None
+            try:
+                first, last = int(item[0]), int(item[1])
+            except (TypeError, ValueError):
+                return None
+            if last < first:
+                return None
+            ranges.append((first, last))
+        return ranges
+
+    @staticmethod
+    def _encode_ranges(ranges: list[tuple[int, int]]) -> str:
+        """Encode rowid ranges as the JSON array stored in ``log_file_ranges``."""
+        return json.dumps([[int(first), int(last)] for first, last in ranges])
+
+    @staticmethod
+    def _delete_log_rows_by_ranges(con: sqlite3.Connection,
+                                   ranges: list[tuple[int, int]]) -> None:
+        """Delete indexed log rows by rowid range (fast despite UNINDEXED file_path)."""
+        for first, last in ranges:
+            con.execute('DELETE FROM log_entries WHERE rowid BETWEEN ? AND ?',
+                        (first, last))
+
+    def _set_log_ranges(self, con: sqlite3.Connection, file_path: str,
+                        ranges: list[tuple[int, int]]) -> None:
+        """Persist the rowid ranges tracked for one log file."""
+        con.execute(
+            'INSERT INTO log_file_ranges (file_path, ranges) VALUES (?, ?) '
+            'ON CONFLICT(file_path) DO UPDATE SET ranges=excluded.ranges',
+            (file_path, self._encode_ranges(ranges)))
+
+    def _initial_next_rowid(self, con: sqlite3.Connection) -> int:
+        """Compute a safe first rowid when the allocator state row is absent.
+
+        Takes the max of the live table's MAX(rowid) and every stored range end,
+        so an evicted high rowid still referenced by a range is never reused.
+        """
+        max_rowid = con.execute(
+            'SELECT COALESCE(MAX(rowid), 0) FROM log_entries').fetchone()[0] or 0
+        for (raw,) in con.execute('SELECT ranges FROM log_file_ranges'):
+            for _, last in (self._parse_ranges(raw) or ()):
+                if last > max_rowid:
+                    max_rowid = last
+        return int(max_rowid) + 1
+
+    def _allocate_log_rowids(self, con: sqlite3.Connection, count: int) -> int:
+        """Reserve ``count`` contiguous explicit rowids; returns the first one."""
+        row = con.execute('SELECT value FROM log_index_state WHERE key = ?',
+                          (_NEXT_ROWID_KEY,)).fetchone()
+        try:
+            start = int(row[0]) if row is not None and row[0] is not None else None
+        except (TypeError, ValueError):
+            start = None
+        if start is None:
+            start = self._initial_next_rowid(con)
+        con.execute(
+            'INSERT INTO log_index_state (key, value) VALUES (?, ?) '
+            'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+            (_NEXT_ROWID_KEY, str(start + count)))
+        return start
+
+    def _delete_log_files(self, con: sqlite3.Connection, paths: list[str]) -> None:
+        """Delete complete log files (rows, ranges, meta), batched by chunk.
+
+        Files with tracked rowid ranges delete by range; untracked/legacy files
+        fall back to a chunked ``WHERE file_path IN (...)`` scan.
+        """
+        for offset in range(0, len(paths), self._PRUNE_DELETE_CHUNK):
+            chunk = paths[offset:offset + self._PRUNE_DELETE_CHUNK]
+            placeholders = ','.join('?' * len(chunk))
+            tracked = dict(con.execute(
+                f'SELECT file_path, ranges FROM log_file_ranges '
+                f'WHERE file_path IN ({placeholders})', chunk).fetchall())
+            fallback: list[str] = []
+            for fp in chunk:
+                if fp not in tracked:
+                    fallback.append(fp)
+                    continue
+                ranges = self._parse_ranges(tracked[fp])
+                if ranges is None:
+                    fallback.append(fp)
+                elif ranges:
+                    self._delete_log_rows_by_ranges(con, ranges)
+            if fallback:
+                fph = ','.join('?' * len(fallback))
+                con.execute(f'DELETE FROM log_entries WHERE file_path IN ({fph})',
+                            fallback)
+            con.execute(f'DELETE FROM log_file_ranges WHERE file_path IN ({placeholders})',
+                        chunk)
+            con.execute(f'DELETE FROM log_index_meta WHERE file_path IN ({placeholders})',
+                        chunk)
+
+    def _delete_knowledge_files(self, con: sqlite3.Connection,
+                                paths: list[str]) -> None:
+        """Delete complete knowledge files (rows + meta), batched by chunk."""
+        for offset in range(0, len(paths), self._PRUNE_DELETE_CHUNK):
+            chunk = paths[offset:offset + self._PRUNE_DELETE_CHUNK]
+            placeholders = ','.join('?' * len(chunk))
+            con.execute(f'DELETE FROM knowledge_entries WHERE path IN ({placeholders})',
+                        chunk)
+            con.execute(f'DELETE FROM knowledge_meta WHERE path IN ({placeholders})',
+                        chunk)
+
     def _db_size_bytes(self) -> int:
         """On-disk footprint = main DB + WAL.
 
@@ -510,8 +723,13 @@ class LogIndexer:
     #: the larger, append-heavy one.
     _LOG_TIME_BUDGET_S = 30.0
 
-    def _index_logs(self, con: sqlite3.Connection) -> dict[str, int | bool]:
-        """Index the session logs and update ``log_entries``. Returns log counts.
+    def _index_logs(self, con: sqlite3.Connection) -> tuple[dict[str, int | bool], set[str]]:
+        """Index the session logs and update ``log_entries``.
+
+        Returns ``(counts, live_paths)``. ``live_paths`` are the log files this
+        pass confirmed present on disk; ``_prune_stale`` uses them to skip its
+        duplicate per-meta ``Path.exists()`` check for those files (meta entries
+        outside the set still get the filesystem check).
 
         The file set comes from ``_enumerate_log_files``: the session-file manifests'
         ``active_log_path`` + ``chapter_log_paths``, resolved against ``log_dir``. A
@@ -523,12 +741,15 @@ class LogIndexer:
         counts: dict[str, int | bool] = {'indexed': 0, 'skipped': 0,
                                          'rescanned': 0, 'errors': 0, 'partial': False,
                                          'files_total': 0, 'files_done': 0}
+        live_paths: set[str] = set()
         if not self.log_dir.is_dir():
-            return counts
+            return counts, live_paths
 
         meta = {row[0]: (row[1], row[2], row[3], row[4], row[5]) for row in
                 con.execute('SELECT file_path, mtime_ns, size, inode, indexed_lines, '
                             'indexed_bytes FROM log_index_meta')}
+        ranges_raw = {row[0]: row[1] for row in
+                      con.execute('SELECT file_path, ranges FROM log_file_ranges')}
 
         # Materialize once so files_total and files_done are derived from the same
         # enumerated set: files_done counts every file the loop reached (before a
@@ -545,8 +766,10 @@ class LogIndexer:
             if not file_path.is_file():
                 continue
             key = str(file_path)
+            live_paths.add(key)
             try:
-                counts_per_file = self._index_one_log(con, key, file_path, meta.get(key))
+                counts_per_file = self._index_one_log(
+                    con, key, file_path, meta.get(key), ranges_raw.get(key))
             except Exception as e:  # noqa: BLE001 — a single bad file must not abort the pass
                 counts['errors'] += 1
                 logger.debug('[LOG_INDEX] Failed to index %s: %s', file_path, e)
@@ -555,7 +778,7 @@ class LogIndexer:
             counts['skipped'] += counts_per_file['skipped']
             counts['rescanned'] += counts_per_file['rescanned']
 
-        return counts
+        return counts, live_paths
 
     def _enumerate_log_files(self) -> list[Path]:
         """Enumerate the log files to index for one pass (BUG_0473 P4, manifest-only per BUG_0476).
@@ -574,10 +797,7 @@ class LogIndexer:
         resolve to a present file are still returned (the caller's ``is_file`` check
         skips them) — a missing referenced log is a no-op, not an error.
         """
-        from agent_cascade.session_file import (
-            load_session_file, resolve_active_log_path, resolve_log_pointer,
-            session_files_dir_for_log_dir,
-        )
+        from agent_cascade.session_file import session_files_dir_for_log_dir
         sessions_dir = session_files_dir_for_log_dir(self.log_dir)
         manifests = sorted(sessions_dir.glob('*.session.json')) if sessions_dir.is_dir() else []
         if not manifests:
@@ -586,15 +806,7 @@ class LogIndexer:
         files: list[Path] = []
         seen: set[str] = set()
         for manifest_path in manifests:
-            sf = load_session_file(manifest_path)
-            if sf is None:
-                continue
-            pointers = [resolve_active_log_path(sf, self.log_dir)]
-            pointers += [resolve_log_pointer(cp, self.log_dir)
-                         for cp in (sf.chapter_log_paths or [])]
-            for ptr in pointers:
-                if not ptr:
-                    continue
+            for ptr in _manifest_log_pointers(manifest_path, self.log_dir):
                 norm = os.path.normcase(ptr)
                 if norm in seen:               # active also listed as a chapter, etc.
                     continue
@@ -603,19 +815,22 @@ class LogIndexer:
         return files
 
     def _index_one_log(self, con: sqlite3.Connection, key: str, file_path: Path,
-                       old) -> dict[str, int]:
+                       old, old_ranges_raw: str | None = None) -> dict[str, int]:
         """Index one log file. ``old`` is the stored meta tuple or None.
 
         Fast path (unchanged mtime/size/inode) consumes zero work. Append path
-        (same inode, strictly larger size, known byte cursor) seeks straight to
-        the stored ``indexed_bytes`` offset and indexes only the new tail, so the
-        already-indexed prefix is never read, decoded, split, or looped again.
-        Otherwise (first sight / shrink / inode change / full / a NULL cursor
-        from a DB that predates ``indexed_bytes``) the file is DELETEd and fully
-        re-indexed — this is what makes compaction (atomic temp + ``os.replace``
-        → new inode) correct. All writes run inside a SAVEPOINT so a mid-file
-        failure rolls back just this file (the caller swallows the error and the
-        next pass retries it); the enclosing pass does the single COMMIT.
+        (same inode, strictly larger size, known byte cursor, tracked rowid
+        ranges) seeks straight to the stored ``indexed_bytes`` offset and indexes
+        only the new tail, so the already-indexed prefix is never read, decoded,
+        split, or looped again. Otherwise (first sight / shrink / inode change /
+        full / a NULL cursor from a DB that predates ``indexed_bytes`` / a file
+        without tracked rowid ranges) the file is DELETEd and fully re-indexed —
+        this is what makes compaction (atomic temp + ``os.replace`` → new inode)
+        correct. Deletes go by stored rowid ranges when available, else fall back
+        to scanning the UNINDEXED ``file_path`` column. All writes run inside a
+        SAVEPOINT so a mid-file failure rolls back just this file (the caller
+        swallows the error and the next pass retries it); the enclosing pass does
+        the single COMMIT.
 
         ``old`` layout: (mtime_ns, size, inode, indexed_lines, indexed_bytes).
         """
@@ -625,11 +840,13 @@ class LogIndexer:
         if old is not None and (old[0], old[1], old[2]) == (mtime_ns, size, inode):
             return {'indexed': 0, 'skipped': 0, 'rescanned': 0}
 
-        # Append is only safe when the file grew at the same inode AND we have a
-        # known byte cursor. A NULL indexed_bytes (a row from before the column
-        # existed) cannot seek, so it falls through to the full re-scan below.
+        old_ranges = self._parse_ranges(old_ranges_raw)
+        # Append is only safe when the file grew at the same inode, we have a
+        # known byte cursor, and the existing rows' rowid ranges are tracked.
+        # Missing cursor/ranges fall through to the full re-scan below so the
+        # cursors/ranges get rebuilt from scratch.
         can_append = (old is not None and size > old[1] and inode == old[2]
-                      and old[4] is not None)
+                      and old[4] is not None and old_ranges is not None)
 
         con.execute('SAVEPOINT fp')
         try:
@@ -647,7 +864,10 @@ class LogIndexer:
             else:
                 rescanned = 1 if old is not None else 0
                 base_lines, base_bytes = 0, 0
-                con.execute('DELETE FROM log_entries WHERE file_path = ?', (key,))
+                if old_ranges is not None:
+                    self._delete_log_rows_by_ranges(con, old_ranges)
+                else:
+                    con.execute('DELETE FROM log_entries WHERE file_path = ?', (key,))
                 raw = file_path.read_bytes()
                 head = raw.split(b'\n', 1)[0] if raw else b''
                 tail = raw
@@ -683,12 +903,25 @@ class LogIndexer:
                 rows.append((inst, ts, role, content, reasoning, key, line_no))
                 indexed += 1
 
+            new_ranges: list[tuple[int, int]] = []
             if rows:
+                first_rowid = self._allocate_log_rowids(con, len(rows))
+                last_rowid = first_rowid + len(rows) - 1
                 con.executemany(
                     'INSERT INTO log_entries '
-                    '(instance_name, timestamp, role, content, reasoning_content, '
-                    'file_path, line_no) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                    rows)
+                    '(rowid, instance_name, timestamp, role, content, reasoning_content, '
+                    'file_path, line_no) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    ((first_rowid + i, *row) for i, row in enumerate(rows)))
+                if can_append and old_ranges and old_ranges[-1][1] + 1 == first_rowid:
+                    new_ranges = list(old_ranges)
+                    new_ranges[-1] = (old_ranges[-1][0], last_rowid)
+                elif can_append:
+                    new_ranges = list(old_ranges) + [(first_rowid, last_rowid)]
+                else:
+                    new_ranges = [(first_rowid, last_rowid)]
+            elif can_append:
+                new_ranges = list(old_ranges)
+            self._set_log_ranges(con, key, new_ranges)
             con.execute(
                 'INSERT INTO log_index_meta (file_path, mtime_ns, size, inode, '
                 'indexed_lines, indexed_bytes) VALUES (?, ?, ?, ?, ?, ?) '
@@ -770,11 +1003,13 @@ class LogIndexer:
     #: tool call responsive; remaining files are picked up on the next search.
     _KNOWLEDGE_TIME_BUDGET_S = 5.0
 
-    def _index_knowledge(self, con: sqlite3.Connection) -> dict[str, int | bool]:
-        """Index memory-vault Markdown and global SKILL.md files. Returns counts.
+    def _index_knowledge(self, con: sqlite3.Connection) -> tuple[dict[str, int | bool], set[str]]:
+        """Index memory-vault Markdown and global SKILL.md files.
 
-        ``partial`` is True when the time budget was hit and remaining files
-        are deferred to the next pass.
+        Returns ``(counts, live_paths)`` where ``live_paths`` are the files this
+        pass confirmed present on disk (used by ``_prune_stale`` to skip its
+        duplicate ``Path.exists()`` checks). ``partial`` is True when the time
+        budget was hit and remaining files are deferred to the next pass.
         """
         import time as _time
         # Materialize the lazy generator once so files_total and files_done are
@@ -783,6 +1018,7 @@ class LogIndexer:
         files = list(self._knowledge_files())
         counts: dict[str, int | bool] = {'indexed': 0, 'skipped': 0, 'partial': False,
                                          'files_total': len(files), 'files_done': 0}
+        live_paths: set[str] = set()
         meta = {row[0]: (row[1], row[2]) for row in
                 con.execute('SELECT path, mtime_ns, size FROM knowledge_meta')}
         deadline = _time.monotonic() + self._KNOWLEDGE_TIME_BUDGET_S
@@ -798,6 +1034,7 @@ class LogIndexer:
             except OSError:
                 counts['skipped'] += 1
                 continue
+            live_paths.add(key)
             old = meta.get(key)
             if old is not None and (old[0], old[1]) == (st.st_mtime_ns, st.st_size):
                 continue  # unchanged
@@ -820,7 +1057,7 @@ class LogIndexer:
                 (key, st.st_mtime_ns, st.st_size))
             counts['indexed'] += 1
 
-        return counts
+        return counts, live_paths
 
     def _knowledge_files(self):
         """Yield ``(path, kind, name)`` for every knowledge file to scan.

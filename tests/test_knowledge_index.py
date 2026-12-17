@@ -188,6 +188,27 @@ class TestSourceFilterAndInterleave:
     def test_source_memory(self, db):
         assert [h.source for h in search_knowledge(db, 'flux', source='memory')] == ['memory']
 
+    def test_source_filter_preserves_bm25_scores(self, db):
+        all_hits = search_knowledge(db, 'flux')
+        memory_scores = {h.file_path: h.score for h in all_hits if h.source == 'memory'}
+        filtered = search_knowledge(db, 'flux', source='memory')
+        assert filtered and all(h.source == 'memory' for h in filtered)
+        for h in filtered:
+            assert h.score == pytest.approx(memory_scores[h.file_path])
+
+    def test_search_all_reuses_one_read_connection(self, db, monkeypatch):
+        import agent_cascade.log_index.search as search_mod
+        calls = []
+        orig = search_mod._connect_read
+
+        def counted(path):
+            calls.append(path)
+            return orig(path)
+
+        monkeypatch.setattr(search_mod, '_connect_read', counted)
+        search_all(db, 'flux')
+        assert len(calls) == 1
+
     def test_source_skill(self, db):
         assert [h.source for h in search_knowledge(db, 'flux', source='skill')] == ['skill']
 

@@ -144,3 +144,38 @@ def test_dedupes_duplicate_pointers(tmp_path):
     assert counts['log_files_total'] == 1                        # 3 refs → 1 deduped file
     assert counts['indexed'] == 1                                # one entry, indexed once
     assert _markers_found(index_path_for(log_dir), 'shared') == {'shared': True}
+
+
+def test_manifest_pointer_cache_invalidates_on_rewrite(tmp_path):
+    """Rewriting a manifest (same session id, same-size payload) is picked up.
+
+    The manifest-pointer cache is keyed by stat identity, so the atomic rewrite
+    changes inode/mtime and the newly referenced log is indexed next pass.
+    """
+    log_dir = tmp_path / 'logs'
+    first = _log(log_dir, 'first.jsonl', 'alpha')
+    second = _log(log_dir, 'second.jsonl', 'bravo')
+    _session(log_dir, session_id='sid1', active=str(first))
+    db = index_path_for(log_dir)
+    update_index(log_dir, sync=True)
+    assert _markers_found(db, 'alpha', 'bravo') == {'alpha': True, 'bravo': False}
+
+    _session(log_dir, session_id='sid1', active=str(second))
+    update_index(log_dir, sync=True)
+    assert _markers_found(db, 'bravo') == {'bravo': True}
+
+
+def test_prune_keeps_still_on_disk_file_after_manifest_removed(tmp_path):
+    """The prune optimization only skips stats for files the pass saw; a log
+    whose manifest disappeared but whose file still exists is still kept."""
+    log_dir = tmp_path / 'logs'
+    active = _log(log_dir, 'sid1.jsonl', 'hotel')
+    manifest = _session(log_dir, session_id='sid1', active=str(active))
+    db = index_path_for(log_dir)
+    update_index(log_dir, sync=True)
+    assert _markers_found(db, 'hotel') == {'hotel': True}
+
+    manifest.unlink()
+    counts = update_index(log_dir, sync=True, prune_dead_files=True)
+    assert counts['pruned_log_files'] == 0
+    assert _markers_found(db, 'hotel') == {'hotel': True}

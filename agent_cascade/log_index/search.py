@@ -35,6 +35,11 @@ _MAX_LIMIT = 200
 #: to FTS5, so only the uppercase keywords are treated as operators.
 _RAW_QUERY_RE = re.compile(r'[\(\)\*"]|\b(?:AND|OR|NOT)\b')
 
+#: Unescaped alphanumeric token characters (excluding ``_``, which unicode61
+#: treats as a separator by default). A filter value with none of these would
+#: tokenize to an empty FTS5 phrase, so pushdown falls back to SQL-only.
+_FTS_TOKEN_CHAR_RE = re.compile(r'[^\W_]', re.UNICODE)
+
 
 class SearchError(Exception):
     """Raised when an index query fails (bad MATCH syntax, missing FTS5, etc.)."""
@@ -91,22 +96,65 @@ def _prepare_fts_query(query: str) -> str:
     return ' '.join('"{}"'.format(tok.replace('"', '""')) for tok in query.split())
 
 
+def _fts_column_filter(column: str, value: str) -> str | None:
+    """Return an FTS5 column-filter phrase for ``value``, or None if unsafe.
+
+    The value is quoted so FTS5 tokenizes it with the same unicode61 tokenizer as
+    the indexed column. A value with no token characters would produce an empty
+    phrase (matching nothing) and could exclude rows the exact SQL filter keeps,
+    so callers fall back to SQL-only filtering for such values.
+    """
+    if not value or any(ord(ch) < 32 for ch in value):
+        return None
+    if not _FTS_TOKEN_CHAR_RE.search(value):
+        return None
+    return '{} : "{}"'.format(column, value.replace('"', '""'))
+
+
+def _match_with_column_filter(base_query: str, column: str | None,
+                              value: str | None) -> str:
+    """Restrict an FTS5 MATCH to rows whose ``column`` equals ``value``.
+
+    Uses ``q NOT (q NOT column : "value")`` instead of ``q AND column : "value"``:
+    the AND form adds the filter phrase to the bm25 term list, so occurrences of
+    the filter value in other columns shift scores and ranking. The double-NOT
+    form filters to the same set while bm25 scores only the caller's query.
+    """
+    if not column or not value:
+        return base_query
+    clause = _fts_column_filter(column, value)
+    if clause is None:
+        return base_query
+    return f'({base_query}) NOT (({base_query}) NOT {clause})'
+
+
 def _connect_read(db_path: Path) -> sqlite3.Connection:
     """Open a read connection. Caller closes it. Raises ``sqlite3.Error`` on failure."""
     con = sqlite3.connect(str(db_path))
     try:
         con.execute('PRAGMA busy_timeout=5000')
-        # WAL lets readers run concurrently with a writer. Persistent per-DB, so
-        # setting it here is idempotent and matches the writer.
-        con.execute('PRAGMA journal_mode=WAL')
+        # WAL mode is persistent per-DB and set once by the writer's connection;
+        # read connections do not issue the write-mode pragma on every query.
     except sqlite3.Error:
         con.close()
         raise
     return con
 
 
+def _execute_rows(con: sqlite3.Connection, sql: str, params: tuple) -> list[tuple]:
+    """Run one hit query, mapping ``no such table`` to empty and errors to SearchError."""
+    try:
+        return con.execute(sql, params).fetchall()
+    except sqlite3.OperationalError as e:
+        if 'no such table' in str(e).lower():
+            return []
+        raise SearchError(str(e)) from e
+    except sqlite3.Error as e:
+        raise SearchError(str(e)) from e
+
+
 def _run(db_path: Path, sql: str, params: tuple) -> list[tuple]:
-    """Execute a hit-query; translate an OperationalError into a SearchError.
+    """Execute a hit-query; translate SQLite errors into a SearchError.
 
     Returns raw ``fetchall()`` tuples; callers convert them to :class:`SearchHit`.
 
@@ -122,8 +170,7 @@ def _run(db_path: Path, sql: str, params: tuple) -> list[tuple]:
     con = None
     try:
         con = _connect_read(db_path)
-        rows = con.execute(sql, params).fetchall()
-        return rows
+        return _execute_rows(con, sql, params)
     except sqlite3.OperationalError as e:
         if 'no such table' in str(e).lower():
             return []
@@ -133,6 +180,57 @@ def _run(db_path: Path, sql: str, params: tuple) -> list[tuple]:
     finally:
         if con is not None:
             con.close()
+
+
+def _log_query_parts(query: str, instance: str | None, role: str | None,
+                     limit: int) -> tuple[str, tuple]:
+    """Build the log-corpus SQL and params for one search."""
+    base = _prepare_fts_query(query)
+    match = _match_with_column_filter(base, 'instance_name', instance)
+    sql = ('SELECT instance_name, timestamp, role, file_path, line_no, '
+           'bm25(log_entries) AS score, '
+           "snippet(log_entries, 3, '[', ']', ' … ', 16) "
+           'FROM log_entries WHERE log_entries MATCH ?')
+    params: list = [match]
+    if instance:
+        sql += ' AND instance_name = ?'
+        params.append(instance)
+    if role:
+        sql += ' AND role = ?'
+        params.append(role)
+    sql += ' ORDER BY score LIMIT ?'
+    params.append(limit)
+    return sql, tuple(params)
+
+
+def _knowledge_query_parts(query: str, source: str | None,
+                           limit: int) -> tuple[str, tuple]:
+    """Build the knowledge-corpus SQL and params for one search."""
+    base = _prepare_fts_query(query)
+    pushed_source = source if source in ('memory', 'skill') else None
+    match = _match_with_column_filter(base, 'type', pushed_source)
+    sql = ('SELECT name, type, path, bm25(knowledge_entries) AS score, '
+           "snippet(knowledge_entries, 3, '[', ']', ' … ', 16) "
+           'FROM knowledge_entries WHERE knowledge_entries MATCH ?')
+    params: list = [match]
+    if pushed_source:
+        sql += ' AND type = ?'
+        params.append(pushed_source)
+    sql += ' ORDER BY score LIMIT ?'
+    params.append(limit)
+    return sql, tuple(params)
+
+
+def _rows_to_log_hits(rows: list[tuple]) -> list[SearchHit]:
+    return [SearchHit(source='log', name=r[0], file_path=r[3], line_no=int(r[4] or 0),
+                      timestamp=r[1] or '', role=r[2] or '', snippet=r[6], score=float(r[5]))
+            for r in rows]
+
+
+def _rows_to_knowledge_hits(rows: list[tuple]) -> list[SearchHit]:
+    return [SearchHit(source=r[1], name=r[0], file_path=r[2], line_no=0,
+                      timestamp='', role='', snippet=r[4], score=float(r[3]))
+            for r in rows]
 
 
 def search_logs(db_path: Path, query: str, *, instance: str | None = None,
@@ -147,24 +245,8 @@ def search_logs(db_path: Path, query: str, *, instance: str | None = None,
         return []
     limit = _clamp_limit(limit)
 
-    sql = ('SELECT instance_name, timestamp, role, file_path, line_no, '
-           'bm25(log_entries) AS score, '
-           "snippet(log_entries, 3, '[', ']', ' … ', 16) "
-           'FROM log_entries WHERE log_entries MATCH ?')
-    params: list = [_prepare_fts_query(query)]
-    if instance:
-        sql += ' AND instance_name = ?'
-        params.append(instance)
-    if role:
-        sql += ' AND role = ?'
-        params.append(role)
-    sql += ' ORDER BY score LIMIT ?'
-    params.append(limit)
-
-    rows = _run(db_path, sql, tuple(params))
-    return [SearchHit(source='log', name=r[0], file_path=r[3], line_no=int(r[4] or 0),
-                      timestamp=r[1] or '', role=r[2] or '', snippet=r[6], score=float(r[5]))
-            for r in rows]
+    sql, params = _log_query_parts(query, instance, role, limit)
+    return _rows_to_log_hits(_run(db_path, sql, params))
 
 
 def search_knowledge(db_path: Path, query: str, *, source: str | None = None,
@@ -179,20 +261,8 @@ def search_knowledge(db_path: Path, query: str, *, source: str | None = None,
         return []
     limit = _clamp_limit(limit)
 
-    sql = ('SELECT name, type, path, bm25(knowledge_entries) AS score, '
-           "snippet(knowledge_entries, 3, '[', ']', ' … ', 16) "
-           'FROM knowledge_entries WHERE knowledge_entries MATCH ?')
-    params: list = [_prepare_fts_query(query)]
-    if source in ('memory', 'skill'):
-        sql += ' AND type = ?'
-        params.append(source)
-    sql += ' ORDER BY score LIMIT ?'
-    params.append(limit)
-
-    rows = _run(db_path, sql, tuple(params))
-    return [SearchHit(source=r[1], name=r[0], file_path=r[2], line_no=0,
-                      timestamp='', role='', snippet=r[4], score=float(r[3]))
-            for r in rows]
+    sql, params = _knowledge_query_parts(query, source, limit)
+    return _rows_to_knowledge_hits(_run(db_path, sql, params))
 
 
 def search_all(db_path: Path, query: str, *, source: str | None = None,
@@ -215,12 +285,38 @@ def search_all(db_path: Path, query: str, *, source: str | None = None,
 
     want_logs = source in (None, 'log')
     want_knowledge = source in (None, 'memory', 'skill')
+    if not want_logs and not want_knowledge:
+        return []
+    if not Path(db_path).exists():
+        return []
 
-    logs = (search_logs(db_path, query, instance=instance, role=role, limit=limit)
-            if want_logs else [])
+    log_sql = log_params = know_sql = know_params = None
+    if want_logs:
+        log_sql, log_params = _log_query_parts(query, instance, role, limit)
     know_source = source if source in ('memory', 'skill') else None
-    knowledge = (search_knowledge(db_path, query, source=know_source, limit=limit)
-                 if want_knowledge else [])
+    if want_knowledge:
+        know_sql, know_params = _knowledge_query_parts(query, know_source, limit)
+
+    # One read connection for both corpus queries instead of opening a fresh
+    # connection per table (each open re-runs pragmas / schema lookup).
+    con = None
+    try:
+        con = _connect_read(db_path)
+        log_rows = _execute_rows(con, log_sql, log_params) if want_logs else []
+        know_rows = _execute_rows(con, know_sql, know_params) if want_knowledge else []
+    except sqlite3.OperationalError as e:
+        if 'no such table' in str(e).lower():
+            log_rows, know_rows = [], []
+        else:
+            raise SearchError(str(e)) from e
+    except sqlite3.Error as e:
+        raise SearchError(str(e)) from e
+    finally:
+        if con is not None:
+            con.close()
+
+    logs = _rows_to_log_hits(log_rows)
+    knowledge = _rows_to_knowledge_hits(know_rows)
 
     if not want_knowledge:
         return logs[:limit]

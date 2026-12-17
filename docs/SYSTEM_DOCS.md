@@ -2273,7 +2273,11 @@ SQLite FTS5 full-text index over session logs (JSONL) and knowledge files (memor
 
 **Module:** `agent_cascade/log_index/`
 - `indexer.py` — incremental indexing (inode-gated fast-path for appends; full rescan on compaction/replace). Two FTS5 tables: `log_entries` (instance, timestamp, role, content) and `knowledge_entries` (name, type, description, content).
+  - Because `file_path`/`path` are UNINDEXED, deleting by them scans the whole FTS table. Log rows get explicit monotonic rowids from `log_index_state.next_rowid` (never reused across size-cap eviction) and per-file rowid ranges in `log_file_ranges`; rescans and dead-file prune delete by range, falling back to a chunked `file_path IN (...)` scan for legacy DBs (an append on an untracked legacy file forces a full rescan to rebuild ranges).
+  - Dead-file prune batches deletes and reuses the paths the index pass confirmed present (`live_*_paths`), skipping duplicate `Path.exists()` stats only for those files; meta entries not seen this pass still get the filesystem check.
+  - Manifest enumeration caches resolved log pointers by manifest stat identity (path/mtime/size/inode/log_dir), avoiding re-parsing every `.session.json` (including embedded `stack_state`) on each pass while unchanged.
 - `search.py` — `search_logs()`, `search_knowledge()`, `search_all()` (within-source-rank round-robin interleave). `SearchHit` dataclass, `SearchError` for bad FTS5 syntax.
+  - `instance` and knowledge `source` filters are pushed into the FTS5 MATCH as `q NOT (q NOT column : "value")` before the exact SQL filter, so the column filter restricts work without adding the filter phrase to bm25 term scoring; punctuation-only values fall back to SQL-only filtering. `search_all()` shares one read connection across both corpus queries; WAL mode is set by the writer only (read connections do not issue the write-mode pragma).
 
 **Wiring:**
 - `PoolSettings.enable_log_index: bool = False` — persisted via `pool_settings.json`
