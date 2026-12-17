@@ -3,6 +3,7 @@
 import base64
 import fnmatch
 import json
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -24,6 +25,10 @@ _DEFAULT_EXCLUDES = frozenset({
     '*.exe',
     '*.zip',
 })
+# Precompiled union of the default filename excludes (fnmatch semantics, normcased per OS)
+# so the scope walker tests a filename once instead of running five fnmatch calls per file.
+_DEFAULT_EXCLUDE_RE = re.compile(
+    '|'.join(fnmatch.translate(os.path.normcase(p)) for p in sorted(_DEFAULT_EXCLUDES)))
 
 
 @dataclass(frozen=True)
@@ -268,6 +273,39 @@ def _rg_glob_match(rel: str, pattern: str) -> bool:
         if fnmatch.fnmatch(rel, rest) or fnmatch.fnmatch(base, rest):
             return True
     return False
+
+
+def _compile_rg_glob(pattern: str):
+    """Precompile one include glob, preserving :func:`_rg_glob_match` semantics.
+
+    Returns a ``match(rel, base)`` callable. The scope walker compiles its include/exclude
+    globs once per grep instead of re-translating and re-normcasing them for every file.
+    """
+    rx = re.compile(fnmatch.translate(os.path.normcase(pattern)))
+    rest_rx = None
+    if pattern.startswith('**/'):
+        rest_rx = re.compile(fnmatch.translate(os.path.normcase(pattern[3:])))
+
+    def _match(rel: str, base: str) -> bool:
+        rel_n = os.path.normcase(rel)
+        base_n = os.path.normcase(base)
+        if rx.match(rel_n) or rx.match(base_n):
+            return True
+        if rest_rx is not None and (rest_rx.match(rel_n) or rest_rx.match(base_n)):
+            return True
+        return False
+
+    return _match
+
+
+def _compile_basename_glob(pattern: str):
+    """Precompile an exclude/default-exclude glob against a bare filename."""
+    rx = re.compile(fnmatch.translate(os.path.normcase(pattern)))
+
+    def _match(name: str) -> bool:
+        return rx.match(os.path.normcase(name)) is not None
+
+    return _match
 
 
 # BUG_0167: LLMs sometimes HTML-escape code-like arguments, so a regex with a lookbehind
@@ -718,56 +756,127 @@ class GrepMixin:
                 for line_num, line in enumerate(text.split('\n'), 1)
                 if pattern_re.search(line)]
 
-    def _iter_grep_scope_files(self, root: Path, include: str, exclude: str,
-                               ignore_vcs: bool, deadline: float, resolver=None):
-        """Yield ``(path, rel_path)`` for files matching grep's include/exclude/ignore rules.
+    def _iter_grep_scope_entries(self, root: Path, include: str, exclude: str,
+                                 ignore_vcs: bool, deadline: float, resolver=None,
+                                 *, include_size: bool = False,
+                                 large_only_bytes: Optional[int] = None):
+        """Yield ``(path, rel_path, size)`` for files matching grep's include/exclude/ignore rules.
 
         Mirrors the Python fallback's filtering (default excludes, basename-vs-path exclude
         semantics, .gitignore handling) so the over-size scan reports the same candidate set
         the streaming search saw. Bounded by ``deadline`` (a ``time.monotonic()`` value) so a
         pathological tree can never add more than the configured budget to a grep.
 
+        Uses :func:`os.scandir` directly so ``include_size=True`` can take the file size from
+        the directory-entry stat (cached on Windows, saving one syscall per candidate file) and
+        the ignore check gets the already-computed relative path. ``size`` is None when
+        ``include_size`` is False or the stat failed.
+
+        ``large_only_bytes``: when set, only yielded files must be larger than this byte count;
+        the size stat happens BEFORE the per-file ignore check (ignore rules are only needed
+        for files that survive the size cut). This keeps diagnostic calls (over-cap scan,
+        large-file scan) from paying pathspec + git-tracked lookups for every ordinary file
+        in the tree. Directory pruning still applies ignore rules unconditionally.
+
         ``resolver`` (BUG_0221 #7): an optional shared :class:`IgnoreResolver` so one
         count-only grep can reuse the same instance (and its cached ``git ls-files`` set)
         across the fallback walk, the over-cap walk and the ignored-match probe.
         """
-        import os
-
+        if large_only_bytes is not None:
+            include_size = True
         if resolver is None and ignore_vcs:
             resolver = IgnoreResolver(root)
         elif not ignore_vcs:
             resolver = None
         includes = [p.strip() for p in include.split(',') if p.strip()] if include != '*' else []
+        include_matchers = [_compile_rg_glob(p) for p in includes]
         excludes = [p.strip() for p in exclude.split(',') if p.strip()] if exclude else []
-        default_excludes = _DEFAULT_EXCLUDES
+        exclude_matchers = [_compile_basename_glob(p) for p in excludes]
 
-        for dirpath, dirnames, filenames in os.walk(root):
+        stack = [(str(root), '')]
+        while stack:
             if time.monotonic() > deadline:
                 return
-            if resolver is not None:
-                dirnames[:] = [d for d in dirnames
-                               if not resolver.is_ignored(Path(dirpath) / d, is_dir=True)]
-            for name in filenames:
+            dirpath, rel_dir = stack.pop()
+            try:
+                with os.scandir(dirpath) as it:
+                    dirs = []
+                    files = []
+                    for entry in it:
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        except OSError:
+                            is_dir = False
+                        if is_dir:
+                            dirs.append(entry)
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=True):
+                                # A symlink/junction to a directory is listed by os.walk
+                                # in dirnames but not descended into (followlinks=False).
+                                continue
+                        except OSError:
+                            pass
+                        files.append(entry)
+            except OSError:
+                continue
+
+            kept_dirs = []
+            for entry in dirs:
+                rel_child = f'{rel_dir}/{entry.name}' if rel_dir else entry.name
+                if resolver is not None and resolver.is_ignored_rel(rel_child, is_dir=True):
+                    continue
+                kept_dirs.append((entry.path, rel_child))
+
+            for entry in files:
                 if time.monotonic() > deadline:
                     return
-                if any(fnmatch.fnmatch(name, pat) for pat in default_excludes):
+                name = entry.name
+                if _DEFAULT_EXCLUDE_RE.fullmatch(os.path.normcase(name)):
                     continue
-                fp = Path(dirpath) / name
-                try:
-                    rel_str = str(fp.relative_to(root)).replace('\\', '/')
-                except ValueError:
+                rel_str = f'{rel_dir}/{name}' if rel_dir else name
+                if include_matchers and not any(m(rel_str, name) for m in include_matchers):
                     continue
-                if includes and not any(_rg_glob_match(rel_str, pat) for pat in includes):
+                if large_only_bytes is not None:
+                    if exclude_matchers and any(m(name) for m in exclude_matchers):
+                        continue
+                    size = None
+                    try:
+                        size = entry.stat(follow_symlinks=True).st_size
+                    except OSError:
+                        size = None
+                    if size is None or size <= large_only_bytes:
+                        continue
+                    if resolver is not None and resolver.is_ignored_rel(rel_str, is_dir=False):
+                        continue
+                    yield Path(entry.path), rel_str, size
                     continue
-                if resolver is not None and resolver.is_ignored(fp, is_dir=False):
+                if resolver is not None and resolver.is_ignored_rel(rel_str, is_dir=False):
                     continue
-                if any(_exclude_matches(name, exc) for exc in excludes):
+                if exclude_matchers and any(m(name) for m in exclude_matchers):
                     continue
-                yield fp, rel_str
+                size = None
+                if include_size:
+                    try:
+                        size = entry.stat(follow_symlinks=True).st_size
+                    except OSError:
+                        size = None
+                yield Path(entry.path), rel_str, size
+
+            for child_path, child_rel in reversed(kept_dirs):
+                stack.append((child_path, child_rel))
+
+    def _iter_grep_scope_files(self, root: Path, include: str, exclude: str,
+                               ignore_vcs: bool, deadline: float, resolver=None):
+        """Yield ``(path, rel_path)`` for files matching grep's include/exclude/ignore rules."""
+        for fp, rel_str, _size in self._iter_grep_scope_entries(
+                root, include, exclude, ignore_vcs, deadline, resolver=resolver):
+            yield fp, rel_str
 
     def _scan_large_files(self, root: Path, include: str, exclude: str, pattern: str, *,
                           ignore_vcs: bool = True, smart_case: bool = True,
-                          literal: bool = False, head_scan: bool = True) -> dict:
+                          literal: bool = False, head_scan: bool = True,
+                          resolver=None) -> dict:
         """Find over-size files in the scope and (optionally) match their headers.
 
         Returns ``{'formatted', 'count', 'large_files', 'scanned', 'total_bytes', 'partial'}``:
@@ -794,14 +903,9 @@ class GrepMixin:
         max_bytes = max_mb * 1024 * 1024
         deadline = time.monotonic() + budget_s
         try:
-            for fp, rel_str in self._iter_grep_scope_files(root, include, exclude,
-                                                           ignore_vcs, deadline):
-                try:
-                    size = fp.stat().st_size
-                except OSError:
-                    continue
-                if size <= max_bytes:
-                    continue
+            for fp, rel_str, size in self._iter_grep_scope_entries(
+                    root, include, exclude, ignore_vcs, deadline, resolver=resolver,
+                    include_size=True, large_only_bytes=max_bytes):
                 out['large_files'] += 1
                 out['total_bytes'] += size
                 if not head_scan:
@@ -952,8 +1056,7 @@ class GrepMixin:
             resolver = IgnoreResolver(resolved)
         survivors = []
         for rel, ln, text in probe:
-            path = resolved / rel
-            if not resolver.is_ignored(path, is_dir=False):
+            if not resolver.is_ignored_rel(rel, is_dir=False):
                 survivors.append((rel, ln, text))
         return survivors, len(probe), (probe_rc == 2)
 
@@ -1215,16 +1318,12 @@ class GrepMixin:
         """
         paths: list = []
         count = 0
-        for fp, rel_str in self._iter_grep_scope_files(root, include, exclude, ignore_vcs,
-                                                       deadline, resolver=resolver):
-            try:
-                size = fp.stat().st_size
-            except OSError:
-                continue
-            if size > max_bytes:
-                count += 1
-                if len(paths) < 11:
-                    paths.append(rel_str)
+        for _fp, rel_str, _size in self._iter_grep_scope_entries(
+                root, include, exclude, ignore_vcs, deadline, resolver=resolver,
+                include_size=True, large_only_bytes=max_bytes):
+            count += 1
+            if len(paths) < 11:
+                paths.append(rel_str)
         # F5 (BUG_0202/RC-B): the generator self-terminates at `deadline`, so a single post-loop
         # check is the per-call truncation signal (the same post-loop deadline idiom
         # _scan_large_files uses for its scan-limit budget). Without it a truncated over-cap
@@ -1363,11 +1462,10 @@ class GrepMixin:
             # Python count fallback: walk the same scope, count per file, header-scan over-cap.
             deadline = time.monotonic() + timeout
             scanned = 0
-            for fp, rel_str in self._iter_grep_scope_files(resolved, include, exclude, ignore_vcs,
-                                                           deadline, resolver=_count_resolver):
-                try:
-                    size = fp.stat().st_size
-                except OSError:
+            for fp, rel_str, size in self._iter_grep_scope_entries(
+                    resolved, include, exclude, ignore_vcs, deadline,
+                    resolver=_count_resolver, include_size=True):
+                if size is None:
                     continue
                 if max_bytes and size > max_bytes:
                     skipped_count += 1
@@ -1782,9 +1880,10 @@ class GrepMixin:
                     # absence. When nothing survives, keep "No matches found" byte-preserved and
                     # append the F4 advisory (states what was consulted, never asserting git
                     # status). The probe is gated on ignore_vcs inside _recover_ignored_matches.
+                    _zero_resolver = IgnoreResolver(resolved) if ignore_vcs else None
                     survivors, probe_total, probe_partial = self._recover_ignored_matches(
                         pattern, resolved, include, exclude, smart_case,
-                        literal, timeout, ignore_vcs)
+                        literal, timeout, ignore_vcs, resolver=_zero_resolver)
                     if survivors:
                         # BUG_0202 (F3): route the recovered body through the shared render rule
                         # (_format_grep_entry / _grep_body_with_legend) so it cannot drift from
@@ -1825,7 +1924,8 @@ class GrepMixin:
                     if _max_mb > 0:
                         _large = self._scan_large_files(resolved, include, exclude, pattern,
                                                         ignore_vcs=ignore_vcs, smart_case=smart_case,
-                                                        literal=literal, head_scan=True)
+                                                        literal=literal, head_scan=True,
+                                                        resolver=_zero_resolver)
                         if _large['count'] > 0:
                             _head_kb = _head_bytes // 1024
                             _summary = f"Found {_large['count']} matches for '{pattern}'{searched_note}"
@@ -1957,18 +2057,16 @@ class GrepMixin:
             # `src/*.py` works) and directory symlinks are not followed (followlinks=False,
             # which also aligns the fallback with rg).
             deadline = time.monotonic() + timeout
-            for file_path, rel_str in self._iter_grep_scope_files(
-                    resolved, include, exclude, ignore_vcs, deadline):
+            for file_path, rel_str, _entry_size in self._iter_grep_scope_entries(
+                    resolved, include, exclude, ignore_vcs, deadline,
+                    include_size=bool(_large_max_bytes)):
                 if time.time() - start_time > timeout:
                     was_timed_out = True
                     break
 
                 # File reading and pattern matching
                 if _large_max_bytes:
-                    try:
-                        _size = file_path.stat().st_size
-                    except OSError:
-                        _size = 0
+                    _size = _entry_size if _entry_size is not None else 0
                     if _size > _large_max_bytes:
                         # BUG_0169: skip the full read; scan only the header.
                         _large_skipped += 1

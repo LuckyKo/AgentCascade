@@ -9,6 +9,7 @@ re-inclusion would re-introduce exactly this bug.
 """
 
 import fnmatch
+import os
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -35,6 +36,21 @@ DEFAULT_IGNORED_DIRS: frozenset = frozenset({
     '.tox',
 })
 
+# Split once into literal vs glob members so the per-path check does a set lookup for
+# the common literals instead of running fnmatch for every entry on every path component.
+_DEFAULT_IGNORED_LITERALS = frozenset(
+    os.path.normcase(d) for d in DEFAULT_IGNORED_DIRS if not any(c in d for c in '*?['))
+_DEFAULT_IGNORED_GLOBS = tuple(
+    os.path.normcase(d) for d in DEFAULT_IGNORED_DIRS if any(c in d for c in '*?['))
+
+
+def _is_default_ignored_part(part: str) -> bool:
+    """True when one path component matches ``DEFAULT_IGNORED_DIRS`` (fnmatch semantics)."""
+    norm = os.path.normcase(part)
+    if norm in _DEFAULT_IGNORED_LITERALS:
+        return True
+    return any(fnmatch.fnmatchcase(norm, pat) for pat in _DEFAULT_IGNORED_GLOBS)
+
 # Ignore files honoured per directory, in increasing order of precedence.
 # `.gitignore` is repo-gated (ripgrep only honours it inside a git work tree);
 # `.ignore` and `.rgignore` are unconditional. See BUG_0062 §2.1 — gating all
@@ -47,6 +63,8 @@ _BOM = '\ufeff'
 # index, huge repo, slow disk) must not stall the fallback — past this we degrade to
 # pattern-only semantics rather than blocking the search.
 _TRACKED_QUERY_TIMEOUT_S = 5.0
+
+_MISSING = object()
 
 
 class IgnoreResolver:
@@ -73,6 +91,18 @@ class IgnoreResolver:
         # slowest grep path. A plain dict is enough: the resolver is built per
         # grep() call and is never shared across threads.
         self._cache: dict = {}
+        # Per-directory list of only those ancestors that actually carry ignore rules:
+        # [(depth_from_root, specs), ...]. The walk evaluates one entry per ignore file
+        # in scope instead of rebuilding every ancestor path for every candidate file.
+        self._chain_cache: dict = {}
+        # Path-free repo-root cache for is_ignored_rel(): rel_dir -> (repo_root, rel_from_repo)
+        # or None. Avoids Path construction + Path.relative_to for every ignored candidate
+        # (the walk tests every directory/file the ignore rules match, e.g. a parent pattern
+        # with many tracked children).
+        self._rel_repo_cache: dict = {}
+        self._root_is_abs = root.is_absolute()
+        self._root_str = str(root)
+        self._root_resolved = _MISSING
 
     def is_ignored(self, path: Path, *, is_dir: bool) -> bool:
         """Return True if `path` should be pruned.
@@ -88,9 +118,20 @@ class IgnoreResolver:
             # Outside the search root, so no ignore file's scope can be computed for it.
             # Answer "no" rather than guessing from the bare name: evaluating ROOT-level
             # rules against a basename would produce a verdict for a path they do not
-            # govern. Callers (grep.py) skip out-of-root paths themselves; the os.walk
+            # govern. Callers (grep.py) skip out-of-root paths themselves; the walk
             # prune site cannot reach here.
             return False
+        return self.is_ignored_rel('/'.join(rel_parts), is_dir=is_dir)
+
+    def is_ignored_rel(self, rel: str, *, is_dir: bool) -> bool:
+        """Path-free variant of :meth:`is_ignored` for a `/`-separated path under root.
+
+        The scope walker already knows the relative path; taking it directly avoids a
+        ``Path.relative_to`` + ``Path`` construction for every directory and file.
+        """
+        if not rel:
+            return False
+        rel_parts = rel.split('/')
 
         # Lowest precedence: the hardcoded directory set. Checked against every
         # component so `dist/x.txt` is pruned via its `dist` ancestor. NOTE (pre-existing
@@ -98,38 +139,132 @@ class IgnoreResolver:
         # file under dist/build/node_modules stays invisible in the fallback while rg (which
         # honours the index) would search it. Kept as-is — those dirs are rarely tracked.
         for part in rel_parts:
-            if any(fnmatch.fnmatch(part, pat) for pat in DEFAULT_IGNORED_DIRS):
+            if _is_default_ignored_part(part):
                 return True
 
         if GitIgnoreSpec is None:
             # Degrade to DEFAULT_IGNORED_DIRS-only rather than failing the search.
             return False
 
-        # Walk ancestor directories from the root down to the path's immediate parent;
-        # deeper wins, matching git's "last match wins" for nested ignore files.
+        # Rules in the parent chain (root through the path's immediate parent) apply;
+        # deeper files win, matching git's "last match wins" for nested ignore files.
         # The trailing-slash candidate makes a directory rule (`logs/`) match when the
         # tested path is a directory — GitWildMatchPattern distinguishes `dist` from `dist/`.
+        parent_parts = tuple(rel_parts[:-1])
+        chain = self._specs_chain(parent_parts)
         opinion = False  # default; overridden by any later check_file() verdict that is not None
-        for depth in range(len(rel_parts)):
-            directory = self._root.joinpath(*rel_parts[:depth])
+        for depth, specs in chain:
             # Rules in any directory's ignore file are relative to that directory.
             rel_from_base = '/'.join(rel_parts[depth:])
-            candidates = ([rel_from_base, rel_from_base + '/'] if is_dir
-                          else [rel_from_base])
-            for spec in self._ignore_specs_for_dir(directory):
-                for cand in candidates:
-                    result = spec.check_file(cand)
-                    if result.include is not None:
-                        opinion = result.include
+            # A directory path is checked with a trailing slash: pathspec's directory rule
+            # (`logs/`) matches only that form, and a non-slash verdict is always identical
+            # on the slash form, so one check per spec suffices (was two for directories).
+            cand = rel_from_base + '/' if is_dir else rel_from_base
+            for spec in specs:
+                result = spec.check_file(cand)
+                if result.include is not None:
+                    opinion = result.include
         # F2 (BUG_0202/RC-A): git exempts TRACKED files from ignore rules. A pattern-only
         # verdict of "ignored" is overturned when the path is a member of the repo's index —
         # that is git's own semantics (an ignored-but-tracked file is NOT ignored). This is
         # what makes `agents/global/skills/**` (tracked) searchable under a `.gitignore`
         # rule that would otherwise prune it. Degrades to pattern-only when git is absent
         # or the query fails (see is_git_tracked).
-        if opinion and self.is_git_tracked(path, is_dir=is_dir):
+        if opinion and self.is_git_tracked_rel(rel, is_dir=is_dir):
             return False
         return opinion
+
+    def _specs_chain(self, parent_parts: tuple) -> list:
+        """Cached ``[(depth, specs), …]`` for ancestor directories carrying ignore rules."""
+        key = parent_parts
+        cached = self._chain_cache.get(key)
+        if cached is not None:
+            return cached
+        if not parent_parts:
+            parent_chain = []
+        else:
+            parent_chain = self._specs_chain(parent_parts[:-1])
+        directory = self._root.joinpath(*parent_parts) if parent_parts else self._root
+        specs = self._ignore_specs_for_dir(directory)
+        chain = parent_chain + ([(len(parent_parts), specs)] if specs else [])
+        self._chain_cache[key] = chain
+        return chain
+
+    def is_git_tracked_rel(self, rel: str, *, is_dir: bool = False) -> bool:
+        """Path-free variant of :meth:`is_git_tracked` for a `/`-separated path under root.
+
+        Mirrors ``is_git_tracked(self._root.joinpath(*rel.split('/')))`` without constructing
+        the candidate ``Path`` or calling ``Path.relative_to`` for every ignored path. Falls
+        back to the Path implementation when the search root is not absolute.
+        """
+        if not self._root_is_abs:
+            parts = rel.split('/')
+            return self.is_git_tracked(self._root.joinpath(*parts), is_dir=is_dir)
+        matched_rel = rel if is_dir else (rel.rsplit('/', 1)[0] if '/' in rel else '')
+        info = self._repo_info_for_rel(matched_rel)
+        if info is None:
+            return False
+        repo_root, dir_from_repo = info
+        tracked_files, tracked_dirs = self._tracked_set_for(repo_root)
+        if tracked_files is None:
+            return False
+        if is_dir:
+            target = dir_from_repo
+        else:
+            base = rel.rsplit('/', 1)[-1]
+            target = base if dir_from_repo in ('', '.') else f'{dir_from_repo}/{base}'
+        return target in (tracked_dirs if is_dir else tracked_files)
+
+    def _repo_info_for_rel(self, rel_dir: str):
+        """Cached ``(repo_root, dir_rel_from_repo)`` for a relative directory, or None.
+
+        ``dir_rel_from_repo`` mirrors ``Path.relative_to(repo_root).as_posix()`` — ``'.'`` for
+        the repo root itself. Checks the directory's own ``.git`` entry before inheriting the
+        parent verdict, so nested repos resolve to their own root.
+        """
+        sentinel = _MISSING
+        cached = self._rel_repo_cache.get(rel_dir, sentinel)
+        if cached is not sentinel:
+            return cached
+        if rel_dir == '':
+            if self._root_resolved is _MISSING:
+                self._root_resolved = self._repo_root_for(self._root)
+            repo_root = self._root_resolved
+            if repo_root is None:
+                info = None
+            else:
+                try:
+                    root_from_repo = self._root.relative_to(repo_root).as_posix()
+                except ValueError:
+                    info = None
+                else:
+                    info = (repo_root, root_from_repo)
+        else:
+            git_marker = os.path.join(self._root_str, *rel_dir.split('/'), '.git')
+            if os.path.exists(git_marker):
+                current = self._root.joinpath(*rel_dir.split('/'))
+                try:
+                    repo_root = current.resolve()
+                except OSError:
+                    repo_root = current
+                try:
+                    dir_from_repo = current.relative_to(repo_root).as_posix()
+                except ValueError:
+                    info = None
+                else:
+                    info = (repo_root, dir_from_repo)
+            else:
+                parent_rel = rel_dir.rsplit('/', 1)[0] if '/' in rel_dir else ''
+                parent_info = self._repo_info_for_rel(parent_rel)
+                if parent_info is None:
+                    info = None
+                else:
+                    repo_root, parent_from_repo = parent_info
+                    name = rel_dir.rsplit('/', 1)[-1]
+                    dir_from_repo = name if parent_from_repo == '.' else f'{parent_from_repo}/{name}'
+                    info = (repo_root, dir_from_repo)
+        self._rel_repo_cache[rel_dir] = info
+        return info
 
     def is_git_tracked(self, path: Path, *, is_dir: bool = False) -> bool:
         """F2 (BUG_0202/RC-A): True if `path` is a member of the nearest repo's git index.

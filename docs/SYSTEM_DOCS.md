@@ -15,6 +15,7 @@
     - [4.4.1 Fleet Snapshot & Stack Swap](#441-fleet-snapshot--stack-swap)
     - [4.4.2 Sessions UI & Autosave](#442-sessions-ui--autosave)
 5. [Key Mechanisms](#5-key-mechanisms)
+    - [5.11 Grep Search & Scope Filtering](#511-grep-search--scope-filtering)
 6. [Parallel Instance Separation](#6-parallel-instance-separation)
 7. [Agent Templates & DNA](#7-agent-templates--dna)
     - [Canonical System Prompt Assembly](#canonical-system-prompt-assembly)
@@ -1353,6 +1354,34 @@ writer `runtime_state.set_afk`; settable from the WebUI config handlers `afk_ena
 To enable the AFK Admin: set `afk_enabled=True` **and** `afk_mode='admin'` (WebUI, or
 `AGENT_CASCADE_AFK_MODE=admin` for the mode default). This is distinct from the AFK **auto-reject**
 of approvals (§5.7), a separate behavior that fires whenever AFK is on.
+
+### 5.11 Grep Search & Scope Filtering
+
+`grep` (`agent_cascade/operation_manager/grep.py`, `GrepMixin.grep`) has one ripgrep fast path
+and one pure-Python fallback that must produce the same scope and rendered entries:
+
+- **Fast path / JSON:** `_build_rg_argv` is the single argv builder (shared by line search, the
+  zero-match ignore probe, and count-only mode); `--json` events are parsed through
+  `_rg_match_fields` / `_iter_rg_json_matches` so line, count, and probe paths cannot drift.
+  Zero-match line greps probe with `--no-ignore` to disclose ignored matches, and share one
+  `IgnoreResolver` with the over-size diagnostic scan so `git ls-files -z` runs once per repo.
+- **Python scope walker:** `_iter_grep_scope_entries` walks with `os.scandir`, prunes ignored
+  directories before descending, precompiles include/exclude glob matchers once per grep, and
+  takes file sizes from the directory entry when needed (no extra stat per yielded file).
+  Diagnostic walks (`_over_cap_rel_paths`, `_scan_large_files`) pass `large_only_bytes` so the
+  per-file ignore check runs only for files that survive the size cut.
+- **Ignore semantics (`grep_ignore.py`):** `IgnoreResolver` caches parsed ignore specs per
+  directory and the active ignore-file chain per parent path; `.gitignore` is repo-gated per
+  nearest `.git`, while `.ignore`/`.rgignore` are unconditional and `DEFAULT_IGNORED_DIRS` is
+  applied unconditionally in the fallback. `is_ignored_rel` mirrors `is_ignored` without
+  constructing `Path` objects for every candidate; tracked-file exemptions (F2) use one
+  whole-repo `git ls-files -z` cache keyed by repo root, with `is_git_tracked_rel` resolving the
+  repo root/path relation via a relative-path cache. Directory candidates are checked with the
+  trailing-slash form only (pathspec's directory rule superset), halving per-directory matching.
+
+Count-only totals, over-cap/partial-coverage notes, timeout flags, and the ignore advisory are
+load-bearing output contracts (see the 5-flag `_CountDisclosure` and grep tests) — performance
+changes must preserve them byte-for-byte for unaffected paths.
 
 ---
 
