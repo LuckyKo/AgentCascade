@@ -1287,6 +1287,80 @@ class TestComfyUIByteIdentity:
         assert direct[0] == res.data
 
 
+# ── BUG_0626: cooperative cancel on the ComfyUI IMAGE route (run → _comfyui_generate) ──
+
+class TestComfyUIBackendImageCancelHook:
+    """BUG_0626: run()'s IMAGE branch threads the same peek-based cancel_check built
+    for video/music into _comfyui_generate, so an image render cooperates with
+    terminate/stop. `is True` guards keep a MagicMock pool inert."""
+
+    def _req(self):
+        req = MediaRequest(backend_id='comfyui')
+        # No 'fetch' key → run() takes the IMAGE branch (_comfyui_generate).
+        req.prepared = {'url': 'http://x', 'workflow': {}, 'timeout': 10}
+        req.agent_instance_name = 'instX'
+        return req
+
+    def test_run_image_wires_cancel_check_true_for_terminated_pool(self):
+        req = self._req()
+        pool = MagicMock()
+        pool.has_terminate_tools_requested.return_value = True
+        req.agent_pool = pool
+        with patch('agent_cascade.tools.media_backends.comfyui._comfyui_generate',
+                   return_value=(b'x', {'seed': 1})) as m, \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
+            res = ComfyUIBackend().run(req)
+        assert res.ext == 'png'
+        passed = m.call_args.kwargs.get('cancel_check')
+        assert passed is not None and passed() is True
+
+    def test_run_image_wires_cancel_check_true_for_stopped_pool(self):
+        # Fix parity with video: no terminate signal but pool.stopped → cancel_check True.
+        req = self._req()
+        req.agent_instance_name = None
+        pool = MagicMock()
+        pool.stopped = True
+        req.agent_pool = pool
+        with patch('agent_cascade.tools.media_backends.comfyui._comfyui_generate',
+                   return_value=(b'x', {'seed': 1})) as m, \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
+            ComfyUIBackend().run(req)
+        passed = m.call_args.kwargs.get('cancel_check')
+        assert passed is not None and passed() is True
+
+    def test_run_image_mock_pool_does_not_self_cancel(self):
+        # A MagicMock pool's auto-fabricated attrs are never `is True` → cancel_check()
+        # False → render runs normally. Inertness guard.
+        req = self._req()
+        req.agent_pool = MagicMock()
+        with patch('agent_cascade.tools.media_backends.comfyui._comfyui_generate',
+                   return_value=(b'x', {'seed': 1})) as m, \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
+            res = ComfyUIBackend().run(req)
+        assert res.ext == 'png'
+        passed = m.call_args.kwargs.get('cancel_check')
+        assert passed is not None and passed() is False
+
+    def test_run_image_stopped_pool_raises_end_to_end(self):
+        # Step 1 + Step 2 wired through the REAL _comfyui_generate: a stopped pool
+        # cancels at the pre-submit gate (before any client/job), so the render raises
+        # MediaGenCancelled instead of spinning to the 900s timeout. No network: the
+        # unreachable url is never contacted because we bail before the /prompt POST.
+        req = MediaRequest(backend_id='comfyui')
+        req.prepared = {'url': 'http://127.0.0.1:1', 'workflow': {}, 'timeout': 900}
+        req.agent_instance_name = None
+        pool = MagicMock()
+        pool.stopped = True
+        req.agent_pool = pool
+        with patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
+            with pytest.raises(MediaGenCancelled):
+                ComfyUIBackend().run(req)
+
+
 # ── feedback / caption contract ──────────────────────────────────────────────
 
 class TestFeedbackContract:

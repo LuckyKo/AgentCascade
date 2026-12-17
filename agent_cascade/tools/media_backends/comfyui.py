@@ -592,7 +592,8 @@ class ComfyUIBackend(MediaBackend):
 
             # IMAGE: byte-identical to image_gen's ComfyUI output extraction.
             image_bytes, meta = _comfyui_generate(
-                req.prepared['url'], req.prepared['workflow'], timeout=req.prepared['timeout']
+                req.prepared['url'], req.prepared['workflow'], timeout=req.prepared['timeout'],
+                cancel_check=cancel_check,
             )
             return MediaResult(data=image_bytes, ext='png', meta=meta or {})
         finally:

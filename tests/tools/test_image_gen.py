@@ -18,9 +18,11 @@ import httpx
 import pytest
 
 from agent_cascade.llm.schema import ContentItem
-from agent_cascade.tools.image_gen import (ImageGen, _comfyui_generate, _get_image_gen_config, _inject_params,
+from agent_cascade.tools.image_gen import (ImageGen, MAX_CONSECUTIVE_ERRORS, _comfyui_generate,
+                                           _get_image_gen_config, _inject_params,
                                            _invalidate_image_gen_config, _is_svg_code, _list_workflows, _load_workflow,
                                            _svg_dimensions)
+from agent_cascade.tools.media_backends.base import MediaGenCancelled
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -745,6 +747,98 @@ class TestComfyUIGenerate:
 
         assert image_bytes == FAKE_IMAGE_BYTES
 
+    def test_cancel_check_raises_before_submit(self):
+        """A cancel_check already True raises MediaGenCancelled BEFORE the /prompt POST,
+        so a terminate does not submit an orphaned GPU job (mirrors the video R2 gate)."""
+        posts = {'n': 0}
+
+        def handler(request: httpx.Request):
+            if request.method == 'POST':
+                posts['n'] += 1
+            return httpx.Response(200, json={'prompt_id': PROMPT_ID})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
+        with pytest.raises(MediaGenCancelled):
+            _comfyui_generate('http://localhost:8188', wf, timeout=900,
+                              client=client, cancel_check=lambda: True)
+        assert posts['n'] == 0  # never submitted
+
+    def test_cancel_check_breaks_poll_loop(self):
+        """cancel_check False on the pre-submit check then True between polls raises
+        MediaGenCancelled after ONE loop iteration — not after the full 900s walk."""
+        transport = _make_comfyui_transport(complete_after_polls=999)  # never completes
+        client = httpx.Client(transport=transport)
+        wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
+        calls = {'n': 0}
+
+        def cancel():
+            calls['n'] += 1
+            return calls['n'] > 1  # False on pre-submit, True on the first loop check
+
+        with patch('agent_cascade.tools.image_gen.time.sleep'):
+            with pytest.raises(MediaGenCancelled):
+                _comfyui_generate('http://localhost:8188', wf, timeout=900,
+                                  client=client, cancel_check=cancel)
+        # pre-submit + one in-loop check = 2 calls; broke early, not at the timeout.
+        assert calls['n'] == 2
+
+    def test_dead_server_fails_fast(self):
+        """Every /history poll is a connection failure. After exactly
+        MAX_CONSECUTIVE_ERRORS of them the loop raises a RuntimeError naming the
+        dead-server condition — it does NOT keep polling to the 900s timeout."""
+        attempts = {'n': 0}
+
+        def dead(request: httpx.Request):
+            if request.method == 'POST' and request.url.path == '/prompt':
+                return httpx.Response(200, json={'prompt_id': PROMPT_ID})
+            attempts['n'] += 1
+            raise httpx.ConnectError('connection refused')  # RequestError subclass
+
+        client = httpx.Client(transport=httpx.MockTransport(dead))
+        wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
+        with patch('agent_cascade.tools.image_gen.time.sleep'):
+            with pytest.raises(RuntimeError, match='became unreachable mid-render'):
+                _comfyui_generate('http://localhost:8188', wf, timeout=900, client=client)
+        assert attempts['n'] == MAX_CONSECUTIVE_ERRORS
+
+    def test_dead_server_transient_error_resets_counter(self):
+        """Transient /history failures must NOT accumulate across a reachable poll.
+        Pattern: (N-1) failures, ONE reachable-but-running 200 (resets), ONE more
+        failure, then completion. Without the reset the trailing failure would be the
+        15th consecutive one and trip the fail-fast; with it the render completes.
+        This is the discriminating control proving the fail-fast is not over-eager."""
+        history_calls = {'n': 0}
+
+        def handler(request: httpx.Request):
+            if request.method == 'POST' and request.url.path == '/prompt':
+                return httpx.Response(200, json={'prompt_id': PROMPT_ID})
+            if request.method == 'GET' and request.url.path == '/view':
+                return httpx.Response(200, content=FAKE_IMAGE_BYTES)
+            if request.method == 'GET' and request.url.path.startswith('/history/'):
+                history_calls['n'] += 1
+                n = history_calls['n']
+                if n <= MAX_CONSECUTIVE_ERRORS - 1:          # 14 transient failures
+                    raise httpx.ConnectError('blip')
+                if n == MAX_CONSECUTIVE_ERRORS:              # reachable → RESET the counter
+                    return httpx.Response(200, json={
+                        PROMPT_ID: {'status': {'completed': False}, 'outputs': {}}})
+                if n == MAX_CONSECUTIVE_ERRORS + 1:          # one more failure after reset
+                    raise httpx.ConnectError('blip2')
+                return httpx.Response(200, json={
+                    PROMPT_ID: {'status': {'completed': True},
+                                'outputs': {'3': {'images': [{
+                                    'filename': 'out.png', 'subfolder': '',
+                                    'type': 'output'}]}}}})
+            return httpx.Response(404)
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
+        with patch('agent_cascade.tools.image_gen.time.sleep'):
+            image_bytes, meta = _comfyui_generate('http://localhost:8188', wf,
+                                                  timeout=900, client=client)
+        assert image_bytes == FAKE_IMAGE_BYTES
+
 
 # ---------------------------------------------------------------------------
 # 5. Config access
@@ -1140,3 +1234,94 @@ class TestReturnFormat:
         # Tool returned an error (not a crash)
         assert isinstance(result, list)
         assert 'ERROR' in result[0].text
+
+
+# ── BUG_0626: cooperative cancel in the standalone image_gen tool path ──────
+# The image_gen tool builds its OWN caller (it does NOT route through
+# ComfyUIBackend.run), so it wires a peek-based cancel_check from the pool and maps
+# MediaGenCancelled to a NON-"failed" cancelled result while restoring VRAM. The
+# `is True` guards keep a MagicMock pool inert (mirrors TestComfyUIBackendCancelHook
+# in test_media_gen_video.py).
+
+
+class TestImageGenToolCancel:
+
+    def _cfg(self):
+        return {'url': 'http://comfyui:8188', 'timeout': 60,
+                'default_workflow': '/wf/test.json'}
+
+    def test_wires_cancel_check_true_for_terminated_pool(self):
+        # A pool reporting terminate (literal True) yields a cancel_check whose () is
+        # True — proves the tool threaded the signal through and the guard is not
+        # over-tightened. _comfyui_generate is mocked, so we inspect only the closure.
+        pool = MagicMock()
+        pool.has_terminate_tools_requested.return_value = True
+        tool = ImageGen(agent_pool=pool)
+        with patch.object(tool, '_get_instance', return_value=None), \
+             patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=self._cfg()), \
+             patch('agent_cascade.tools.image_gen._load_workflow',
+                   return_value={'1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': ''}}}), \
+             patch('agent_cascade.tools.image_gen._inject_params',
+                   side_effect=lambda wf, **kw: (wf, ['prompt → 1'])), \
+             patch('agent_cascade.tools.image_gen._comfyui_generate',
+                   return_value=(b'fake_png', {'seed': 1})) as m_gen, \
+             patch('agent_cascade.tools.image_gen.save_image_to_media',
+                   return_value='/tmp/media/out.png'):
+            tool.call({'prompt': 'a cat'}, agent_instance_name='instX')
+        cancel_check = m_gen.call_args.kwargs.get('cancel_check')
+        assert cancel_check is not None and cancel_check() is True
+
+    def test_cancel_check_inert_for_magicmock_pool(self):
+        # A plain MagicMock pool (auto-fabricated attrs) must stay inert: cancel_check()
+        # is False. Load-bearing guard against the magicmock-pool-setting-truthy-default
+        # trap — and it still runs the normal success path.
+        tool = ImageGen(agent_pool=MagicMock())
+        with patch.object(tool, '_get_instance', return_value=None), \
+             patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=self._cfg()), \
+             patch('agent_cascade.tools.image_gen._load_workflow',
+                   return_value={'1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': ''}}}), \
+             patch('agent_cascade.tools.image_gen._inject_params',
+                   side_effect=lambda wf, **kw: (wf, ['prompt → 1'])), \
+             patch('agent_cascade.tools.image_gen._comfyui_generate',
+                   return_value=(b'fake_png', {'seed': 1})) as m_gen, \
+             patch('agent_cascade.tools.image_gen.save_image_to_media',
+                   return_value='/tmp/media/out.png'):
+            result = tool.call({'prompt': 'a cat', 'width': 512, 'height': 512})
+        cancel_check = m_gen.call_args.kwargs.get('cancel_check')
+        assert cancel_check is not None and cancel_check() is False
+        # Inert pool → normal success path (image item + text feedback).
+        assert len(result) == 2
+        assert result[0].image == '/tmp/media/out.png'
+
+    def test_cancel_restores_vram_and_returns_nonfailed_string(self):
+        # When _comfyui_generate raises MediaGenCancelled (the cooperative signal),
+        # call() must restore VRAM and return a distinct NON-"failed" string.
+        tool = ImageGen(agent_pool=MagicMock())
+        mock_instance = MagicMock()
+        mock_instance._last_endpoint_config = {
+            'state_save_enabled': True, 'api_base': 'http://localhost:1234', 'model': 'm',
+        }
+        with patch.object(tool, '_get_instance', return_value=mock_instance), \
+             patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=self._cfg()), \
+             patch('agent_cascade.tools.image_gen._load_workflow',
+                   return_value={'1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': ''}}}), \
+             patch('agent_cascade.tools.image_gen._inject_params',
+                   side_effect=lambda wf, **kw: (wf, ['prompt → 1'])), \
+             patch('agent_cascade.tools.image_gen._comfyui_generate',
+                   side_effect=MediaGenCancelled('cancelled')) as m_gen, \
+             patch('agent_cascade.tools.image_gen.save_image_to_media') as m_save, \
+             patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
+             patch('agent_cascade.state_ops.save_instance_state', return_value=True), \
+             patch('agent_cascade.state_ops.unload_all_models', return_value=True), \
+             patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
+            result = tool.call({'prompt': 'a cat'})
+        # cancel_check threaded through from the pool (Step-3 wiring).
+        assert m_gen.call_args.kwargs.get('cancel_check') is not None
+        # save happened → restore must fire on the cancelled path.
+        m_restore.assert_called_once()
+        # No image saved, and a distinct NON-"failed" cancelled string returned.
+        m_save.assert_not_called()
+        assert len(result) == 1
+        text = result[0].text
+        assert 'cancelled' in text.lower()
+        assert 'failed' not in text.lower()

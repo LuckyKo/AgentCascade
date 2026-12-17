@@ -563,8 +563,15 @@ def _extract_seed(workflow: dict) -> Optional[int]:
     return None
 
 
+# Consecutive unreachable /history polls before the loop gives up on a server that
+# died mid-render. BUG_0626 backport of BUG_0625's fail-fast (OPTIONAL parity hunk —
+# see the except httpx.RequestError branch below); drop it and its counter together.
+MAX_CONSECUTIVE_ERRORS = 15
+
+
 def _comfyui_generate(url: str, workflow: dict, timeout: int = 180,
-                      client: Optional[httpx.Client] = None) -> Tuple[bytes, dict]:
+                      client: Optional[httpx.Client] = None,
+                      cancel_check=None) -> Tuple[bytes, dict]:
     """Submit a workflow to ComfyUI, poll for completion, download the image.
 
     Args:
@@ -572,15 +579,33 @@ def _comfyui_generate(url: str, workflow: dict, timeout: int = 180,
         workflow: The injected API-format workflow dict.
         timeout: Overall wall-clock budget in seconds for the whole generation.
         client: Optional httpx.Client (injected by tests with a MockTransport).
+        cancel_check: Optional zero-arg callable returning True when the calling
+            instance's tool-terminate / stop signal is observed (BUG_0626, mirrors
+            ``_comfyui_generate_to_file``). Checked before submit and between polls;
+            it PEEKS the signal (non-consuming) so the engine's post-dispatch consume
+            in tool_execution.py still owns the [TOOL TERMINATED] marker.
 
     Returns:
         ``(image_bytes, metadata)`` where metadata is ``{'seed': int | None}``.
 
     Raises:
         RuntimeError: Server unreachable, submission rejected, no image in outputs,
-            or ComfyUI reported an execution error.
+            ComfyUI reported an execution error, or the server went unreachable for
+            ``MAX_CONSECUTIVE_ERRORS`` consecutive polls.
         TimeoutError: Generation did not complete within ``timeout`` seconds.
+        MediaGenCancelled: ``cancel_check()`` returned True (before submit or between
+            polls) — a tool-terminate/stop was requested for the calling instance.
     """
+    # Lazy import: a module-level ``media_backends.base`` import re-introduces the
+    # known circular-import cycle (same reason _get_instance_timeout / call() import it
+    # lazily). Safe here because by call time every module in the cycle is loaded.
+    from agent_cascade.tools.media_backends.base import MediaGenCancelled
+
+    # Pre-submit cancel (BUG_0626): bail before any client is created / /prompt POST,
+    # so a terminate/stopped during a batch does not submit an orphaned GPU job.
+    if cancel_check is not None and cancel_check():
+        raise MediaGenCancelled(
+            'ComfyUI image render cancelled: tool-terminate requested for the calling instance')
     own_client = client is None
     if own_client:
         client = httpx.Client()
@@ -608,12 +633,24 @@ def _comfyui_generate(url: str, workflow: dict, timeout: int = 180,
 
         # 2. Poll /history/{id} until the prompt completes or times out.
         deadline = time.time() + timeout
+        consecutive_errors = 0
         while time.time() < deadline:
+            if cancel_check is not None and cancel_check():
+                raise MediaGenCancelled(
+                    'ComfyUI image render cancelled: tool-terminate requested for the calling instance')
             time.sleep(2)
             try:
                 hist_resp = client.get(f"{url}/history/{prompt_id}", timeout=10)
             except httpx.RequestError:
+                consecutive_errors += 1
+                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                    raise RuntimeError(
+                        f"ComfyUI server became unreachable mid-render "
+                        f"({consecutive_errors} consecutive connection failures) — "
+                        f"the server likely died"
+                    )
                 continue  # transient network hiccup — keep polling until deadline
+            consecutive_errors = 0   # any reachable response resets the counter
             if hist_resp.status_code != 200:
                 continue
             try:
@@ -1048,16 +1085,22 @@ class ImageGen(BaseTool):
         # calling instance for VRAM save/unload/restore at call time.
         self.agent_pool = kwargs.get('agent_pool')
 
+    def _instance_name(self, kwargs: dict) -> Optional[str]:
+        """Resolve the calling instance name from kwargs. Shared by the VRAM instance
+        lookup and the BUG_0626 cancel_check wiring, so both observe the signal for the
+        SAME instance (terminate is keyed on instance name)."""
+        return (
+            kwargs.get('agent_instance_name')
+            or kwargs.get('agent_name')
+            or getattr(self, 'agent_name', None)
+        )
+
     def _get_instance(self, kwargs: dict) -> Optional[object]:
         """Resolve the calling AgentInstance (defensive; None if unavailable)."""
         pool = getattr(self, 'agent_pool', None)
         if pool is None:
             return None
-        inst_name = (
-            kwargs.get('agent_instance_name')
-            or kwargs.get('agent_name')
-            or getattr(self, 'agent_name', None)
-        )
+        inst_name = self._instance_name(kwargs)
         if not inst_name:
             return None
         try:
@@ -1251,6 +1294,28 @@ class ImageGen(BaseTool):
         _state_saved = False
         held = None
 
+        # Cooperative cancellation (BUG_0626): mirror ComfyUIBackend.run — PEEK the
+        # pool's two stop latches WITHOUT consuming them, so the engine's post-dispatch
+        # consume in tool_execution.py still owns the [TOOL TERMINATED] marker. The
+        # `is True` identity guards keep both latches inert for a MagicMock pool (an
+        # auto-fabricated attribute is a Mock, never `is True`) and for a pool that
+        # predates the signals. Lazy import of MediaGenCancelled is required for the
+        # matching except clause below (and avoids the module-level circular import).
+        from agent_cascade.tools.media_backends.base import MediaGenCancelled
+        pool = getattr(self, 'agent_pool', None)
+        inst_name = self._instance_name(kwargs)
+        peek_terminate = (
+            getattr(pool, 'has_terminate_tools_requested', None) if pool is not None else None
+        )
+        if pool is not None:
+            def _cancel_check():
+                if peek_terminate is not None and inst_name and peek_terminate(inst_name) is True:
+                    return True
+                return getattr(pool, 'stopped', False) is True
+            cancel_check = _cancel_check
+        else:
+            cancel_check = None
+
         try:
             if (instance is not None and isinstance(endpoint_cfg, dict)
                     and endpoint_cfg.get('state_save_enabled')
@@ -1273,8 +1338,17 @@ class ImageGen(BaseTool):
             # Time only the actual generation call (not the VRAM save/unload/restore
             # dance around it) — same rationale as the sdcpp path.
             _gen_start = time.monotonic()
-            image_bytes, _meta = _comfyui_generate(url, workflow, timeout=timeout)
+            image_bytes, _meta = _comfyui_generate(url, workflow, timeout=timeout,
+                                                    cancel_check=cancel_check)
             _gen_elapsed = time.monotonic() - _gen_start
+        except MediaGenCancelled:
+            # Tool-terminate/stop observed mid-render (BUG_0626). VRAM restore is
+            # mandatory here, identical to the error path. Return a distinct, NON-"failed"
+            # string; the engine's post-dispatch consume in tool_execution.py still swaps
+            # this for the authoritative [TOOL TERMINATED] marker (we PEEK, never consume).
+            if _state_saved and instance is not None:
+                self._restore_vram_state(instance, held)
+            return [ContentItem(text='image_gen render cancelled: tool-terminate requested')]
         except (RuntimeError, TimeoutError) as e:
             # Generation failed — restore immediately so the agent's KV is not left dangling.
             if _state_saved and instance is not None:
