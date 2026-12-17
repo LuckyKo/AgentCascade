@@ -208,6 +208,66 @@ class TestMediaCaptionGate:
         assert messages[0].content[0].caption == '[Audio]'
 
 
+class TestCaptionSkipLoadsNoCaptionModel:
+    """BUG_0628 verification pin: a caption-skip turn returns BEFORE any caption-model
+    swap machinery. ``_caption_media_group`` / ``get_chat_model`` are the ONLY places a
+    caption endpoint model is ever loaded; the gate runs before sticky-slot sync, the
+    pre-caption KV guard, and caption-endpoint resolution, so a skip turn has zero swap
+    side effects."""
+
+    def test_auto_native_skip_has_zero_caption_swap_side_effects(self):
+        """auto + vision-capable active endpoint + image only (audio/video requested but
+        absent from the turn) hits BOTH skip logs and must touch nothing."""
+        pool = _make_pool(mode='auto',
+                          instance=_instance_with_endpoint('http://v:8080/v1', 'vision-model'))
+        router = _make_router(pool)
+        _endpoint(router, 'vision', 'http://v:8080/v1', 'vision-model', vision=True)
+        # Distinct omni caption endpoint — the model a swap would load.
+        omni = _endpoint(router, 'omni', 'http://o:8080/v1', 'omni-model',
+                         vision=True, audio=True, video=True)
+        router.set_agent_priorities('caption', [omni.id])
+        messages = [Message(role=USER, content=[ContentItem(image='a.png')])]
+
+        with patch('agent_cascade.llm.get_chat_model') as mock_gcm, \
+                patch.object(router, 'sync_sticky_slot') as mock_slot, \
+                patch.object(router, '_caption_media_group') as mock_group, \
+                patch.object(router, '_get_caption_endpoint_cfg') as mock_cap_cfg, \
+                patch.object(router, '_get_media_endpoint_for_agent') as mock_media_cfg, \
+                patch('agent_cascade.state_ops.save_instance_state') as mock_save, \
+                patch('agent_cascade.state_ops.restore_instance_state') as mock_restore:
+            router.caption_media(messages, modalities=('image', 'audio', 'video'),
+                                 agent_type='generalist', instance_name='inst1')
+
+        assert not mock_gcm.called, 'skipped captioning must never load the caption model'
+        assert not mock_group.called, 'the caption side-call group must not run on a skip'
+        assert not mock_slot.called, 'skip must happen before sticky-slot sync'
+        assert not mock_cap_cfg.called, 'skip must not resolve a caption endpoint (no swap trigger)'
+        assert not mock_media_cfg.called
+        assert not mock_save.called and not mock_restore.called, \
+            'skip must happen before the pre-caption KV guard'
+        assert getattr(messages[0].content[0], 'caption', None) is None
+        assert not router._deferred_vram_restores, 'no deferred restore registered on a skip'
+
+    def test_control_incapable_endpoint_does_load_caption_model(self):
+        """Control: the same call on a text-only active endpoint DOES reach the caption model,
+        proving the harness exercises the production path rather than passing vacuously."""
+        pool = _make_pool(mode='auto',
+                          instance=_instance_with_endpoint('http://t:8080/v1', 'text-model'))
+        router = _make_router(pool)
+        _endpoint(router, 'text', 'http://t:8080/v1', 'text-model')  # active, text-only
+        omni = _endpoint(router, 'omni', 'http://o:8080/v1', 'omni-model', vision=True)
+        router.set_agent_priorities('caption', [omni.id])
+        messages = [Message(role=USER, content=[ContentItem(image='a.png')])]
+
+        with patch('agent_cascade.llm.get_chat_model') as mock_gcm:
+            mock_gcm.return_value.chat.side_effect = _fake_chat('a red square')
+            router.caption_media(messages, modalities=('image',),
+                                 agent_type='generalist', instance_name='inst1')
+
+        assert mock_gcm.called, 'control: an incapable active endpoint must reach the caption model'
+        assert messages[0].content[0].caption == 'a red square'
+
+
 # ── 2. Modality-aware resolver + Risk R3 absent-flag asymmetry ──────────────────
 
 
