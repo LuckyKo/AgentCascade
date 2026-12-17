@@ -497,3 +497,22 @@ def test_compress_context_helper_failure_identical_fallback():
     assert result.success is True
     # Byte-identical fallback: every captured kwarg matches the toggle-OFF invocation.
     assert on_inv[0] == off_inv[0], 'fallback kwargs drifted from the toggle-OFF path'
+
+
+def test_compress_tool_threads_engine_into_compress_context():
+    """The compress_context TOOL forwards the caller's ``engine`` kwarg into compress_context so
+    the BUG_0631 self-compression gate is consistent across ALL launch paths (tool/manual, not
+    just the forced in-loop path). A caller with no engine gets engine=None (inert default)."""
+    from agent_cascade.compression.result import CompressResult
+    from agent_cascade.tools.custom.compression_tools import CompressContext
+
+    tool = CompressContext(agent_pool=MockAgentPool())
+    _fail = CompressResult(success=False, summary_text=None, marker_message=None,
+                           messages_discarded=0, tail_count=0, error='x', mode='auto')
+    with patch('agent_cascade.tools.custom.compression_tools.compress_context',
+               return_value=_fail) as mock_cc:
+        engine = object()
+        tool.call('{"fraction": 0.5, "mode": "auto"}', agent_instance_name='X', engine=engine)
+        assert mock_cc.call_args.kwargs['engine'] is engine, 'tool must forward the live engine'
+        tool.call('{"fraction": 0.5, "mode": "auto"}', agent_instance_name='X')
+        assert mock_cc.call_args.kwargs['engine'] is None, 'no engine → inert default (None)'

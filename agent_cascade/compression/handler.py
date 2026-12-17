@@ -1190,6 +1190,8 @@ class CompressionHandler:
             mode=mode,
             summary_text=summary_text,
             force=force,
+            engine=self.engine,  # BUG_0631: thread the live KV prefix so the self-compression
+                                 # gate is consistent across ALL launch paths (not just forced)
         )
 
         if result.success:
@@ -1365,6 +1367,8 @@ class CompressionHandler:
                 agent_instance_name=inst_name,
                 agent_obj=instance,
                 trigger='user',  # /compress is a user action — bypass the min-usage guard
+                engine=self.engine,  # BUG_0631: thread live KV prefix so self-compression is
+                                      # consistent with the tool/forced paths (not just forced)
             )
             logger.info(f"/compress applied for {inst_name}: {result_str}")
 

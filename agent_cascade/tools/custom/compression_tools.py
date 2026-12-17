@@ -130,6 +130,8 @@ class CompressContext(BaseTool):
 
         # Delegate to the unified compress_context function
         # Note: All compression paths now use engine.run() via invoke_compression_agent().
+        # BUG_0631: thread the live engine (when the caller has one) so the self-compression
+        # gate evaluates consistently regardless of which path launched the compression.
         result = compress_context(
             agent_pool=self.agent_pool,
             target_agent_name=agent_name,
@@ -140,6 +142,7 @@ class CompressContext(BaseTool):
             dry_run=dry_run,
             precomputed_summary=precomputed_summary,
             trigger=trigger,
+            engine=kwargs.get('engine'),
         )
 
         if result.success:
