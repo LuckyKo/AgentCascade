@@ -277,6 +277,18 @@ UNLOAD_UNUSED_TOOLS_POST_COMPRESSION: bool = os.getenv(
     'AGENT_CASCADE_UNLOAD_UNUSED_TOOLS_POST_COMPRESSION', '0'
 ).strip().lower() in ('1', 'true')
 
+# BUG_0631 self-compression: when enabled, an in-loop compression may summarize the L1 window on
+# the SAME agent instance (prefix-cache hit) instead of spawning a separate Compressor. Off
+# (default) ⇒ byte-identical to the Compressor path (the same-agent attempt is inert when the flag
+# is False or engine is None). Gated sites read settings.SELF_COMPRESSION_ENABLED and
+# settings.SELF_COMPRESSION_MAX_TURNS so tests can monkeypatch them.
+SELF_COMPRESSION_ENABLED: bool = os.getenv(
+    'AGENT_CASCADE_SELF_COMPRESSION_ENABLED', '0'
+).strip().lower() in ('1', 'true')
+SELF_COMPRESSION_MAX_TURNS: int = int(
+    os.getenv('AGENT_CASCADE_SELF_COMPRESSION_MAX_TURNS', 3
+    ))  # N-turn budget for the same-agent self-summary before falling back to the Compressor
+
 # ── Tool dry-run / preview-before-commit + preview-verified auto-confirm (BUG_0425) ──
 # Optional preview of a side-effecting tool's concrete effect (unified diff for write/edit,
 # affected-files+sizes for delete/copy/move, command-echo for shell) BEFORE it commits, plus

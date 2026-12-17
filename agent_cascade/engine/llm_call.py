@@ -1413,6 +1413,7 @@ class LLMCallMixin:
                     fraction=final_fraction,
                     mode='auto',
                     force=True,
+                    engine=self,  # BUG_0631: in-loop fallback caller holds the live KV prefix
                 )
 
                 if not result.success:

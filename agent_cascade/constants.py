@@ -287,6 +287,7 @@ NON_LLM_KEYS: tuple[str, ...] = (
     'state_kv_save_enabled',
     'untrusted_tool_output_wrapper',  # Trust-boundary wrapper (OWASP LLM01): execution control, must NOT leak to LLM API
     'unload_unused_tools_post_compression',
+    'self_compression_enabled',  # BUG_0631: same-agent compression toggle — execution control, must NOT leak to LLM API
     'safe_mode_auto_ram_floor_mb',
     'safe_mode_auto_vram_floor_mb',
     'max_parallel_agents',

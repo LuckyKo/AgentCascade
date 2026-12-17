@@ -620,6 +620,10 @@
                           <input autocomplete="off" type="checkbox" id="setting-unload-unused-mcp" />
                         </label>
                         <label class="setting-field toggle-field">
+                          <span title="When enabled, in-loop compression may summarize the discard window on the SAME agent (prefix-cache hit) instead of spawning a separate Compressor. Only applies when a warm working view is already prefilled and the retained cut lands on a clean boundary; otherwise it falls back to the Compressor path. Takes effect without a restart.">Self-Compression (same-agent, prefix-cache)</span>
+                          <input autocomplete="off" type="checkbox" id="setting-self-compression" />
+                        </label>
+                        <label class="setting-field toggle-field">
                           <span title="Automatic checkpointing only: when enabled, agent KV context is preserved across the Security-check slot yield (context is unchanged, so a saved KV survives a model-swap eviction). Compression no longer saves KV — it rewrites the context, so a pre-compression save would be stale. When disabled, context may need to be reloaded if the model cache is evicted. This does NOT affect the manual Save KV / Load KV buttons — those depend only on endpoint capability.">State KV Save/Restore (Security)</span>
                           <input autocomplete="off" type="checkbox" id="setting-state-kv-save" checked />
                         </label>

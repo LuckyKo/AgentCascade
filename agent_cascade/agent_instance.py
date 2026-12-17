@@ -25,7 +25,7 @@ from agent_cascade.settings import (
     COMPRESSION_MIN_USAGE_PCT, COMPRESSION_REVIEW_MAX_RETRIES, COMPRESSION_SECURITY_CHECK_TIMEOUT, COMPRESSION_SIZE_TRIGGER_ENABLED, COMPRESSION_TIMEOUT, COMPRESSION_WARNING_BAND_DEDUP, COMPRESSION_WARNING_BAND_SIZE, COMPRESSION_WARNING_THRESHOLD,
     DEFAULT_AUTO_SKILL_MODE, DEFAULT_COMPRESSION_CONTEXT_RESERVE_TOKENS, DEFAULT_COMPRESSION_COOLDOWN_SECONDS,
     DEFAULT_COMPRESSION_MAX_ATTEMPTS, DEFAULT_COMPRESSION_PROACTIVE_THRESHOLD, DEFAULT_LOAD_SKILL_MODE,
-    DEFAULT_MAX_TURNS, DEFAULT_TOKEN_BUDGET, DISMISS_THREAD_JOIN_TIMEOUT, EFFORT_LEVEL_DEFAULT, MAX_CLI_AGENT_CHILDREN, SAFE_MODE_AUTO_RAM_FLOOR_MB, SAFE_MODE_AUTO_VRAM_FLOOR_MB, SKILL_BANDIT_WEIGHT, SKILL_SELECTOR_MODE_KEYWORD, SOFT_TURN_LIMIT, STREAM_MAX_SILENCE_SECONDS,
+    DEFAULT_MAX_TURNS, DEFAULT_TOKEN_BUDGET, DISMISS_THREAD_JOIN_TIMEOUT, EFFORT_LEVEL_DEFAULT, MAX_CLI_AGENT_CHILDREN, SAFE_MODE_AUTO_RAM_FLOOR_MB, SAFE_MODE_AUTO_VRAM_FLOOR_MB, SELF_COMPRESSION_ENABLED, SKILL_BANDIT_WEIGHT, SKILL_SELECTOR_MODE_KEYWORD, SOFT_TURN_LIMIT, STREAM_MAX_SILENCE_SECONDS,
     STREAM_MAX_TOTAL_SECONDS, SYSTEM_AGENT_IDLE_TIMEOUT, TOOL_LOOP_DETECTION_ENABLED, TOOL_LOOP_SIM_THRESHOLD,
     LOOP_EXACT_ROLLBACK_ENABLED, LOOP_FUZZY_WARNING_ENABLED, TOOL_LOOP_FUZZY_ROLLBACK_ENABLED,
     UNLOAD_UNUSED_TOOLS_POST_COMPRESSION)
@@ -1297,6 +1297,17 @@ class PoolSettings:
     # unset), so documented env opt-in still works in pool-backed runs; a UI change overrides it
     # live and persists. The consumer reads pool.settings live so this applies without a restart.
     unload_unused_tools_post_compression: bool = UNLOAD_UNUSED_TOOLS_POST_COMPRESSION
+
+    # BUG_0631 self-compression toggle (web UI "Self-Compression (same-agent, prefix-cache)").
+    # When True AND the compression call carries a live engine (in-loop forced/fallback paths), L1
+    # may summarize the discard window on the SAME instance (prefix-cache hit) instead of spawning a
+    # separate Compressor (compression/self_compressor.py). Default is seeded from the
+    # AGENT_CASCADE_SELF_COMPRESSION_ENABLED env var (False when unset) so documented env opt-in
+    # works in pool-backed runs; a UI change overrides it live and persists. The consumer reads
+    # pool.settings live (compression/core.py: _self_compression_enabled) so it applies without a
+    # restart. When False — or when engine is None — the feature is fully inert and the existing
+    # invoke_compression_agent path runs byte-for-byte.
+    self_compression_enabled: bool = SELF_COMPRESSION_ENABLED
 
     # AUTOMATIC system-agent checkpoint toggle ONLY — NOT a global KV master switch.
     # Gates the engine's automatic slot-yield/sleep checkpoint saves & restores

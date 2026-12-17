@@ -1508,6 +1508,14 @@ def _handle_unload_unused_tools_post_compression(ui_cfg: dict, agent_pool: Optio
         agent_pool.settings.unload_unused_tools_post_compression = bool(ui_cfg['unload_unused_tools_post_compression'])
 
 
+@register_config_handler('self_compression_enabled')
+def _handle_self_compression_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    # BUG_0631 self-compression toggle: sets pool.settings so the compression module reads it live
+    # (compression/core.py: _self_compression_enabled). Persisted via save_trigger.
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.self_compression_enabled = bool(ui_cfg['self_compression_enabled'])
+
+
 @register_config_handler('state_kv_save_enabled')
 def _handle_state_kv_save_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     # Automatic checkpoint toggle only — NOT a global KV master switch. The manual

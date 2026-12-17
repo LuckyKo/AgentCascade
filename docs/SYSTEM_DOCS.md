@@ -463,7 +463,7 @@ drives validation of incoming deltas, the `pool_settings` snapshot emitted in `s
   UI cannot stomp persisted settings with un-hydrated defaults.
 - **Stack-swap toggles (`BUG_0345`).** `enable_stack_swap` and `stack_restore_on_boot` are two
   `extra`-kind registry keys (`_EXTRA_KEYS` → top-level `pool_settings.json`, `save_trigger=True`,
-  in `BROADCAST_KEYS`); `_EXTRA_PERSIST_KEY_COUNT` is 5 while `_POOL_SETTINGS_KEY_COUNT` stays 113.
+  in `BROADCAST_KEYS`); `_EXTRA_PERSIST_KEY_COUNT` is 6 while `_POOL_SETTINGS_KEY_COUNT` is now 140.
   Their live values are runtime-state-sourced (`_RUNTIME_SOURCED`, read from the `settings` module,
   not `PoolSettings`), so the snapshot emits the current `settings.ENABLE_STACK_SWAP` /
   `settings.STACK_RESTORE_ON_BOOT`. `_handle_enable_stack_swap` ignores updates while
@@ -2233,6 +2233,7 @@ the whole point of the design.
 | `compression_timeout` | 120 | Max seconds for compression to complete |
 | `compression_consolidation_threshold` | 8 | Trigger L2 consolidation when marker count reaches this value |
 | `compression_max_consolidation_tokens` | 100,000 | Abort consolidation if input summaries exceed this token count |
+| `self_compression_enabled` | false | Same-agent L1 summarization for a prefix-cache hit (BUG_0631; default OFF, falls back to the Compressor agent) |
 | `security_check_timeout` | 120 | Max seconds for Security Advisor response |
 | `max_auto_rollbacks` | 5 | Max loop recovery retries before escalation |
 | `cli_agent_timeout` | 1800 | Hard wall-clock cap per `call_cli_agent` run (seconds) |

@@ -1089,6 +1089,24 @@ def _unload_unused_mcp_tools(instance, target_agent_name: str, summary_text) -> 
                  f"tool(s) post-consolidation: {', '.join(unloaded)}")
 
 
+def _self_compression_enabled(agent_pool) -> bool:
+    """Pool-safe live read of the BUG_0631 same-agent self-compression toggle.
+
+    Double-getattr so a pool-less caller (or one whose settings lacks the field) falls back to the
+    env-seeded module constant instead of raising a bare AttributeError. Mirrors the
+    :func:`_maybe_unload_unused_mcp_tools` live-read shape. NOTE: the fallback default only helps
+    REAL objects that are genuinely missing the field — it does NOT defeat a ``MagicMock`` pool,
+    whose auto-created ``.settings`` / ``.self_compression_enabled`` children are truthy and would
+    flip a default-OFF feature ON (see [[magicmock-pool-setting-truthy-default]]). Live callers pass
+    real pool objects, and the self-compression gate additionally requires ``engine is not None``,
+    so a Mock-pool flip is not reachable in production — but tests must use ``type()`` namespaces
+    (not MagicMock) if they want a meaningful OFF.
+    """
+    _pool_settings = getattr(agent_pool, 'settings', None)
+    return bool(getattr(_pool_settings, 'self_compression_enabled',
+                        settings.SELF_COMPRESSION_ENABLED))
+
+
 def _maybe_unload_unused_mcp_tools(agent_pool, target_agent_name: str, summary_text) -> None:
     """Gate + best-effort wrapper around :func:`_unload_unused_mcp_tools` (L2-consolidation only).
 
@@ -1127,6 +1145,11 @@ def compress_context(
         dry_run: bool = False,  # If True, generate summary but don't mutate pool
         precomputed_summary: str | None = None,  # Pre-generated summary to skip LLM call in auto mode
         trigger: str = 'agent',  # "agent" (guard applies) / "user" (/compress, bypass) / "forced" (>95%, bypass)
+        *,
+        engine=None,  # BUG_0631: ExecutionEngine driving the live turn (keyword-only, default None
+                      # so every existing caller is byte-identical). When present AND enabled, L1 may
+                      # summarize on the same instance (prefix-cache hit); when None, self-compression
+                      # is inert and the Compressor path runs.
 ) -> CompressResult:
     """
     Unified compression function. Handles ALL compression triggers:
@@ -1454,24 +1477,49 @@ def compress_context(
                 except Exception:
                     pass  # Non-fatal: default to no caption if logger unavailable
 
-            # invoke_compression_agent() handles retries internally (reuses the same
-            # compressor instance and resends the prompt on retryable validation failures).
-            # With keep_warm_session, the warm-served path returns a 3-tuple whose last element is
-            # the still-held WarmCompressorSession, so step 14 can thread L2 consolidation onto this
-            # instance's warm KV prefix. A flag-off / fresh-spawn path returns a plain 2-tuple even
-            # when keep_warm_session was requested, so unpack by length to stay byte-identical.
-            _comp_result = invoke_compression_agent(
-                agent_pool=agent_pool,
-                target_messages=target_messages,
-                existing_summary=existing_summary,
-                caller_name=target_agent_name,  # Pass actual instance name for slot management
-                want_caption=_want_caption,
-                keep_warm_session=(not dry_run),
-            )
-            if (not dry_run) and len(_comp_result) == 3:
-                generated_summary, generated_caption, l1_session = _comp_result
-            else:
-                generated_summary, generated_caption = _comp_result
+            # BUG_0631: same-agent self-compression (prefix-cache hit). When enabled AND an engine
+            # is available AND not a dry run, summarize the L1 window on the SAME instance whose KV
+            # prefix is already live — see compression/self_compressor.py. On ANY failure (cold
+            # context, dangling boundary, invalid summary, FallbackCompressionRequired) this raises
+            # SelfCompressionFailed and we fall through to the UNCHANGED invoke_compression_agent
+            # path below (byte-for-byte fallback: the ephemeral turn never touched the conversation).
+            generated_summary = None
+            if engine is not None and not dry_run and _self_compression_enabled(agent_pool):
+                from agent_cascade.compression.self_compressor import (
+                    SelfCompressionFailed, summarize_via_same_agent)
+                _live_inst = agent_pool.get_instance(target_agent_name)
+                if _live_inst is not None:
+                    try:
+                        generated_summary, generated_caption = summarize_via_same_agent(
+                            engine=engine,
+                            instance=_live_inst,
+                            target_discard_count=target_discard_count,
+                            want_caption=_want_caption,
+                            max_turns=settings.SELF_COMPRESSION_MAX_TURNS,
+                        )
+                    except SelfCompressionFailed as _sce:
+                        logger.info(f"[SELF-COMP] '{target_agent_name}' falling back to Compressor: {_sce}")
+                        generated_summary = None
+
+            if generated_summary is None:
+                # invoke_compression_agent() handles retries internally (reuses the same
+                # compressor instance and resends the prompt on retryable validation failures).
+                # With keep_warm_session, the warm-served path returns a 3-tuple whose last element is
+                # the still-held WarmCompressorSession, so step 14 can thread L2 consolidation onto this
+                # instance's warm KV prefix. A flag-off / fresh-spawn path returns a plain 2-tuple even
+                # when keep_warm_session was requested, so unpack by length to stay byte-identical.
+                _comp_result = invoke_compression_agent(
+                    agent_pool=agent_pool,
+                    target_messages=target_messages,
+                    existing_summary=existing_summary,
+                    caller_name=target_agent_name,  # Pass actual instance name for slot management
+                    want_caption=_want_caption,
+                    keep_warm_session=(not dry_run),
+                )
+                if (not dry_run) and len(_comp_result) == 3:
+                    generated_summary, generated_caption, l1_session = _comp_result
+                else:
+                    generated_summary, generated_caption = _comp_result
         except RuntimeError as e:
             logger.error(f"Compression Agent failed: {e}")
             return _compression_failure(f"Compression Agent failed: {e}", mode=mode)

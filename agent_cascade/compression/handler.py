@@ -1065,6 +1065,7 @@ class CompressionHandler:
                 fraction=fraction if fraction is not None else _runtime_state.compression_fraction,
                 mode='auto',
                 force=True,
+                engine=self.engine,  # BUG_0631: in-loop caller holds the live KV prefix
             )
 
             if result.success:
