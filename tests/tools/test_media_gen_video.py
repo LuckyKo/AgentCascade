@@ -19,6 +19,7 @@ mocked unit suite.
 import json
 import os
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -30,9 +31,10 @@ from agent_cascade.tools.media_gen import (
     _invalidate_media_gen_config,
 )
 from agent_cascade.tools.media_backends import resolve_backend
-from agent_cascade.tools.media_backends.base import MediaRequest
+from agent_cascade.tools.media_backends.base import MediaRequest, MediaGenCancelled
 from agent_cascade.tools.media_backends.comfyui import ComfyUIBackend
 from agent_cascade.tools.media_backends.comfyui import (
+    MAX_CONSECUTIVE_ERRORS,
     _find_newest_output,
     _find_save_node_prefix,
     _split_prefix,
@@ -208,6 +210,196 @@ class TestVideoGenerateToFile:
         assert 'No video/audio save node' in str(e.value)
 
 
+# ── BUG_0625: cooperative cancel + dead-server fail-fast in the poll loop ─────
+
+class TestVideoCancelAndDeadServerFastFail:
+    """The poll loop now (a) honours a cancel_check hook (the calling instance's
+    tool-terminate signal) and (b) fails fast after MAX_CONSECUTIVE_ERRORS
+    consecutive unreachable /history polls instead of silently spinning to the
+    hard timeout. time.sleep is patched everywhere so nothing actually waits."""
+
+    def test_generate_to_file_cancel_check_breaks_loop(self):
+        # cancel_check() returning True aborts on the FIRST iteration and raises
+        # MediaGenCancelled (not the 900s TimeoutError the old code would hit).
+        def handler(request: httpx.Request):
+            # Only the submit POST is ever reached — the loop raises before the
+            # first /history poll.
+            return httpx.Response(200, json={'prompt_id': 'pid-1'})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        calls = {'n': 0}
+
+        def cancel():
+            calls['n'] += 1
+            return True
+
+        with patch('agent_cascade.tools.media_backends.comfyui.time.sleep'):
+            with pytest.raises(MediaGenCancelled):
+                _comfyui_generate_to_file(
+                    'http://x', _WAN_WF, r'C:\does\not\exist', timeout=900,
+                    client=client, cancel_check=cancel,
+                )
+        assert calls['n'] == 1  # cancelled on iteration 1, not after ~450 polls
+
+    def test_generate_to_file_dead_server_fails_fast(self):
+        # The submit succeeds, then EVERY /history poll is a connection failure.
+        # After exactly MAX_CONSECUTIVE_ERRORS of them the loop raises a RuntimeError
+        # naming the server-gone condition — it does NOT keep polling to the timeout.
+        attempts = {'n': 0}
+
+        def dead(request: httpx.Request):
+            if request.url.path == '/prompt':
+                return httpx.Response(200, json={'prompt_id': 'pid-1'})
+            attempts['n'] += 1
+            raise httpx.ConnectError('connection refused')  # RequestError subclass
+
+        client = httpx.Client(transport=httpx.MockTransport(dead))
+        with patch('agent_cascade.tools.media_backends.comfyui.time.sleep'):
+            with pytest.raises(RuntimeError) as e:
+                _comfyui_generate_to_file(
+                    'http://x', _WAN_WF, r'C:\does\not\exist', timeout=900, client=client)
+        assert 'became unreachable mid-render' in str(e.value)
+        assert 'server likely died' in str(e.value)
+        # Exactly the threshold — proves a fail-fast, not a full 900s timeout walk.
+        assert attempts['n'] == MAX_CONSECUTIVE_ERRORS
+
+    def test_generate_to_file_transient_error_resets_counter(self):
+        # Transient /history failures must NOT accumulate across a reachable poll.
+        # Pattern: (N-1) connection failures, then ONE reachable-but-still-running
+        # 200 (resets the counter), then ONE more failure, then completion. Without
+        # the reset the trailing failure would be the 15th consecutive one and trip
+        # the fail-fast RuntimeError; with the reset the render succeeds.
+        history_calls = {'n': 0}
+
+        def handler(request: httpx.Request):
+            if request.url.path == '/prompt':
+                return httpx.Response(200, json={'prompt_id': 'pid-1'})
+            if request.url.path == '/view':
+                return httpx.Response(200, content=b'video-bytes')
+            if request.url.path.startswith('/history/'):
+                history_calls['n'] += 1
+                n = history_calls['n']
+                if n <= MAX_CONSECUTIVE_ERRORS - 1:          # 14 transient failures
+                    raise httpx.ConnectError('blip')
+                if n == MAX_CONSECUTIVE_ERRORS:              # reachable → RESET the counter
+                    return httpx.Response(200, json={
+                        'pid-1': {'status': {'completed': False}, 'outputs': {}}})
+                if n == MAX_CONSECUTIVE_ERRORS + 1:          # one more failure after reset
+                    raise httpx.ConnectError('blip2')
+                return httpx.Response(200, json={
+                    'pid-1': {'status': {'completed': True},
+                              'outputs': {'108': {'images': [{
+                                  'filename': 'Wan2.2_i2v_0001_.mp4',
+                                  'subfolder': 'video', 'type': 'temp'}]}}}})
+            return httpx.Response(404)
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch('agent_cascade.tools.media_backends.comfyui.time.sleep'):
+            data, ext, meta = _comfyui_generate_to_file(
+                'http://127.0.0.1:8188', _WAN_WF, r'C:\does\not\exist',
+                timeout=900, client=client,
+            )
+        assert data == b'video-bytes'
+        assert ext == 'mp4'
+
+
+class TestComfyUIBackendCancelHook:
+    """run() builds a peek-based cancel_check from the request's pool and threads
+    it into the video/music poll. The getattr + `is True` guard keeps a MagicMock
+    pool inert (auto-fabricated method is never `is True`) while a real pool that
+    signals terminate DOES produce a cancel_check that returns True."""
+
+    def _req(self):
+        req = MediaRequest(backend_id='comfyui')
+        req.prepared = {'fetch': 'server_file', 'url': 'http://x',
+                        'workflow': {}, 'output_dir': r'C:\does\not\exist', 'timeout': 10}
+        req.agent_instance_name = 'instX'
+        return req
+
+    def test_run_with_mock_pool_does_not_self_cancel(self):
+        # A MagicMock pool's has_terminate_tools_requested(name) returns a truthy
+        # Mock — but `is True` is False, so cancel_check() is False and the render
+        # runs normally (no spurious MediaGenCancelled). This is the load-bearing
+        # inertness guard against the magicmock-pool-setting-truthy-default trap.
+        req = self._req()
+        req.agent_pool = MagicMock()
+        with patch('agent_cascade.tools.media_backends.comfyui._comfyui_generate_to_file',
+                   return_value=(b'x', 'mp4', {})) as m, \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
+            res = ComfyUIBackend().run(req)
+        assert res.ext == 'mp4'  # completed normally, did not raise
+        passed = m.call_args.kwargs.get('cancel_check')
+        assert passed is not None and passed() is False
+
+    def test_run_with_terminated_pool_cancels(self):
+        # A pool that reports terminate (returns a literal True) yields a
+        # cancel_check whose () is True — proves the guard is not over-tightened.
+        req = self._req()
+        req.agent_pool = SimpleNamespace(
+            has_terminate_tools_requested=lambda name: True)
+        with patch('agent_cascade.tools.media_backends.comfyui._comfyui_generate_to_file',
+                   return_value=(b'x', 'mp4', {})) as m, \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
+            ComfyUIBackend().run(req)
+        passed = m.call_args.kwargs.get('cancel_check')
+        assert passed is not None and passed() is True
+
+    def test_run_with_stopped_pool_cancels(self):
+        # Fix 1 (pool.stopped latch): a pool that reports no terminate signal but is
+        # stopped (and carries no instance name) must still yield cancel_check () True.
+        req = self._req()
+        req.agent_instance_name = None
+        req.agent_pool = SimpleNamespace(stopped=True)
+        with patch('agent_cascade.tools.media_backends.comfyui._comfyui_generate_to_file',
+                   return_value=(b'x', 'mp4', {})) as m, \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
+            ComfyUIBackend().run(req)
+        passed = m.call_args.kwargs.get('cancel_check')
+        assert passed is not None and passed() is True
+
+    def test_run_stopped_pool_raises_cancelled_end_to_end(self):
+        # Fix 1 + Fix 2 wired end-to-end through the REAL _comfyui_generate_to_file:
+        # a stopped pool cancels at the pre-submit gate (before any client/job), so the
+        # render raises MediaGenCancelled instead of spinning to the hard timeout.
+        req = MediaRequest(backend_id='comfyui')
+        req.prepared = {'fetch': 'server_file', 'url': 'http://x',
+                        'workflow': {'108': {'class_type': 'SaveVideo',
+                                             'inputs': {'filename_prefix': 'x'}}},
+                        'output_dir': r'C:\does\not\exist', 'timeout': 10}
+        req.agent_instance_name = None
+        req.agent_pool = SimpleNamespace(stopped=True)
+        with patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
+            with pytest.raises(MediaGenCancelled):
+                ComfyUIBackend().run(req)
+
+
+class TestPreSubmitCancel:
+    """Fix 2: _comfyui_generate_to_file must bail on cancel_check() BEFORE the /prompt
+    submit, so a batch terminate/stopped does not orphan GPU jobs for the N-1 items
+    that never polled."""
+
+    def test_pre_submit_cancel_raises_before_submit(self):
+        attempts = {'n': 0}
+
+        def handler(request: httpx.Request):
+            attempts['n'] += 1
+            return httpx.Response(200, json={'prompt_id': 'p'})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with pytest.raises(MediaGenCancelled):
+            _comfyui_generate_to_file(
+                'http://127.0.0.1:8188',
+                {'108': {'class_type': 'SaveVideo', 'inputs': {'filename_prefix': 'x'}}},
+                r'C:\does\not\exist', timeout=10, client=client,
+                cancel_check=lambda: True)
+        client.close()
+        assert attempts['n'] == 0   # zero HTTP: cancelled at the pre-submit gate
+
+
 # ── /view fetch from history outputs (the fix; no disk pre-creation) ─────────
 
 class TestVideoViewFetch:
@@ -374,7 +566,7 @@ class TestVideoVRAM:
         def _restore(inst, held_endpoint_cfg=None):
             order.append('restore'); return True
 
-        def _gen(url, workflow, output_dir, timeout, client=None):
+        def _gen(url, workflow, output_dir, timeout, client=None, cancel_check=None):
             order.append('run')
             return b'vid', 'mp4', {}
 

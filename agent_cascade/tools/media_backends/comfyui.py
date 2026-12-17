@@ -34,7 +34,12 @@ import os
 import time
 from pathlib import Path
 
-from .base import MediaBackend, MediaRequest, MediaResult, resolve_media_timeout
+import httpx
+
+from .base import (
+    MediaBackend, MediaGenCancelled, MediaRequest, MediaResult,
+    resolve_media_timeout,
+)
 from .manifest import BackendManifest, FieldSpec
 from . import comfyui_server
 
@@ -60,6 +65,13 @@ _VIDEO_SAVE_NODES = ('SaveVideo', 'VHS_VideoCombine')
 _DISK_SAVE_NODES = _VIDEO_SAVE_NODES + ('SaveAudioAdvanced', 'SaveAudio')
 # YuE2 text-bearing nodes (music): style + lyrics live on these.
 _MUSIC_TEXT_NODES = ('YuE2GenerateMusic', 'YuE2GenerateABC')
+
+# BUG_0625: how many CONSECUTIVE unreachable (/history) polls before we conclude
+# the ComfyUI server died mid-render and fail fast, instead of silently spinning
+# until the hard timeout. At the 2s poll cadence ≈ 30s of confirmed failure; a
+# hung (not refused) server burns its per-poll 10s each ⇒ up to ~150s — still
+# well short of the timeout backstop. One-line tunable; not config-driven.
+MAX_CONSECUTIVE_ERRORS = 15
 
 
 def _infer_media_type(workflow: dict) -> str:
@@ -194,13 +206,18 @@ def _first_saved_output(outputs: dict) -> dict | None:
 
 
 def _comfyui_generate_to_file(url: str, workflow: dict, output_dir: str,
-                              timeout: int, client=None) -> tuple:
+                              timeout: int, client=None,
+                              cancel_check=None) -> tuple:
     """Submit + poll, then fetch the file the save node reported in /history via
     /view; fall back to a disk scan of ``output_dir`` when history carries no
     coordinates.
 
     Returns ``(bytes, ext, meta)``. Raises RuntimeError on submit failure /
-    execution error / no output file; TimeoutError on timeout.
+    execution error / no output file, or when the server becomes unreachable for
+    ``MAX_CONSECUTIVE_ERRORS`` consecutive polls (BUG_0625); TimeoutError on
+    timeout; MediaGenCancelled when ``cancel_check()`` returns True — checked once
+    before submit and between polls (the calling instance's cancel signal: a
+    tool-terminate request or the pool being stopped, BUG_0625).
     """
     prefix = _find_save_node_prefix(workflow)
     if not prefix:
@@ -208,6 +225,12 @@ def _comfyui_generate_to_file(url: str, workflow: dict, output_dir: str,
             'No video/audio save node found in the workflow; '
             'cannot extract a server-written file.'
         )
+    # Pre-submit cancel (BUG_0625): a batch render submits a fresh job per item, so a
+    # mid-batch terminate/stopped would otherwise launch N-1 orphaned GPU jobs. Bail
+    # before submit; checked before any client is created, so there is nothing to close.
+    if cancel_check is not None and cancel_check():
+        raise MediaGenCancelled(
+            'media_gen render cancelled: tool-terminate requested for the calling instance')
     subfolder, base = _split_prefix(prefix)
     search_dir = Path(output_dir) / subfolder
     preexisting = set()
@@ -220,7 +243,6 @@ def _comfyui_generate_to_file(url: str, workflow: dict, output_dir: str,
 
     own_client = client is None
     if own_client:
-        import httpx
         client = httpx.Client()
     try:
         try:
@@ -242,12 +264,24 @@ def _comfyui_generate_to_file(url: str, workflow: dict, output_dir: str,
 
         submit_time = time.time()
         deadline = submit_time + timeout
+        consecutive_errors = 0
         while time.time() < deadline:
+            if cancel_check is not None and cancel_check():
+                raise MediaGenCancelled(
+                    'media_gen render cancelled: tool-terminate requested for the calling instance')
             time.sleep(2)
             try:
                 hist_resp = client.get(f"{url}/history/{prompt_id}", timeout=10)
             except httpx.RequestError:
+                consecutive_errors += 1
+                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                    raise RuntimeError(
+                        f"ComfyUI server became unreachable mid-render "
+                        f"({consecutive_errors} consecutive connection failures) — "
+                        f"the server likely died"
+                    )
                 continue
+            consecutive_errors = 0   # any reachable response resets the counter
             if hist_resp.status_code != 200:
                 continue
             try:
@@ -526,12 +560,33 @@ class ComfyUIBackend(MediaBackend):
 
     def run(self, req: MediaRequest) -> MediaResult:
         comfyui_server.activity_start()
+        # Cooperative cancellation hook (BUG_0625): peek the pool's two stop latches
+        # pre-submit and between polls WITHOUT consuming them — the engine's post-dispatch consume in
+        # tool_execution.py still emits the [TOOL TERMINATED] marker, and the pool's
+        # stop() path owns the stopped event. `is True` identity checks keep BOTH latches
+        # inert for a MagicMock pool (an auto-fabricated attr is a Mock, never `is True`)
+        # and for a pool that predates the signals. The VRAM park/swap latch
+        # (_pending_swap_event) is deliberately NOT wired: a mid-render model swap is
+        # model-swap-specific, whereas the VRAM park around a media render is already
+        # handled by media_gen's release_model_around_call release/restore dance.
+        pool = req.agent_pool
+        peek_terminate = getattr(pool, 'has_terminate_tools_requested', None) if pool is not None else None
+        inst_name = req.agent_instance_name
+        if pool is not None:
+            def _cancel_check():
+                if peek_terminate is not None and inst_name and peek_terminate(inst_name) is True:
+                    return True
+                return getattr(pool, 'stopped', False) is True
+            cancel_check = _cancel_check
+        else:
+            cancel_check = None
         try:
             if req.prepared.get('fetch') == 'server_file':
                 # VIDEO / MUSIC: read the file the save node wrote to disk.
                 data, ext, meta = _comfyui_generate_to_file(
                     req.prepared['url'], req.prepared['workflow'],
                     req.prepared['output_dir'], req.prepared['timeout'],
+                    cancel_check=cancel_check,
                 )
                 return MediaResult(data=data, ext=ext, meta=meta or {})
 

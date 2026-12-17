@@ -30,7 +30,9 @@ from agent_cascade.tools.media_backends import (
     get_backend,
     resolve_backend,
 )
-from agent_cascade.tools.media_backends.base import MEDIA_TYPES, MediaRequest
+from agent_cascade.tools.media_backends.base import (
+    MEDIA_TYPES, MediaRequest, MediaGenCancelled,
+)
 from agent_cascade.tools.media_backends.sdcpp import SdcppBackend
 from agent_cascade.tools.media_backends.comfyui import ComfyUIBackend, _infer_media_type
 from agent_cascade.tools.media_backends.kobold_tts import KoboldTTSBackend
@@ -789,6 +791,28 @@ class TestMediaGenVRAM:
         assert order == expected_order
         if 'restore' not in expected_order:
             assert inst._state_label == 'test-model'  # deferred marker survives the skipped restore
+
+
+# ── BUG_0625: dispatcher maps a mid-render cancel to a cancelled result ───────
+
+class TestMediaGenCancellation:
+    def test_run_item_cancelled_maps_to_cancelled_result(self):
+        # backend.run raising MediaGenCancelled must return the distinct NON-"failed"
+        # cancelled string AND still fire the mandatory VRAM restore (identical to the
+        # error path). Driven directly through _run_item with is_first_vram=False so
+        # the save/unload prologue is skipped (only the generate→except path matters).
+        tool = MediaGen()
+        backend = MagicMock()
+        backend.run.side_effect = MediaGenCancelled('tool-terminate requested')
+        req = _req(backend_id='comfyui')  # prepared is None → finally unlink no-ops
+        with patch.object(tool, '_restore_if_needed') as m_restore:
+            items = tool._run_item(
+                backend, req, _fake_instance(),
+                is_first_vram=False, is_last_vram=True,
+            )
+        m_restore.assert_called_once()
+        assert 'ERROR: Media generation failed' not in items[0].text
+        assert 'cancelled' in items[0].text.lower()
 
 
 # ── BUG_0554: caption-before-restore handoff (tool side) ──────────────────────

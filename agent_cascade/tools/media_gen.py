@@ -78,7 +78,7 @@ from agent_cascade.tools.media_backends.comfyui_server import (
 )
 from agent_cascade.tools.schema_common import tool_params
 from agent_cascade.tools.media_backends.base import (
-    MAX_SEED, MediaRequest, resolve_media_timeout, resolve_release_model_around_call,
+    MAX_SEED, MediaRequest, MediaGenCancelled, resolve_media_timeout, resolve_release_model_around_call,
     resolve_block_dir, list_voice_samples,
 )
 
@@ -862,6 +862,14 @@ class MediaGen(BaseTool):
             _gen_start = time.monotonic()
             result = backend.run(req)
             _gen_elapsed = time.monotonic() - _gen_start
+        except MediaGenCancelled:
+            # Tool-terminate observed mid-render (BUG_0625). VRAM restore is
+            # mandatory here, identical to the error path. Return a distinct,
+            # NON-"failed" string; the engine's post-dispatch consume in
+            # tool_execution.py still swaps this for the authoritative
+            # [TOOL TERMINATED] marker (we PEEK, never consume).
+            self._restore_if_needed(instance, state, is_last_vram)
+            return [ContentItem(text='media_gen render cancelled: tool-terminate requested')]
         except (RuntimeError, TimeoutError) as e:
             self._restore_if_needed(instance, state, is_last_vram)
             return [ContentItem(text=f"ERROR: Media generation failed: {e}")]

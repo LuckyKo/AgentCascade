@@ -275,6 +275,16 @@ def transcode_wav_bytes(wav_path, dest_suffix: str) -> bytes:
     return audio
 
 
+class MediaGenCancelled(Exception):
+    """Raised by a backend's long render/poll loop when the calling instance's
+    tool-terminate signal is observed mid-call (BUG_0625). Distinct from
+    RuntimeError/TimeoutError so the dispatcher maps it to a cancelled result
+    instead of the generic 'generation failed' path. The loop PEEKS the pool
+    signal (non-consuming), so the engine's post-dispatch consume in
+    tool_execution.py still owns the [TOOL TERMINATED] marker emission.
+    """
+
+
 @dataclass
 class MediaRequest:
     """A normalised, backend-agnostic generation request.

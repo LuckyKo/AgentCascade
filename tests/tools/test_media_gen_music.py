@@ -409,7 +409,7 @@ class TestMusicVRAM:
         def _restore(inst, held_endpoint_cfg=None):
             order.append('restore'); return True
 
-        def _gen(url, workflow, output_dir, timeout, client=None):
+        def _gen(url, workflow, output_dir, timeout, client=None, cancel_check=None):
             order.append('run')
             return b'flac', 'flac', {}
 
