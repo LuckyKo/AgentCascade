@@ -3446,7 +3446,7 @@ class TestBuildSkillActionTable:
         assert 'self-augmentation' not in names          # synthetic entry excluded
         assert names == ['alpha', 'beta']                # sorted by hints desc (5 > 2)
         assert rows[0]['action_rate'] == round(3 / 5, 3)  # 0.6, rounded to 3 dp
-        assert rows[0]['hints'] == 5 and rows[0]['loads'] == 3
+        assert rows[0]['hinted'] == 5 and rows[0]['total_loads'] == 3
         assert rows[1]['action_rate'] == round(2 / 2, 3)  # 1.0
 
     def test_action_rate_none_when_no_hints_and_can_exceed_one(self):
@@ -3463,3 +3463,19 @@ class TestBuildSkillActionTable:
         from agent_cascade.api_server import _build_skill_action_table
         assert _build_skill_action_table({}) == []
         assert _build_skill_action_table(None) == []
+
+    def test_high_total_load_skill_surfaces_durable_total(self):
+        # BUG_0616: a skill hinted a few times but with a high DURABLE total_loads
+        # (e.g. 531) must surface that total in the row so it is never misread as
+        # clutter. The field is named 'total_loads' (explicit durable label); the old
+        # ambiguous 'loads' key is gone.
+        from agent_cascade.api_server import _build_skill_action_table
+        rows = _build_skill_action_table({
+            'ac-codebase-conventions': {'hints': 9, 'total_loads': 531},
+        })
+        assert len(rows) == 1
+        row = rows[0]
+        assert row['hinted'] == 9
+        assert row['total_loads'] == 531        # durable total is visible
+        assert 'loads' not in row               # old ambiguous key removed
+        assert set(row) == {'skill', 'hinted', 'total_loads', 'action_rate'}

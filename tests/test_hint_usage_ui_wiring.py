@@ -65,7 +65,7 @@ class TestHintUsageUiWiring:
         assert 'telemetryAttachSort' in APP_JS, \
             'app.js: shared telemetry-table sort wiring missing'
         # Capped tables
-        assert 'data-sort="hints"' in INDEX_HTML, \
+        assert 'data-sort="hinted"' in INDEX_HTML, \
             'index.html: hint-table sortable header (data-sort) missing'
         assert 'data-sort="updates"' in INDEX_HTML, \
             'index.html: evolution-table sortable header (data-sort) missing'

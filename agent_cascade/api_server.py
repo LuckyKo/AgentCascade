@@ -504,16 +504,19 @@ def _build_skill_action_table(metrics: dict) -> list:
 
     Pure helper (reads only its argument) so the ordering/exclusion/rounding rules can be
     unit-tested directly, independent of the FastAPI route. Given ``skill_manager.
-    get_metrics()`` output it returns ``[{skill, hints, loads, action_rate}]``:
+    get_metrics()`` output it returns ``[{skill, hinted, total_loads, action_rate}]``:
 
     - EXCLUDES the synthetic ``'self-augmentation'`` entry.
-    - ``action_rate = round(loads / hints, 3)`` when ``hints > 0`` else ``None``.
-    - Sorted by ``hints`` descending.
+    - ``action_rate = round(total_loads / hinted, 3)`` when ``hinted > 0`` else ``None``.
+    - Sorted by ``hinted`` descending.
 
-    CAVEAT: ``loads`` is the durable ``total_loads`` ledger, a SUPERSET of runtime
-    ``load_skill`` (counts init-time AUTO/advisor/explicit loads too), so ``action_rate``
-    can exceed 1.0 and is an approximation of hint effectiveness — not a strict hit rate.
-    Tolerates ``None`` / empty metrics (returns ``[]``).
+    SCOPING (BUG_0616): both ``hinted`` and ``total_loads`` are DURABLE-ledger counters
+    (``skills-metrics.json``), NOT session-scoped — the "Most-missed" ranking is over the
+    durable ledger, so a high-total-load skill (e.g. 531 total loads) is never misread as
+    clutter. ``total_loads`` is a SUPERSET of runtime ``load_skill`` (counts init-time
+    AUTO/advisor/explicit loads too), so ``action_rate`` can exceed 1.0 and is an
+    approximation of hint effectiveness — not a strict hit rate. Tolerates ``None`` /
+    empty metrics (returns ``[]``).
     """
     rows: list = []
     for name, m in (metrics or {}).items():
@@ -523,11 +526,11 @@ def _build_skill_action_table(metrics: dict) -> list:
         loads = (m or {}).get('total_loads', 0) or 0
         rows.append({
             'skill': name,
-            'hints': hints,
-            'loads': loads,
+            'hinted': hints,
+            'total_loads': loads,
             'action_rate': round(loads / hints, 3) if hints > 0 else None,
         })
-    rows.sort(key=lambda r: r['hints'], reverse=True)
+    rows.sort(key=lambda r: r['hinted'], reverse=True)
     return rows
 
 
@@ -3836,13 +3839,17 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         sess_summary = agent_pool.telemetry.get_session_summary()
         # The "hints" slice — read-only aggregation, no new counters, no schema
         # change. hint_stats = the hint subset of get_session_summary(); skill_table =
-        # per-skill {skill, hints, loads, action_rate} from skill_manager.get_metrics(),
-        # EXCLUDING the synthetic 'self-augmentation' entry, sorted by hints desc.
-        # CAVEAT: 'loads' is the durable total_loads ledger (a SUPERSET of runtime
-        # load_skill — also counts init-time AUTO/advisor/explicit loads), so
-        # action_rate=loads/hints is an approximation of hint effectiveness, not a strict
-        # per-hint hit rate. Best-effort: any hiccup degrades to empty so the panel never
-        # blanks.
+        # per-skill {skill, hinted, total_loads, action_rate} from
+        # skill_manager.get_metrics(), EXCLUDING the synthetic 'self-augmentation'
+        # entry, sorted by hinted desc.
+        # SCOPING (BUG_0616): 'hinted' and 'total_loads' are both DURABLE-ledger
+        # counters (skills-metrics.json), NOT session-scoped — the "Most-missed"
+        # ranking is over the durable ledger, so a high-total-load skill is never
+        # misread as clutter. 'total_loads' is a SUPERSET of runtime load_skill
+        # (also counts init-time AUTO/advisor/explicit loads), so
+        # action_rate=total_loads/hinted is an approximation of hint effectiveness,
+        # not a strict per-hint hit rate. Best-effort: any hiccup degrades to empty
+        # so the panel never blanks.
         hint_stats = {k: sess_summary.get(k) for k in (
             'total_hints_posted', 'hint_memory_entries', 'hint_skill_entries',
             'total_hint_chars', 'total_memories_actioned', 'memory_action_rate',

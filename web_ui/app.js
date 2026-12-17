@@ -7934,7 +7934,7 @@ function telemetryAttachSort(thead, sortRef, onSort, textCols) {
 
 // ── Hint Usage table ───────────────────────────────────────────────────────────
 let telemetryHintRows = [];
-let telemetryHintSort = { key: 'hints', dir: 'desc' }; // default: most-hinted first
+let telemetryHintSort = { key: 'hinted', dir: 'desc' }; // default: most-hinted first
 
 function updateTelemetryHintTable(rows) {
   telemetryHintRows = Array.isArray(rows) ? rows : [];
@@ -7947,10 +7947,12 @@ function renderTelemetryHintTable() {
     telemetryAttachSort(tbody.parentElement.querySelector('thead'), telemetryHintSort, renderTelemetryHintTable, ['skill']);
   }
   const renderRow = (r) => {
-    // action_rate = total_loads / hints. total_loads is a durable SUPERSET (it also counts
-    // init-time AUTO/advisor/explicit loads), so the rate CAN exceed 1.0 (>100%). Reuse
-    // getSuccessClass only for the ≤1.0 range; a >100% rate is not a "success" — render it
-    // neutral (no success class) so 150% is not painted green. (Display-only, never a gate.)
+    // action_rate = total_loads / hinted. Both hinted and total_loads are DURABLE-ledger
+    // counters (BUG_0616 — not session-scoped), and total_loads is a SUPERSET (it also
+    // counts init-time AUTO/advisor/explicit loads), so the rate CAN exceed 1.0 (>100%).
+    // Reuse getSuccessClass only for the ≤1.0 range; a >100% rate is not a "success" —
+    // render it neutral (no success class) so 150% is not painted green. (Display-only,
+    // never a gate.)
     const rate = r.action_rate;
     const pct = rate * 100;
     const rateClass = rate > 1 ? '' : getSuccessClass(pct);
@@ -7959,8 +7961,8 @@ function renderTelemetryHintTable() {
       : '—';
     return `<tr>
       <td title="${escapeHtml(r.skill)}">${escapeHtml(r.skill)}</td>
-      <td>${formatNumber(r.hints || 0)}</td>
-      <td>${formatNumber(r.loads || 0)}</td>
+      <td>${formatNumber(r.hinted || 0)}</td>
+      <td>${formatNumber(r.total_loads || 0)}</td>
       <td>${rateCell}</td>
     </tr>`;
   };
