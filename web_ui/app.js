@@ -8132,7 +8132,10 @@ async function fetchTelemetry() {
     const url = active ? '/api/telemetry?instance=' + encodeURIComponent(active) : '/api/telemetry';
     const res = await fetch(url);
     const data = await res.json();
-    if (data.session) updateTelemetryPanel(data.session);
+    // Same ownership gate as the two WS render sites. A fast tab switch leaves an
+    // older agent's fetch in flight; without this its late response would repaint the
+    // panel with the wrong agent's numbers.
+    if (data.session && telemetryMatchesActiveAgent(data.session)) updateTelemetryPanel(data.session);
     if (data.configs) updateTelemetryConfigTable(data.configs);
     if (data.agent_classes) updateTelemetryAgentClassTable(data.agent_classes);
     if (data.skills) updateTelemetrySkillTable(data.skills);

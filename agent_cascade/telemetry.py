@@ -1933,7 +1933,7 @@ class TelemetryCollector:
                 'wallclock_ms': round(llm_latency_ms + tool_latency_ms, 1),
             }
             if rec.get('priced') and float(rec.get('cost', 0.0)) > 0:
-                summary['session_cost'] = round(float(rec['cost']), 6)
+                summary['session_cost'] = round(float(rec.get('cost', 0.0)), 6)
             return summary
 
     def record_tool_call_start(self, instance_name: str, tool_name: str):
