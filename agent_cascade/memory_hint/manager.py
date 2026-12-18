@@ -1213,6 +1213,37 @@ class MemoryHintManager:
             except Exception as e:  # noqa: BLE001 — best-effort, never break the hint
                 logger.debug('[MEMORY_HINT] %s: memory hint ledger bump failed: %s', name, e)
 
+        # BUG_0311 + BUG_0617: book the posted hint for observability. Single choke
+        # point — every non-empty hint passes through here, so this counts hints and
+        # captures the exact char cost (token-waste proxy) of what the model received.
+        # It also books hinted_this_session (BUG_0617) so the per-skill hint_loaded
+        # attribution in record_skills_loaded sees THIS delivery. Placed BEFORE
+        # _maybe_autoload_skills on purpose: the autoload load path (_maybe_autoload_skills
+        # → pool.inject_skill → record_skills_loaded) must not see an autoload triggered
+        # by the very hint whose booking would attribute it — under
+        # skill_autoload_threshold=1 (config_handlers clamps max(1,val)) or the BUG_0469
+        # relevance gate (first-hint autoload), a first-delivery autoload would otherwise
+        # record the load while hinted_this_session is still empty and under-count.
+        # Still AFTER hint_text is built (so len(hint_text) is real) and OUTSIDE inst._compression_lock
+        # (record_hint takes _telemetry_lock only, which must not be held under the
+        # engine-owned compression lock — same placement discipline as the BUG_0189 ledger
+        # bump above). Deliberately BEFORE _finalize_inline_handle/_deliver below: nothing here
+        # depends on delivery having happened, and the ordering above is the point. A telemetry
+        # failure must NEVER break the hint path.
+        try:
+            _t = getattr(self._pool, 'telemetry', None)
+            if _t is not None and hasattr(_t, 'record_hint'):
+                _t.record_hint(
+                    name,
+                    job.get('agent_class'),
+                    len(memory_bare),
+                    len(skill_names),
+                    len(hint_text),
+                    skill_names=skill_names,
+                )
+        except Exception as e:  # noqa: BLE001 — best-effort, never break the hint path
+            logger.debug('[MEMORY_HINT] %s: hint telemetry failed: %s', name, e)
+
         # BUG_0263: auto-load a skill that keeps getting hinted but was never loaded. This is
         # a NEW side effect alongside the BUG_0225 recurrence marker (the marker is rendered in
         # the hint_text already and stays unchanged). Best-effort and placed OUTSIDE the
@@ -1224,26 +1255,6 @@ class MemoryHintManager:
                                     skill_scores)
 
         self._finalize_inline_handle(job, inst, name, hint_text)
-
-        # BUG_0311: book the posted hint for observability. Single choke point — every
-        # non-empty hint passes through here, so this counts hints and captures the exact
-        # char cost (token-waste proxy) of what the model received. Best-effort and placed
-        # AFTER _deliver and OUTSIDE inst._compression_lock (record_hint takes
-        # _telemetry_lock only, which must not be held under the engine-owned compression
-        # lock — same placement discipline as the BUG_0189 ledger bump above). A telemetry
-        # failure must NEVER break the hint path.
-        try:
-            _t = getattr(self._pool, 'telemetry', None)
-            if _t is not None and hasattr(_t, 'record_hint'):
-                _t.record_hint(
-                    name,
-                    job.get('agent_class'),
-                    len(memory_bare),
-                    len(skill_names),
-                    len(hint_text),
-                )
-        except Exception as e:  # noqa: BLE001 — best-effort, never break the hint path
-            logger.debug('[MEMORY_HINT] %s: hint telemetry failed: %s', name, e)
 
         # tier7 (top-1): record the per-skill hint→load conversion event (additive, gated).
         # Purely observability — no feedback into hinting/thresholds/emission. No-op when

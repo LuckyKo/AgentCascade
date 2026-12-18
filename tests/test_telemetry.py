@@ -2253,6 +2253,62 @@ class TestHintTelemetry:
         assert s['hint_skill_entries'] == 1
         assert s['total_hint_chars'] == 500
 
+    # ── BUG_0617: session-scoped, hint-attributed per-skill hint_loaded ──
+    def test_fresh_collector_hint_attributed_dicts_empty(self, collector):
+        """Reset semantics: a fresh collector starts with empty per-skill dicts."""
+        s = collector.get_session_summary()
+        assert s['hinted_this_session'] == {}
+        assert s['hint_loaded'] == {}
+
+    def test_record_hint_populates_hinted_this_session_per_skill(self, collector):
+        collector.record_hint('inst', 'coder', n_memories=2, n_skills=2, char_count=400,
+                              skill_names=['Foo', 'Bar'])
+        s = collector.get_session_summary()
+        assert s['hinted_this_session'] == {'foo': 1, 'bar': 1}   # lower-cased
+        # Aggregate counters still increment (regression guard: unchanged by BUG_0617).
+        assert s['total_hints_posted'] == 1
+        assert s['hint_skill_entries'] == 2
+        # Second delivery of the SAME names bumps each again (per-delivery counting).
+        collector.record_hint('inst', 'coder', n_memories=0, n_skills=2, char_count=100,
+                              skill_names=['Foo', 'Bar'])
+        assert collector.get_session_summary()['hinted_this_session'] == {'foo': 2, 'bar': 2}
+
+    def test_record_hint_without_skill_names_leaves_dicts_empty(self, collector):
+        """None-safe: aggregate counters work and hinted_this_session stays empty when omitted."""
+        collector.record_hint('inst', 'coder', 2, 1, 400)   # positional, no skill_names
+        s = collector.get_session_summary()
+        assert s['total_hints_posted'] == 1
+        assert s['hint_skill_entries'] == 1
+        assert s['hinted_this_session'] == {}
+
+    def test_hint_loaded_counts_only_hinted_skill_case_insensitive(self, collector):
+        """A load whose lower-cased name was hinted counts (load name casing differs)."""
+        collector.record_hint('inst', 'coder', 1, 1, 200, skill_names=['foo'])
+        collector.record_skills_loaded('coder', ['Foo'], 'runtime')   # different casing
+        assert collector.get_session_summary()['hint_loaded'] == {'foo': 1}
+
+    def test_hint_loaded_absent_for_unhinted_skill(self, collector):
+        """A load of a skill never hinted this session is NOT attributed."""
+        collector.record_skills_loaded('coder', ['unhinted'], 'runtime')
+        assert 'unhinted' not in collector.get_session_summary()['hint_loaded']
+
+    def test_hint_loaded_per_skill_not_aggregate(self, collector):
+        """Two hinted+loaded skills produce two separate keys with correct counts."""
+        collector.record_hint('inst', 'coder', 1, 2, 300, skill_names=['Alpha', 'beta'])
+        collector.record_skills_loaded('coder', ['alpha', 'beta'], 'runtime')
+        assert collector.get_session_summary()['hint_loaded'] == {'alpha': 1, 'beta': 1}
+
+    def test_hint_loaded_ticket_scenario_hinted5_loaded2(self, collector):
+        """Ticket §32: hint foo 5×, load foo 2× (two distinct calls) → hinted 5, loaded 2."""
+        for _ in range(5):
+            collector.record_hint('inst', 'coder', 1, 1, 100, skill_names=['foo'])
+        # Two distinct load calls (each its own dedupe scope) → two attributed loads.
+        collector.record_skills_loaded('coder', ['foo'], 'runtime')
+        collector.record_skills_loaded('coder', ['foo'], 'runtime')
+        s = collector.get_session_summary()
+        assert s['hinted_this_session'] == {'foo': 5}
+        assert s['hint_loaded'] == {'foo': 2}
+
     def test_record_memory_actioned_and_action_rate(self, collector):
         """memory_action_rate = total_memories_actioned / hint_memory_entries."""
         collector.record_hint('inst', 'coder', n_memories=4, n_skills=0, char_count=800)
@@ -2353,6 +2409,35 @@ class TestSessionContinuity:
         assert c2._skill_usage_stats['a-skill']['agent_classes'] == before['skill_classes']
         assert isinstance(c2._skill_usage_stats['a-skill']['modes'], collections.Counter)
         assert self._session_start_count(path) == 1  # exactly one header across resume
+        c2.close()
+
+    def test_hint_attributed_dicts_restore_as_defaultdicts(self, tmp_path, monkeypatch):
+        """BUG_0617 warm-restore: hinted_this_session/hint_loaded reconstitute as
+        defaultdicts (D2) so a post-resume += on a NEW key never KeyErrors."""
+        self._enable_keyed(monkeypatch, 'stackA')
+        d = str(tmp_path)
+        c1 = TelemetryCollector(log_dir=d, instance_id='unit_test')
+        c1.record_hint('w', 'coder', 1, 1, 100, skill_names=['Docker-Best-Practices'])
+        c1.record_skills_loaded('coder', ['Docker-Best-Practices'], 'runtime')
+        before = {
+            'hinted': dict(c1._session_stats['hinted_this_session']),
+            'loaded': dict(c1._session_stats['hint_loaded']),
+        }
+        assert before == {'hinted': {'docker-best-practices': 1},
+                          'loaded': {'docker-best-practices': 1}}
+        c1.record_session_end()  # checkpoint + session_end + close
+
+        c2 = TelemetryCollector(log_dir=d, instance_id='unit_test')
+        s = c2._session_stats
+        assert dict(s['hinted_this_session']) == before['hinted']
+        assert dict(s['hint_loaded']) == before['loaded']
+        # Restored as defaultdicts → += on a brand-new key is safe (the D2 registration guard).
+        assert s['hinted_this_session'].default_factory is int
+        assert s['hint_loaded'].default_factory is int
+        s['hinted_this_session']['brand_new'] += 1
+        assert s['hinted_this_session']['brand_new'] == 1
+        s['hint_loaded']['brand_new'] += 1
+        assert s['hint_loaded']['brand_new'] == 1
         c2.close()
 
     def test_fresh_path_when_swap_disabled(self, tmp_path, monkeypatch):

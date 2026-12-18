@@ -1247,15 +1247,15 @@
                   <div id="telemetry-hint-table" class="telemetry-table-container">
                     <table class="telemetry-table">
                       <thead>
-                        <tr><th data-sort="skill" class="th-sortable">Skill</th><th data-sort="hinted" class="th-sortable">Hinted</th><th data-sort="total_loads" class="th-sortable">Total Loads (durable)</th><th data-sort="action_rate" class="th-sortable">Action Rate</th></tr>
+                        <tr><th data-sort="skill" class="th-sortable">Skill</th><th data-sort="hinted" class="th-sortable">Hinted</th><th data-sort="total_loads" class="th-sortable">Total Loads (durable)</th><th data-sort="hint_loaded" class="th-sortable" title="Session-scoped, hint-attributed: loads that followed a hint for this skill THIS session">Loaded w/ Hint</th><th data-sort="action_rate" class="th-sortable">Action Rate</th></tr>
                       </thead>
                       <tbody id="telem-hint-tbody">
-                        <tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No hint data yet</td></tr>
+                        <tr><td colspan="5" style="text-align:center; color:var(--text-secondary)">No hint data yet</td></tr>
                       </tbody>
                     </table>
                   </div>
                   <p style="margin-top: 10px; font-size: 0.85em; color: var(--text-secondary);">
-                    Action Rate ≈ Loads / Hints (a superset approximation: Loads includes init-time AUTO/advisor loads, not only loads triggered by a hint). Excludes synthetic self-augmentation.
+                    Action Rate ≈ Loads / Hints (a superset approximation: Loads includes init-time AUTO/advisor loads, not only loads triggered by a hint). Loaded w/ Hint = session-scoped, hint-attributed (loads that followed a hint this session), distinct from durable Total Loads. Excludes synthetic self-augmentation.
                   </p>
                 </div>
               </div>

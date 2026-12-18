@@ -499,24 +499,27 @@ def should_retrigger_stranded(*, pool, instance, generating: bool, stop_requeste
     return bool(has_messages)
 
 
-def _build_skill_action_table(metrics: dict) -> list:
+def _build_skill_action_table(metrics: dict, hint_loaded_map: Optional[dict] = None) -> list:
     """Build the per-skill hint action-rate table from skill metrics.
 
-    Pure helper (reads only its argument) so the ordering/exclusion/rounding rules can be
+    Pure helper (reads only its arguments) so the ordering/exclusion/rounding rules can be
     unit-tested directly, independent of the FastAPI route. Given ``skill_manager.
-    get_metrics()`` output it returns ``[{skill, hinted, total_loads, action_rate}]``:
+    get_metrics()`` output it returns ``[{skill, hinted, total_loads, hint_loaded, action_rate}]``:
 
     - EXCLUDES the synthetic ``'self-augmentation'`` entry.
     - ``action_rate = round(total_loads / hinted, 3)`` when ``hinted > 0`` else ``None``.
     - Sorted by ``hinted`` descending.
 
-    SCOPING (BUG_0616): both ``hinted`` and ``total_loads`` are DURABLE-ledger counters
+    SCOPING (BUG_0616 / BUG_0617): ``hinted`` and ``total_loads`` are DURABLE-ledger counters
     (``skills-metrics.json``), NOT session-scoped — the "Most-missed" ranking is over the
     durable ledger, so a high-total-load skill (e.g. 531 total loads) is never misread as
     clutter. ``total_loads`` is a SUPERSET of runtime ``load_skill`` (counts init-time
     AUTO/advisor/explicit loads too), so ``action_rate`` can exceed 1.0 and is an
-    approximation of hint effectiveness — not a strict hit rate. Tolerates ``None`` /
-    empty metrics (returns ``[]``).
+    approximation of hint effectiveness — not a strict hit rate. ``hint_loaded`` is the
+    BUG_0617 SESSION-scoped, hint-attributed count (loads that followed a hint for this
+    skill THIS session), read from the per-session telemetry map, NOT the durable ledger —
+    so it resets on session start and is deliberately a different axis from the durable
+    columns. Looks the name up lower-cased. Tolerates ``None`` / empty metrics (returns ``[]``).
     """
     rows: list = []
     for name, m in (metrics or {}).items():
@@ -528,6 +531,7 @@ def _build_skill_action_table(metrics: dict) -> list:
             'skill': name,
             'hinted': hints,
             'total_loads': loads,
+            'hint_loaded': (hint_loaded_map or {}).get(str(name).lower(), 0),   # BUG_0617 session-scoped
             'action_rate': round(loads / hints, 3) if hints > 0 else None,
         })
     rows.sort(key=lambda r: r['hinted'], reverse=True)
@@ -3839,7 +3843,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         sess_summary = agent_pool.telemetry.get_session_summary()
         # The "hints" slice — read-only aggregation, no new counters, no schema
         # change. hint_stats = the hint subset of get_session_summary(); skill_table =
-        # per-skill {skill, hinted, total_loads, action_rate} from
+        # per-skill {skill, hinted, total_loads, hint_loaded, action_rate} from
         # skill_manager.get_metrics(), EXCLUDING the synthetic 'self-augmentation'
         # entry, sorted by hinted desc.
         # SCOPING (BUG_0616): 'hinted' and 'total_loads' are both DURABLE-ledger
@@ -3860,7 +3864,9 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             sm = getattr(agent_pool, 'skill_manager', None)
             if sm is not None and hasattr(sm, 'get_metrics'):
                 metrics = sm.get_metrics()
-                skill_table = _build_skill_action_table(metrics)
+                # BUG_0617: session-scoped, hint-attributed loads (this session only) ride
+                # alongside the durable columns; sess_summary is in scope in this handler.
+                skill_table = _build_skill_action_table(metrics, sess_summary.get('hint_loaded', {}))
                 # The "evolution" slice — read-only projection of the durable per-skill
                 # Gate-B/churn ledger (no new counters written here, no schema change).
                 # pruned_total is a top-level ledger field read off the manager (best-effort).

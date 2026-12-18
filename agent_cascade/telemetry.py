@@ -130,6 +130,8 @@ _SESSION_STATS_DEFAULTDICTS = {
     'tool_failures_by_name': int,
     'tool_latency_by_name': float,
     'llm_calls_by_model': int,
+    'hinted_this_session': int,   # BUG_0617 — else a post-resume += KeyErrors
+    'hint_loaded': int,           # BUG_0617
 }
 
 #: Nested sub-fields of each ``_config_stats`` row that accumulate with ``+=``.
@@ -241,6 +243,11 @@ class TelemetryCollector:
             'hint_skill_entries': 0,            # Σ skill entries shown across posted blocks
             'total_hint_chars': 0,              # Σ len(hint_text) — token-waste proxy (chars)
             'total_memories_actioned': 0,       # lesson reads that followed a hint
+            # Session-scoped, hint-attributed per-skill counters (BUG_0617). Reset on
+            # process/session start (__init__); distinct from durable total_loads.
+            # MUST also be registered in _SESSION_STATS_DEFAULTDICTS for warm-restore.
+            'hinted_this_session': defaultdict(int),   # skill_name.lower() -> times hinted this session
+            'hint_loaded': defaultdict(int),           # skill_name.lower() -> loads that followed a hint
             # RFC 9211 Cache-Status (prompt-cache hit/miss) counters
             'llm_cache_hits': 0,
             'llm_cache_misses': 0,
@@ -2182,11 +2189,13 @@ class TelemetryCollector:
         n_memories: int,
         n_skills: int,
         char_count: int,
+        skill_names=None,
     ):
         """Record one non-empty hint block delivered to the model.
 
         Observability-only: called at the single hint-surface choke point in
-        ``memory_hint/manager.py`` right after ``_deliver``. Mirrors ``record_compression``
+        ``memory_hint/manager.py`` after ``hint_text`` is built (and, per BUG_0617, BEFORE the
+        skill auto-load side-effect so first-delivery autoloads are attributed). Mirrors ``record_compression``
         (event dict under ``_telemetry_lock`` + ``_write_event``), with NO cache-baseline
         side effects. Counters use direct ``+=`` on keys pre-initialized in ``__init__``,
         exactly matching ``record_compression``.
@@ -2205,6 +2214,13 @@ class TelemetryCollector:
             self._session_stats['hint_memory_entries'] += n_memories
             self._session_stats['hint_skill_entries'] += n_skills
             self._session_stats['total_hint_chars'] += char_count
+            # BUG_0617: per-skill hint attribution. Names arrive here (the manager
+            # reduces them to n_skills today); record per-skill hint counts this
+            # session, lower-cased for cross-path match. Aggregate counters above
+            # are UNCHANGED — skill_names is an additive, optional detail.
+            if skill_names:
+                for _sn in skill_names:
+                    self._session_stats['hinted_this_session'][str(_sn).lower()] += 1
 
         self._write_event(event)
 
@@ -2286,6 +2302,13 @@ class TelemetryCollector:
             'total_hint_chars': stats.get('total_hint_chars', 0),
             'total_memories_actioned': stats.get('total_memories_actioned', 0),
             'memory_action_rate': d['memory_action_rate'],
+            # ── Hint-loaded attribution (BUG_0617) ──
+            # Per-skill, SESSION-scoped, hint-attributed loads (loads that followed a
+            # hint this session). Distinct from durable total_loads; reset on session
+            # start. dict() snapshots them defensively (mirrors llm_calls_by_model below); the
+            # top-of-method stats copy already rebinds dict-valued keys, so this is belt-and-suspenders.
+            'hint_loaded': dict(stats.get('hint_loaded', {})),
+            'hinted_this_session': dict(stats.get('hinted_this_session', {})),
             # RFC 9211 prompt-cache hit/miss counters + derived hit ratio.
             'llm_cache_hits': stats.get('llm_cache_hits', 0),
             'llm_cache_misses': stats.get('llm_cache_misses', 0),
@@ -2651,6 +2674,13 @@ class TelemetryCollector:
                 entry['loads'] += 1
                 entry['agent_classes'].add(agent_class)
                 entry['modes'][mode] += 1
+                # BUG_0617: a load of a skill that was hinted earlier this session counts
+                # as a hint-attributed load (simplest window: hinted≥1 AND loaded, any
+                # mode). Session-scoped, per-skill. NOTE record_skills_loaded keys
+                # _skill_usage_stats by RAW name, so lower-case explicitly to match
+                # hinted_this_session (populated lower-cased in record_hint).
+                if str(name).lower() in self._session_stats['hinted_this_session']:
+                    self._session_stats['hint_loaded'][str(name).lower()] += 1
 
     def get_skill_usage_summary(self) -> List[Dict]:
         """Get per-skill usage stats for the "Skill Usage" table.

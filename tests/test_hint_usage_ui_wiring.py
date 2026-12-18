@@ -80,3 +80,21 @@ class TestHintUsageUiWiring:
             'index.html: agent-class-table sortable header (data-sort) missing'
         assert 'data-sort="loads"' in INDEX_HTML, \
             'index.html: skill-table sortable header (data-sort) missing'
+
+    # ── BUG_0617: hint_loaded (session-scoped, hint-attributed) column ──
+    def test_html_hint_header_has_hint_loaded_column(self):
+        """BUG_0617: the hint table header carries the new hint_loaded column."""
+        assert 'data-sort="hint_loaded"' in INDEX_HTML, \
+            'index.html: hint_loaded sortable column header missing'
+
+    def test_js_renders_hint_loaded_cell(self):
+        """BUG_0617: renderTelemetryHintTable reads the new r.hint_loaded field."""
+        assert 'r.hint_loaded' in APP_JS, \
+            'app.js: renderTelemetryHintTable does not read r.hint_loaded'
+
+    def test_hint_table_empty_state_colspan_is_five(self):
+        """BUG_0617 R3: the hint-table empty-state colspan matches the 5-column header in
+        BOTH files (the 'No hint data yet' text is unique to this table)."""
+        marker = 'colspan="5" style="text-align:center; color:var(--text-secondary)">No hint data yet'
+        assert marker in INDEX_HTML, 'index.html: hint-table empty row not bumped to colspan=5'
+        assert marker in APP_JS, 'app.js: hint-table empty row not bumped to colspan=5'

@@ -7966,11 +7966,12 @@ function renderTelemetryHintTable() {
       <td title="${escapeHtml(r.skill)}">${escapeHtml(r.skill)}</td>
       <td>${formatNumber(r.hinted || 0)}</td>
       <td>${formatNumber(r.total_loads || 0)}</td>
+      <td>${formatNumber(r.hint_loaded || 0)}</td>
       <td>${rateCell}</td>
     </tr>`;
   };
   telemetryRenderSortableTable('telem-hint-tbody', telemetryHintRows, telemetryHintSort, renderRow,
-    '<tr><td colspan="4" style="text-align:center; color:var(--text-secondary)">No hint data yet</td></tr>', TELEMETRY_TABLE_CAP);
+    '<tr><td colspan="5" style="text-align:center; color:var(--text-secondary)">No hint data yet</td></tr>', TELEMETRY_TABLE_CAP);
 }
 
 // ── Skill Evolution table ────────────────────────────────────────────────────

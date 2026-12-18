@@ -3478,4 +3478,32 @@ class TestBuildSkillActionTable:
         assert row['hinted'] == 9
         assert row['total_loads'] == 531        # durable total is visible
         assert 'loads' not in row               # old ambiguous key removed
-        assert set(row) == {'skill', 'hinted', 'total_loads', 'action_rate'}
+        assert set(row) == {'skill', 'hinted', 'total_loads', 'action_rate', 'hint_loaded'}
+
+    def test_hint_loaded_map_populates_row_and_defaults_zero(self):
+        """BUG_0617: hint_loaded_map fills the session column; a skill absent from the
+        map defaults to 0, while the durable hinted/total_loads columns stay intact."""
+        from agent_cascade.api_server import _build_skill_action_table
+        rows = _build_skill_action_table(
+            {'alpha': {'hints': 5, 'total_loads': 3}, 'beta': {'hints': 2, 'total_loads': 1}},
+            {'alpha': 2},
+        )
+        by = {r['skill']: r for r in rows}
+        assert by['alpha']['hint_loaded'] == 2            # session-attributed loads
+        assert by['beta']['hint_loaded'] == 0             # absent from map → default 0
+        assert by['alpha']['hinted'] == 5 and by['alpha']['total_loads'] == 3  # durable cols
+
+    def test_hint_loaded_zero_when_no_map_passed(self):
+        """Older callers / no session data (map=None): every row still carries hint_loaded==0."""
+        from agent_cascade.api_server import _build_skill_action_table
+        rows = _build_skill_action_table({'alpha': {'hints': 5, 'total_loads': 3}})
+        assert all(r['hint_loaded'] == 0 for r in rows)
+
+    def test_hint_loaded_lookup_is_case_insensitive(self):
+        """The session map is keyed lower-cased; the durable registry name may differ in casing."""
+        from agent_cascade.api_server import _build_skill_action_table
+        rows = _build_skill_action_table(
+            {'Docker-Best-Practices': {'hints': 4, 'total_loads': 4}},
+            {'docker-best-practices': 2},
+        )
+        assert rows[0]['hint_loaded'] == 2

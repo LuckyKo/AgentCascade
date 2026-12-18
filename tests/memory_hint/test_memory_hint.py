@@ -303,11 +303,16 @@ class _RecordingTelemetry:
     """
 
     def __init__(self):
-        self.hints = []      # (instance_name, agent_class, n_memories, n_skills, char_count)
-        self.actioned = []   # (instance_name, rel_path)
+        self.hints = []          # (instance_name, agent_class, n_memories, n_skills, char_count)
+        self.hinted_names = []   # skill_names threaded per record_hint (BUG_0617); kept separate
+        self.actioned = []       # (instance_name, rel_path)
 
-    def record_hint(self, instance_name, agent_class, n_memories, n_skills, char_count):
+    def record_hint(self, instance_name, agent_class, n_memories, n_skills, char_count,
+                    skill_names=None):
+        # Keep the 5-tuple intact — unpacking sites (e.g. test_process_job_records_hint_telemetry)
+        # read exactly 5 fields; store the BUG_0617 names in a parallel list.
         self.hints.append((instance_name, agent_class, n_memories, n_skills, char_count))
+        self.hinted_names.append(skill_names)
 
     def record_memory_actioned(self, instance_name, rel_path):
         self.actioned.append((instance_name, rel_path))
@@ -771,6 +776,7 @@ class TestManagerDedup:
         assert chars == len(inst._tool_warnings[0])  # exact char cost of the payload
         assert chars > 0         # non-empty hint
 
+
     def test_process_job_no_hint_telemetry_when_not_delivered(self, tmp_path):
         """No hint delivered (already-read dedup) ⇒ record_hint is NEVER called."""
         mgr, inst = self._manager_with_lesson(tmp_path)
@@ -783,6 +789,64 @@ class TestManagerDedup:
         mgr._process_job(job)
         assert inst._tool_warnings == []   # nothing delivered
         assert rec.hints == []             # and nothing booked
+
+    def test_process_job_first_hint_autoload_books_hint_loaded(self, tmp_path):
+        """BUG_0617 R1b (BLOCKING): end-to-end _process_job ordering witness.
+
+        A skill auto-loaded in response to its FIRST hint of the session (the exact
+        broken config surfaced by review: ``skill_autoload_threshold=1``, which
+        ``config_handlers`` clamps to ``max(1,val)``) must book ``hint_loaded == 1``.
+
+        This is the ONLY test that pins the D3b causal ordering: the autoload load path
+        (``_maybe_autoload_skills`` → ``pool.inject_skill`` → ``record_skills_loaded``)
+        runs INSIDE ``_process_job`` and must see the skill already booked in
+        ``hinted_this_session`` by the ``record_hint`` call. Under the pre-fix placement
+        the booking landed AFTER the autoload, so ``record_skills_loaded`` would find an
+        empty ``hinted_this_session`` and ``hint_loaded`` would read 0 — and the
+        direct-call unit tests would still pass. Driving the real ``_process_job`` (not
+        calling ``record_hint`` / ``record_skills_loaded`` by hand) is what makes this a
+        genuine ordering witness.
+        """
+        import tempfile
+        from agent_cascade.telemetry import TelemetryCollector
+
+        collector = TelemetryCollector(log_dir=tempfile.mkdtemp(), instance_id='r1b_unit')
+        mgr, inst = self._manager_with_lesson(tmp_path)
+        mgr._pool.telemetry = collector   # real collector so hint_loaded is computed here
+
+        # Force a skill to match this turn — this test targets the booking-vs-autoload
+        # ORDER inside _process_job, not the skill admission gate.
+        mgr._match_skills_for_hint = lambda job, settings, inst: ['Docker-Best-Practices']
+        mgr._last_skill_match_scores = {}
+
+        # skill_autoload_threshold=1 → the first hint triggers an autoload immediately.
+        # Wrap (don't replace) the real settings so the memory path stays byte-identical.
+        _real_settings = mgr._settings
+        mgr._settings = lambda: {**_real_settings(),
+                                 'skill_autoload_enabled': True,
+                                 'skill_autoload_threshold': 1}
+
+        # Mirror production pool/core.py::inject_skill → telemetry.record_skills_loaded(..., 'runtime').
+        def _fake_inject(instance_name, skill_name, *a, **kw):
+            collector.record_skills_loaded('test_agent', [skill_name], 'runtime')
+            return ('loaded', False)
+        mgr._pool.inject_skill = _fake_inject
+
+        job = {'instance_name': 'w',
+               'query': 'debugging a compression hang in the engine loop',
+               'agent_class': 'test_agent', 'submitted_at': time.monotonic(), 'turn': 1}
+        mgr._process_job(job)
+
+        summary = collector.get_session_summary()
+        # The hint still reaches the model (the reorder must not break delivery).
+        assert len(inst._tool_warnings) == 1
+        # Names reached the telemetry choke point (plumbing witness).
+        assert summary['hinted_this_session'].get('docker-best-practices') == 1
+        # THE headline assertion: the first-delivery autoload is attributed to the hint.
+        assert summary['hint_loaded'].get('docker-best-practices') == 1, (
+            f"first-hint autoload must be hint-attributed; got {summary['hint_loaded']} "
+            f"(if 0, the record_hint booking no longer precedes _maybe_autoload_skills)")
+        collector.close()
 
     def test_on_memory_read_records_actioned_only_on_first_read(self, tmp_path):
         """First read of a hinted lesson books actioned; a re-read of the SAME path does NOT.
