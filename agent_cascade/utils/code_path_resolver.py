@@ -129,12 +129,20 @@ def _resolve_single_path(path: str) -> str:
         path: A Windows-style absolute path string
 
     Returns:
-        The resolved Docker container path, or original if no mapping found
+        The resolved Docker container path. If no mapping matches, a
+        backslash-leading RELATIVE remainder (e.g. the ``r"\storage\..."`` tail the
+        ``_process_string_literal`` regex routes here) is returned with separators
+        normalised to forward slashes so it can never concatenate with a mapped
+        prefix into a hybrid path that no filesystem resolves (BUG_0630). An
+        unmapped drive-letter absolute path stays verbatim so the caller still sees
+        the real host path in any error (BUG_0100).
 
     Examples (after set_active_mappings is called):
         >>> set_active_mappings({'work_dir': {'host': 'N:/work/WD/AgentWorkspace', 'container': '/workspace'}})
         >>> _resolve_single_path(r"N:\work\WD\AgentWorkspace\data.csv")
         '/workspace/data.csv'
+        >>> _resolve_single_path(r"\storage\session_snapshot.cpp")
+        '/storage/session_snapshot.cpp'
     """
     # Normalize to forward slashes for consistent matching
     normalized = path.replace('\\', '/')
@@ -163,7 +171,15 @@ def _resolve_single_path(path: str) -> str:
         # (BUG_0228): 'N:/x/' -> '/extra_rw_N/' not '/extra_rw_N'.
         return container_prefix + ('/' if normalized.endswith('/') else '')
 
-    # No mapping found, return original path unchanged
+    # No mapping found. A backslash-leading RELATIVE remainder (e.g.
+    # r"\storage\session_snapshot.cpp", routed here by _process_string_literal's
+    # regex) is normalised to forward slashes (BUG_0630): returning it verbatim
+    # concatenated it with a mapped prefix into a hybrid path such as
+    # '/extra_rw_5/.../program\storage\file.cpp' that no filesystem resolves.
+    # Drive-letter absolute paths that matched no mount stay verbatim so the caller
+    # still sees the real host path in any error (BUG_0100).
+    if path.startswith('\\'):
+        return path.replace('\\', '/')
     return path
 
 
@@ -348,7 +364,24 @@ def _process_string_literal(string_literal: str) -> Tuple[str, int]:
 
     # Match Windows absolute paths within the string content
     # Requires backslash or forward slash after drive letter to prevent false matches like "C:foo"
-    windows_path_pattern = re.compile(r'[A-Za-z]:[\\/][^\r\n\'"]*')
+    # The second alternative (BUG_0630) catches backslash-leading RELATIVE paths
+    # (e.g. r"\storage\session_snapshot.cpp") so they normalise through
+    # _resolve_single_path instead of concatenating with a mapped prefix into a
+    # hybrid path. Discriminating rules that keep this from corrupting non-path
+    # literals:
+    #   - each segment is >=2 chars drawn from the path-plausible set
+    #     [A-Za-z0-9_.-], so single-char escape sequences (\n \t \r \b) and
+    #     regex metachar tokens (\d+ \w+ \. \b\c) never match;
+    #   - (?<!\\) prevents a match starting on the second backslash of a \\ run;
+    #   - the '+(?:...)+' shape requires >=2 segments.
+    # Known out-of-scope limitations (pre-existing, no container semantics): UNC
+    # \\server\share paths, a trailing separator (r"\dir\"), relative paths whose
+    # segments are single characters (r"\a\b" — rejected by {2,} to keep regex
+    # escapes out), and segments containing spaces or non-ASCII names.
+    windows_path_pattern = re.compile(
+        r'[A-Za-z]:[\\/][^\r\n\'"]*'
+        r'|(?<!\\)\\[A-Za-z0-9_.-]{2,}(?:\\[A-Za-z0-9_.-]{2,})+'
+    )
 
     def replace_single_path(path_match):
         nonlocal replaced_count
