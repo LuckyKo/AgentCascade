@@ -2647,11 +2647,8 @@ function handleServerMessage(data) {
         }, THROTTLE.AUTO_SECURITY_SYNC_DEBOUNCE);
       }
 
-      // Telemetry: update panel with the frame's per-instance summary (BUG_0643).
-      // Only when it belongs to the selected tab — a full-state frame is built for
-      // one instance, so applying it blindly would paint that agent's totals onto
-      // whichever tab the user happens to be viewing.
-      if (data.telemetry && telemetryMatchesActiveAgent(data.telemetry)) {
+      // Telemetry: update panel with session telemetry from server
+      if (data.telemetry) {
         updateTelemetryPanel(data.telemetry);
       }
 
@@ -3042,10 +3039,7 @@ function handleServerMessage(data) {
       if (data.paused !== undefined) state.paused = data.paused;
       if (data.current_model && statusModel) statusModel.textContent = data.current_model;
       const telemNow = performance.now();
-      // BUG_0643: stream_update frames arrive for whichever instance ticked, and its
-      // telemetry slice is now that instance's own totals. Render only for the
-      // selected tab, or a busy sub-agent would flicker its numbers into this panel.
-      if (data.telemetry && telemetryMatchesActiveAgent(data.telemetry)) {
+      if (data.telemetry) {
         state.pendingTelemetry = data.telemetry;
         if (telemNow - state.genStats.lastTelemetryUpdate > THROTTLE.TELEMETRY_MS) {
           updateTelemetryPanel(data.telemetry);
@@ -5877,13 +5871,6 @@ function switchMainTab(tabId) {
   state.activeSubTab = tabId;
   ActivityBar.setActiveTab();
 
-  // BUG_0643: the telemetry panel is per-instance, and this handler is where the
-  // selected agent changes — it was never hooked to the panel, so switching tabs left
-  // the previous agent's totals on screen. Re-fetch for the newly active instance and
-  // clear the WS render throttle so the first frame for this agent paints immediately.
-  state.genStats.lastTelemetryUpdate = 0;
-  fetchTelemetry();
-
   // Invalidate target panel's content key cache to force a full re-render.
   // Without this, if the agent didn't receive new messages while hidden,
   // the content key matches and ALL rendering is skipped (including activity bar
@@ -7703,18 +7690,6 @@ function getSuccessClass(rate) {
   return 'telem-danger';
 }
 
-// BUG_0643: telemetry slices are per-instance — decide whether a WS frame's slice
-// belongs to the tab the user is looking at. A per-instance summary carries its own
-// `instance` key (stream_update frames have no top-level instance identity, so the
-// slice is the only thing that says whose numbers they are); a global summary omits
-// it and always renders, which keeps legacy/global payloads working unchanged.
-// Without this gate, parallel sub-agent frames would overwrite the panel with their
-// own totals (flicker between agents).
-function telemetryMatchesActiveAgent(telemetry) {
-  if (!telemetry || !telemetry.instance) return true;
-  return telemetry.instance === getActiveAgentName();
-}
-
 function updateTelemetryPanel(telemetry) {
   if (!telemetry) return;
 
@@ -8121,21 +8096,12 @@ document.querySelectorAll('.settings-tab').forEach(tab => {
   });
 });
 
-// Fetch full telemetry from API (for config comparison data not in WebSocket).
-// BUG_0643: the session card slice is per-instance, so ask for the selected agent's
-// own totals — otherwise every tab shows the fleet-wide sum. The other slices (config
-// A/B, agent-class, skill, hint, evolution) stay session-global by design and are
-// labelled as such in index.html.
+// Fetch full telemetry from API (for config comparison data not in WebSocket)
 async function fetchTelemetry() {
   try {
-    const active = getActiveAgentName();
-    const url = active ? '/api/telemetry?instance=' + encodeURIComponent(active) : '/api/telemetry';
-    const res = await fetch(url);
+    const res = await fetch('/api/telemetry');
     const data = await res.json();
-    // Same ownership gate as the two WS render sites. A fast tab switch leaves an
-    // older agent's fetch in flight; without this its late response would repaint the
-    // panel with the wrong agent's numbers.
-    if (data.session && telemetryMatchesActiveAgent(data.session)) updateTelemetryPanel(data.session);
+    if (data.session) updateTelemetryPanel(data.session);
     if (data.configs) updateTelemetryConfigTable(data.configs);
     if (data.agent_classes) updateTelemetryAgentClassTable(data.agent_classes);
     if (data.skills) updateTelemetrySkillTable(data.skills);

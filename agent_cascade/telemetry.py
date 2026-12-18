@@ -295,19 +295,6 @@ class TelemetryCollector:
         #                      accumulated with the identical usage tuple + gate as
         #                      session_cost, so get_instance_cost ties out with it
         #   priced           : True once any cache-classified priced call was seen
-        # BUG_0643 card-level counters (added after the four above, so rows
-        # checkpointed before them lack these keys — every read of a new key goes
-        # through .get(...,0), directly or via _inc_instance_usage):
-        #   llm_calls / tool_calls / turns     : counts for this instance only
-        #   call_agent_calls                   : tool_calls that were delegations;
-        #                        needed as the avg-tool-latency denominator so it
-        #                        excludes call_agent exactly like the session total
-        #   total_llm_latency_ms / total_ttft_ms / total_streaming_time_ms /
-        #   streamed_output_tokens             : per-call time breakdown, summed at
-        #                        the same site and with the same guards as the
-        #                        session-wide totals in _update_session_stats_llm
-        #   total_tool_latency_ms              : non-call_agent tool time only
-        #   total_turn_time_ms                 : Σ turn wall-clock (known at end)
         self._instance_usage: Dict[str, Dict[str, float]] = {}
 
         # Per-agent-class aggregates for the "Agent Class Usage" table.
@@ -1040,11 +1027,6 @@ class TelemetryCollector:
             self._session_stats['total_runs'] += 1
             self._session_stats['total_turn_time_ms'] += duration_ms
             self._session_stats['total_retries'] += turn['retries']
-            # BUG_0643: per-instance card counters. Wall-clock can only be known
-            # here, so it lands at the same seam as the session total (the count
-            # fields are already credited live in record_llm_call_end /
-            # record_tool_call_end — do not re-add them).
-            self._inc_instance_usage(instance_name, turns=1, total_turn_time_ms=duration_ms)
 
             # Update per-config stats — duration is only known at turn end. The
             # other counters (turns, llm_calls, tool_calls, tokens, loops, retries,
@@ -1544,7 +1526,7 @@ class TelemetryCollector:
                 event['cache_status'] = 'not_reported'  # BUG_0527: explicit per-call marker
 
             self._update_session_stats_llm(call, actual_output, latency_ms, ttft_ms, streaming_time_ms)
-            self._update_instance_usage(instance_name, call, actual_output, latency_ms, ttft_ms, streaming_time_ms)
+            self._update_instance_usage(instance_name, call, actual_output)
             self._update_turn_and_config_stats(instance_name, call, actual_output, latency_ms, ttft_ms, streaming_time_ms)
 
         self._write_event(event)
@@ -1672,11 +1654,8 @@ class TelemetryCollector:
         if not call.get('cache_classified'):
             self._session_stats['llm_cache_unknown'] += 1
 
-    def _update_instance_usage(self, instance_name: str, call, actual_output,
-                               latency_ms: float = 0.0, ttft_ms: float = 0.0,
-                               streaming_time_ms: float = 0.0):
-        """Accumulate per-instance token views (and the card-level counters the
-        telemetry panel needs) from the same call record.
+    def _update_instance_usage(self, instance_name: str, call, actual_output):
+        """Accumulate per-instance token views from the same call record.
 
         Called under _telemetry_lock (see record_llm_call_end).
 
@@ -1685,36 +1664,12 @@ class TelemetryCollector:
         accumulate session-lifetime over EVERY call, so the budget still advances
         on calls the server never classified. The $ cost is NOT accumulated here —
         it is attributed in the cache-waste block, so it matches session_cost
-        exactly. The latency sums mirror `_update_session_stats_llm` field-for-field
-        (same streamed-output guard), so the per-instance summary reconciles against
-        the session summary. Read via get_instance_summary() / get_instance_*().
+        exactly. Read via get_instance_total_tokens() /
+        get_instance_generated_tokens() / get_instance_cost().
         """
         _iu = self._ensure_instance_usage(instance_name)
         _iu['total_tokens'] = _iu['total_tokens'] + int(call['input_tokens_est'] or 0) + int(actual_output or 0)
         _iu['generated_tokens'] = _iu['generated_tokens'] + int(actual_output or 0)
-        # streamed_output_tokens uses the same streaming_time_ms > 0 guard as the
-        # session TPS numerator, so per-instance avg_tps is computed like the global one.
-        self._inc_instance_usage(
-            instance_name,
-            llm_calls=1,
-            total_llm_latency_ms=latency_ms,
-            total_ttft_ms=ttft_ms,
-            total_streaming_time_ms=streaming_time_ms,
-            streamed_output_tokens=(int(actual_output or 0) if streaming_time_ms > 0 else 0),
-        )
-
-    def _inc_instance_usage(self, instance_name: str, **deltas: float) -> None:
-        """Add *deltas* onto one instance's accumulator row.
-
-        Caller must hold ``_telemetry_lock``. Reads through ``.get(key, 0)`` so a
-        row restored from a checkpoint written before the key existed accumulates
-        correctly instead of raising KeyError. Zero deltas are skipped (no-op),
-        which keeps the call sites free of per-field guards.
-        """
-        rec = self._ensure_instance_usage(instance_name)
-        for key, delta in deltas.items():
-            if delta:
-                rec[key] = rec.get(key, 0) + delta
 
     def _update_turn_and_config_stats(self, instance_name: str, call, actual_output,
                                       latency_ms, ttft_ms, streaming_time_ms):
@@ -1777,20 +1732,10 @@ class TelemetryCollector:
         Caller must hold ``_telemetry_lock``. ``total_tokens`` accumulates over
         every call; ``cost``/``priced`` are set only by the cache-classified cost
         path, so per-instance cost stays in lockstep with ``session_cost``.
-        Rows restored from an older checkpoint may predate the BUG_0643 counters
-        and therefore lack those keys — accumulate/read them through
-        ``_inc_instance_usage`` / ``.get(key, 0)``, never a bare subscript.
         """
         rec = self._instance_usage.get(instance_name)
         if rec is None:
-            rec = self._instance_usage[instance_name] = {
-                'total_tokens': 0, 'generated_tokens': 0, 'cost': 0.0, 'priced': False,
-                # BUG_0643 — see the _instance_usage block comment in __init__.
-                'llm_calls': 0, 'tool_calls': 0, 'turns': 0, 'call_agent_calls': 0,
-                'total_llm_latency_ms': 0.0, 'total_ttft_ms': 0.0,
-                'total_streaming_time_ms': 0.0, 'streamed_output_tokens': 0,
-                'total_tool_latency_ms': 0.0, 'total_turn_time_ms': 0.0,
-            }
+            rec = self._instance_usage[instance_name] = {'total_tokens': 0, 'generated_tokens': 0, 'cost': 0.0, 'priced': False}
         return rec
 
     def get_instance_total_tokens(self, instance) -> int:
@@ -1859,82 +1804,6 @@ class TelemetryCollector:
                 }
                 for name, rec in self._instance_usage.items()
             ]
-
-    def get_instance_summary(self, instance) -> Dict:
-        """Per-instance telemetry summary — the derived view behind the Web UI's
-        per-agent telemetry panel (BUG_0643).
-
-        Projects ONE row of ``_instance_usage`` into the card fields
-        ``get_session_summary`` publishes, so the panel renders either payload
-        without branching. The two views reconcile by construction: every field
-        here is accumulated at the same seam with the same guards as its
-        session-wide twin, so summing this over all instances reproduces the
-        global totals (and ``cost`` ties out with ``session_cost`` exactly — see
-        the gate in _apply_cache_waste_diagnosis).
-
-        Keys that are only collected process-wide today (cache hit ratio, hint /
-        compression / loop counters, per-tool effectiveness) are OMITTED rather
-        than zero-filled: the panel renders "—" for a missing key, which is honest,
-        whereas a 0 would read as "this agent did none of that". ``session_cost``
-        follows get_session_summary's convention (present only when a priced call
-        was served) so an unpriced endpoint never renders "$0".
-
-        The resolved name is echoed as ``instance`` because stream_update WS frames
-        carry no top-level instance identity — the slice has to describe whose
-        numbers it is, and web_ui/app.js gates its render on this key.
-
-        Never returns None: an unknown / never-seen instance yields a zeroed summary
-        so callers' truthiness gates cannot skip the update and leave the previously
-        viewed agent's numbers on screen.
-        """
-        with _telemetry_lock:
-            key = self._resolve_instance_key(instance)
-            rec = self._instance_usage.get(key) or {}
-            # Same decomposition as get_session_summary: input is the residual of
-            # the prompt+completion total once completion-only tokens are removed.
-            generated = int(rec.get('generated_tokens', 0))
-            total = int(rec.get('total_tokens', 0))
-            input_est = max(total - generated, 0)
-            llm_calls = int(rec.get('llm_calls', 0))
-            tool_calls = int(rec.get('tool_calls', 0))
-            call_agent_calls = int(rec.get('call_agent_calls', 0))
-            llm_latency_ms = float(rec.get('total_llm_latency_ms', 0.0))
-            tool_latency_ms = float(rec.get('total_tool_latency_ms', 0.0))
-            streaming_ms = float(rec.get('total_streaming_time_ms', 0.0))
-            # TPS numerator is the streamed subset only — identical guard to
-            # _compute_derived_metrics, so the per-instance figure means the same thing.
-            avg_tps = (int(rec.get('streamed_output_tokens', 0)) / (streaming_ms / 1000)
-                       if streaming_ms > 0 else 0)
-            summary: Dict = {
-                'instance': key,
-                'total_runs': int(rec.get('turns', 0)),
-                'total_llm_calls': llm_calls,
-                'total_tool_calls': tool_calls,
-                'call_agent_count': call_agent_calls,
-                'total_input_tokens_est': input_est,
-                'total_output_tokens_est': generated,
-                'total_streamed_output_tokens': int(rec.get('streamed_output_tokens', 0)),
-                'total_tokens': input_est + generated,
-                'avg_tps': round(avg_tps, 1),
-                'avg_llm_latency_ms': round(llm_latency_ms / llm_calls, 1) if llm_calls > 0 else 0,
-                # Denominator excludes call_agent to match its numerator, mirroring
-                # _compute_derived_metrics — otherwise delegation wait would drag the
-                # per-instance average down.
-                'avg_tool_latency_ms': (round(tool_latency_ms / (tool_calls - call_agent_calls), 1)
-                                        if (tool_calls - call_agent_calls) > 0 else 0),
-                # Raw time totals, exposed so the cards reconcile without re-adding averages.
-                'total_llm_latency_ms': round(llm_latency_ms, 1),
-                'total_ttft_ms': round(float(rec.get('total_ttft_ms', 0.0)), 1),
-                'total_streaming_time_ms': round(streaming_ms, 1),
-                'total_tool_latency_ms': round(tool_latency_ms, 1),
-                'total_turn_time_ms': round(float(rec.get('total_turn_time_ms', 0.0)), 1),
-                # Same (documented) formula as the global view: LLM + non-delegation
-                # tool work, NOT wall-clock. See get_session_summary's note.
-                'wallclock_ms': round(llm_latency_ms + tool_latency_ms, 1),
-            }
-            if rec.get('priced') and float(rec.get('cost', 0.0)) > 0:
-                summary['session_cost'] = round(float(rec.get('cost', 0.0)), 6)
-            return summary
 
     def record_tool_call_start(self, instance_name: str, tool_name: str):
         """Mark the start of a tool execution."""
@@ -2006,17 +1875,6 @@ class TelemetryCollector:
             if not success:
                 self._session_stats['tool_failures_by_name'][tool_name] += 1
             self._session_stats['tool_latency_by_name'][tool_name] += latency_ms
-
-            # BUG_0643: per-instance card counters. call_agent is counted but its
-            # wait stays out of the latency sum (and is tracked separately), exactly
-            # like the session split above — that pairing is what keeps avg tool
-            # latency a fair average on the per-instance view too.
-            self._inc_instance_usage(
-                instance_name,
-                tool_calls=1,
-                call_agent_calls=(1 if is_call_agent else 0),
-                total_tool_latency_ms=(0.0 if is_call_agent else latency_ms),
-            )
 
             # Update active turn
             turn = self._active_turns.get(instance_name)

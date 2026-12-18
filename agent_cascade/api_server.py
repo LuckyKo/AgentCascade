@@ -3834,17 +3834,8 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
     app.include_router(build_files_router(agent_pool))
 
     @app.get('/api/telemetry')
-    async def api_telemetry(instance: str = None):
-        """Return session telemetry summary and per-config comparison data.
-
-        BUG_0643: optional ``?instance=<name>`` replaces the ``session`` slice with
-        that agent's own summary (``get_instance_summary``) so the Web UI panel can
-        show one agent instead of the whole fleet's totals. Every other slice stays
-        session-global by design (per-instance versions would be new aggregation).
-        Without the param the payload is byte-identical to before — the global
-        summary is still computed for ``hint_stats``/``skill_table``, and only the
-        value placed under ``session`` changes when the param is present.
-        """
+    async def api_telemetry():
+        """Return session telemetry summary and per-config comparison data."""
         if not (agent_pool and hasattr(agent_pool, 'telemetry') and agent_pool.telemetry):
             return {'session': {}, 'configs': [], 'agent_classes': [], 'skills': [],
                     'skill_cache': {}, 'recent_events': [], 'hints': {'hint_stats': {}, 'skill_table': []},
@@ -3888,14 +3879,8 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         except Exception:  # noqa: BLE001 — observability must never break the API
             skill_table = []
             evo_slice = _empty_skill_evolution_slice()
-        # BUG_0643: swap ONLY this slice when an instance was requested; the global
-        # summary above still feeds hint_stats / skill_table (both are session-global
-        # by design). get_instance_summary never returns None, so an unseen name
-        # degrades to a zeroed card set rather than dropping the 'session' key.
-        session_slice = (agent_pool.telemetry.get_instance_summary(instance)
-                         if instance else sess_summary)
         return {
-            'session': session_slice,
+            'session': sess_summary,
             'configs': agent_pool.telemetry.get_config_comparison(),
             'agent_classes': agent_pool.telemetry.get_agent_class_summary(),
             'skills': agent_pool.telemetry.get_skill_usage_summary(),
