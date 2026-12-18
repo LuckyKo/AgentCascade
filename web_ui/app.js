@@ -1408,6 +1408,7 @@ function requireImportPath() {
 state.sessions = null;
 state.sessionBusy = false;
 state.stackSwapEnabled = false;
+state._lastActiveStackId = null;   // BUG_0643: track active stack so telemetry reloads on session switch
 state.selectedImportPath = '';
 
 function requestSessionPanel() { send({ type: 'stacks_list' }); }
@@ -3308,6 +3309,14 @@ function handleServerMessage(data) {
       if (data.stacks !== undefined) {
         state.sessions = data;
         renderSessionPanel();
+        // BUG_0643: reload telemetry when the active session (stack) changed — the
+        // backend collector is already re-keyed to the active stack's file, so a
+        // re-fetch returns the open session's numbers (not the previous one's).
+        const newActiveId = data.active_stack_id;
+        if (newActiveId !== state._lastActiveStackId) {
+          state._lastActiveStackId = newActiveId;
+          fetchTelemetry();
+        }
       }
       if (data.status === 'failed') {
         showInSystemToastBar(`⚠️ Sessions: ${data.message || data.reason || 'operation failed'}`);
