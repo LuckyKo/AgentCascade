@@ -124,8 +124,10 @@ def _parse_compression_output(raw: str) -> Tuple[str, str]:
     #       a prior failure whose text was "output missing end marker '--- END SUMMARY ---'"),
     #       and there is MORE narrative after it. Here truncating at the first marker DISCARDS
     #       legitimate content. Recover the full body (up to the LAST marker) and neutralize the
-    #       inline marker occurrences so the body is complete AND marker-free (the invariant that
-    #       keeps a stray marker from being mis-detected as a compression boundary later).
+    #       inline marker occurrences so the stored body is complete and free of marker text.
+    # Note: the caption-tail vs body-echo split is a heuristic (CAPTION: is a one-line prefix),
+    # so a body-echo whose post-quote narrative begins with "CAPTION:" still routes to the
+    # legacy truncate-at-first. Rare; not worth a smarter splitter.
     # The discriminator: the text between the first (inline) marker and the last (true) marker.
     # If it is exactly a well-formed ``CAPTION:`` tail -> shape (1); otherwise -> shape (2).
     # The normal single-marker case never enters this block, so it is byte-for-byte unaffected.
@@ -133,7 +135,7 @@ def _parse_compression_output(raw: str) -> Tuple[str, str]:
         first_idx = raw_stripped.find(COMPRESSION_END_MARKER)
         mid = raw_stripped[first_idx + len(COMPRESSION_END_MARKER):marker_idx]
         mid_stripped = mid.strip()
-        is_caption_tail = (mid_stripped != '' and _CAPTION_TAIL_RE.match(mid_stripped) is not None)
+        is_caption_tail = _CAPTION_TAIL_RE.match(mid_stripped) is not None
         if is_caption_tail:
             # (1) Caption-tail echo: legacy truncate-at-first-marker behavior. INERT for
             #     tests/test_session_caption.py::test_caption_containing_marker (it matches here).
@@ -149,9 +151,14 @@ def _parse_compression_output(raw: str) -> Tuple[str, str]:
             summary_body = full_body.replace(COMPRESSION_END_MARKER, '[END SUMMARY]').strip()
             logger.warning(
                 f"[COMPRESSION-RECOVER] summary body contained an echoed end marker; "
-                f"recovered {marker_idx - first_idx} chars (neutralized inline marker) "
+                f"recovered {len(mid)} chars (neutralized inline marker) "
                 f"instead of truncating (BUG_0635)"
             )
+
+    # Safety net: guarantee the stored body is marker-free even in the degenerate case where the
+    # inline marker sits at position 0 (empty alt_body -> no re-anchor above). No-op otherwise.
+    if COMPRESSION_END_MARKER in summary_body:
+        summary_body = summary_body.replace(COMPRESSION_END_MARKER, '[END SUMMARY]')
 
     if not summary_body:
         raise RuntimeError('Agent returned an empty summary')
