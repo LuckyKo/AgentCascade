@@ -283,10 +283,17 @@ def summarize_via_same_agent(
 
         # COMPRESSION_KV_PRECHECKPOINT (off by default): restore the warm pre-compression
         # checkpoint L1ckp_<name> right before the ephemeral turn so NInfer's prefix cache hits
-        # the warm prefix instead of re-prefilling. Placed AFTER the cut / dangling-boundary
-        # validation above, so the autoloader is never touched when this path is about to bail to
-        # the Compressor. Best-effort: a failed restore logs and the turn still proceeds cold.
-        if preckpt_enabled:
+        # the warm prefix instead of re-prefilling. Gated on _preckpt_saved_this_window (NOT the
+        # toggle alone): we only restore when THIS entry into the save band actually wrote the
+        # checkpoint, so a stale L1ckp_<name> left by an earlier conversation state is never loaded
+        # (and load_state's side effect — registering _last_manual_restore, which suppresses the
+        # .auto.bin auto-restore for 300 s keyed by model — is only incurred when we truly want the
+        # warm hit). Placed AFTER the cut / dangling-boundary validation above, so a path that bails
+        # BEFORE the attempt never touches the autoloader. The fallback to the Compressor can still
+        # be reached later: SelfCompressionFailed is also raised by the retry loop below, which
+        # compression/core.py catches to fall through to invoke_compression_agent (which never
+        # touches the autoloader). Best-effort: a failed restore logs and the turn proceeds cold.
+        if preckpt_enabled and getattr(instance, '_preckpt_saved_this_window', False):
             restore_precompression_checkpoint(instance)
 
         for attempt in range(1, max(1, int(max_turns)) + 1):

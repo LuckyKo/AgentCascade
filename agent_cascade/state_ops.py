@@ -963,7 +963,10 @@ def save_precompression_checkpoint(instance: 'AgentInstance') -> bool:
             logger.debug('Pre-compression checkpoint saved for %s (label %s)',
                          instance.instance_name, label)
             return True
-        logger.warning('Pre-compression checkpoint save refused for %s', instance.instance_name)
+        # DEBUG (not WARNING): the once-gate intentionally does NOT latch on failure, so a
+        # persistently-refusing endpoint would re-log on every pass through the save band. Match
+        # save_state's own refusal at DEBUG for the same periodic-noise reason.
+        logger.debug('Pre-compression checkpoint save refused for %s', instance.instance_name)
         return False
     except Exception as e:
         logger.warning('Pre-compression checkpoint save failed for %s: %s',

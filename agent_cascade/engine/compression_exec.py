@@ -169,6 +169,29 @@ class CompressionExecMixin:
             current_tokens, effective_limit, usage_pct = self._measure_usage(
                 instance, llm_messages, max_tokens_fresh)
 
+        # COMPRESSION_KV_PRECHECKPOINT (OFF by default): once per entry into the configurable save
+        # band (usage_pct > compression_kv_precheckpoint_threshold, default 90%), save a dedicated
+        # L1ckp_<name> checkpoint so the later self-compression turn can restore it and hit NInfer's
+        # warm prefix cache. Keyed to its OWN threshold — independent of the warning/force thresholds
+        # checked below. Placed ABOVE the force branch on purpose: a single tool result can jump the
+        # context past BOTH thresholds at once, and the force path returns early — so a checkpoint
+        # written only after it would never fire for exactly the climb that needs it most. Once-gated
+        # (not every pass through the band) and best-effort (a save failure logs and compression still
+        # proceeds). Re-armed when usage drops back below the save band. No-op when the toggle is OFF.
+        _preckpt_on = self._get_pool_setting(
+            'compression_kv_precheckpoint', COMPRESSION_KV_PRECHECKPOINT)
+        if _preckpt_on:
+            _preckpt_threshold = self._get_pool_setting(
+                'compression_kv_precheckpoint_threshold', COMPRESSION_KV_PRECHECKPOINT_THRESHOLD)
+            if usage_pct > _preckpt_threshold:
+                if not getattr(instance, '_preckpt_saved_this_window', False):
+                    if save_precompression_checkpoint(instance):
+                        instance._preckpt_saved_this_window = True
+            elif getattr(instance, '_preckpt_saved_this_window', False):
+                # Left the save band: re-arm the once-gate so the next climb re-saves a fresh warm
+                # prefix. Harmless when the feature never ran (flag absent → condition False → no write).
+                instance._preckpt_saved_this_window = False
+
         if usage_pct > force_threshold:
             inst_name = instance.instance_name
             max_attempts = self.pool.settings.compression_max_attempts
@@ -196,27 +219,6 @@ class CompressionExecMixin:
             # Pass effective_limit (not the raw window) so the printed "A/B" ratio matches
             # usage_pct, which is computed against the reserve-reduced effective limit.
             self._inject_compression_warning(instance, usage_pct, current_tokens, effective_limit)
-
-        # COMPRESSION_KV_PRECHECKPOINT (OFF by default): once per entry into the configurable save
-        # band (usage_pct > compression_kv_precheckpoint_threshold, default 90%), save a dedicated
-        # L1ckp_<name> checkpoint so the later self-compression turn can restore it and hit NInfer's
-        # warm prefix cache. Keyed to its OWN threshold — independent of the warning/force thresholds
-        # above. Once-gated (not every pass through the band) and best-effort (a save failure logs and
-        # compression still proceeds). Re-armed when usage drops back below the save band. No-op when
-        # the toggle is OFF.
-        _preckpt_on = self._get_pool_setting(
-            'compression_kv_precheckpoint', COMPRESSION_KV_PRECHECKPOINT)
-        if _preckpt_on:
-            _preckpt_threshold = self._get_pool_setting(
-                'compression_kv_precheckpoint_threshold', COMPRESSION_KV_PRECHECKPOINT_THRESHOLD)
-            if usage_pct > _preckpt_threshold:
-                if not getattr(instance, '_preckpt_saved_this_window', False):
-                    if save_precompression_checkpoint(instance):
-                        instance._preckpt_saved_this_window = True
-            elif getattr(instance, '_preckpt_saved_this_window', False):
-                # Left the save band: re-arm the once-gate so the next climb re-saves a fresh warm
-                # prefix. Harmless when the feature never ran (flag absent → condition False → no write).
-                instance._preckpt_saved_this_window = False
 
         return False
 
