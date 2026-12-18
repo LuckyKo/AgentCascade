@@ -1154,6 +1154,14 @@ def _handle_compression_warning_threshold(ui_cfg: dict, agent_pool: Optional[Any
         agent_pool.settings.compression_warning_threshold = val
 
 
+@register_config_handler('compression_kv_precheckpoint_threshold')
+def _handle_compression_kv_precheckpoint_threshold(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        val = float(ui_cfg['compression_kv_precheckpoint_threshold'])
+        val = min(99.0, max(50.0, val))  # Keep within valid range
+        agent_pool.settings.compression_kv_precheckpoint_threshold = val
+
+
 @register_config_handler('compression_timeout')
 def _handle_compression_timeout(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
@@ -1514,6 +1522,15 @@ def _handle_self_compression_enabled(ui_cfg: dict, agent_pool: Optional[Any], ag
     # (compression/core.py: _self_compression_enabled). Persisted via save_trigger.
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
         agent_pool.settings.self_compression_enabled = bool(ui_cfg['self_compression_enabled'])
+
+
+@register_config_handler('compression_kv_precheckpoint')
+def _handle_compression_kv_precheckpoint(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    # Warm-prefix KV checkpoint toggle: sets pool.settings so compression_exec / core read it live
+    # (engine/compression_exec.py: _get_pool_setting; compression/core.py:
+    # _compression_kv_precheckpoint_enabled). Persisted via save_trigger.
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.compression_kv_precheckpoint = bool(ui_cfg['compression_kv_precheckpoint'])
 
 
 @register_config_handler('state_kv_save_enabled')

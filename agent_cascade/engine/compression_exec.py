@@ -23,7 +23,8 @@ from agent_cascade.exceptions import ContextWindowExceeded
 from agent_cascade.llm.schema import USER, Message
 from agent_cascade.log import logger
 from agent_cascade.prompts.dna import COMPRESSION_PROMPT, LOOP_FEEDBACK_MESSAGES
-from agent_cascade.settings import CHARS_PER_TOKEN_ESTIMATE, COMPRESSION_RECOUNT_THRESHOLD, DEFAULT_MAX_INPUT_TOKENS
+from agent_cascade.settings import CHARS_PER_TOKEN_ESTIMATE, COMPRESSION_KV_PRECHECKPOINT, COMPRESSION_KV_PRECHECKPOINT_THRESHOLD, COMPRESSION_RECOUNT_THRESHOLD, DEFAULT_MAX_INPUT_TOKENS
+from agent_cascade.state_ops import save_precompression_checkpoint
 from agent_cascade.utils.tokenization_qwen import count_tokens as qwen_count
 from agent_cascade.utils.utils import extract_text_from_message
 
@@ -195,6 +196,27 @@ class CompressionExecMixin:
             # Pass effective_limit (not the raw window) so the printed "A/B" ratio matches
             # usage_pct, which is computed against the reserve-reduced effective limit.
             self._inject_compression_warning(instance, usage_pct, current_tokens, effective_limit)
+
+        # COMPRESSION_KV_PRECHECKPOINT (OFF by default): once per entry into the configurable save
+        # band (usage_pct > compression_kv_precheckpoint_threshold, default 90%), save a dedicated
+        # L1ckp_<name> checkpoint so the later self-compression turn can restore it and hit NInfer's
+        # warm prefix cache. Keyed to its OWN threshold — independent of the warning/force thresholds
+        # above. Once-gated (not every pass through the band) and best-effort (a save failure logs and
+        # compression still proceeds). Re-armed when usage drops back below the save band. No-op when
+        # the toggle is OFF.
+        _preckpt_on = self._get_pool_setting(
+            'compression_kv_precheckpoint', COMPRESSION_KV_PRECHECKPOINT)
+        if _preckpt_on:
+            _preckpt_threshold = self._get_pool_setting(
+                'compression_kv_precheckpoint_threshold', COMPRESSION_KV_PRECHECKPOINT_THRESHOLD)
+            if usage_pct > _preckpt_threshold:
+                if not getattr(instance, '_preckpt_saved_this_window', False):
+                    if save_precompression_checkpoint(instance):
+                        instance._preckpt_saved_this_window = True
+            elif getattr(instance, '_preckpt_saved_this_window', False):
+                # Left the save band: re-arm the once-gate so the next climb re-saves a fresh warm
+                # prefix. Harmless when the feature never ran (flag absent → condition False → no write).
+                instance._preckpt_saved_this_window = False
 
         return False
 
@@ -563,7 +585,8 @@ class CompressionExecMixin:
                 )
                 return None
 
-            discard_count = compute_discard_count(active_set, target_fraction, force=True)
+            discard_count = compute_discard_count(
+                active_set, target_fraction, force=True, cumulative_tokens=cum_tokens)
             if discard_count <= 0:
                 logger.debug(
                     f"[FALLBACK_COMPRESSION] discard_count=0 at fraction={target_fraction:.4f}, halving..."

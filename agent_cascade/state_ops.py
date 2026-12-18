@@ -434,8 +434,16 @@ def restore_instance_state(instance: 'AgentInstance', held_endpoint_cfg: Optiona
 
 
 def save_state(api_base: str, model: str, instance_name: str,
-               label: Optional[str] = None) -> Optional[str]:
-    """Save KV cache state. Returns label if successful, None on failure."""
+               label: Optional[str] = None, cleanup: bool = True) -> Optional[str]:
+    """Save KV cache state. Returns label if successful, None on failure.
+
+    ``cleanup=False`` skips the legacy ``<instance_name>_`` file cleanup that normally
+    follows a successful save. Used by the dedicated pre-compression checkpoint
+    (``L1ckp_<name>``, see save_precompression_checkpoint): its keep_label is the
+    checkpoint label, NOT the live per-session ``<name>_<birthTS>`` key, so running the
+    prefix cleanup would delete the current session's checkpoint — and the checkpoint's
+    old files are reaped by the autoloader's own eviction, not AC.
+    """
     try:
         # Defensive check: reject obviously dangerous instance_names (belt-and-suspenders).
         # Autoloader also sanitizes labels via _sanitize_label().
@@ -461,8 +469,10 @@ def save_state(api_base: str, model: str, instance_name: str,
         if resp.status_code == 200:
             # Cleanup old states for this instance after successful save. Pass the just-saved
             # live label so cleanup NEVER deletes the current session key (E6 — otherwise the
-            # save would delete its own <name>_<TS> file on the same call).
-            _cleanup_old_states(base, model, instance_name, keep_label=label)
+            # save would delete its own <name>_<TS> file on the same call). Skipped when the
+            # caller opts out (cleanup=False) — see the dedicated pre-compression checkpoint.
+            if cleanup:
+                _cleanup_old_states(base, model, instance_name, keep_label=label)
             return label
         # Body kept (DEBUG: saves are best-effort and a non-capable endpoint answers 501 on
         # every attempt, so a WARNING here would be periodic noise). See _refusal_detail.
@@ -908,3 +918,83 @@ def _delete_state(api_base_no_v1: str, model: str, label: str):
         httpx.delete(url, timeout=10)
     except Exception as e:
         logger.debug('State delete failed for label %s: %s', label, e)
+
+
+# ── Pre-compression KV checkpoint (COMPRESSION_KV_PRECHECKPOINT) ──────────────
+# Off-by-default warm-prefix materialization for NInfer. At the compression WARNING band, AC
+# saves a dedicated checkpoint, and immediately before the same-agent self-compression turn it
+# restores that checkpoint so the model's prefix cache hits the warm pre-compression prefix
+# instead of re-prefilling. The label uses a deliberate ``L1ckp_`` prefix that does NOT match
+# AC's ``_cleanup_old_states`` pattern (``<instance_name>_…``), so the regular per-instance save
+# cleanup never eats it, and AC performs NO cleanup here (save_state is called with
+# cleanup=False): the autoloader's own eviction reaps old checkpoints, and the file is KEPT for
+# reuse across compressions. These helpers NEVER read or write ``instance._state_label`` (the
+# automatic-checkpoint session key), so they cannot arm or disarm the normal next-turn restore.
+# All operations are best-effort: a failure logs and returns False, never raising.
+
+def preckpt_label(instance: 'AgentInstance') -> str:
+    """Dedicated label for the pre-compression KV checkpoint.
+
+    ``L1ckp_<instance_name>`` — the prefix deliberately does not match
+    ``_cleanup_old_states``'s ``<instance_name>_`` pattern, so the file survives the
+    regular per-instance save cleanup and is retained for reuse.
+    """
+    return f"L1ckp_{instance.instance_name}"
+
+
+def save_precompression_checkpoint(instance: 'AgentInstance') -> bool:
+    """Best-effort save of the ``L1ckp_<instance_name>`` pre-compression checkpoint.
+
+    Reuses the endpoint-capability gate of ``save_instance_state`` but calls the low-level
+    ``save_state`` directly with the dedicated label (``save_instance_state`` takes no label and
+    would clobber ``instance._state_label``) and ``cleanup=False`` (the checkpoint is reaped by
+    the autoloader, and the legacy ``<name>_`` cleanup must not run against the live session key).
+    Returns True only when a capable endpoint took the save. Never raises.
+    """
+    try:
+        with instance._state_lock:
+            endpoint_cfg = instance._last_endpoint_config
+        if not is_state_save_capable(endpoint_cfg):
+            return False
+        label = save_state(endpoint_cfg['api_base'], endpoint_cfg['model'],
+                           instance.instance_name, label=preckpt_label(instance),
+                           cleanup=False)
+        if label:
+            logger.debug('Pre-compression checkpoint saved for %s (label %s)',
+                         instance.instance_name, label)
+            return True
+        logger.warning('Pre-compression checkpoint save refused for %s', instance.instance_name)
+        return False
+    except Exception as e:
+        logger.warning('Pre-compression checkpoint save failed for %s: %s',
+                       instance.instance_name, e)
+        return False
+
+
+def restore_precompression_checkpoint(instance: 'AgentInstance') -> bool:
+    """Best-effort restore of the ``L1ckp_<instance_name>`` pre-compression checkpoint.
+
+    Calls ``restore_state`` directly with the dedicated label (NOT ``restore_instance_state``,
+    which clears ``instance._state_label`` on both success and failure and would silently disarm
+    the normal next-turn restore). The endpoint-capability gate mirrors the save, so we only hit
+    the load endpoint when a save could have happened. Never raises; on failure it logs a WARNING
+    and returns False so the compress turn proceeds cold.
+    """
+    try:
+        with instance._state_lock:
+            endpoint_cfg = instance._last_endpoint_config
+        if not is_state_save_capable(endpoint_cfg):
+            return False
+        ok = restore_state(endpoint_cfg['api_base'], endpoint_cfg['model'],
+                           preckpt_label(instance))
+        if ok:
+            logger.debug('Pre-compression checkpoint restored for %s (label %s)',
+                         instance.instance_name, preckpt_label(instance))
+        else:
+            logger.warning('Pre-compression checkpoint restore failed for %s (proceeding cold)',
+                           instance.instance_name)
+        return bool(ok)
+    except Exception as e:
+        logger.warning('Pre-compression checkpoint restore failed for %s: %s (proceeding cold)',
+                       instance.instance_name, e)
+        return False

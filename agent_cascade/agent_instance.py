@@ -21,7 +21,7 @@ from agent_cascade.llm.schema import SYSTEM, Message
 from agent_cascade.settings import (
     AGENT_IDLE_CHECK_INTERVAL, AGENT_IDLE_TIMEOUT, AGENT_MAX_AUTO_ROLLBACKS, AGENT_MAX_NESTING_DEPTH, AGENT_MAX_WORKERS,
     AGENT_SLEEPING_TIMEOUT, AGENT_SLEEPING_WAKEUP_INTERVAL, AUTO_EFFORT_ENABLED, AUTO_EFFORT_ESTIMATOR, AUTO_SKILL_EXTRA_TURNS, AUTO_SKILL_MIN_TURNS, CACHE_POOL_ENABLED, CACHE_POOL_SIZE, CACHE_THRESHOLD_CHARS, HOLDER_DMS_WINDOW_S, HOLDER_DMS_MAX_BOUND_S,
-    CI_EXECUTION_TIMEOUT, CI_STALE_CONTAINER_TTL, CI_WATCHDOG_TIMEOUT, CLI_AGENT_AGY_AUTH_VOLUME, CLI_AGENT_RATE_LIMIT_SECONDS, CLI_AGENT_TIMEOUT, CLI_AGENT_PATHS_RO_DEFAULT, COMPRESSION_CONSOLIDATION_THRESHOLD, COMPRESSION_COUNT_TRIGGER_ENABLED, COMPRESSION_FORCE_THRESHOLD, COMPRESSION_MARKER_PILE_MIN_TOKENS,
+    CI_EXECUTION_TIMEOUT, CI_STALE_CONTAINER_TTL, CI_WATCHDOG_TIMEOUT, CLI_AGENT_AGY_AUTH_VOLUME, CLI_AGENT_RATE_LIMIT_SECONDS, CLI_AGENT_TIMEOUT, CLI_AGENT_PATHS_RO_DEFAULT, COMPRESSION_CONSOLIDATION_THRESHOLD, COMPRESSION_COUNT_TRIGGER_ENABLED, COMPRESSION_FORCE_THRESHOLD, COMPRESSION_KV_PRECHECKPOINT, COMPRESSION_KV_PRECHECKPOINT_THRESHOLD, COMPRESSION_MARKER_PILE_MIN_TOKENS,
     COMPRESSION_MIN_USAGE_PCT, COMPRESSION_REVIEW_MAX_RETRIES, COMPRESSION_SECURITY_CHECK_TIMEOUT, COMPRESSION_SIZE_TRIGGER_ENABLED, COMPRESSION_TIMEOUT, COMPRESSION_WARNING_BAND_DEDUP, COMPRESSION_WARNING_BAND_SIZE, COMPRESSION_WARNING_THRESHOLD,
     DEFAULT_AUTO_SKILL_MODE, DEFAULT_COMPRESSION_CONTEXT_RESERVE_TOKENS, DEFAULT_COMPRESSION_COOLDOWN_SECONDS,
     DEFAULT_COMPRESSION_MAX_ATTEMPTS, DEFAULT_COMPRESSION_PROACTIVE_THRESHOLD, DEFAULT_LOAD_SKILL_MODE,
@@ -1108,6 +1108,10 @@ class PoolSettings:
     holder_dms_max_bound_s: float = HOLDER_DMS_MAX_BOUND_S
     compression_force_threshold: float = COMPRESSION_FORCE_THRESHOLD  # Force compress at X% usage
     compression_warning_threshold: float = COMPRESSION_WARNING_THRESHOLD  # Warn at X% usage
+    # User-configurable save band for COMPRESSION_KV_PRECHECKPOINT (pre-checkpoint warm KV). When
+    # the pre-checkpoint toggle is ON, AC pre-saves L1ckp_<instance> once usage_pct exceeds THIS
+    # percentage (independent of the warning/force thresholds). Default 90.0 == warning threshold.
+    compression_kv_precheckpoint_threshold: float = COMPRESSION_KV_PRECHECKPOINT_THRESHOLD
     compression_proactive_threshold: float = DEFAULT_COMPRESSION_PROACTIVE_THRESHOLD  # Proactive compress at X% (post-tool, async drain)
     compression_min_usage_pct: float = COMPRESSION_MIN_USAGE_PCT  # Refuse agent-triggered compression below X% usage
     compression_context_reserve_tokens: int = DEFAULT_COMPRESSION_CONTEXT_RESERVE_TOKENS  # Tokens reserved for LLM overhead
@@ -1312,6 +1316,16 @@ class PoolSettings:
     # restart. When False — or when engine is None — the feature is fully inert and the existing
     # invoke_compression_agent path runs byte-for-byte.
     self_compression_enabled: bool = SELF_COMPRESSION_ENABLED
+
+    # BUG_0631 companion — warm-prefix KV checkpoint (off by default). When True, AC saves a
+    # dedicated ``L1ckp_<instance>`` checkpoint at the compression warning threshold and restores
+    # it before the same-agent self-compression turn so the prefix cache hits the warm prefix.
+    # Default seeded from AGENT_CASCADE_COMPRESSION_KV_PRECHECKPOINT (False when unset); a UI
+    # change overrides it live and persists. Consumers read pool.settings live (engine/compression_exec.py,
+    # compression/core.py: _compression_kv_precheckpoint_enabled). When False, no save/restore at all.
+    # The L1ckp_ label does NOT match _cleanup_old_states' <instance>_ pattern and AC does no
+    # cleanup here — the autoloader's eviction reaps old checkpoints; the file is kept for reuse.
+    compression_kv_precheckpoint: bool = COMPRESSION_KV_PRECHECKPOINT
 
     # AUTOMATIC system-agent checkpoint toggle ONLY — NOT a global KV master switch.
     # Gates the engine's automatic slot-yield/sleep checkpoint saves & restores

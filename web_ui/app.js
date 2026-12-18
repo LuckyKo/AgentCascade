@@ -183,6 +183,7 @@ const POOL_SETTINGS_MAP = [
   { id: '#setting-allow-parallel', prop: 'checked', key: 'allow_parallel_agents' },
   { id: '#setting-unload-unused-mcp', prop: 'checked', key: 'unload_unused_tools_post_compression' },
   { id: '#setting-self-compression', prop: 'checked', key: 'self_compression_enabled' },
+  { id: '#setting-precompression-kv', prop: 'checked', key: 'compression_kv_precheckpoint' },
   // state_kv_save_enabled = automatic checkpoint toggle only (Security/compression saves);
   // it does NOT gate the manual Save/Load KV buttons — see index.html tooltip.
   { id: '#setting-state-kv-save', prop: 'checked', key: 'state_kv_save_enabled' },
@@ -272,6 +273,7 @@ const POOL_SETTINGS_MAP = [
   // Compression settings
   { id: '#setting-compression-warning-threshold', prop: 'value', key: 'compression_warning_threshold' },
   { id: '#setting-compression-force-threshold', prop: 'value', key: 'compression_force_threshold' },
+  { id: '#setting-compression-precheckpoint-threshold', prop: 'value', key: 'compression_kv_precheckpoint_threshold' },
   { id: '#setting-compression-proactive-threshold', prop: 'value', key: 'compression_proactive_threshold' },
   { id: '#setting-compression-context-reserve-tokens', prop: 'value', key: 'compression_context_reserve_tokens' },
   { id: '#setting-compression-review-max-retries', prop: 'value', key: 'compression_review_max_retries' },
@@ -1714,6 +1716,7 @@ function saveSettings(sendToServer) {
   // Save Unload Unused MCP After Compression toggle state
   if ($('#setting-unload-unused-mcp')) s['unload_unused_tools_post_compression'] = $('#setting-unload-unused-mcp').checked;
   if ($('#setting-self-compression')) s['self_compression_enabled'] = $('#setting-self-compression').checked;
+  if ($('#setting-precompression-kv')) s['compression_kv_precheckpoint'] = $('#setting-precompression-kv').checked;
   // Save Slot Queue Timeout (seconds)
   if ($('#setting-slot-queue-timeout')) s['slot_queue_timeout_seconds'] = parseInt($('#setting-slot-queue-timeout').value, 10) || 300;
   // Save State KV Save/Restore toggle state
@@ -7253,6 +7256,7 @@ function getGenerateCfg() {
   if ($('#setting-allow-parallel')) cfg.allow_parallel_agents = $('#setting-allow-parallel').checked;
   if ($('#setting-unload-unused-mcp')) cfg.unload_unused_tools_post_compression = $('#setting-unload-unused-mcp').checked;
   if ($('#setting-self-compression')) cfg.self_compression_enabled = $('#setting-self-compression').checked;
+  if ($('#setting-precompression-kv')) cfg.compression_kv_precheckpoint = $('#setting-precompression-kv').checked;
   if ($('#setting-state-kv-save')) cfg.state_kv_save_enabled = $('#setting-state-kv-save').checked;
   if ($('#setting-max-parallel')) cfg.max_parallel_agents = parseInt($('#setting-max-parallel').value) || 3;
   if ($('#setting-auto-continue')) cfg.auto_continue = $('#setting-auto-continue').checked;
@@ -7324,6 +7328,7 @@ function getGenerateCfg() {
   // Compression threshold settings (PoolSettings fields) — clamped to match saveSettings() validation
   if ($('#setting-compression-warning-threshold')) cfg.compression_warning_threshold = Math.min(99, Math.max(50, parseFloat($('#setting-compression-warning-threshold').value) || 90));
   if ($('#setting-compression-force-threshold')) cfg.compression_force_threshold = Math.min(99, Math.max(51, parseFloat($('#setting-compression-force-threshold').value) || 95));
+  if ($('#setting-compression-precheckpoint-threshold')) cfg.compression_kv_precheckpoint_threshold = Math.min(99, Math.max(50, parseFloat($('#setting-compression-precheckpoint-threshold').value) || 90));
   if ($('#setting-compression-proactive-threshold')) cfg.compression_proactive_threshold = Math.min(96, Math.max(50, parseFloat($('#setting-compression-proactive-threshold').value) || 88));
   if ($('#setting-compression-context-reserve-tokens')) cfg.compression_context_reserve_tokens = Math.min(10000, Math.max(500, parseInt($('#setting-compression-context-reserve-tokens').value) || 3000));
   if ($('#setting-compression-fraction')) cfg.compression_fraction = Math.min(90, Math.max(10, parseInt($('#setting-compression-fraction').value) || 70));

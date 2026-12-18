@@ -43,6 +43,7 @@ from agent_cascade.pool.conversation import SPINE_TOC_HEADER
 from agent_cascade.prompts.dna import (CAPTION_INSTRUCTION, COMPRESSION_MARKER,
                                        END_MARKER_INSTRUCTION, SELF_COMPRESS_PROMPT)
 from agent_cascade.settings import STREAM_UPDATE_MIN_INTERVAL_SEC
+from agent_cascade.state_ops import restore_precompression_checkpoint
 from agent_cascade.utils.thinking_block import strip_thinking_blocks
 from agent_cascade.utils.utils import extract_text_from_message
 
@@ -200,6 +201,7 @@ def summarize_via_same_agent(
     target_discard_count: int,
     want_caption: bool,
     max_turns: int,
+    preckpt_enabled: bool = False,
 ) -> Tuple[str, str]:
     """Produce an L1 summary on the same agent instance (prefix-cache reuse).
 
@@ -278,6 +280,15 @@ def summarize_via_same_agent(
         _comp_inst = getattr(instance, 'instance_name', '?')
 
         last_error = ''
+
+        # COMPRESSION_KV_PRECHECKPOINT (off by default): restore the warm pre-compression
+        # checkpoint L1ckp_<name> right before the ephemeral turn so NInfer's prefix cache hits
+        # the warm prefix instead of re-prefilling. Placed AFTER the cut / dangling-boundary
+        # validation above, so the autoloader is never touched when this path is about to bail to
+        # the Compressor. Best-effort: a failed restore logs and the turn still proceeds cold.
+        if preckpt_enabled:
+            restore_precompression_checkpoint(instance)
+
         for attempt in range(1, max(1, int(max_turns)) + 1):
             ephemeral = retained_view + [instruction]
             turn_assistant: List[Any] = []

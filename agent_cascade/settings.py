@@ -289,6 +289,28 @@ SELF_COMPRESSION_MAX_TURNS: int = int(
     os.getenv('AGENT_CASCADE_SELF_COMPRESSION_MAX_TURNS', 3
     ))  # N-turn budget for the same-agent self-summary before falling back to the Compressor
 
+# BUG_0631 companion — pre-compression KV checkpoint (off by default).
+# OFF (default) ⇒ NO checkpoint save/restore at all (no drive burn; byte-identical to today).
+# ON ⇒ at the compression warning threshold (X−5%) AC saves a dedicated KV checkpoint
+# ``L1ckp_<instance>``, and immediately before the same-agent self-compression turn it restores
+# that checkpoint so the model's prefix cache hits the warm pre-compression prefix instead of
+# re-prefilling. The dedicated ``L1ckp_`` label deliberately does NOT match AC's ``_cleanup_old_states``
+# pattern (``<instance>_<TS>``), so the regular per-instance save cleanup never eats it. AC does
+# NO cleanup of these files — the autoloader's own eviction (newest-N / byte-budget) reaps them, and
+# the checkpoint is KEPT for reuse across compressions. Only applies to the same-agent self-compression
+# path (NOT the separate-Compressor fallback, which passes save_fn=None). Gated sites read
+# settings.COMPRESSION_KV_PRECHECKPOINT / pool.settings.compression_kv_precheckpoint so tests can monkeypatch.
+COMPRESSION_KV_PRECHECKPOINT: bool = os.getenv(
+    'AGENT_CASCADE_COMPRESSION_KV_PRECHECKPOINT', '0'
+).strip().lower() in ('1', 'true')
+
+# User-configurable save band for the pre-checkpoint (mirrors COMPRESSION_WARNING_THRESHOLD).
+# When the toggle above is ON, AC pre-saves the L1ckp_<instance> checkpoint once usage_pct exceeds
+# THIS percentage (independent of the warning/force thresholds, which keep their own roles).
+# Default 90.0 == the warning threshold. Clamped 50.0..99.0 by the config handler.
+COMPRESSION_KV_PRECHECKPOINT_THRESHOLD: float = float(
+    os.getenv('AGENT_CASCADE_COMPRESSION_KV_PRECHECKPOINT_THRESHOLD', '90'))
+
 # ── Tool dry-run / preview-before-commit + preview-verified auto-confirm (BUG_0425) ──
 # Optional preview of a side-effecting tool's concrete effect (unified diff for write/edit,
 # affected-files+sizes for delete/copy/move, command-echo for shell) BEFORE it commits, plus

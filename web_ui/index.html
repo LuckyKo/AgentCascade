@@ -470,6 +470,10 @@
                     <input autocomplete="off" type="number" id="setting-compression-force-threshold" min="51" max="99" step="1" value="95" />
                   </label>
                   <label class="setting-field">
+                  <span title="When Precompression KV Checkpoint is enabled, pre-save the warm KV checkpoint once context usage exceeds this percentage (independent of the warning/force thresholds)">Pre-Checkpoint Save (%)</span>
+                    <input autocomplete="off" type="number" id="setting-compression-precheckpoint-threshold" min="50" max="99" step="1" value="90" />
+                  </label>
+                  <label class="setting-field">
                   <span title="Trigger proactive compression after tool calls when context exceeds this percentage">Proactive Compression Threshold (%)</span>
                     <input autocomplete="off" type="number" id="setting-compression-proactive-threshold" min="50" max="96" step="1" value="88" />
                   </label>
@@ -622,6 +626,10 @@
                         <label class="setting-field toggle-field">
                           <span title="When enabled, in-loop compression may summarize the discard window on the SAME agent (prefix-cache hit) instead of spawning a separate Compressor. Only applies when a warm working view is already prefilled and the retained cut lands on a clean boundary; otherwise it falls back to the Compressor path. Takes effect without a restart.">Self-Compression (same-agent, prefix-cache)</span>
                           <input autocomplete="off" type="checkbox" id="setting-self-compression" />
+                        </label>
+                        <label class="setting-field toggle-field">
+                          <span title="When enabled, at the compression warning threshold AC pre-saves a dedicated KV checkpoint (L1ckp_&lt;instance&gt;) and restores it just before the same-agent self-compression turn, so the prefix cache hits the warm pre-compression prefix. AC does not clean up these files; the autoloader's own eviction reaps them and the checkpoint is kept for reuse. Only applies to the same-agent self-compression path. Takes effect without a restart.">Precompression KV Checkpoint (warm prefix)</span>
+                          <input autocomplete="off" type="checkbox" id="setting-precompression-kv" />
                         </label>
                         <label class="setting-field toggle-field">
                           <span title="Automatic checkpointing only: when enabled, agent KV context is preserved across the Security-check slot yield (context is unchanged, so a saved KV survives a model-swap eviction). Compression no longer saves KV — it rewrites the context, so a pre-compression save would be stale. When disabled, context may need to be reloaded if the model cache is evicted. This does NOT affect the manual Save KV / Load KV buttons — those depend only on endpoint capability.">State KV Save/Restore (Security)</span>
