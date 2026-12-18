@@ -10,6 +10,7 @@ import time
 
 from agent_cascade.compression.agent_invoker import invoke_compression_agent
 from agent_cascade.compression.helpers import (_effective_review_retries,
+                                               _is_transient_compression_miss,
                                                _refine_tool_call_boundary,
                                                build_consolidation_marker_message, build_marker_message,
                                                compute_discard_count, extract_l2_caption_from_marker,
@@ -852,8 +853,7 @@ def _consolidate_markers(
                         break  # usable summary — proceed to Phase 2.5
                     last_err = 'empty/whitespace consolidation result'
                 except RuntimeError as e:
-                    err_msg = str(e).lower()
-                    if 'missing end marker' not in err_msg and 'empty summary' not in err_msg:
+                    if not _is_transient_compression_miss(e):
                         # Hard failure (timeout, network, infra) — not a transient marker/empty
                         # miss, so do not burn extra Compressor calls on it (mirrors the L1
                         # compression retry predicate). Non-fatal: markers stay, re-attempt next

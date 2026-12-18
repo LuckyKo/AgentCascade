@@ -15,7 +15,7 @@ from agent_cascade import compressor_reuse
 from agent_cascade.agent_instance import AgentState
 # Import shared broadcast helper (replaces duplicated inline broadcast loops)
 from agent_cascade.api_integration import broadcast_stream_update
-from agent_cascade.compression.helpers import _effective_review_retries, format_marker_timestamp
+from agent_cascade.compression.helpers import _effective_review_retries, _is_transient_compression_miss, format_marker_timestamp
 from agent_cascade.exceptions import AgentTerminatedError
 from agent_cascade.llm.schema import ASSISTANT
 from agent_cascade.prompts.dna import (COMPACTION_REVIEWER_PROMPT, COMPRESSION_END_MARKER, COMPRESSION_PROMPT,
@@ -839,8 +839,7 @@ def invoke_compression_agent(
                     # Only RuntimeError with validation-specific messages are retryable.
                     # Non-RuntimeError exceptions (infrastructure, network, etc.) propagate
                     # immediately without retry — same behavior as the previous outer loop in core.py.
-                    err_msg = str(e).lower()
-                    is_retryable = ('missing end marker' in err_msg or 'empty summary' in err_msg)
+                    is_retryable = _is_transient_compression_miss(e)
 
                     if not is_retryable:
                         # Hard failure (timeout, infra error, etc.) — do not retry

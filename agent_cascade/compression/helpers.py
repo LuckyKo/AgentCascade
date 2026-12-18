@@ -80,6 +80,16 @@ def _effective_review_retries(agent_pool) -> int:
         return max(0, min(5, int(COMPRESSION_REVIEW_MAX_RETRIES)))
 
 
+def _is_transient_compression_miss(e: Exception) -> bool:
+    """Single source for the L1/L2 retryable-vocabulary contract: a compression or
+    consolidation RuntimeError is retryable ONLY when it is a transient missing-end-marker
+    or empty-summary miss. Any other RuntimeError (timeout, network, infra) is hard —
+    do not burn extra Compressor calls on it. Shared by invoke_compression_agent (L1)
+    and _consolidate_markers (L2)."""
+    m = str(e).lower()
+    return 'missing end marker' in m or 'empty summary' in m
+
+
 def is_compression_marker(msg: Any) -> bool:
     """Check if a message is a valid compression marker.
 

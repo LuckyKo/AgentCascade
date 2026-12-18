@@ -268,7 +268,7 @@ def summarize_via_same_agent(
                 # unchanged Compressor path rather than burning the N-turn budget (sibling logic:
                 # agent_invoker.py [COMPRESSION_LLM_FAILURE] non-retryable classification).
                 err = f'ephemeral turn {attempt} raised {type(e).__name__}: {e}'
-                logger.info(f'[SELF-COMP] {getattr(instance, 'instance_name', '?')}: {err} (non-retryable)')
+                logger.info(f'[SELF-COMP] {_comp_inst}: {err} (non-retryable)')
                 raise SelfCompressionFailed(err) from e
 
             raw = _last_assistant_summary(turn_assistant)
@@ -277,7 +277,7 @@ def summarize_via_same_agent(
                 # means the engine produced nothing usable — the payload is unchanged, so a retry
                 # returns the same result. Fail fast (BUG_0203 class).
                 err = f'ephemeral turn {attempt} produced no usable assistant summary'
-                logger.info(f'[SELF-COMP] {getattr(instance, 'instance_name', '?')}: {err} (non-retryable)')
+                logger.info(f'[SELF-COMP] {_comp_inst}: {err} (non-retryable)')
                 raise SelfCompressionFailed(err)
             try:
                 # Reuse the exact Compressor parse unchanged (marker strip, body-empty / missing-
@@ -287,7 +287,7 @@ def summarize_via_same_agent(
                 # Retryable format failure: the model DID produce content but it was malformed;
                 # non-deterministic regeneration can fix this, so keep the N-turn retry.
                 last_error = f'ephemeral turn {attempt} invalid summary: {e}'
-                logger.info(f'[SELF-COMP] {getattr(instance, 'instance_name', '?')}: {last_error}')
+                logger.info(f'[SELF-COMP] {_comp_inst}: {last_error}')
                 continue
 
         raise SelfCompressionFailed(
