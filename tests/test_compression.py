@@ -21,6 +21,7 @@ from agent_cascade.compression.helpers import (_parse_marker_timestamps, build_m
 from agent_cascade.llm.schema import SYSTEM, USER, Message
 from agent_cascade.prompts.dna import COMPRESSION_MARKER
 from agent_cascade.settings import COMPRESSION_MAX_RETRIES
+from agent_cascade.utils.utils import get_message_stats
 # Shared mock pool from conftest — no need to redefine locally
 from tests.conftest import MockAgentPool
 
@@ -2094,6 +2095,93 @@ class TestTerminatedCompressorRetryReset:
         # The reset helper must be a no-op for a non-terminated instance.
         assert inst.state == AgentState.IDLE
         assert inst.is_terminated is False
+
+
+class TestComputeDiscardCountTokenBasis:
+    """The initial cut point covers ``fraction`` of the actual token context."""
+
+    @staticmethod
+    def _expected_cut(active, fraction):
+        counts = [get_message_stats(msg)['tokens'] for msg in active]
+        target = sum(counts) * fraction
+        running = 0
+        for i, token_count in enumerate(counts, start=1):
+            running += token_count
+            if running >= target:
+                return i
+        return len(active)
+
+    def test_token_basis_differs_from_message_count_for_uneven_messages(self):
+        active = [
+            Message(role=USER, content='short'),
+            Message(role=USER, content='short'),
+            Message(role=USER, content='short'),
+            Message(role=USER, content='x' * 4000),
+            Message(role=USER, content='tail'),
+            Message(role=USER, content='tail'),
+        ]
+        fraction = 0.5
+        expected = self._expected_cut(active, fraction)
+        legacy = int(len(active) * fraction)
+        assert expected > legacy, 'fixture should make the token cut exceed the message-count cut'
+        assert expected <= len(active) - 2
+        assert compute_discard_count(active, fraction, force=False) == expected
+
+    def test_token_basis_can_also_compress_fewer_messages(self):
+        active = [
+            Message(role=USER, content='x' * 4000),
+            Message(role=USER, content='x' * 4000),
+            Message(role=USER, content='tail'),
+            Message(role=USER, content='tail'),
+            Message(role=USER, content='tail'),
+            Message(role=USER, content='tail'),
+        ]
+        fraction = 0.5
+        expected = self._expected_cut(active, fraction)
+        assert expected < int(len(active) * fraction)
+        assert compute_discard_count(active, fraction, force=False) == expected
+
+    def test_uniform_messages_match_message_count_cut(self):
+        active = [Message(role=USER, content='same content here') for _ in range(10)]
+        fraction = 0.5
+        assert compute_discard_count(active, fraction, force=False) == int(len(active) * fraction)
+
+    def test_precomputed_cumulative_tokens_drive_cut(self):
+        active = [Message(role=USER, content=f"m{i}") for i in range(5)]
+        cumulative = [1, 2, 100, 101, 102]
+        fraction = 0.5
+        assert compute_discard_count(active, fraction, force=False,
+                                     cumulative_tokens=cumulative) == 3
+
+    def test_cumulative_length_mismatch_falls_back_to_message_count(self):
+        active = [Message(role=USER, content=f"m{i}") for i in range(5)]
+        fraction = 0.5
+        with patch('agent_cascade.compression.helpers.get_message_stats') as mock_stats:
+            assert compute_discard_count(active, fraction, force=False,
+                                         cumulative_tokens=[1, 2]) == int(len(active) * fraction)
+        mock_stats.assert_not_called()
+
+    def test_token_counting_failure_falls_back_to_message_count(self):
+        active = [Message(role=USER, content=f"m{i}") for i in range(6)]
+        fraction = 0.5
+        with patch('agent_cascade.compression.helpers.get_message_stats',
+                   side_effect=RuntimeError('boom')):
+            assert compute_discard_count(active, fraction, force=False) == int(len(active) * fraction)
+
+    def test_zero_token_weights_fall_back_to_message_count(self):
+        active = [Message(role=USER, content=f"m{i}") for i in range(6)]
+        fraction = 0.5
+        with patch('agent_cascade.compression.helpers.get_message_stats',
+                   return_value={'tokens': 0, 'words': 0}):
+            assert compute_discard_count(active, fraction, force=False) == int(len(active) * fraction)
+
+    def test_token_basis_preserves_tail_and_force_clamps(self):
+        active = [Message(role=USER, content='x' * 4000) for _ in range(4)]
+        fraction = 1.0
+        assert compute_discard_count(active, fraction, force=False) == len(active) - 2
+        assert compute_discard_count(active, fraction, force=True) == len(active) - 2
+        assert compute_discard_count(active, 0.0, force=False) == 0
+        assert compute_discard_count(active, 0.0, force=True) == 1
 
 
 if __name__ == '__main__':

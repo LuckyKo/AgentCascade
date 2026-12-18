@@ -1261,13 +1261,13 @@ class TestSmartSliceAlgorithm:
         fractions_used = []
         original_compute = None
 
-        def tracking_compute(active, fraction, force=False):
+        def tracking_compute(active, fraction, force=False, **kwargs):
             nonlocal original_compute
             if original_compute is None:
                 from agent_cascade.compression.helpers import compute_discard_count as cd
                 original_compute = cd
             fractions_used.append(fraction)
-            return original_compute(active, fraction, force=force)
+            return original_compute(active, fraction, force=force, **kwargs)
 
         with patch('agent_cascade.engine.compression_exec.compute_discard_count', side_effect=tracking_compute):
             # Very small compressor window — forces multiple halvings
@@ -1354,6 +1354,49 @@ class TestSmartSliceAlgorithm:
             # The cumulative count at discard_count-1 should match what we computed
             # (this verifies the optimization produces correct results)
             assert expected_cumulative[discard_count - 1] > 0
+
+    def test_discard_slice_uses_token_basis_for_uneven_messages(self):
+        """_find_compression_slice passes cumulative tokens into the initial cut."""
+        from agent_cascade.engine.compression_exec import FALLBACK_COMPRESSION_INITIAL_FRACTION
+        from agent_cascade.utils.tokenization_qwen import count_tokens as qwen_count
+        from agent_cascade.utils.utils import extract_text_from_message
+
+        active = [
+            Message(role=USER, content='x' * 4000),
+            Message(role=USER, content='x' * 4000),
+            Message(role=USER, content='tail'),
+            Message(role=USER, content='tail'),
+            Message(role=USER, content='tail'),
+            Message(role=USER, content='tail'),
+        ]
+        history = [Message(role=SYSTEM, content='sys')] + active
+        engine, pool = self._make_engine_with_pool(history)
+        active_start_idx, active_set, latest_summary_idx = (2, active, -1)
+
+        cumulative = []
+        running = 0
+        for msg in active_set:
+            running += qwen_count(extract_text_from_message(msg, add_upload_info=False))
+            cumulative.append(running)
+        target = cumulative[-1] * FALLBACK_COMPRESSION_INITIAL_FRACTION
+        expected = max(1, min(
+            next(i for i, seen in enumerate(cumulative, start=1) if seen >= target),
+            len(active_set) - 2))
+
+        result = engine._find_compression_slice(
+            active_set=active_set,
+            history=history,
+            active_start_idx=active_start_idx,
+            latest_summary_idx=latest_summary_idx,
+            compressor_window=running * 10,
+            min_fraction=0.05,
+        )
+
+        assert result is not None
+        fraction, discard_count, _target_messages = result
+        assert fraction == FALLBACK_COMPRESSION_INITIAL_FRACTION
+        assert discard_count == expected
+        assert discard_count < int(len(active_set) * FALLBACK_COMPRESSION_INITIAL_FRACTION)
 
 
 # ──────────────────────────────────────────────

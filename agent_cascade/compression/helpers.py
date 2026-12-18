@@ -8,7 +8,7 @@ from typing import Any, List, Tuple
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, USER, Message
 from agent_cascade.prompts.dna import COMPRESSION_BASELINE_TEMPLATE
 from agent_cascade.settings import COMPRESSION_MAX_LAST_TASK_CHARS, COMPRESSION_REVIEW_MAX_RETRIES
-from agent_cascade.utils.utils import extract_text_from_message
+from agent_cascade.utils.utils import extract_text_from_message, get_message_stats
 
 logger = _AppLoggerProxy()
 
@@ -478,36 +478,84 @@ def _refine_tool_call_boundary(active_set, discard, max_discard):
     return discard
 
 
-def compute_discard_count(active_set, fraction, force):
+def _token_initial_discard_count(active_set, fraction, cumulative_tokens=None):
+    """Initial discard count covering ``fraction`` of the active token context.
+
+    Uses cumulative per-message token counts (the same ``get_message_stats`` basis
+    as context-usage accounting) instead of equal-weight message count. Returns
+    None when token stats are unavailable or all zero so the caller can fall back
+    to the legacy message-count formula (fail-open).
+    """
+    if not active_set:
+        return 0
+    if fraction <= 0:
+        return 0
+
+    if cumulative_tokens is None:
+        try:
+            cumulative_tokens = []
+            running = 0
+            for msg in active_set:
+                running += int(get_message_stats(msg).get('tokens', 0) or 0)
+                cumulative_tokens.append(running)
+        except Exception:
+            return None
+
+    if len(cumulative_tokens) != len(active_set):
+        return None
+    try:
+        total = cumulative_tokens[-1]
+    except Exception:
+        return None
+    if total <= 0:
+        return None
+
+    target = total * fraction
+    for discard, seen in enumerate(cumulative_tokens, start=1):
+        if seen >= target:
+            return discard
+    return len(active_set)
+
+
+def compute_discard_count(active_set, fraction, force, *, cumulative_tokens=None):
     """
     Calculate how many messages to discard from the active set.
 
     Algorithm:
-    1. Start with fraction-based count: int(len(active_set) * fraction)
+    1. Start from the oldest-message prefix covering ``fraction`` of the active
+       set's actual token context (token basis). Falls back to
+       ``int(len(active_set) * fraction)`` when token stats are unavailable.
     2. If not force: keep at least 2 tail messages (clamp discard to len-2)
     3. If force: ensure at least 1 message is discarded AND keep at least 2 tail messages
     4. Refine: scan forward from cut point to avoid splitting ASSISTANT→FUNCTION pairs
 
     Args:
         active_set: List of active (uncompressed) messages eligible for compression.
-        fraction: Fraction of the active set to discard (0.0 to 1.0).
+        fraction: Fraction of the active set's token context to discard (0.0 to 1.0).
         force: If True, bypass the "keep 2 tail" guard and compress at least 1 message.
+        cumulative_tokens: Optional precomputed cumulative token counts for
+            ``active_set`` (same length). When omitted, computed via
+            ``get_message_stats``.
 
     Returns:
         Number of messages to discard from the active set, or -1 if compression
         is not valid at this ratio (tool chains extend past the keep zone with no clean split).
     """
-    discard = int(len(active_set) * fraction)
+    if not active_set:
+        return 0
+
+    token_count = _token_initial_discard_count(active_set, fraction, cumulative_tokens)
+    if token_count is None:
+        discard = int(len(active_set) * fraction)
+    else:
+        discard = token_count
+
     if not force:
         # Keep at least 2 tail messages for agent continuity
         discard = max(0, min(discard, len(active_set) - 2))
     else:
         # Force mode: compress at least 1 but keep at least 2 tail messages to prevent over-compression
         discard = max(1, min(discard, len(active_set) - 2))
-
-    # Early guard for empty active set
-    if not active_set:
-        return 0
 
     # ── Refine: avoid splitting ASSISTANT(tool_call) → FUNCTION(result) pairs ──
     # Always keep at least 2 tail messages regardless of mode. In force mode the

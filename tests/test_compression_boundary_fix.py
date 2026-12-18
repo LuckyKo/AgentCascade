@@ -349,6 +349,19 @@ class TestComputeDiscardCount:
         count = compute_discard_count(active, 0.5, False)
         assert count == 2
 
+    def test_token_cut_still_refines_tool_call_boundary(self):
+        """A token-based initial cut landing on FUNCTION still skips the pair."""
+        active = [
+            user('prompt'),
+            assistant_tc('tool_0'),
+            function('res_0'),
+            user('next'),
+            {'role': 'assistant', 'content': 'done'},
+        ]
+        # target = 20 -> initial cut lands on index 2 (FUNCTION); rule 1 skips to 3.
+        count = compute_discard_count(active, 0.4, False, cumulative_tokens=[10, 20, 30, 40, 50])
+        assert count == 3
+
     def test_single_pair_kept_as_tail(self):
         """A single A->F pair at the end should be kept as tail."""
         active = [user('prompt'), assistant_tc('tool_0'), function('res_0')]

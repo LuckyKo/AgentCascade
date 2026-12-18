@@ -184,8 +184,10 @@ class TestComputeDiscardCountToolPairs:
             _make_assistant_with_fc('A1'), _make_function_result('F1'),
             _make_assistant_with_fc('A2'),
         ]
-        count = compute_discard_count(active, fraction=0.5, force=False)
-        # int(5*0.5)=2; min(2, 3)=2; position 2 is A1 (first of pair, prev=F0)
+        # Pin the initial token cut at index 2 to isolate the boundary rule.
+        count = compute_discard_count(active, fraction=0.5, force=False,
+                                      cumulative_tokens=[10, 20, 21, 22, 23])
+        # min(2, 3)=2; position 2 is A1 (first of pair, prev=F0)
         # Rule 3: first A of independent pair is safe split point → discard stays at 2
         assert count == 2
 
@@ -197,8 +199,10 @@ class TestComputeDiscardCountToolPairs:
             _make_assistant_with_fc('A1'), _make_function_result('F1'),
             _make_assistant_with_fc('A2'), _make_function_result('F2'),
         ]
-        count = compute_discard_count(active, fraction=0.4, force=False)
-        # int(6*0.4)=2; min(2, 4)=2; position 2 is A1 (first of pair, prev=F0)
+        # Pin the initial token cut at index 2 to isolate the boundary rule.
+        count = compute_discard_count(active, fraction=0.4, force=False,
+                                      cumulative_tokens=[1, 5, 6, 7, 8, 9])
+        # min(2, 4)=2; position 2 is A1 (first of pair, prev=F0)
         # Rule 3: first A of independent pair is safe split point → discard stays at 2
         assert count == 2
 
@@ -226,8 +230,10 @@ class TestComputeDiscardCountToolPairs:
             _make_msg(ASSISTANT, 'A2-plain'),
             _make_msg(FUNCTION, 'F2'),
         ]
-        count = compute_discard_count(active, fraction=0.5, force=False)
-        # int(6*0.5)=3; min(3, 4)=3; position 3 is F1 → include it to avoid splitting A1→F1 pair
+        # Pin the initial token cut at index 3 to isolate the boundary rule.
+        count = compute_discard_count(active, fraction=0.5, force=False,
+                                      cumulative_tokens=[1, 2, 12, 13, 14, 15])
+        # min(3, 4)=3; position 3 is F1 → include it to avoid splitting A1→F1 pair
         assert count == 4
 
     def test_empty_active_set(self):

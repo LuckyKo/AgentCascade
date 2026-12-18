@@ -716,7 +716,8 @@ Step 2: Acquire Per-Agent Lock
 
 Step 3: Generate Summary
   Compress older messages into a human-readable summary
-  Cut position calculated from tail distance (tool chains stay together) and passed over to the logger to insert the marker relative to tail
+  Initial cut point covers compression_fraction of the active set's actual token context (cumulative get_message_stats tokens, not message count; falls back to legacy int(len*fraction) when token stats are unavailable)
+  The cut then skips forward past ASSISTANT(tool_call)->FUNCTION pairs/chains so no tool protocol pair is split; downstream marker/offset placement is unchanged
 
 Step 4: Insert Marker
   A COMPRESSION_MARKER message is inserted at the cut position in agent pool, `tail - cut_offset_from_tail` in JSON log
