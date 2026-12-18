@@ -770,8 +770,9 @@ def _consolidate_markers(
 
             # BUG_0640: the old token/char "input too large" guards VETOED oversized piles
             # (return False), so a stuck L1 marker pile could never roll up and grew unbounded.
-            # The per-call size limit is now a TRIGGER (see _should_consolidate), not a cap:
-            # consolidation always proceeds here and Phase 2 receives the whole pile.
+            # Those vetoes are gone: consolidation always proceeds here and Phase 2 receives
+            # the whole pile. (The char size-trigger that briefly followed was removed in
+            # v0.68.3; only the opt-in token-budget trigger in _should_consolidate remains.)
 
 
         # ── Phase 2: LLM call OUTSIDE lock (long-running) ──
