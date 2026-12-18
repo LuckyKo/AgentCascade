@@ -190,10 +190,22 @@ def _get_current_model(pool: AgentPool, instance: AgentInstance) -> str:
 
 
 def _safe_get_telemetry(pool: AgentPool, instance_name: str) -> Optional[dict]:
-    """Get telemetry summary for an instance (never blocks state building)."""
+    """Per-instance telemetry summary for *instance_name* (never blocks state building).
+
+    BUG_0643: this always accepted an instance name but returned the process-wide
+    session summary, so every agent tab's telemetry panel showed the whole fleet's
+    totals. Route to ``get_instance_summary`` so each WS frame carries its own
+    instance's numbers; the slice self-describes via its ``instance`` key and
+    web_ui/app.js gates the render on it (stream_update frames carry no top-level
+    instance identity). Falls back to the global summary for collectors that
+    predate the per-instance getter (test doubles).
+    """
     if hasattr(pool, 'telemetry') and pool.telemetry:
         try:
-            return pool.telemetry.get_session_summary()
+            telem = pool.telemetry
+            if hasattr(telem, 'get_instance_summary'):
+                return telem.get_instance_summary(instance_name)
+            return telem.get_session_summary()
         except Exception as e:
             logger.debug(f"Telemetry summary fetch failed for {instance_name} (non-critical): {e}")
     return None
