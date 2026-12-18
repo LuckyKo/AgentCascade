@@ -206,6 +206,68 @@ def test_rearm_when_below_band():
     assert save.call_count == 2
 
 
+def _make_real_instance():
+    """A REAL AgentInstance (slotted dataclass) — not SimpleNamespace.
+
+    Regression guard: production runs against AgentInstance, whose __slots__ rejects
+    undeclared attributes. A SimpleNamespace fixture silently accepts any attribute,
+    which is how the missing once-gate field escaped the original suite.
+    """
+    from agent_cascade.agent_instance import AgentInstance
+
+    return AgentInstance(
+        instance_name='real-agent',
+        agent_class='Coder',
+        conversation=[],
+        created_at=0.0,
+        last_activity=0.0,
+        latest_marker_index=-1,
+    )
+
+
+def test_real_agent_instance_latches_once_gate_without_attribute_error():
+    """Regression (production crash): saving the pre-checkpoint must latch the once-gate on a
+    real slotted AgentInstance. The flag was written but never declared as a field, so the
+    assignment raised AttributeError ('AgentInstance' object has no attribute
+    '_preckpt_saved_this_window') and killed the run right after the checkpoint was saved."""
+    engine, pool, _ns_instance, patcher = _make_engine()
+    instance = _make_real_instance()
+    pool.get_instance.side_effect = lambda name: instance
+    pool.settings.compression_kv_precheckpoint = True
+    pool.settings.compression_kv_precheckpoint_threshold = 90.0
+
+    with patch(_SAVE_PATCH, return_value=True) as save:
+        _drive(engine, instance, patcher, 93)
+
+    save.assert_called_once()
+    assert instance._preckpt_saved_this_window is True
+
+
+def test_real_agent_instance_rearms_without_attribute_error():
+    """Leaving the save band clears the gate on a real slotted instance too."""
+    engine, pool, _ns_instance, patcher = _make_engine()
+    instance = _make_real_instance()
+    pool.get_instance.side_effect = lambda name: instance
+    pool.settings.compression_kv_precheckpoint = True
+    pool.settings.compression_kv_precheckpoint_threshold = 90.0
+
+    with patch(_SAVE_PATCH, return_value=True):
+        _drive(engine, instance, patcher, 93)
+        assert instance._preckpt_saved_this_window is True
+        _drive(engine, instance, patcher, 85)
+
+    assert instance._preckpt_saved_this_window is False
+
+
+def test_reset_conversation_rearms_once_gate():
+    """Session reset re-arms the gate so the next session saves its own warm prefix."""
+    instance = _make_real_instance()
+    assert instance._preckpt_saved_this_window is False  # declared field, default OFF
+    instance._preckpt_saved_this_window = True
+    instance.reset_conversation()
+    assert instance._preckpt_saved_this_window is False
+
+
 class TestSettingRoundTrip:
     """Registry + config-handler + UI seams for compression_kv_precheckpoint_threshold."""
 

@@ -437,6 +437,12 @@ class AgentInstance:
     _force_compress_fail_streak: int = field(
         default=0)  # Consecutive forced-compression failures (drives BUG-7 backoff gate)
     _last_force_compress_fail_at: float = field(default=0.0)  # Monotonic timestamp of last forced-compression failure
+    # COMPRESSION_KV_PRECHECKPOINT once-gate: True after an L1ckp_<name> checkpoint was saved for
+    # the current stay in the save band; re-armed (False) when usage drops back below the band so
+    # the next climb saves a fresh warm prefix. MUST be declared here — engine/compression_exec.py
+    # assigns it directly, so an undeclared attribute raises AttributeError on this slotted
+    # dataclass and aborts the run. Default False = feature inert / no checkpoint saved.
+    _preckpt_saved_this_window: bool = field(default=False)
 
     # ── Nesting Depth (Fix: prevent infinite nesting) ──────────────────────
     _nest_depth: int = field(default=0)  # Depth in the agent call chain (0 = root)
@@ -939,6 +945,7 @@ class AgentInstance:
             - _last_actual_token_count: 0
             - _last_force_compress_time: 0.0
             - _force_compress_count: 0
+            - _preckpt_saved_this_window: False
 
         Thread Safety: Uses _compression_lock for atomic update
         """
@@ -953,6 +960,9 @@ class AgentInstance:
             self._system_prompt_frozen = False
             self._last_force_compress_time = 0.0
             self._force_compress_count = 0
+            # Session boundary re-arms the pre-checkpoint once-gate: any L1ckp_ checkpoint saved
+            # for the previous window no longer describes this conversation's prefix.
+            self._preckpt_saved_this_window = False
             self._current_turn = 0
             # Session boundary clears the Tier-2 fuzzy detector state (its turn
             # stamps are relative to _current_turn, which reset above).
