@@ -102,11 +102,13 @@ All API errors follow a consistent JSON format:
 | POST | `/api/find_file` | N | Searches for files within the workspace. |
 | POST | `/api/parse` | N | Parses an uploaded document (`multipart/form-data` with `file` field). |
 
-### Group E: Telemetry (Auth-Free)
+### Group E: Telemetry & Search (Auth-Free)
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | GET | `/api/telemetry` | N | Returns a summary of system telemetry. |
 | GET | `/api/telemetry/export` | N | Downloads the full telemetry log as a JSONL file. |
+| GET | `/api/telemetry/dna_summary` | N | Returns compact per-DNA-version telemetry aggregates. |
+| GET | `/api/logs/search` | N | FTS5 full-text search across session logs and memory/skill knowledge. Params: `q`, optional `source`, `instance`, `role`, `limit` (default 20). Returns `403` when disabled, `400` on bad syntax. |
 
 ### Group F: Endpoint Configuration (Auth-Free)
 | Method | Path | Auth | Description |
@@ -175,14 +177,39 @@ All API errors follow a consistent JSON format:
 | GET | `/api/media_gen/tts_configs` | N | Lists TTS voice-config stems. |
 | POST | `/api/media/upload` | N | Saves an uploaded image/audio/video (`multipart` `file`) and returns `{path}`. |
 
-> **Security Note**: While most endpoints are unauthenticated, they are accessible to any client with network access to the server. Implement network-level security (firewalls, TLS) for production deployments.
+### Group N: Skills Management (Auth-Free)
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| GET | `/api/skills` | N | Lists all skills with their active/inactive status. |
+| GET | `/api/skills/threshold` | N | Read-only preview of the current rebalance threshold (no mutation). |
+| POST | `/api/skills/toggle` | N | Toggles one skill's status. Body `{name, status: "active"|"inactive"}`. |
+| POST | `/api/skills/migrate` | N | Manually (re)runs the idempotent metrics store migration. |
+
+### Group O: Fleet Stacks & Snapshots (Auth-Free; gated by `ENABLE_STACK_SWAP`)
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| GET | `/api/stacks` | N | Lists the active stack and every parked stack's snapshot metadata. |
+| POST | `/api/stacks/swap` | N | Atomically parks the active stack and activates the requested target. Body `{target_stack_id, target_snapshot_id?}`. |
+| POST | `/api/stacks/{stack_id}/snapshot` | N | Captures a non-destructive fleet snapshot. |
+| DELETE | `/api/stacks/{stack_id}` | N | Deletes a parked stack (`409` if active). KV files are untouched. |
+| DELETE | `/api/stacks/{stack_id}/snapshots/{snapshot_id}` | N | Deletes one saved session snapshot. |
+| POST | `/api/stacks/{stack_id}/rollback` | N | Rolls the fleet back to a previous snapshot (control-plane only; never restores KV). |
+
+### Group P: Jobs (Auth-Free)
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| GET | `/api/jobs` | N | Lists all registered job definitions. |
+| POST | `/api/jobs` | N | Registers or replaces a job definition (`job_id` required). |
+| POST | `/api/jobs/trigger` | N | Queues an event job. Body `{job_id, payload, ui_cfg?, effort?}`. |
+
+> **Security Note**: Endpoints marked `N` do not require a per-session X25519 token, so on the default loopback bind (`127.0.0.1`) they are open to local clients. When exposed beyond loopback (or when API keys are configured), the global API-Key Auth Gate in §0 protects every route except `GET /api/health` (and refuses to boot without a key).
 
 ---
 
 ## 3. WebSocket Specification
 
 **Endpoint**: `/ws/chat`
-**Authentication**: Unauthenticated. No token verification is performed upon connection, and all subsequent WebSocket messages are sent without authentication.
+**Authentication**: Open in default loopback mode with no API key configured. When the API-Key Auth Gate (§0) is enforced, clients must present a valid API key.
 
 ### Client → Server Messages
 
@@ -527,13 +554,90 @@ When a new agent soul file (`*_soul.md`) is discovered during refresh, it starts
 
 To grant a new agent additional capabilities, set `disabled_tools` explicitly in its soul file's `generate_cfg` or via the UI tool assignment panel. Core system agents (`orchestrator`, `security`, `compressor`) are excluded from default restrictions.
 
+#### request_state
+Request a full state refresh (tab switch, resync recovery).
+```json
+{
+    "type": "request_state"
+}
+```
+
+#### park_session
+Durable park-to-disk of the active stack.
+```json
+{
+    "type": "park_session"
+}
+```
+
+#### resume_session
+In-process un-park of a parked stack.
+```json
+{
+    "type": "resume_session"
+}
+```
+
+#### kv_state
+Manual KV state save/load for one instance.
+```json
+{
+    "type": "kv_state"
+}
+```
+
+#### stacks_list / stacks_swap / stacks_snapshot / stacks_delete / stacks_new
+Fleet snapshot and stack-swap operations (gated by `ENABLE_STACK_SWAP`; responses emitted on `stacks_result`):
+- `stacks_list` — report the active stack and every parked stack's snapshots.
+- `stacks_swap` — park the active stack and activate `target_stack_id` (optional `target_snapshot_id`).
+- `stacks_snapshot` — capture a non-destructive fleet snapshot.
+- `stacks_delete` — delete a single snapshot or whole parked stack.
+- `stacks_new` — park the active session and start a named fresh root.
+
+#### terminate_tools
+Abort an instance's in-flight tool batch.
+```json
+{
+    "type": "terminate_tools",
+    "instance_name": "<optional: defaults to session_name>"
+}
+```
+
+#### export_settings / import_settings
+- `export_settings` — return all persistent settings as JSON.
+- `import_settings` — validate and apply settings from a JSON blob.
+
+#### set_cli_agent_key / cli_agent_oauth_manual_cmd / cli_agent_oauth_recheck
+External CLI agent (`call_cli_agent`) auth controls:
+- `set_cli_agent_key` — persist a CLI harness API key via the secrets writer.
+- `cli_agent_oauth_manual_cmd` — return the one-time interactive `docker run -it` login command for an OAuth harness.
+- `cli_agent_oauth_recheck` — invalidate the cached OAuth volume probe and emit `cli_agent_oauth_status`.
+
+#### set_afk
+Toggle the server-backed AFK flag.
+```json
+{
+    "type": "set_afk",
+    "enabled": "<required: boolean>",
+    "message": "<optional: nudge message>",
+    "mode": "<optional: 'basic' | 'admin'>"
+}
+```
+
 ### Server → Client Messages
 
 | Type | Description |
 |------|-------------|
 | `state` | Full system state snapshot. |
+| `stream_update` | Lightweight streaming response delta and instance status during active generation. |
 | `done` | Notification that an execution has completed. |
 | `error` | Error notification with a descriptive message. |
 | `approvals` | Request for operation approval. |
+| `stacks_result` | Result of `stacks_*` operations (status, active stack ID, stack details, or warning when disabled). |
+| `settings_applied` | Broadcast after `update_settings` with `{revision, applied, rejected}`. |
+| `settings_changed` | Broadcast after `update_settings` with `{revision, changes}`. |
+| `refresh_agents_result` | Response to `refresh_agents` with discovered agent names (or `error`). |
+| `cli_agent_oauth_status` | Result of `cli_agent_oauth_recheck` with `{harness, authenticated}`. |
+| `migrate_settings_local` | Reply to `migrate_settings_local` with `{status, applied, rejected}`. |
 
 **Note**: Unlike the `/api/message` REST endpoint, WebSocket messages are **not** encrypted via the AES-GCM shared secret.
