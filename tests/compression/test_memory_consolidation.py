@@ -14,6 +14,7 @@ import json
 import os
 import threading
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, List
 from unittest.mock import MagicMock, patch
 
@@ -1460,41 +1461,6 @@ class TestConsolidateMarkersFailureModes:
             _consolidate_markers(mock_pool, 'NonExistentAgent')
             mock_invoke.assert_not_called()
 
-    def test_token_size_limit_skips_consolidation(self):
-        """MAJOR #3: When summaries exceed COMPRESSION_MAX_CONSOLIDATION_TOKENS, skip with warning."""
-        from agent_cascade.compression.core import _consolidate_markers
-
-        history = _build_history_with_markers(num_markers=8, msgs_between=2)
-
-        mock_inst = MagicMock()
-        mock_inst.conversation = history
-        mock_inst._compression_lock = threading.Lock()
-        mock_inst.rebuild_conversation = MagicMock()
-
-        mock_pool = MagicMock()
-        mock_pool.get_instance.return_value = mock_inst
-
-        with patch('agent_cascade.agent_pool.AgentPool') as MockAgentPoolClass:
-            MockAgentPoolClass.find_all_marker_indices.side_effect = lambda h: [
-                i for i, m in enumerate(h) if _is_compression_marker(m)
-            ]
-
-            with patch('agent_cascade.settings.COMPRESSION_CONSOLIDATION_THRESHOLD', 5):
-                # Patch token count to return a huge number exceeding the limit
-                with patch(
-                    'agent_cascade.compression.core.qwen_count',
-                    side_effect=lambda s: 100000,  # each summary = 100k tokens
-                ):
-                    with patch(
-                        'agent_cascade.compression.agent_invoker.invoke_consolidation_agent'
-                    ) as mock_invoke:
-                        _consolidate_markers(mock_pool, 'TestAgent')
-
-                        # LLM should never be called because token check fails early
-                        mock_invoke.assert_not_called()
-                        # Pool should not be mutated
-                        mock_inst.rebuild_conversation.assert_not_called()
-
     def test_empty_consolidation_result_no_pool_mutation(self):
         """MAJOR #4: When invoke_consolidation_agent returns empty/whitespace, no mutation occurs."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1743,11 +1709,48 @@ def _consolidation_mock_env(num_markers: int = 8):
             yield mock_pool, mock_inst
 
 
+class TestShouldConsolidateSizeTrigger:
+    """BUG_0640: an oversized marker pile must FORCE L2 consolidation via the size trigger even
+    when the count threshold is not met; a pile within the per-call char budget stays put."""
+
+    @staticmethod
+    def _bare_pool():
+        # settings=None -> _should_consolidate uses module-constant defaults (threshold 8, count
+        # ON, opt-in token size OFF), so ONLY the new char trigger is exercised here.
+        return SimpleNamespace(settings=None)
+
+    def test_oversized_pile_forces_consolidation_under_threshold(self):
+        """Pile under the count threshold but over COMPRESSION_CONSOLIDATION_CALL_CHARS -> True."""
+        from agent_cascade.compression.core import _should_consolidate
+
+        history = _build_history_with_markers(num_markers=3, msgs_between=1)
+        marker_indices = [i for i, m in enumerate(history) if _is_compression_marker(m)]
+        assert len(marker_indices) == 3  # under the default count threshold (8)
+
+        with patch('agent_cascade.compression.core.COMPRESSION_CONSOLIDATION_CALL_CHARS', 20):
+            should, reason = _should_consolidate(self._bare_pool(), 'TestAgent', history, marker_indices)
+
+        assert should is True, f'oversized pile must force consolidation, got reason={reason!r}'
+        assert 'size' in reason and 'budget' in reason, f'reason should cite the size trigger: {reason!r}'
+
+    def test_small_pile_under_threshold_still_skips(self):
+        """Control (behavior-neutral): under the count threshold AND under the char budget -> False."""
+        from agent_cascade.compression.core import _should_consolidate
+
+        history = _build_history_with_markers(num_markers=3, msgs_between=1)
+        marker_indices = [i for i, m in enumerate(history) if _is_compression_marker(m)]
+
+        with patch('agent_cascade.compression.core.COMPRESSION_CONSOLIDATION_CALL_CHARS', 10_000_000):
+            should, reason = _should_consolidate(self._bare_pool(), 'TestAgent', history, marker_indices)
+
+        assert should is False, f'pile within budget must not trigger, got reason={reason!r}'
+
+
 class TestConsolidationBoundedRetry:
     """BUG_0633: Phase-2 consolidation retries a failed/empty summary up to
-    CONSOLIDATION_MAX_RETRIES extra times; the no-retry path stays byte-identical; a
-    char-size guard aborts pathological input before any Compressor call. All outcomes
-    remain non-fatal (markers stay, re-attempted on the next trigger)."""
+    CONSOLIDATION_MAX_RETRIES extra times; the no-retry path stays byte-identical. BUG_0640
+    removed the oversized-input veto, so a pile over the per-call budget now rolls up instead of
+    being skipped. All outcomes remain non-fatal (markers stay on failure)."""
 
     @pytest.fixture(autouse=True)
     def reset_consolidation_state(self):
@@ -1825,20 +1828,24 @@ class TestConsolidationBoundedRetry:
                 # Warm claim released exactly once by the outer finally (no leak).
                 fake_session.release.assert_called_once()
 
-    def test_char_guard_aborts_before_invoke(self):
-        """4. Input exceeding COMPRESSION_MAX_CONSOLIDATION_CHARS → return False before any
-        Compressor call (markers untouched)."""
+    def test_oversized_input_no_longer_aborts(self):
+        """BUG_0640: the char size guard no longer vetoes oversized input. A pile over the
+        per-call budget must roll up (not return False before any Compressor call)."""
         from agent_cascade.compression.core import _consolidate_markers
 
         with _consolidation_mock_env() as (mock_pool, mock_inst):
-            # Pin the char cap tiny so the (short) 7 extracted summaries exceed it.
-            with patch('agent_cascade.compression.core.COMPRESSION_MAX_CONSOLIDATION_CHARS', 10), \
+            # Pin the per-call char budget tiny so the (short) extracted summaries exceed it —
+            # under the OLD behavior this returned False before invoke. Now it must proceed.
+            with patch('agent_cascade.compression.core.COMPRESSION_CONSOLIDATION_CALL_CHARS', 10), \
+                 patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', False), \
                  patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
+                mock_invoke.return_value = ('Consolidated summary', 'caption')
                 result = _consolidate_markers(mock_pool, 'TestAgent')
 
-                assert result is False, 'oversized-char input aborts non-fatally'
-                mock_invoke.assert_not_called()
-                mock_inst.rebuild_conversation.assert_not_called()
+                assert result is True, 'oversized input now rolls up instead of aborting'
+                mock_invoke.assert_called()
+                mock_inst.rebuild_conversation.assert_called_once()
+
 
     def test_empty_summary_then_success(self):
         """5. First attempt returns an empty/whitespace summary, second returns a real

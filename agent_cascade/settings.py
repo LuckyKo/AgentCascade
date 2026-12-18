@@ -796,14 +796,15 @@ COMPRESSION_WARNING_BAND_DEDUP: bool = os.getenv('AGENT_CASCADE_COMPRESSION_WARN
 # (compression_warning_band_size) and UI-editable; the gate live-reads pool.settings.
 COMPRESSION_WARNING_BAND_SIZE: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_WARNING_BAND_SIZE',
                                                    1))  # Escalation-band width (pct points) for the warning dedup (min 1)
-COMPRESSION_MAX_CONSOLIDATION_TOKENS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_MAX_CONSOLIDATION_TOKENS',
-                                                          100000))  # Max tokens for consolidation input before aborting
-# BUG_0633: char-based companion to the token guard. A pathological 7-segment input (observed
-# 57,358 chars) slips past the token check yet overwhelms the Compressor, triggering a
-# missing-end-marker hallucination. The char cap aborts before the LLM call (non-fatal; markers
-# re-attempt on the next trigger). Default below the observed value, tunable via env.
-COMPRESSION_MAX_CONSOLIDATION_CHARS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_MAX_CONSOLIDATION_CHARS',
-                                                         40000))  # Max chars for consolidation input before aborting
+COMPRESSION_CONSOLIDATION_CALL_TOKENS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_CONSOLIDATION_CALL_TOKENS',
+                                                            100000))  # Max tokens for ONE consolidation LLM call
+# BUG_0633/BUG_0640: per-call budget for a single consolidation LLM call. Historically these
+# limits were a HARD CAP that aborted (vetoed) oversized input, so a stuck L1 marker pile could
+# never roll up and kept growing (the BUG_0640 avalanche). They are now purely a single-call
+# budget: exceeding COMPRESSION_CONSOLIDATION_CALL_CHARS TRIGGERS L2 consolidation (see
+# _should_consolidate) rather than vetting it away. Defaults tunable via env.
+COMPRESSION_CONSOLIDATION_CALL_CHARS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_CONSOLIDATION_CALL_CHARS',
+                                                           40000))  # Max chars for ONE consolidation LLM call
 # BUG_0633: bounded retry on a transient consolidation failure (missing/invalid end marker or an
 # empty summary). 0 disables retry (byte-identical single-shot). Mirrors the L1 compression retry
 # bound; small on purpose — each extra attempt is a full fresh Compressor call.

@@ -26,8 +26,7 @@ from agent_cascade.runtime_state import state as _runtime_state
 from agent_cascade.settings import (CHARS_PER_TOKEN_ESTIMATE,
                                     COMPRESSION_MARKER_PILE_MIN_TOKENS,
                                     COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT,
-                                    COMPRESSION_MAX_CONSOLIDATION_CHARS,
-                                    COMPRESSION_MAX_CONSOLIDATION_TOKENS, COMPRESSION_MIN_USAGE_PCT,
+                                    COMPRESSION_CONSOLIDATION_CALL_CHARS, COMPRESSION_MIN_USAGE_PCT,
                                     COMPRESSION_REVIEWER_ENABLED,
                                     CONSOLIDATION_MAX_RETRIES,
                                     DEFAULT_MAX_INPUT_TOKENS)
@@ -205,6 +204,22 @@ def _should_consolidate(
     marker_count = len(marker_indices)
     if count_enabled and marker_count >= threshold:
         return True, f"count {marker_count} >= {threshold}"
+
+    # BUG_0640: an oversized marker pile must FORCE L2 consolidation instead of sitting above
+    # the per-call budget un-rolled (the old size guard VETOED such piles, letting them grow
+    # unbounded). Here size is a TRIGGER: it fires even under the count threshold and
+    # independently of the count-branch toggle. A roll-up needs at least one marker to fold, so
+    # require >= 2. Pile chars mirror what the consolidation LLM call receives (the extracted
+    # summaries), so the threshold matches COMPRESSION_CONSOLIDATION_CALL_CHARS.
+    if marker_count >= 2:
+        pile_chars = 0
+        for _idx in marker_indices:
+            _summary = extract_summary_from_marker(history[_idx])
+            if _summary:
+                pile_chars += len(_summary)
+        if pile_chars > COMPRESSION_CONSOLIDATION_CALL_CHARS:
+            return True, f"size {pile_chars} chars > {COMPRESSION_CONSOLIDATION_CALL_CHARS} budget"
+
     # Size trigger is opt-in (default OFF): with the toggle off only the count branch applies.
     if (marker_count < 3
             or not getattr(pool_settings, 'compression_size_trigger_enabled', False)
@@ -768,27 +783,11 @@ def _consolidate_markers(
                     f"aborting consolidation to avoid data loss")
                 return False
 
-            # Token size check before invoking compressor
-            try:
-                total_summary_tokens = sum(qwen_count(s) for s in summaries_to_consolidate)
-                if total_summary_tokens > COMPRESSION_MAX_CONSOLIDATION_TOKENS:
-                    logger.warning(f"Consolidation input too large for '{target_agent_name}': "
-                                   f"{total_summary_tokens} tokens > {COMPRESSION_MAX_CONSOLIDATION_TOKENS} limit. "
-                                   f"Aborting to prevent compressor failure.")
-                    return False
-            except Exception as e:
-                logger.debug(f"Token count check for consolidation skipped (non-fatal): {e}")
+            # BUG_0640: the old token/char "input too large" guards VETOED oversized piles
+            # (return False), so a stuck L1 marker pile could never roll up and grew unbounded.
+            # The per-call size limit is now a TRIGGER (see _should_consolidate), not a cap:
+            # consolidation always proceeds here and Phase 2 receives the whole pile.
 
-            # Char-size check (BUG_0633): runs independently of the token guard above, which can
-            # miss a pathological input whose token count stays under the limit but whose raw
-            # char length (observed 57,358) overwhelms the Compressor and triggers a
-            # missing-end-marker failure. Aborts before the LLM call (non-fatal; markers stay).
-            total_chars = sum(len(s) for s in summaries_to_consolidate)
-            if total_chars > COMPRESSION_MAX_CONSOLIDATION_CHARS:
-                logger.warning(f"Consolidation input too large for '{target_agent_name}': "
-                               f"{total_chars} chars > {COMPRESSION_MAX_CONSOLIDATION_CHARS} limit. "
-                               f"Aborting to prevent compressor failure.")
-                return False
 
         # ── Phase 2: LLM call OUTSIDE lock (long-running) ──
         from agent_cascade.compression.agent_invoker import (
