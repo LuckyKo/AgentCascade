@@ -27,10 +27,8 @@ The primitive is *not* inert — ``_call_llm_with_injection`` overwrites
 reads. The helper snapshots those caches and restores them in a finally, so the fallback path starts
 from exactly the state a toggle-OFF run would see.
 """
-import time
 from typing import Any, List, Tuple
 
-from agent_cascade.api_integration import broadcast_stream_update
 from agent_cascade.compression.agent_invoker import _SUMMARY_PREFIXES, _parse_compression_output
 from agent_cascade.compression.helpers import _has_pending_tool_calls, get_message_role
 from agent_cascade.exceptions import FallbackCompressionRequired
@@ -183,11 +181,8 @@ def summarize_via_same_agent(
     # so the next real compression check (and the byte-for-byte fallback) see pre-call state.
     #
     # ACCEPTED LEAKS (plan Risk #2, cheaper option — NOT restored, on purpose):
-    #   * _streaming_responses: BUG_0634 streams the ephemeral turn's partial under the PARENT's own
-    #       instance name, so the finally CLEARS it to [] (it is no longer a leak we can leave — a
-    #       stale partial would ride into the post-compression push_periodic_update frame as a ghost
-    #       bubble). It is still not *restored* to its pre-call value; the value we leave is the
-    #       cleared [], which is exactly what the next turn expects anyway.
+    #   * _streaming_responses: the ephemeral turn's partial streaming text. It is per-request UI
+    #       scratch the engine clears at the next turn start, so a stale entry has no effect.
     #   * routed_tier: stays sticky STRONG after a failed attempt (the sticky-routing design). A
     #       same-agent retry that escalates the tier is desirable, not a regression to undo.
     #   * endpoint-cursor: the ephemeral call may advance the rotation cursor, but rotation is
@@ -215,17 +210,7 @@ def summarize_via_same_agent(
 
         instruction = build_self_summarize_instruction(want_caption)
 
-        # BUG_0634 stream the ephemeral turn to the UI. The engine yields ``None`` as a throttled
-        # UI-tick signal and grows the partial text in ``instance._streaming_responses`` (under
-        # ``_compression_lock``) — the same contract ``run_loop.py:636-660`` consumes for a normal
-        # turn. Mirror the legacy Compressor's ``broadcast_stream_update`` throttle (agent_invoker).
-        # Streaming runs under the PARENT's own instance name (the ephemeral turn IS on the parent),
-        # so the UI paints the growing summary as the agent compressing itself (Hazard H1 — intended).
-        _comp_pool = getattr(engine, 'pool', None)
         _comp_inst = getattr(instance, 'instance_name', '?')
-        _last_sc_send = 0.0
-        _last_sc_len = 0
-        _last_sc_tick = 0
 
         last_error = ''
         for attempt in range(1, max(1, int(max_turns)) + 1):
@@ -233,26 +218,7 @@ def summarize_via_same_agent(
             turn_assistant: List[Any] = []
             try:
                 for msg in engine._call_llm_with_injection(instance, ephemeral):
-                    if msg is None:
-                        # Throttled UI-tick signal: read the growing partial text under the same
-                        # lock discipline as run_loop.py:649-650, then forward it as a standard
-                        # stream_update frame. broadcast_stream_update self-throttles (100 ms / len
-                        # change) and bails headless when _ws_send_queue/_ws_loop are unset, so this
-                        # is inert under tests / headless and repaints the summary in the UI.
-                        with instance._compression_lock:
-                            partial = list(instance._streaming_responses)
-                        _last_sc_send, _last_sc_len = broadcast_stream_update(
-                            pool=_comp_pool,
-                            instance_name=_comp_inst,
-                            turn_output=partial,
-                            is_streaming_tick=True,
-                            tick_num=_last_sc_tick,
-                            now_sec=time.monotonic(),
-                            last_send=_last_sc_send,
-                            last_resp_len=_last_sc_len,
-                        )
-                        _last_sc_tick += 1
-                    elif get_message_role(msg) == ASSISTANT:
+                    if get_message_role(msg) == ASSISTANT:
                         turn_assistant.append(msg)
             except FallbackCompressionRequired as fcr:
                 # Context-window pressure on the ephemeral prompt: re-compressing the pool we are
@@ -298,9 +264,3 @@ def summarize_via_same_agent(
         instance._last_actual_token_count = _tok
         if _alloc is not None:
             instance._allocated_max_input_tokens = _alloc
-        # BUG_0634 (Hazard H2): the ephemeral summary streamed under the PARENT's own instance name,
-        # so a leftover partial would ride into the post-compression ``push_periodic_update`` frame
-        # (state_builder reads ``_streaming_responses``) as a stale bubble. Clear it here (under the
-        # same lock the engine mutates it) so the final frame shows the clean trimmed history.
-        with instance._compression_lock:
-            instance._streaming_responses = []
