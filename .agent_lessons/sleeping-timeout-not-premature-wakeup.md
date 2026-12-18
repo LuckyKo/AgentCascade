@@ -1,7 +1,7 @@
 ---
 tags: [sleeping-state, async-agents, timeout, compression, root-cause]
 aliases: [premature-sleeping-wakeup, sleeping-timeout-300s]
-related: ["[[lessons_async_call_agent]]", "[[lessons_parent_slot_fix]]", "[[lessons_idle_timer_fix]]"]
+related: ["[[lessons_parent_slot_fix]]", "[[lessons_idle_timer_fix]]"]
 confidence: verified
 scope: [agentcascade]
 ---
@@ -69,6 +69,6 @@ running. The child's result then arrives later as a queued USER message.
 ## Related observation
 
 Nested async chains (root → child → grandchild) can easily exceed 300s; each
-level's timeout applies independently. See
-[[lessons_async_call_agent]] and [[lessons_parent_slot_fix]] for the async slot
+level's timeout applies independently.
+and [[lessons_parent_slot_fix]] for the async slot
 design that makes long waits expected.

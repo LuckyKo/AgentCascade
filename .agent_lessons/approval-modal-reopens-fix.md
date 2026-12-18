@@ -5,7 +5,6 @@ scope: [agentcascade]
 # Approval Modal Reopens After Approve/Reject — Fix Applied
 
 **Date:** 2026-08-06
-**Related:** [[approval-window-not-closing-fix]] (prior manifestation), [[auto-ask-flash-bug-investigation]]
 
 ## Problem
 After user clicks Approve or Reject on an approval card, the same card reappears and becomes impossible to dismiss.

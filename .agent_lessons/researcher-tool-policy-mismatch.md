@@ -1,7 +1,6 @@
 ---
 tags: [disabled-tools, tool-policy, researcher, system-info, layer4]
 aliases: [researcher-tool-policy-mismatch, system-info-disabled-tools-false-positive]
-related: ["[[lessons-disabled-tool-auto-deny-fix]]", "[[lessons-realtime-tool-assignment]]"]
 confidence: verified
 scope: [agentcascade]
 ---
