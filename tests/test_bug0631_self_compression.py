@@ -38,7 +38,7 @@ from agent_cascade.compression.self_compressor import (
 from agent_cascade.compression.core import _self_compression_enabled, compress_context
 from agent_cascade.exceptions import FallbackCompressionRequired
 from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER
-from agent_cascade.prompts.dna import COMPRESSION_END_MARKER, COMPRESSION_MARKER
+from agent_cascade.prompts.dna import COMPRESSION_END_MARKER, COMPRESSION_MARKER, SELF_COMPRESS_PROMPT
 from tests.conftest import MockAgentPool
 
 # Literal first line of the rendered spine ToC — mirrors pool/conversation.py SPINE_TOC_HEADER /
@@ -100,6 +100,9 @@ class _FakeInstance:
         self._allocated_max_input_tokens = None
         self.conversation = conversation if conversation is not None else []
         self.instance_name = 'bug0631-test'
+        self.parent_instance = None
+        self._streaming_responses = []
+        self._ui_projection = None
 
 
 class _FakeEngine:
@@ -536,6 +539,84 @@ def test_handle_compress_tool_threads_engine():
         handler.handle_compress_tool({'fraction': 0.5, 'mode': 'auto'}, instance=None,
                                      target_agent_name='X')
         assert mock_cc.call_args.kwargs['engine'] is engine, 'handle_compress_tool must thread self.engine'
+
+
+class _FakePublisher:
+    def __init__(self, instance=None):
+        self.calls = []
+        self._instance = instance
+
+    def push_periodic_update(self, caller):
+        proj = getattr(self._instance, '_ui_projection', None) if self._instance is not None else None
+        streaming = list(getattr(self._instance, '_streaming_responses', [])) if self._instance is not None else []
+        self.calls.append((caller, proj is not None, len(streaming)))
+
+
+def test_projection_lifecycle_rolls_history_appends_prompt_and_streams_ticks():
+    view = _make_view()
+    inst = _FakeInstance(view, conversation=[_sys(), _user('persisted')])
+    persisted_before = [dict(m) for m in inst.conversation]
+    engine = _FakeEngine([[_valid_assistant('summary body')]])
+    publisher = _FakePublisher(inst)
+    engine.stream_publisher = publisher
+    seen = {}
+
+    def _on_call(instance, _msgs):
+        # Projection is installed (and prior streaming cleared) before the ephemeral call.
+        seen['projection'] = dict(instance._ui_projection)
+        seen['streaming'] = list(instance._streaming_responses)
+        instance._streaming_responses = [_assistant('streaming summary...')]
+
+    engine._on_call = _on_call
+    # First response yields a live UI tick (None) before the final assistant message.
+    engine._responses = [[None, _valid_assistant('summary body')]]
+
+    with patch('agent_cascade.compression.self_compressor.STREAM_UPDATE_MIN_INTERVAL_SEC', 0.0):
+        body, _caption = summarize_via_same_agent(
+            engine, inst, 3, want_caption=False, max_turns=1)
+
+    assert body == 'summary body'
+    proj = seen['projection']
+    assert proj['kind'] == 'self_compression'
+    head = _head_boundary_in_view(view)
+    cut = head + 3
+    expected = list(view[:head]) + list(view[cut:]) + [build_self_summarize_instruction(False)]
+    assert [m['content'] for m in proj['messages']] == [m['content'] for m in expected]
+    assert proj['messages'][-1]['role'] == USER
+    assert proj['messages'][-1]['content'].startswith(
+        SELF_COMPRESS_PROMPT.split('{end_instruction}')[0][:40])
+    assert seen['streaming'] == []
+
+    # Initial roll frame (projected, no partial) + one forwarded live tick (projected,
+    # with the growing summary partial). Success path adds no restore frame.
+    assert publisher.calls == [
+        (inst.instance_name, True, 0),
+        (inst.instance_name, True, 1),
+    ]
+
+    # Ephemeral turn never touched persisted conversation; projection/partial cleared in finally.
+    assert inst.conversation == persisted_before
+    assert inst._ui_projection is None
+    assert inst._streaming_responses == []
+
+
+def test_projection_failure_clears_and_pushes_restore_frame():
+    view = _make_view()
+    inst = _FakeInstance(view, conversation=[_sys(), _user('persisted')])
+    engine = _FakeEngine([ValueError('transport down')])
+    publisher = _FakePublisher(inst)
+    engine.stream_publisher = publisher
+
+    with pytest.raises(SelfCompressionFailed):
+        summarize_via_same_agent(engine, inst, 3, want_caption=False, max_turns=1)
+
+    # Initial projected frame, then a restore frame pushed only after clearing the overlay.
+    assert publisher.calls == [
+        (inst.instance_name, True, 0),
+        (inst.instance_name, False, 0),
+    ]
+    assert inst._ui_projection is None
+    assert inst._streaming_responses == []
 
 
 def test_self_compress_prompt_is_distinct_from_compressor_prompt():

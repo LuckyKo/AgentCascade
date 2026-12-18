@@ -457,6 +457,10 @@ class AgentInstance:
     # ── Streaming State (Streaming UI Content Update Fix) ──────────────────
     _streaming_responses: List[Message] = field(
         default_factory=list)  # Partial LLM content during streaming, updated every ~150ms
+    # UI-only ephemeral history projection (e.g. during same-agent self-compression):
+    # None = normal persisted conversation. Dict shape: {'messages': [...], 'kind': '...'}.
+    # Never persisted to conversation/JSONL; cleared in the producer's finally.
+    _ui_projection: Optional[dict] = field(default=None)
 
     # ── Concurrency Slot Management (Parent Slot Acquisition Fix) ───────────
     _pool_ref: Optional['AgentPool'] = None  # Reference back to parent pool for queue cleanup on terminate()

@@ -9,7 +9,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from agent_cascade.agent_pool import AgentPool
 from agent_cascade.api_integration_pkg.cache import _STREAM_TOKEN_STATS_CACHE_MAXSIZE, _cache_mgr
@@ -316,6 +316,25 @@ _qf_last_warn: float = 0.0
 _hw_last_warn: float = 0.0
 
 
+def _extract_stream_event_instances(event: Any) -> set:
+    """Return instance names affected by a stream_update event.
+
+    Real stream_update frames carry ``agent_instances`` (all serialized instances) and no
+    top-level ``instance`` key; legacy/test payloads may carry ``instance``. Both are
+    accepted so queue-purge recovery can clear the real force_full timers.
+    """
+    if not isinstance(event, dict):
+        return set()
+    names = set()
+    inst = event.get('instance')
+    if isinstance(inst, str) and inst:
+        names.add(inst)
+    agent_instances = event.get('agent_instances')
+    if isinstance(agent_instances, dict):
+        names.update(name for name in agent_instances.keys() if isinstance(name, str) and name)
+    return names
+
+
 async def _put_stream_update(queue: 'asyncio.Queue', event: dict) -> None:
     """Put a stream_update event onto the queue, dropping it if full.
 
@@ -359,9 +378,7 @@ async def _put_stream_update(queue: 'asyncio.Queue', event: dict) -> None:
                 item = queue.get_nowait()
                 if isinstance(item, dict) and item.get('type') == 'stream_update':
                     purged_count += 1
-                    inst = item.get('instance')
-                    if inst:
-                        purged_instances.add(inst)
+                    purged_instances.update(_extract_stream_event_instances(item))
                 else:
                     non_stream_events.append(item)
             except asyncio.QueueEmpty:
@@ -384,9 +401,7 @@ async def _put_stream_update(queue: 'asyncio.Queue', event: dict) -> None:
 
         # Reset force_full timer for any affected instances so the very next broadcast
         # sends a full authoritative snapshot rather than a broken delta.
-        curr_inst = event.get('instance') if isinstance(event, dict) else None
-        if curr_inst:
-            purged_instances.add(curr_inst)
+        purged_instances.update(_extract_stream_event_instances(event))
 
         for inst in purged_instances:
             clear_force_full_timer(inst)

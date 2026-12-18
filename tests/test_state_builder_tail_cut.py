@@ -318,6 +318,137 @@ def test_dedup_partial_matches_last_committed():
 # ---------------------------------------------------------------------------
 
 
+def test_ui_projection_renders_projected_history_and_live_partial():
+    conversation = [_msg('user', 'old1'), _msg('assistant', 'old2'), _msg('user', 'old3')]
+    projected = [_msg('system', 'sys'), _msg('user', 'U0'), _msg('user', 'kept tail'),
+                 _msg('user', 'compression prompt')]
+    inst = _make_inst(conversation)
+    inst._ui_projection = {'messages': projected, 'kind': 'self_compression'}
+    pool = _make_pool(inst)
+
+    # No live partial => non-partial full projected history (roll + prompt).
+    r_full = _serialize(inst, pool, streaming=True, responses=[])
+    assert r_full['is_partial'] is False
+    assert r_full['history_count'] == len(projected)
+    assert [m['content'] for m in r_full['messages']] == [m['content'] for m in projected]
+    assert r_full['messages'][0]['index'] == 0
+
+    # Live partial => partial frame, indices continue after projected base.
+    partial = _msg('assistant', 'streaming summary')
+    inst._streaming_responses = [partial]
+    r_stream = _serialize(inst, pool, streaming=True, responses=[partial])
+    assert r_stream['is_partial'] is True
+    assert r_stream['history_count'] == len(projected) + 1
+    start_idx = r_stream['history_count'] - len(r_stream['messages'])
+    assert r_stream['messages'][0]['index'] == start_idx
+    assert r_stream['messages'][-1]['content'] == 'streaming summary'
+    assert r_stream['messages'][-1]['index'] == len(projected)
+
+    # Clearing the overlay restores the real conversation.
+    inst._ui_projection = None
+    inst._streaming_responses = []
+    r_restored = _serialize(inst, pool, streaming=True, responses=[])
+    assert [m['content'] for m in r_restored['messages']] == [m['content'] for m in conversation]
+    assert r_restored['is_partial'] is False
+
+
+def test_incremental_projection_version_invalidation_and_shrink_after_clear():
+    """Projection install/clear changes the version even while raw conversation stays put."""
+    committed = [_msg('user', 'old1'), _msg('assistant', 'old2'), _msg('user', 'old3')]
+    projected = [_msg('system', 'sys'), _msg('user', 'U0'), _msg('user', 'kept tail'),
+                 _msg('user', 'compression prompt')]
+    inst = _make_inst(committed)
+    pool = MagicMock()
+    pool.instances = {'Maine': inst}
+    pool.is_instance_halted.return_value = False
+    pool.has_messages.return_value = False
+    pool.get_queue_messages.return_value = []
+    pool.slice_history_for_llm.side_effect = lambda msgs: list(msgs)
+
+    saved_versions = dict(sb._cache_mgr.stream_versions)
+    saved_cached = dict(sb._cache_mgr.cached_instances)
+    saved_flag = sb.STREAM_DELTA_ENABLED
+    try:
+        with sb._cache_mgr._lock:
+            sb._cache_mgr.stream_versions.clear()
+            sb._cache_mgr.cached_instances.clear()
+            sb.STREAM_DELTA_ENABLED = True
+
+        # Baseline frame (raw conversation, no partial).
+        r0 = sb._serialize_instances_incremental(pool, 'Maine', force_full=False)
+        assert [m['content'] for m in r0['Maine']['messages']] == [m['content'] for m in committed]
+
+        # Install the overlay with empty partials: version tag changes => re-serialize
+        # projected history as a non-partial frame (roll to kept tail + prompt).
+        with inst._compression_lock:
+            inst._ui_projection = {'messages': projected, 'kind': 'self_compression'}
+            inst._streaming_responses = []
+        r1 = sb._serialize_instances_incremental(pool, 'Maine', force_full=False)
+        assert r1['Maine']['is_partial'] is False
+        assert [m['content'] for m in r1['Maine']['messages']] == [m['content'] for m in projected]
+
+        # Live partial tick: streaming content changes version => partial frame with
+        # history_count based on the projected base.
+        partial = _msg('assistant', 'streaming summary')
+        with inst._compression_lock:
+            inst._streaming_responses = [partial]
+        r2 = sb._serialize_instances_incremental(pool, 'Maine', force_full=False)
+        assert r2['Maine']['is_partial'] is True
+        assert r2['Maine']['history_count'] == len(projected) + 1
+
+        # Clear overlay + shrink conversation (final trimmed history): version[0] drops
+        # relative to the raw baseline => non-partial full trimmed frame.
+        with inst._compression_lock:
+            inst._ui_projection = None
+            inst._streaming_responses = []
+            inst.conversation = [_msg('user', 'trimmed')]
+        r3 = sb._serialize_instances_incremental(pool, 'Maine', force_full=False)
+        assert r3['Maine']['is_partial'] is False
+        assert [m['content'] for m in r3['Maine']['messages']] == ['trimmed']
+    finally:
+        with sb._cache_mgr._lock:
+            sb.STREAM_DELTA_ENABLED = saved_flag
+            sb._cache_mgr.stream_versions.clear()
+            sb._cache_mgr.stream_versions.update(saved_versions)
+            sb._cache_mgr.cached_instances.clear()
+            sb._cache_mgr.cached_instances.update(saved_cached)
+
+
+def test_periodic_force_full_keeps_partial_but_shrink_forces_non_partial():
+    committed = [_msg('user', 'q'), _msg('assistant', 'a')]
+    partial = _msg('assistant', 'partial')
+    inst = _make_inst(committed, streaming_responses=[partial])
+    pool = MagicMock()
+    pool.instances = {'Maine': inst}
+    pool.is_instance_halted.return_value = False
+    pool.has_messages.return_value = False
+    pool.get_queue_messages.return_value = []
+    pool.slice_history_for_llm.side_effect = lambda msgs: list(msgs)
+
+    saved_versions = dict(sb._cache_mgr.stream_versions)
+    saved_flag = sb.STREAM_DELTA_ENABLED
+    try:
+        with sb._cache_mgr._lock:
+            sb._cache_mgr.stream_versions.clear()
+            sb.STREAM_DELTA_ENABLED = True
+
+        # Periodic force_full (not a shrink): full send but is_partial stays True.
+        r_full = sb._serialize_instances_incremental(pool, 'Maine', force_full=True)
+        assert r_full['Maine']['is_partial'] is True
+        assert r_full['Maine']['messages'][0]['index'] == 0
+
+        # Shrink frame: full send and is_partial=False so client replaces the trimmed history.
+        with inst._compression_lock:
+            inst.conversation = [_msg('user', 'q')]
+        r_shrink = sb._serialize_instances_incremental(pool, 'Maine', force_full=False)
+        assert r_shrink['Maine']['is_partial'] is False
+    finally:
+        with sb._cache_mgr._lock:
+            sb.STREAM_DELTA_ENABLED = saved_flag
+            sb._cache_mgr.stream_versions.clear()
+            sb._cache_mgr.stream_versions.update(saved_versions)
+
+
 def test_prefix_shrink_forces_full_frame():
     """When the conversation shrinks (compression/rollback), the frame is forced full."""
     # Two committed messages; a streaming partial in flight.
@@ -352,6 +483,7 @@ def test_prefix_shrink_forces_full_frame():
             r2 = sb._serialize_instances_incremental(pool, 'Maine', force_full=False)
             assert len(r2['Maine']['messages']) == 2
             assert r2['Maine']['messages'][0]['index'] == 0  # full send (prefix shrank)
+            assert r2['Maine']['is_partial'] is False  # shrink => client wholesale replace
     finally:
         with sb._cache_mgr._lock:
             sb.STREAM_DELTA_ENABLED = saved_flag

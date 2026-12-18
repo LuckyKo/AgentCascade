@@ -106,3 +106,35 @@ async def test_ws_send_queue_full_purge_and_resync(caplog):
         with _last_force_full_lock:
             assert 'Maine' not in _last_force_full
 
+
+@pytest.mark.asyncio
+async def test_ws_send_queue_purge_detects_instances_from_agent_instances(caplog):
+    from agent_cascade.api_integration_pkg import streaming as _streaming_mod
+    from agent_cascade.api_integration_pkg.streaming import _last_force_full, _last_force_full_lock
+    _streaming_mod._qf_last_warn = 0.0  # reset rate limiter (module-global across tests)
+    queue = asyncio.Queue(maxsize=4)
+
+    with _last_force_full_lock:
+        _last_force_full['Maine'] = 999999.0
+        _last_force_full['Sub1'] = 999999.0
+
+    # Real stream_update wire shape: no top-level `instance`, affected names live as keys
+    # of `agent_instances`.
+    payload = {'type': 'stream_update', 'agent_instances': {'Maine': {}, 'Sub1': {}}}
+    for i in range(3):
+        item = dict(payload)
+        item['tick'] = i
+        queue.put_nowait(item)
+    queue.put_nowait({'type': 'done', 'final': True})
+    assert queue.full()
+
+    with caplog.at_level(logging.WARNING):
+        current = dict(payload)
+        current['tick'] = 3
+        await _put_stream_update(queue, current)
+        assert any('purged 3 stale stream_update delta(s)' in rec.message for rec in caplog.records)
+        assert any("['Maine', 'Sub1']" in rec.message for rec in caplog.records)
+
+    with _last_force_full_lock:
+        assert 'Maine' not in _last_force_full
+        assert 'Sub1' not in _last_force_full

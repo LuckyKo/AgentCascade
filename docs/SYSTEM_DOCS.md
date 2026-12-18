@@ -1,7 +1,7 @@
 # Agent Cascade — System Documentation
 
-**Version:** 0.64.4 (keep in sync with `agent_cascade.__version__`)
-**Last Updated:** 2026-11-30
+**Version:** 0.66.0 (keep in sync with `agent_cascade.__version__`)
+**Last Updated:** 2026-12-18
 **Architecture:** Unified Single-Instance Model
 
 ---
@@ -15,6 +15,7 @@
     - [4.4.1 Fleet Snapshot & Stack Swap](#441-fleet-snapshot--stack-swap)
     - [4.4.2 Sessions UI & Autosave](#442-sessions-ui--autosave)
 5. [Key Mechanisms](#5-key-mechanisms)
+    - [5.2b Self-Compression UI Projection](#52b-self-compression-ui-projection)
     - [5.11 Grep Search & Scope Filtering](#511-grep-search--scope-filtering)
 6. [Parallel Instance Separation](#6-parallel-instance-separation)
 7. [Agent Templates & DNA](#7-agent-templates--dna)
@@ -887,6 +888,16 @@ rewrite described above.
 - Pool and JSONL may diverge in message count (pool has fewer due to discarded raw segments from L1; JSONL retains full history), but the tail-past-last-marker invariant holds in both. In chaptered mode the live head starts as exactly the working set; the sealed chapter retains the full prior lineage.
 - Consolidation reduces marker count from N to 2 (one L2 + one kept newest), far below threshold — no re-trigger until 6 more L1 compressions occur.
 
+#### 5.2b Self-Compression UI Projection
+
+Same-agent L1 self-compression (`compression/self_compressor.py`) runs an ephemeral LLM turn on the live instance without touching `instance.conversation` or the JSONL log (BUG_0631 no-persist invariant). To make that turn visible without mutating persisted state, it installs a UI-only overlay on the instance (`instance._ui_projection`, a dict containing `messages` and `kind`):
+
+- `messages` is the projected post-cut history: head boundary (`SYS`/`U0`/markers/ToC) + kept tail `view[cut:]` + the appended `SELF_COMPRESS_PROMPT` user message.
+- The growing assistant summary stays in the engine's normal `_streaming_responses`. Each ephemeral `None` tick is throttled by `STREAM_UPDATE_MIN_INTERVAL_SEC` and pushed through the engine's `StreamPublisher`.
+- The first push (before the ephemeral call, with partials cleared) is a non-partial full frame, so the client rolls its displayed history in place to the kept tail and appends the compression prompt. Later ticks are partial frames that splice the live summary.
+- `state_builder._serialize_instance` reads the overlay instead of `slice_history_for_llm(conversation)` while active; `_serialize_instances_incremental` includes a projection identity tag in the version tuple so activation/clear forces serialization even though the raw conversation is unchanged. The committed-prefix cache is bypassed while a projection is active.
+- In `finally` the overlay and `_streaming_responses` are cleared under `_compression_lock`. On success the existing post-compression `push_periodic_update` paths paint the trimmed marker+tail history (shrink => `is_partial=False`). On failure/fallback one restore frame is pushed immediately so the projected view does not linger while the legacy Compressor runs.
+
 ### 5.3 Loop Detection & Recovery
 
 Agent Cascade uses two complementary loop detection systems: one operates at the turn level (inter-turn), and the other operates in real time during LLM streaming (intra-generation).
@@ -1689,6 +1700,10 @@ The API server broadcasts two types of messages:
 | `stacks_result` | Stack/session operations | Response to `stacks_list`/`stacks_swap`/`stacks_snapshot`/`stacks_new`/`stacks_delete` (status + active stack id / removed ids); a `warning` frame is sent when `ENABLE_STACK_SWAP` is off |
 
 Clients handle these transparently — full snapshots replace the current view entirely, while stream updates merge deltas into the active response.
+
+**Partial vs. non-partial frames.** `is_partial=True` tells the client to merge messages in place (with a `history_count` stale guard); `is_partial=False` wholesale-replaces the agent state. A frame with no live streaming responses is non-partial. During active streaming, the periodic `force_full` recovery frame sends full history (`startIdx=0`) but stays `is_partial=True` so it does not force a wholesale object replacement every interval; only an actual conversation shrink (`prefix_shrank`, e.g. compression trimming history) sets `force_non_partial=True` so the trimmed history is not dropped by the stale guard.
+
+**Queue-purge recovery.** When the global WS send queue is full, `_put_stream_update` purges queued `stream_update` deltas while preserving structural events, then clears the `force_full` timers for affected instances so the next frame is an authoritative snapshot. Affected instances are extracted from the frame's `agent_instances` keys (the real wire shape) as well as the legacy top-level `instance` field.
 
 ### Sessions Panel & Stack Controls
 

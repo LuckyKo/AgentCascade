@@ -26,7 +26,12 @@ The primitive is *not* inert — ``_call_llm_with_injection`` overwrites
 (``engine/helpers.py`` ``_on_token_count``/``_on_usage``), which the *next* real compression check
 reads. The helper snapshots those caches and restores them in a finally, so the fallback path starts
 from exactly the state a toggle-OFF run would see.
+
+UI visibility during the ephemeral turn uses an ephemeral ``instance._ui_projection`` (rolled
+history + appended prompt) plus the engine's normal ``_streaming_responses``. Neither touches
+persisted conversation/JSONL state; both are cleared in the finally below.
 """
+import time
 from typing import Any, List, Tuple
 
 from agent_cascade.compression.agent_invoker import _SUMMARY_PREFIXES, _parse_compression_output
@@ -37,6 +42,7 @@ from agent_cascade.log import _AppLoggerProxy
 from agent_cascade.pool.conversation import SPINE_TOC_HEADER
 from agent_cascade.prompts.dna import (CAPTION_INSTRUCTION, COMPRESSION_MARKER,
                                        END_MARKER_INSTRUCTION, SELF_COMPRESS_PROMPT)
+from agent_cascade.settings import STREAM_UPDATE_MIN_INTERVAL_SEC
 from agent_cascade.utils.thinking_block import strip_thinking_blocks
 from agent_cascade.utils.utils import extract_text_from_message
 
@@ -82,6 +88,55 @@ def build_self_summarize_instruction(want_caption: bool) -> Message:
     end_instruction = ' ' + END_MARKER_INSTRUCTION + (CAPTION_INSTRUCTION if want_caption else '')
     content = SELF_COMPRESS_PROMPT.format(end_instruction=end_instruction)
     return Message(role=USER, content=content)
+
+
+def _set_ephemeral_ui_projection(instance: Any, projected_messages: List[Any]) -> None:
+    """Install the UI-only projected history for a self-compression turn.
+
+    Clears any stale prior partial so the first frame is a clean non-partial full
+    replacement (rolled history + prompt, empty assistant side). The persisted
+    conversation is never touched.
+    """
+    projection = {
+        'messages': list(projected_messages),
+        'kind': 'self_compression',
+    }
+    lock = getattr(instance, '_compression_lock', None)
+    if lock is not None:
+        with lock:
+            instance._streaming_responses = []
+            instance._ui_projection = projection
+    else:
+        instance._streaming_responses = []
+        instance._ui_projection = projection
+
+
+def _clear_ephemeral_ui_projection(instance: Any) -> None:
+    """Remove the UI projection and ephemeral turn's partial (under lock when present)."""
+    lock = getattr(instance, '_compression_lock', None)
+    if lock is not None:
+        with lock:
+            instance._streaming_responses = []
+            instance._ui_projection = None
+    else:
+        instance._streaming_responses = []
+        instance._ui_projection = None
+
+
+def _push_ui_update(engine: Any, instance: Any) -> None:
+    """Best-effort UI stream publish for the projected self-compression view."""
+    try:
+        publisher = getattr(engine, 'stream_publisher', None)
+        if publisher is None:
+            return
+        push = getattr(publisher, 'push_periodic_update', None)
+        if not callable(push):
+            return
+        caller = getattr(instance, 'parent_instance', None) or getattr(instance, 'instance_name', '')
+        push(caller)
+    except Exception:
+        # UI streaming is best-effort; never fail the compression turn because of a push.
+        pass
 
 
 def _head_boundary_in_view(view: List[Message]) -> int:
@@ -181,8 +236,7 @@ def summarize_via_same_agent(
     # so the next real compression check (and the byte-for-byte fallback) see pre-call state.
     #
     # ACCEPTED LEAKS (plan Risk #2, cheaper option — NOT restored, on purpose):
-    #   * _streaming_responses: the ephemeral turn's partial streaming text. It is per-request UI
-    #       scratch the engine clears at the next turn start, so a stale entry has no effect.
+    #   (UI-only _streaming_responses and _ui_projection are scratch state cleared in finally below.)
     #   * routed_tier: stays sticky STRONG after a failed attempt (the sticky-routing design). A
     #       same-agent retry that escalates the tier is desirable, not a regression to undo.
     #   * endpoint-cursor: the ephemeral call may advance the rotation cursor, but rotation is
@@ -191,6 +245,8 @@ def summarize_via_same_agent(
     # coupling) for zero correctness gain, so the plan deliberately leaves them.
     _tok = getattr(instance, '_last_actual_token_count', 0)
     _alloc = getattr(instance, '_allocated_max_input_tokens', None)
+    projection_installed = False
+    summary_succeeded = False
 
     try:
         head = _head_boundary_in_view(view)
@@ -210,6 +266,15 @@ def summarize_via_same_agent(
 
         instruction = build_self_summarize_instruction(want_caption)
 
+        # UI-only projection: show the post-cut history (head + kept tail) plus the
+        # compression prompt while the summary streams. instance.conversation/JSONL stay
+        # untouched (the ephemeral turn is not persisted).
+        projected_messages = list(view[:head]) + list(view[cut:]) + [instruction]
+        _set_ephemeral_ui_projection(instance, projected_messages)
+        projection_installed = True
+        _push_ui_update(engine, instance)  # non-partial roll + prompt frame
+        last_push_time = time.monotonic()
+
         _comp_inst = getattr(instance, 'instance_name', '?')
 
         last_error = ''
@@ -218,6 +283,14 @@ def summarize_via_same_agent(
             turn_assistant: List[Any] = []
             try:
                 for msg in engine._call_llm_with_injection(instance, ephemeral):
+                    if msg is None:
+                        # Ephemeral UI tick: forward the growing summary partial (throttled),
+                        # mirroring the engine's normal None-tick consumer.
+                        now = time.monotonic()
+                        if now - last_push_time >= STREAM_UPDATE_MIN_INTERVAL_SEC:
+                            _push_ui_update(engine, instance)
+                            last_push_time = now
+                        continue
                     if get_message_role(msg) == ASSISTANT:
                         turn_assistant.append(msg)
             except FallbackCompressionRequired as fcr:
@@ -248,17 +321,25 @@ def summarize_via_same_agent(
             try:
                 # Reuse the exact Compressor parse unchanged (marker strip, body-empty / missing-
                 # marker raise, caption tail parse). Raises RuntimeError on an invalid summary.
-                return _parse_compression_output(raw)
+                parsed = _parse_compression_output(raw)
             except RuntimeError as e:
                 # Retryable format failure: the model DID produce content but it was malformed;
                 # non-deterministic regeneration can fix this, so keep the N-turn retry.
                 last_error = f'ephemeral turn {attempt} invalid summary: {e}'
                 logger.info(f'[SELF-COMP] {_comp_inst}: {last_error}')
                 continue
+            summary_succeeded = True
+            return parsed
 
         raise SelfCompressionFailed(
             f'no valid same-agent summary in {max(1, int(max_turns))} turns (last: {last_error})')
     finally:
+        if projection_installed:
+            _clear_ephemeral_ui_projection(instance)
+            if not summary_succeeded:
+                # Failure/fallback path: restore the persisted-history view immediately so the
+                # legacy Compressor run does not leave the projected view on screen.
+                _push_ui_update(engine, instance)
         # Restore the token ground-truth caches overwritten by the ephemeral prompt so the next
         # real turn / the byte-for-byte fallback start from pre-call state.
         instance._last_actual_token_count = _tok

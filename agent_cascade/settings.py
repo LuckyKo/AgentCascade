@@ -1132,6 +1132,11 @@ STREAM_MAX_TOTAL_SECONDS: float = float(os.getenv('AGENT_CASCADE_STREAM_MAX_TOTA
 # Set AGENT_CASCADE_STREAM_DELTA=0 to disable and revert to full-send legacy behavior.
 STREAM_DELTA_ENABLED: bool = os.getenv('AGENT_CASCADE_STREAM_DELTA',
                                        '1').strip().lower() not in ('0', 'false', 'off', 'no')
+# Minimum seconds between streaming partial refreshes / UI stream_update compressions
+# (0 = no time throttle). Shared by the engine streaming loop and ephemeral UI forwarders.
+# Env: AGENT_CASCADE_STREAM_UPDATE_MIN_INTERVAL_SEC.
+STREAM_UPDATE_MIN_INTERVAL_SEC: float = float(
+    os.getenv('AGENT_CASCADE_STREAM_UPDATE_MIN_INTERVAL_SEC', '0.1'))
 
 # Stack-swap / fleet-snapshot prerequisite (BUG_0323 S1, refined by BUG_0362). When
 # enabled, a root's identity is its clean display name (Maine); a second live stack

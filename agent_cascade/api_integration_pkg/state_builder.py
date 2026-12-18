@@ -43,6 +43,36 @@ TAIL_COMMITTED = STREAM_DELTA_TAIL_COMMITTED
 
 
 
+def _get_ui_projection(inst: Any) -> Optional[List[Any]]:
+    """Return the ephemeral projected history messages for *inst*, or None.
+
+    The instance field is a dict written by self-compression under ``_compression_lock``.
+    Validate the type so MagicMock-based test stubs (which synthesize truthy attributes)
+    are treated as having no projection.
+    """
+    try:
+        proj = getattr(inst, '_ui_projection', None)
+    except Exception:
+        return None
+    if not isinstance(proj, dict):
+        return None
+    msgs = proj.get('messages')
+    if not isinstance(msgs, list):
+        return None
+    return list(msgs)
+
+
+def _projection_version_tag(projection_msgs: Optional[List[Any]]) -> Optional[tuple]:
+    """Stable identity tag for a UI projection (None when absent)."""
+    if projection_msgs is None:
+        return None
+    return (
+        'ui_projection',
+        len(projection_msgs),
+        _msg_fingerprint(projection_msgs[-1]) if projection_msgs else None,
+    )
+
+
 def _get_instance_messages(pool: AgentPool,
                            instance_name: str,
                            responses: Optional[List[Message]] = None) -> List[Message]:
@@ -276,6 +306,7 @@ def _serialize_instances_incremental(
             with inst._compression_lock:
                 current_msgs = list(inst.conversation)
                 inst_streaming_responses = (list(inst._streaming_responses) if len(inst._streaming_responses) > 0 else None)
+                projection_msgs = _get_ui_projection(inst)
 
             # Calculate content length for this instance's streaming responses (used for version tracking).
             # Include total character count so that growing streaming content invalidates the cache
@@ -289,6 +320,7 @@ def _serialize_instances_incremental(
                 _msg_fingerprint(current_msgs[-1]) if current_msgs else None,
                 len(inst_streaming_responses) if inst_streaming_responses else 0,
                 stream_content_len,
+                _projection_version_tag(projection_msgs),
             )
 
             # C4: Atomic read-compare-write under lock to prevent TOCTOU race.
@@ -317,7 +349,11 @@ def _serialize_instances_incremental(
                         streaming=(not full_this_frame),  # False => no tail cut + is_partial from responses
                         streaming_responses=inst_streaming_responses,
                         all_instances=instance_snapshot_data,
-                        force_non_partial=full_this_frame,  # shrink/force_full => client wholesale-replaces, not stale-discards
+                        # Only an actual shrink forces non-partial (client wholesale replace).
+                        # Periodic force_full heartbeats keep is_partial=True so the client's
+                        # in-place partial merge handles their startIdx=0 full snapshot without
+                        # replacing the agent object every 30s.
+                        force_non_partial=prefix_shrank,
                     )
                     _cache_mgr.stream_versions[name] = current_version
                     _cache_mgr.cached_instances[name] = all_instances[name]
@@ -1354,7 +1390,13 @@ def _serialize_instance(
     # IS the active region, and the cache key (original_history_count = culled length) stays
     # stable within a turn. Slicing without spine_toc matches _calc_token_stats.
     with inst._compression_lock:
-        culled_snapshot = pool.slice_history_for_llm(list(inst.conversation))
+        projection_msgs = _get_ui_projection(inst)
+        if projection_msgs is not None:
+            culled_snapshot = projection_msgs
+            projection_active = True
+        else:
+            culled_snapshot = pool.slice_history_for_llm(list(inst.conversation))
+            projection_active = False
         # Read streaming_responses under compression lock for thread safety
         # Use passed parameter if provided, otherwise read from instance (fallback for callers not passing it)
         stream_responses = list(inst._streaming_responses) if streaming and streaming_responses is None and len(
@@ -1362,6 +1404,7 @@ def _serialize_instance(
 
     msgs = culled_snapshot
     original_history_count = len(msgs)
+    projection_tag = _projection_version_tag(projection_msgs) if projection_active else None
 
     # Delta streaming (AGENT_CASCADE_STREAM_DELTA=1): on partial frames send only a
     # safe tail instead of the full history. force_full / connect-time frames stay full.
@@ -1408,7 +1451,7 @@ def _serialize_instance(
     # AND the fingerprint seed loop — to O(1) + O(streaming). The wire format is unchanged (a delta
     # frame still sends exactly `msgs[start_idx:]`); we just compute it in O(1) on a HIT.
     committed_fps: set = set()
-    if use_delta:
+    if use_delta and not projection_active:
         prefix_key = (original_history_count, _msg_fingerprint(msgs[-1]) if msgs else None)
         with _cache_mgr._lock:
             cached_entry = _prefix_cache_lookup(inst.instance_name, prefix_key, start_idx)
@@ -1530,7 +1573,7 @@ def _serialize_instance(
     # Hardening: include instance identity so two distinct instances that happen to share
     # (history_count, last_msg_fingerprint, stream_resp_len) never collide in the global token_stats cache.
     cache_key = (inst.instance_name, original_history_count, _msg_fingerprint(msgs[-1]) if msgs else None,
-                 stream_resp_len)
+                 stream_resp_len, projection_tag)
 
     # Thread-safe check and read of the cached HISTORY-ONLY stats via CacheManager.
     # We cache get_history_stats(culled_snapshot) — the stable committed working set — NOT

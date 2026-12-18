@@ -35,8 +35,8 @@ from agent_cascade.prompts.dna import FUZZY_LOOP_FEEDBACK_MESSAGES
 from agent_cascade.retry_policy import RetryPolicy, calculate_backoff, classify_error
 from agent_cascade.settings import (FUZZY_ESCALATION_TURNS, FUZZY_WARNING_COOLDOWN_TURNS,
                                     LLM_CALL_DEADLINE_SECONDS, STREAM_MAX_SILENCE_SECONDS,
-                                    STREAM_MAX_TOTAL_SECONDS, TOKEN_ESTIMATE_CHAR_DIVISOR,
-                                    TOOL_LOOP_SIM_THRESHOLD)
+                                    STREAM_MAX_TOTAL_SECONDS, STREAM_UPDATE_MIN_INTERVAL_SEC,
+                                    TOKEN_ESTIMATE_CHAR_DIVISOR, TOOL_LOOP_SIM_THRESHOLD)
 from agent_cascade.settings import InnerLoopSettings as _InnerLoopSettings
 from agent_cascade.tool_loop_detect import detect_tool_loop as _detect_tool_loop
 from agent_cascade.utils.utils import get_message_stats, msg_field
@@ -47,9 +47,9 @@ from agent_cascade.utils.utils import get_message_stats, msg_field
 # per detected run and optionally escalates after the countdown.
 
 # ── Streaming UI update throttle (burst-aware) ───────────────────────────────
-#: Time floor between _streaming_responses refreshes. Time alone fails during GPU
-#: bursts after prefill, so it is OR-ed with the chunk/char volume thresholds below.
-STREAM_UPDATE_MIN_INTERVAL_SEC = 0.1
+# STREAM_UPDATE_MIN_INTERVAL_SEC is defined in settings.py (single source of truth; imported
+# above). Time alone fails during GPU bursts after prefill, so it is OR-ed with the
+# chunk/char volume thresholds below.
 #: Refresh when this many provider chunks have accumulated since the last update.
 STREAM_UPDATE_MAX_CHUNKS = 25
 #: Refresh when this many characters of new text have accumulated since the last update.
