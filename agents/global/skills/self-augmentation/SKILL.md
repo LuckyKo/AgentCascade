@@ -2,7 +2,7 @@
 name: self-augmentation
 description: "Protocol for discovering, loading, and creating specialized skills at runtime — scan for and load relevant skills before tasks needing domain expertise, pass skills to sub-agents, and capture recurring patterns as new skills."
 source: auto-generated
-version: "1.2.0"
+version: 1.1.2
 triggers:
   - "skill discovery"
   - "loading skills"
@@ -19,6 +19,7 @@ Discover and load specialized skills when a task needs domain expertise.
 ## When to act
 
 - **Task mentions any technology/framework/library/tool** → `scan_skills` with query='that technology' immediately.
+- **Brief says "add a command `/X`" or "add feature X"** → before ANY design, grep the literal `/X` token (and the operation name / handler) across the WHOLE tree — every dispatch path, not just the component the brief names — and `scan_skills` for "parallel mechanism / shadowing / reuse existing / deliberately unified". The costliest planning failure is designing a duplicate of something that already ships on a different route (e.g. a turn-loop handler vs a WS command registry) or was deliberately unified/removed; the brief's "add X" framing hides that X already exists.
 - **Delegating to sub-agents** → include `load_skill=[...]` in `call_agent`.
 - **Recurring pattern worth capturing** (multi-step procedure, ≥5 tool calls with coherent workflow) → load `skill-creator`, then `propose_skill`.
 - **Unrelated bug/issue in the harness** (not part of your task) → don't fix inline; log via `bug-tracker-entry-format`.
@@ -31,7 +32,7 @@ The hint system matches your **assistant text and reasoning only** — tool call
 
 2. **Treat name-matched hints as mandatory.** If a hinted skill's name directly describes your current action (e.g., `reroute-module-logger-audit-downstream-sinks` while you're changing which logger a module uses), load it before proceeding. "You may want to" is the system's politeness, not an invitation to skip.
 
-3. **Ignore tangential hints.** A skill hinted with low relevance while you're mid-refactor of an unrelated subsystem is noise. Load only when the name/description maps to what you're doing *right now*.
+3. **Ignore tangential hints.** A hint that describes an unrelated subsystem while you're mid-work on something else is noise. Load only when the name/description maps to what you're doing *right now*. A name-match is never noise on its own: if the name *contradicts* or warns against what you are about to do — the case where you would normally classify it as tangential — treat the name as a signal about the risk and load to check before proceeding. Escalate to a mandatory check when a matching name recurs.
 
 4. **Repeated hints escalate.** If the same skill appears in 2+ separate hints, the system considers it highly relevant. Ignoring a third appearance is a process failure, not a judgment call.
 
@@ -45,7 +46,7 @@ The hint system matches your **assistant text and reasoning only** — tool call
 
 ## Workflow
 
-1. **Scan** — `scan_skills` with a query matching the requirements and grep for existing memories or notes at the start of your task.
+1. **Scan** — `scan_skills` with a query matching the requirements and grep for existing memories or notes at the start of your task. Don't scope the grep to just the bug ID or the file the brief cites; for "add X" tasks also search the literal user-facing token `/X` and the operation name across the whole codebase.
 2. **Load** — `load_skill` to inject expertise.
 3. **Execute** — follow loaded guidelines.
 4. **Delegate** — pass relevant skills to sub-agents when needed.
@@ -56,8 +57,6 @@ The hint system matches your **assistant text and reasoning only** — tool call
 `propose_skill` validates before it accepts, and the checks only surface on **rejection** — budget for them up front:
 
 - **Preview before editing:** `scan_skills preview="<name>"` returns the exact current file. Never rewrite an existing skill from memory — you will silently drop its tables and examples, and a rewrite that shrinks the file is indistinguishable from an improvement.
-- **Diff your reproduction against the preview before submitting.** Repeated numeric literals in one paragraph are the top corruption risk: reference runs: an update transcribed "≠ 28,677" as "≠ 66,965" (the neighboring claimed-total appearing twice in the same example) and shipped it twice. After composing the new file, re-read every region you did NOT intend to change character-by-character against the preview; an update that silently alters existing content is not an additive edit.
-- **Disclose every non-additive change in the justification.** If your submitted text differs from the preview anywhere — even as a "fix" of an original slip — say exactly what changed and why in the justification. A false "additive-only" claim, or blaming a slip that does not exist in the original, gets rejected on process grounds even when the content itself is right.
 - **Frontmatter parses as strict YAML first.** Quote any value containing `:` or `#`, quote `version`, quote every `triggers` entry, block-style lists, spaces not tabs. A "mapping values are not allowed here" warning is almost always an unquoted `description: "X: does Y"`.
 - **Hard cap ≈ 15 KB of SKILL.md content.** A skill already near the cap cannot be *appended* to: adding 3 KB to a 13 KB skill is rejected repeatedly until you cut existing text in the same pass. Trim redundancy (duplicate tips, over-long examples) as you add, and leave ~1 KB of headroom.
 - **Rejected ≠ wrong.** Read the reported byte count and cut that amount; do not re-argue the content.
