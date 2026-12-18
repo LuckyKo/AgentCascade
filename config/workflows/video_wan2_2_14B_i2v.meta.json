@@ -1,8 +1,0 @@
-{
-  "description": "image→video (Wan2.2 14B i2v) — pass reference_file as the FIRST FRAME. Animate the still with motion/camera language in the prompt (e.g. \"the camera orbits around the face\"). The graph defaults to its turbo path (cfg 1, steps 4): a Chinese quality negative is wired in but INERT at cfg 1, and cfg/steps are node references so overrides cannot raise them — do not rely on negative_prompt here. Size via media_size on the WanImageToVideo node (default 640×640). Length/fps are fixed in the graph (PrimitiveInt) — duration is NOT a knob here. Output saved as video (SaveVideo) with in-graph RIFE interpolation + RTX super-resolution.",
-  "prompt_node": "129_93",
-  "prompt_field": "text",
-  "negative_node": "129_89",
-  "negative_field": "text",
-  "usage": "prompt=\"<motion/camera description>\", reference_file=\"<first-frame.png>\", media_size={\"width\": 640, \"height\": 640}, overrides={\"seed\": <int>}"
-}
