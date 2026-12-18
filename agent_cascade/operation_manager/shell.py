@@ -71,6 +71,7 @@ def _run_taskkill(pid: int, timeout: int = 10, tree: bool = False) -> subprocess
     if tree:
         args.append('/T')
     args.extend(['/PID', str(pid)])
+    logger.debug(f"[ProcessKill] shell: taskkill {'/F /T' if tree else '/F'} pid={pid}")
     return subprocess.run(
         args,
         capture_output=True,
@@ -1405,15 +1406,18 @@ class ShellMixin:
             # Leader already reaped → getpgid raises ESRCH; pgid == pid by
             # start_new_session, so killpg(pid) still signals the in-group orphans.
             try:
+                logger.debug(f"[ProcessKill] shell-posix: killpg SIGKILL pgid={proc.pid} (root exited)")
                 os.killpg(proc.pid, signal.SIGKILL)
             except Exception as e:
                 logger.debug(f"Unix process-group kill on exited root (no-op if group gone): {e}")
             return
         try:
+            logger.debug(f"[ProcessKill] shell-posix: killpg SIGKILL pgid={os.getpgid(proc.pid)}")
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except Exception as e:
             logger.debug(f"Unix process group kill failed (falling back to proc.kill): {e}")
             try:
+                logger.debug(f"[ProcessKill] shell-posix: proc.kill() pid={proc.pid} (fallback)")
                 proc.kill()
             except Exception as e:
                 logger.debug(f"Process kill fallback failed (non-critical): {e}")

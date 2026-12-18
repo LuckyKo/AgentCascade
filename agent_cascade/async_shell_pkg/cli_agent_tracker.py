@@ -285,9 +285,11 @@ class CliAgentTracker(AsyncShellTracker):
         ctx = self._ctx(self._get_task(agent_name, tool_id))
         container_name = ctx.get('container_name')
         if container_name:
+            logger.debug(f"[ProcessKill] cli-agent: docker kill container={container_name}")
             from agent_cascade.engine.cli_agent_runner import _kill_container
             _kill_container(container_name)  # never raises
         if proc is not None and not isinstance(proc, _PendingSpawn) and proc.poll() is None:
+            logger.debug(f"[ProcessKill] cli-agent: proc.kill() pid={proc.pid}")
             try:
                 proc.kill()
             except Exception as e:  # noqa: BLE001 — best-effort backstop

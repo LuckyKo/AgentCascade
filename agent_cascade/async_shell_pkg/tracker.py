@@ -311,6 +311,7 @@ class AsyncShellTracker:
                         continue
                     if proc.poll() is not None:
                         continue  # already finished
+                    logger.debug(f"[ProcessKill] atexit: killing pid={proc.pid}")
                     if ON_WINDOWS:
                         subprocess.run(
                             ['taskkill', '/F', '/T', '/PID', str(proc.pid)],
@@ -322,7 +323,6 @@ class AsyncShellTracker:
                             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                         except OSError:
                             proc.kill()
-                    logger.debug(f"[AsyncShell] atexit cleanup killed PID {proc.pid}")
                 except Exception as e:
                     logger.debug(f"[AsyncShell] atexit cleanup failed for task {task.tool_id}: {e}")
         except Exception as e:
@@ -1240,6 +1240,7 @@ class AsyncShellTracker:
         the two call sites cannot drift apart.
         """
         try:
+            logger.debug(f"[ProcessKill] viewer: killing pid={viewer.pid}")
             if ON_WINDOWS:
                 subprocess.run(
                     ['taskkill', '/F', '/T', '/PID', str(viewer.pid)],
@@ -1249,7 +1250,6 @@ class AsyncShellTracker:
                 )
             else:
                 viewer.kill()
-            logger.debug(f"[AsyncShell] Killed viewer PID {viewer.pid}")
         except Exception as e:
             logger.debug(f"[AsyncShell] Failed to kill viewer PID {viewer.pid}: {e}")
 
@@ -1544,6 +1544,10 @@ class AsyncShellTracker:
                     # root is alive — under expect_root_exited it is already dead, so this
                     # would only log a spurious failure; the survivor/second-pass below
                     # reaps the still-running descendants instead.
+                    logger.debug(
+                        f"[ProcessKill] tree: taskkill /F /T pid={pid} "
+                        f"+ {len(descendant_pids)} descendant(s) {descendant_pids}"
+                    )
                     result = subprocess.run(
                         ['taskkill', '/F', '/T', '/PID', str(pid)],
                         capture_output=True,
@@ -1571,7 +1575,7 @@ class AsyncShellTracker:
                 # (NOT /T) — /T on an orphaned process could reach unrelated
                 # adopted children. Wrapped in try/except so a failure here can
                 # never break the kill path.
-                logger.debug(f"[AsyncShell] Second-pass kill for {len(survivors)} survivor(s): {survivors}")
+                logger.debug(f"[ProcessKill] survivor-sweep: taskkill /F pids={survivors}")
                 try:
                     for pid_to_kill in survivors:
                         try:
@@ -1635,6 +1639,8 @@ class AsyncShellTracker:
                                         f"tool_id={tool_id} are alive but now have a DIFFERENT "
                                         f"creation time (PID recycled): {recycled}. Skipping to "
                                         f"avoid killing unrelated processes.")
+                        if to_kill:
+                            logger.debug(f"[ProcessKill] auto-reap: taskkill /F pids={to_kill} (ctime-gated)")
                         for p in to_kill:
                             try:
                                 subprocess.run(['taskkill', '/F', '/PID', str(p)],
@@ -1668,15 +1674,15 @@ class AsyncShellTracker:
                 if expect_root_exited:
                     # Leader already reaped → getpgid would raise ESRCH; pgid == pid by
                     # start_new_session, so killpg(pid) still signals the in-group orphans.
+                    logger.debug(f"[ProcessKill] posix: killpg SIGKILL pgid={pid} (root exited)")
                     os.killpg(pid, signal.SIGKILL)
-                    logger.debug(f"[AsyncShell] Sent SIGKILL to process group {pid} (root exited)")
                 else:
+                    logger.debug(f"[ProcessKill] posix: killpg SIGKILL pgid={pid}")
                     os.killpg(os.getpgid(pid), signal.SIGKILL)
-                    logger.debug(f"[AsyncShell] Sent SIGKILL to process group {pid}")
             except OSError:
                 try:
+                    logger.debug(f"[ProcessKill] posix: proc.kill() pid={pid} (fallback)")
                     proc.kill()
-                    logger.debug(f"[AsyncShell] Fallback kill for PID {pid}")
                 except Exception as e:
                     logger.warning(f"[AsyncShell] kill fallback for PID {pid}: {e}")
 
