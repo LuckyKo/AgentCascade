@@ -15,7 +15,6 @@
     - [4.4.1 Fleet Snapshot & Stack Swap](#441-fleet-snapshot--stack-swap)
     - [4.4.2 Sessions UI & Autosave](#442-sessions-ui--autosave)
 5. [Key Mechanisms](#5-key-mechanisms)
-    - [5.2b Self-Compression UI Projection](#52b-self-compression-ui-projection)
     - [5.11 Grep Search & Scope Filtering](#511-grep-search--scope-filtering)
 6. [Parallel Instance Separation](#6-parallel-instance-separation)
 7. [Agent Templates & DNA](#7-agent-templates--dna)
@@ -888,16 +887,6 @@ rewrite described above.
 - The tail past the last (newest) marker is **never touched**.
 - Pool and JSONL may diverge in message count (pool has fewer due to discarded raw segments from L1; JSONL retains full history), but the tail-past-last-marker invariant holds in both. In chaptered mode the live head starts as exactly the working set; the sealed chapter retains the full prior lineage.
 - Consolidation reduces marker count from N to 2 (one L2 + one kept newest), far below threshold — no re-trigger until 6 more L1 compressions occur.
-
-#### 5.2b Self-Compression UI Projection
-
-Same-agent L1 self-compression (`compression/self_compressor.py`) runs an ephemeral LLM turn on the live instance without touching `instance.conversation` or the JSONL log (BUG_0631 no-persist invariant). To make that turn visible without mutating persisted state, it installs a UI-only overlay on the instance (`instance._ui_projection`, a dict containing `messages` and `kind`):
-
-- `messages` is the projected post-cut history: head boundary (`SYS`/`U0`/markers/ToC) + kept tail `view[cut:]` + the appended `SELF_COMPRESS_PROMPT` user message.
-- The growing assistant summary stays in the engine's normal `_streaming_responses`. Each ephemeral `None` tick is throttled by `STREAM_UPDATE_MIN_INTERVAL_SEC` and pushed through the engine's `StreamPublisher`.
-- The first push (before the ephemeral call, with partials cleared) is a non-partial full frame, so the client rolls its displayed history in place to the kept tail and appends the compression prompt. Later ticks are partial frames that splice the live summary.
-- `state_builder._serialize_instance` reads the overlay instead of `slice_history_for_llm(conversation)` while active; `_serialize_instances_incremental` includes a projection identity tag in the version tuple so activation/clear forces serialization even though the raw conversation is unchanged. The committed-prefix cache is bypassed while a projection is active.
-- In `finally` the overlay and `_streaming_responses` are cleared under `_compression_lock`. On success the existing post-compression `push_periodic_update` paths paint the trimmed marker+tail history (shrink => `is_partial=False`). On failure/fallback one restore frame is pushed immediately so the projected view does not linger while the legacy Compressor runs.
 
 ### 5.3 Loop Detection & Recovery
 

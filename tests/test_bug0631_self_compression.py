@@ -77,7 +77,6 @@ class _FakeInstance:
         self.instance_name = 'bug0631-test'
         self.parent_instance = None
         self._streaming_responses = []
-        self._ui_projection = None
 
 
 class _FakeEngine:
