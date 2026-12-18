@@ -26,7 +26,7 @@ from agent_cascade.runtime_state import state as _runtime_state
 from agent_cascade.settings import (CHARS_PER_TOKEN_ESTIMATE,
                                     COMPRESSION_MARKER_PILE_MIN_TOKENS,
                                     COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT,
-                                    COMPRESSION_CONSOLIDATION_CALL_CHARS, COMPRESSION_MIN_USAGE_PCT,
+                                    COMPRESSION_MIN_USAGE_PCT,
                                     COMPRESSION_REVIEWER_ENABLED,
                                     CONSOLIDATION_MAX_RETRIES,
                                     DEFAULT_MAX_INPUT_TOKENS)
@@ -204,21 +204,6 @@ def _should_consolidate(
     marker_count = len(marker_indices)
     if count_enabled and marker_count >= threshold:
         return True, f"count {marker_count} >= {threshold}"
-
-    # BUG_0640: an oversized marker pile must FORCE L2 consolidation instead of sitting above
-    # the per-call budget un-rolled (the old size guard VETOED such piles, letting them grow
-    # unbounded). Here size is a TRIGGER: it fires even under the count threshold and
-    # independently of the count-branch toggle. A roll-up needs at least one marker to fold, so
-    # require >= 2. Pile chars mirror what the consolidation LLM call receives (the extracted
-    # summaries), so the threshold matches COMPRESSION_CONSOLIDATION_CALL_CHARS.
-    if marker_count >= 2:
-        pile_chars = 0
-        for _idx in marker_indices:
-            _summary = extract_summary_from_marker(history[_idx])
-            if _summary:
-                pile_chars += len(_summary)
-        if pile_chars > COMPRESSION_CONSOLIDATION_CALL_CHARS:
-            return True, f"size {pile_chars} chars > {COMPRESSION_CONSOLIDATION_CALL_CHARS} budget"
 
     # Size trigger is opt-in (default OFF): with the toggle off only the count branch applies.
     if (marker_count < 3

@@ -462,7 +462,7 @@ COMPRESSOR_REUSE_MAX_REUSES: int = int(os.getenv('AGENT_CASCADE_COMPRESSOR_REUSE
 # mid-run" case; a miss on a FREE claim (instance ineligible / empty-after-release) is never waited on.
 # 0 disables the wait entirely (immediate fresh-spawn fallback).
 COMPRESSOR_REUSE_CLAIM_WAIT_SECONDS: float = float(
-    os.getenv('AGENT_CASCADE_COMPRESSOR_REUSE_CLAIM_WAIT', '60'))
+    os.getenv('AGENT_CASCADE_COMPRESSOR_REUSE_CLAIM_WAIT', '90'))
 
 # ── System-launched advisor toolset ───────────────────────────────────────────
 # Disabled tools for SYSTEM-LAUNCHED advisors (the Security guard and the Skill Advisor).
@@ -798,13 +798,6 @@ COMPRESSION_WARNING_BAND_SIZE: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_WA
                                                    1))  # Escalation-band width (pct points) for the warning dedup (min 1)
 COMPRESSION_CONSOLIDATION_CALL_TOKENS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_CONSOLIDATION_CALL_TOKENS',
                                                             100000))  # Max tokens for ONE consolidation LLM call
-# BUG_0633/BUG_0640: per-call budget for a single consolidation LLM call. Historically these
-# limits were a HARD CAP that aborted (vetoed) oversized input, so a stuck L1 marker pile could
-# never roll up and kept growing (the BUG_0640 avalanche). They are now purely a single-call
-# budget: exceeding COMPRESSION_CONSOLIDATION_CALL_CHARS TRIGGERS L2 consolidation (see
-# _should_consolidate) rather than vetting it away. Defaults tunable via env.
-COMPRESSION_CONSOLIDATION_CALL_CHARS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_CONSOLIDATION_CALL_CHARS',
-                                                           40000))  # Max chars for ONE consolidation LLM call
 # BUG_0633: bounded retry on a transient consolidation failure (missing/invalid end marker or an
 # empty summary). 0 disables retry (byte-identical single-shot). Mirrors the L1 compression retry
 # bound; small on purpose — each extra attempt is a full fresh Compressor call.

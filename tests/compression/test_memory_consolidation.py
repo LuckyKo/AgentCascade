@@ -1327,14 +1327,20 @@ class TestCompressContextConsolidationTrigger:
 
         # Positional span: the 2nd marker's start/end must reflect the actual compressed chunk,
         # NOT inherit from marker1's creation-time .ts or its header text (base+10h).
-        # After comp1, active set = [Msg 4..7 (tail), New msg 0..7] = 12 messages.
-        # fraction=0.5 → discard 6 → target_messages = Msg 4..7 + New msg 0..1.
-        # start = ts(Msg 4) ≈ base+14h, end = ts(New msg 1) ≈ base+101h.
-        assert abs(start2 - (base + 14 * hour)) < 60, \
-            f"2nd marker start {start2} should be first discarded msg (~{base + 14*hour}), " \
+        # After comp1, active set = [Msg 4..7 (tail), New msg 0..7] = 12 messages with ts
+        # base+{14..17}h then base+{100..107}h. The discard count is TOKEN-based
+        # (compute_discard_count), NOT int(len*fraction), so index the expected span by the
+        # ACTUAL discarded count (result2.messages_discarded) rather than hardcoding it.
+        active_ts = [base + (14 + i) * hour for i in range(4)] + [base + (100 + i) * hour for i in range(8)]
+        n_discard = result2.messages_discarded
+        assert 1 <= n_discard < len(active_ts), f"discard count {n_discard} out of range for 12-msg active set"
+        expected_start = active_ts[0]
+        expected_end = active_ts[n_discard - 1]
+        assert abs(start2 - expected_start) < 60, \
+            f"2nd marker start {start2} should be first discarded msg (~{expected_start}), " \
             f"not inherited from marker1"
-        assert abs(end2 - (base + 101 * hour)) < 60, \
-            f"2nd marker end {end2} should be last discarded msg (~{base + 101*hour})"
+        assert abs(end2 - expected_end) < 60, \
+            f"2nd marker end {end2} should be last discarded msg (~{expected_end})"
 
         # Sanity: the span is NOT marker1's header text (base+10h) — proves inheritance was
         # removed and the chunk's own timestamps are used.
@@ -1709,43 +1715,6 @@ def _consolidation_mock_env(num_markers: int = 8):
             yield mock_pool, mock_inst
 
 
-class TestShouldConsolidateSizeTrigger:
-    """BUG_0640: an oversized marker pile must FORCE L2 consolidation via the size trigger even
-    when the count threshold is not met; a pile within the per-call char budget stays put."""
-
-    @staticmethod
-    def _bare_pool():
-        # settings=None -> _should_consolidate uses module-constant defaults (threshold 8, count
-        # ON, opt-in token size OFF), so ONLY the new char trigger is exercised here.
-        return SimpleNamespace(settings=None)
-
-    def test_oversized_pile_forces_consolidation_under_threshold(self):
-        """Pile under the count threshold but over COMPRESSION_CONSOLIDATION_CALL_CHARS -> True."""
-        from agent_cascade.compression.core import _should_consolidate
-
-        history = _build_history_with_markers(num_markers=3, msgs_between=1)
-        marker_indices = [i for i, m in enumerate(history) if _is_compression_marker(m)]
-        assert len(marker_indices) == 3  # under the default count threshold (8)
-
-        with patch('agent_cascade.compression.core.COMPRESSION_CONSOLIDATION_CALL_CHARS', 20):
-            should, reason = _should_consolidate(self._bare_pool(), 'TestAgent', history, marker_indices)
-
-        assert should is True, f'oversized pile must force consolidation, got reason={reason!r}'
-        assert 'size' in reason and 'budget' in reason, f'reason should cite the size trigger: {reason!r}'
-
-    def test_small_pile_under_threshold_still_skips(self):
-        """Control (behavior-neutral): under the count threshold AND under the char budget -> False."""
-        from agent_cascade.compression.core import _should_consolidate
-
-        history = _build_history_with_markers(num_markers=3, msgs_between=1)
-        marker_indices = [i for i, m in enumerate(history) if _is_compression_marker(m)]
-
-        with patch('agent_cascade.compression.core.COMPRESSION_CONSOLIDATION_CALL_CHARS', 10_000_000):
-            should, reason = _should_consolidate(self._bare_pool(), 'TestAgent', history, marker_indices)
-
-        assert should is False, f'pile within budget must not trigger, got reason={reason!r}'
-
-
 class TestConsolidationBoundedRetry:
     """BUG_0633: Phase-2 consolidation retries a failed/empty summary up to
     CONSOLIDATION_MAX_RETRIES extra times; the no-retry path stays byte-identical. BUG_0640
@@ -1827,25 +1796,6 @@ class TestConsolidationBoundedRetry:
                 assert second.kwargs['warm_session'] is None
                 # Warm claim released exactly once by the outer finally (no leak).
                 fake_session.release.assert_called_once()
-
-    def test_oversized_input_no_longer_aborts(self):
-        """BUG_0640: the char size guard no longer vetoes oversized input. A pile over the
-        per-call budget must roll up (not return False before any Compressor call)."""
-        from agent_cascade.compression.core import _consolidate_markers
-
-        with _consolidation_mock_env() as (mock_pool, mock_inst):
-            # Pin the per-call char budget tiny so the (short) extracted summaries exceed it —
-            # under the OLD behavior this returned False before invoke. Now it must proceed.
-            with patch('agent_cascade.compression.core.COMPRESSION_CONSOLIDATION_CALL_CHARS', 10), \
-                 patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', False), \
-                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
-                mock_invoke.return_value = ('Consolidated summary', 'caption')
-                result = _consolidate_markers(mock_pool, 'TestAgent')
-
-                assert result is True, 'oversized input now rolls up instead of aborting'
-                mock_invoke.assert_called()
-                mock_inst.rebuild_conversation.assert_called_once()
-
 
     def test_empty_summary_then_success(self):
         """5. First attempt returns an empty/whitespace summary, second returns a real
