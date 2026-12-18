@@ -21,7 +21,8 @@ cold-context test fails without the warm-view gate (the refusal reason changes).
 from __future__ import annotations
 
 import dataclasses
-from unittest.mock import patch
+import threading
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -100,6 +101,27 @@ class _FakeInstance:
         self._allocated_max_input_tokens = None
         self.conversation = conversation if conversation is not None else []
         self.instance_name = 'bug0631-test'
+        # BUG_0634: the streaming path reads the growing partial under the engine's RLock and
+        # clears it in the finally. Carry both so the None-tick branch / finally clear exercise
+        # exactly the production attribute surface.
+        self._streaming_responses = []
+        self._compression_lock = threading.RLock()
+
+
+class _Tick:
+    """Sentinel for _FakeEngine: the real engine sets ``instance._streaming_responses`` to the
+    growing partial and yields ``None`` as a throttled UI-tick signal (llm_call.py:923). A ``_Tick``
+    in a scripted response list reproduces exactly that: populate the partial, then yield ``None``.
+    ``partial`` is the message list the engine would have committed into ``_streaming_responses``."""
+
+    def __init__(self, partial):
+        self.partial = partial
+
+
+def _streaming_tick(*chunks):
+    """Build a _Tick whose ``_streaming_responses`` is a single partial ASSISTANT message joined
+    from ``chunks`` — mirrors how the engine exposes the growing streamed text."""
+    return _Tick([_assistant(''.join(chunks))])
 
 
 class _FakeEngine:
@@ -130,7 +152,13 @@ class _FakeEngine:
             self._idx += 1
         if isinstance(resp, BaseException):
             raise resp
-        yield from resp
+        for item in resp:
+            if isinstance(item, _Tick):
+                # Mirror the engine: install the growing partial, then yield the throttled tick.
+                instance._streaming_responses = list(item.partial)
+                yield None
+            else:
+                yield item
 
 
 def _valid_assistant(body, caption=None):
@@ -557,3 +585,154 @@ def test_self_compress_prompt_is_distinct_from_compressor_prompt():
     msg = build_self_summarize_instruction(want_caption=False)
     assert msg.role == USER
     assert 'START HISTORY' not in msg.content
+
+
+# ── BUG_0634 — self-compression (same-agent) ephemeral turn streams to the UI ──────────
+# Root cause: summarize_via_same_agent consumed engine._call_llm_with_injection and DISCARDED the
+# engine's throttled ``None`` UI-tick signals, calling zero broadcast_stream_update → silent in the
+# UI even though the partial summary text was produced into instance._streaming_responses. These
+# tests drive the real helper with a fake engine that yields None ticks (populating
+# _streaming_responses as the engine does) and assert the broadcast is forwarded.
+#
+# PATCH TARGET NOTE: broadcast_stream_update is imported at module TOP of self_compressor.py
+# (mirroring agent_invoker.py:17), so it binds a local name there. Patching the source
+# (api_integration.broadcast_stream_update) would NOT intercept it — unlike the function-level late
+# imports in security_handler/advisor_runner whose tests do patch api_integration. We therefore
+# patch where the name is looked up: agent_cascade.compression.self_compressor.broadcast_stream_update.
+
+_BS = 'agent_cascade.compression.self_compressor.broadcast_stream_update'
+
+
+def _last_turn_output_text(bsu):
+    """Return the text of the last non-empty broadcast turn_output, or None."""
+    for call in reversed(bsu.call_args_list):
+        turn_output = call.kwargs.get('turn_output') or []
+        if turn_output:
+            return _msg_content(turn_output[-1])
+    return None
+
+
+# T1 — status/tick broadcast fires with the PARENT's own instance name and non-empty partial.
+def test_bug0634_t1_tick_broadcast_fires_with_parent_name():
+    view = _make_view()
+    inst = _FakeInstance(view)
+    engine = _FakeEngine([[
+        _streaming_tick('The deployment '),
+        _streaming_tick('The deployment history'),
+        _valid_assistant('The deployment history.'),
+    ]])
+    with patch(_BS, return_value=(0.0, 0)) as bsu:
+        body, _ = summarize_via_same_agent(
+            engine, inst, 3, want_caption=False, max_turns=1)
+
+    assert bsu.call_count >= 1, 'a None UI-tick must forward at least one broadcast'
+    # Must stream under the PARENT instance's own name, not a Compressor key.
+    names = {c.kwargs.get('instance_name') for c in bsu.call_args_list}
+    assert inst.instance_name in names, f'expected {inst.instance_name!r}, got {names}'
+    assert any((c.kwargs.get('turn_output') or []) for c in bsu.call_args_list), \
+        'at least one broadcast must carry non-empty turn_output (the growing partial)'
+    assert body == 'The deployment history.'
+
+
+# T2 — the streamed partial text actually reaches the UI, not just a frame count.
+def test_bug0634_t2_partial_text_streamed():
+    view = _make_view()
+    inst = _FakeInstance(view)
+    engine = _FakeEngine([[
+        _streaming_tick('STEP1 '),
+        _streaming_tick('STEP1 done'),
+        _valid_assistant('STEP1 done.'),
+    ]])
+    with patch(_BS, return_value=(0.0, 0)) as bsu:
+        summarize_via_same_agent(engine, inst, 3, want_caption=False, max_turns=1)
+
+    streamed = _last_turn_output_text(bsu)
+    assert streamed is not None and 'STEP1' in streamed, \
+        f'last streamed turn_output must carry the partial text, got {streamed!r}'
+
+
+# T3 — inert when the engine yields no ticks: no spurious broadcast, summary unchanged.
+def test_bug0634_t3_inert_without_ticks():
+    view = _make_view()
+    inst = _FakeInstance(view)
+    engine = _FakeEngine([[_valid_assistant('no ticks here.')]])
+    with patch(_BS, return_value=(0.0, 0)) as bsu:
+        body, _ = summarize_via_same_agent(
+            engine, inst, 3, want_caption=False, max_turns=1)
+    assert bsu.call_count == 0, 'a tick-less stream must never broadcast from the None branch'
+    assert body == 'no ticks here.'
+
+
+# T5 — BUG_0631 no-persist invariant still holds when the turn streams: conversation unchanged.
+def test_bug0634_t5_no_persist_with_streamed_turn():
+    view = _make_view()
+    inst = _FakeInstance(view, conversation=[_sys(), _user('U0'), _assistant('A1')])
+    before = list(inst.conversation)
+    engine = _FakeEngine([[
+        _streaming_tick('streamed partial'),
+        _valid_assistant('a concise streamed summary.'),
+    ]])
+    with patch(_BS, return_value=(0.0, 0)) as bsu:
+        body, _ = summarize_via_same_agent(
+            engine, inst, 3, want_caption=False, max_turns=1)
+    assert inst.conversation == before, 'the streamed ephemeral turn must never touch conversation'
+    assert bsu.call_count >= 1, 'streaming must have fired (otherwise this test proves nothing)'
+    assert body == 'a concise streamed summary.'
+
+
+# T6 — Hazard H2 stale-bubble guard: the ephemeral partial is cleared on BOTH success and failure.
+def test_bug0634_t6_streaming_partial_cleared_success():
+    view = _make_view()
+    inst = _FakeInstance(view)
+    engine = _FakeEngine([[_streaming_tick('leftover partial'),
+                           _valid_assistant('final summary.')]])
+    with patch(_BS, return_value=(0.0, 0)):
+        summarize_via_same_agent(engine, inst, 3, want_caption=False, max_turns=1)
+    assert inst._streaming_responses == [], \
+        'the streamed partial must be cleared before the final push_periodic_update frame'
+
+
+def test_bug0634_t6b_streaming_partial_cleared_on_failure():
+    view = _make_view()
+    inst = _FakeInstance(view)
+    # A tick populates _streaming_responses; the subsequent error-bearing message yields no valid
+    # summary, so the empty-summary non-retryable path raises SelfCompressionFailed. The finally must
+    # still clear the partial (no stale parent bubble on the Compressor-fallback frame).
+    engine = _FakeEngine([[_streaming_tick('leftover partial'), RuntimeError('boom')]])
+    with patch(_BS, return_value=(0.0, 0)):
+        with pytest.raises(SelfCompressionFailed):
+            summarize_via_same_agent(engine, inst, 3, want_caption=False, max_turns=1)
+    assert inst._streaming_responses == []
+
+
+# T4 — the success-path final refresh frame exists on the route self-compression runs on.
+# The post-compression push_periodic_update (handler.py:1241, mirrored at llm_call.py:1480 for the
+# automatic route) is fired unconditionally on result.success — INDEPENDENT of whether the summary
+# came from self-compression or the legacy Compressor. This locks the invariant: if that push is
+# ever dropped, the self-compression UI would never repaint to the trimmed history. No extra push
+# is needed (and adding one would double-push — H4).
+def test_bug0634_t4_final_refresh_frame_fires_on_success_route():
+    from agent_cascade.compression.handler import CompressionHandler
+    from agent_cascade.compression.result import CompressResult
+
+    pool = _GatePool(_history(), enabled=True)
+    instance = MagicMock()
+    instance.parent_instance = None
+    instance.instance_name = 'TestAgent'
+
+    handler = CompressionHandler.__new__(CompressionHandler)  # bypass __init__
+    handler.pool = pool
+    engine = MagicMock()
+    engine._telemetry.return_value = None
+    handler.set_engine(engine)
+
+    ok = CompressResult(success=True, summary_text='s', marker_message=None,
+                        messages_discarded=3, tail_count=2, error=None, mode='auto',
+                        tokens_before=100, tokens_after=50)
+    with patch('agent_cascade.compression.core.compress_context', return_value=ok), \
+         patch.object(handler, '_sync_logger_after_compression'), \
+         patch.object(handler, '_finalize_compression', return_value='ok'), \
+         patch('agent_cascade.compression.handler.validate_message_pool', return_value=True):
+        handler.handle_compress_tool({'fraction': 0.5, 'mode': 'auto'}, instance, 'TestAgent')
+
+    engine.stream_publisher.push_periodic_update.assert_called_once_with('TestAgent')
