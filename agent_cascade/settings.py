@@ -776,6 +776,17 @@ COMPRESSION_WARNING_BAND_SIZE: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_WA
                                                    1))  # Escalation-band width (pct points) for the warning dedup (min 1)
 COMPRESSION_MAX_CONSOLIDATION_TOKENS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_MAX_CONSOLIDATION_TOKENS',
                                                           100000))  # Max tokens for consolidation input before aborting
+# BUG_0633: char-based companion to the token guard. A pathological 7-segment input (observed
+# 57,358 chars) slips past the token check yet overwhelms the Compressor, triggering a
+# missing-end-marker hallucination. The char cap aborts before the LLM call (non-fatal; markers
+# re-attempt on the next trigger). Default below the observed value, tunable via env.
+COMPRESSION_MAX_CONSOLIDATION_CHARS: int = int(os.getenv('AGENT_CASCADE_COMPRESSION_MAX_CONSOLIDATION_CHARS',
+                                                         40000))  # Max chars for consolidation input before aborting
+# BUG_0633: bounded retry on a transient consolidation failure (missing/invalid end marker or an
+# empty summary). 0 disables retry (byte-identical single-shot). Mirrors the L1 compression retry
+# bound; small on purpose — each extra attempt is a full fresh Compressor call.
+CONSOLIDATION_MAX_RETRIES: int = int(os.getenv('AGENT_CASCADE_CONSOLIDATION_MAX_RETRIES',
+                                               2))  # Extra consolidation attempts after a failed first try
 
 # Post-consolidation data-integrity validation gate (L2 hop only). The reviewer is a separate,
 # tool-less Compressor instance (no dedicated soul). Advisory-on-failure: a validation failure never

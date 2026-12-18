@@ -20,13 +20,15 @@ from agent_cascade.compression.helpers import (_effective_review_retries,
 from agent_cascade.compression.result import CompressResult
 from agent_cascade.engine.helpers import _get_active_functions_from_template
 from agent_cascade.llm.schema import FUNCTION, USER, Message
-from agent_cascade.prompts.dna import COMPRESSION_MARKER, COMPRESSION_PROMPT
+from agent_cascade.prompts.dna import COMPRESSION_END_MARKER, COMPRESSION_MARKER, COMPRESSION_PROMPT
 from agent_cascade.runtime_state import state as _runtime_state
 from agent_cascade.settings import (CHARS_PER_TOKEN_ESTIMATE,
                                     COMPRESSION_MARKER_PILE_MIN_TOKENS,
                                     COMPRESSION_MARKER_PILE_TOKEN_BUDGET_PCT,
+                                    COMPRESSION_MAX_CONSOLIDATION_CHARS,
                                     COMPRESSION_MAX_CONSOLIDATION_TOKENS, COMPRESSION_MIN_USAGE_PCT,
                                     COMPRESSION_REVIEWER_ENABLED,
+                                    CONSOLIDATION_MAX_RETRIES,
                                     DEFAULT_MAX_INPUT_TOKENS)
 from agent_cascade.utils.tokenization_qwen import count_tokens as qwen_count
 from agent_cascade.utils.utils import (estimate_functions_tokens, extract_text_from_message, get_message_stats,
@@ -776,6 +778,17 @@ def _consolidate_markers(
             except Exception as e:
                 logger.debug(f"Token count check for consolidation skipped (non-fatal): {e}")
 
+            # Char-size check (BUG_0633): runs independently of the token guard above, which can
+            # miss a pathological input whose token count stays under the limit but whose raw
+            # char length (observed 57,358) overwhelms the Compressor and triggers a
+            # missing-end-marker failure. Aborts before the LLM call (non-fatal; markers stay).
+            total_chars = sum(len(s) for s in summaries_to_consolidate)
+            if total_chars > COMPRESSION_MAX_CONSOLIDATION_CHARS:
+                logger.warning(f"Consolidation input too large for '{target_agent_name}': "
+                               f"{total_chars} chars > {COMPRESSION_MAX_CONSOLIDATION_CHARS} limit. "
+                               f"Aborting to prevent compressor failure.")
+                return False
+
         # ── Phase 2: LLM call OUTSIDE lock (long-running) ──
         from agent_cascade.compression.agent_invoker import (
             invoke_consolidation_agent, _build_consolidation_prompt)
@@ -804,21 +817,61 @@ def _consolidate_markers(
                 agent_pool, summaries_to_consolidate, target_agent_name,
                 marker_time_ranges=summary_spans)
         try:
-            try:
-                consolidated_summary, _consolidation_caption = invoke_consolidation_agent(
-                    agent_pool=agent_pool,
-                    marker_summaries=summaries_to_consolidate,
-                    marker_time_ranges=summary_spans,
-                    caller_name=target_agent_name,
-                    warm_session=warm_session,
-                )
-            except RuntimeError as e:
-                logger.error(f"Consolidation agent failed for '{target_agent_name}': {e}")
+            # BUG_0633: bounded retry. A missing/invalid end marker or an empty/whitespace
+            # summary is a transient Compressor failure (often triggered by an oversized input,
+            # see the char guard above). Retry up to CONSOLIDATION_MAX_RETRIES extra times.
+            # Attempt 0 is byte-identical to the pre-fix single-shot path (no preserve_items,
+            # reuses any acquired warm session). A retry passes a tightened preserve_items
+            # reminder (the end marker) with warm_session=None: the warm session was primed with
+            # the base prompt, so a fresh spawn is required for the tightened prompt. The outer
+            # `warm_session` variable is left untouched so the finally releases the acquired claim
+            # exactly once; each fresh-spawn attempt self-manages its own claim inside
+            # invoke_consolidation_agent. Non-fatal on exhaustion: markers stay, re-attempted next
+            # trigger.
+            consolidated_summary = None
+            _consolidation_caption = ''
+            last_err = None
+            consolidation_from_warm = False  # True only when attempt 0 (the warm session) won
+            total_attempts = CONSOLIDATION_MAX_RETRIES + 1
+            for attempt in range(total_attempts):
+                attempt_warm = warm_session if attempt == 0 else None
+                attempt_preserve = None if attempt == 0 else [COMPRESSION_END_MARKER]
+                try:
+                    summary, caption = invoke_consolidation_agent(
+                        agent_pool=agent_pool,
+                        marker_summaries=summaries_to_consolidate,
+                        marker_time_ranges=summary_spans,
+                        caller_name=target_agent_name,
+                        warm_session=attempt_warm,
+                        preserve_items=attempt_preserve,
+                    )
+                    if summary and summary.strip():
+                        consolidated_summary, _consolidation_caption = summary, caption
+                        consolidation_from_warm = (attempt == 0)
+                        last_err = None
+                        break  # usable summary — proceed to Phase 2.5
+                    last_err = 'empty/whitespace consolidation result'
+                except RuntimeError as e:
+                    err_msg = str(e).lower()
+                    if 'missing end marker' not in err_msg and 'empty summary' not in err_msg:
+                        # Hard failure (timeout, network, infra) — not a transient marker/empty
+                        # miss, so do not burn extra Compressor calls on it (mirrors the L1
+                        # compression retry predicate). Non-fatal: markers stay, re-attempt next
+                        # trigger; the outer finally releases the warm claim exactly once.
+                        logger.error(f"Consolidation agent failed for '{target_agent_name}': {e}")
+                        return False
+                    last_err = e
+                # This attempt produced no usable summary.
+                if attempt < CONSOLIDATION_MAX_RETRIES:
+                    logger.warning(
+                        f"Consolidation attempt {attempt + 1}/{total_attempts} failed for "
+                        f"'{target_agent_name}': {last_err} — retrying with tightened prompt "
+                        f"(fresh spawn), {CONSOLIDATION_MAX_RETRIES - attempt} attempt(s) left")
+                    continue
+                logger.error(
+                    f"Consolidation agent failed for '{target_agent_name}' after {total_attempts} "
+                    f"attempts (last error: {last_err}) — non-fatal, markers re-attempted next trigger")
                 return False  # Non-fatal; normal compression succeeded
-
-            if not consolidated_summary or not consolidated_summary.strip():
-                logger.error(f"Empty consolidation result for '{target_agent_name}' — aborting")
-                return False
 
             logger.info(f"Consolidation summary generated for '{target_agent_name}': "
                         f"{len(consolidated_summary)} chars from {len(summaries_to_consolidate)} summaries")
@@ -828,6 +881,11 @@ def _consolidate_markers(
             # call. Must never raise or block; the accepted (summary, caption) below is what gets
             # spliced into the marker — the caption that produced the accepted summary, not the
             # discarded first attempt's (BUG_0439).
+            # Hand the warm session to the refine path ONLY when attempt 0 (the warm session)
+            # produced the accepted summary. If a later retry won, it used a fresh spawn
+            # (warm_session=None), so the outer warm session's last generation is a rejected
+            # attempt-0 context — refining it would corrupt the LOSS correction. Pass None so the
+            # gate self-acquires / falls back to a fresh correction against the real summary.
             consolidated_summary, consolidated_caption = _validate_and_reconsolidate(
                 agent_pool=agent_pool,
                 target_agent_name=target_agent_name,
@@ -835,7 +893,7 @@ def _consolidate_markers(
                 summary_spans=summary_spans,
                 initial_summary=consolidated_summary,
                 initial_caption=_consolidation_caption,
-                warm_session=warm_session,
+                warm_session=warm_session if consolidation_from_warm else None,
             )
         finally:
             # Release the warm claim exactly once on the self-acquired path. A THREADED L1 session

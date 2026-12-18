@@ -13,6 +13,7 @@ Integration tests use mocked LLM calls to avoid external dependencies.
 import json
 import os
 import threading
+from contextlib import contextmanager
 from typing import Any, List
 from unittest.mock import MagicMock, patch
 
@@ -23,7 +24,8 @@ from agent_cascade.compression.helpers import (_parse_marker_timestamps, build_c
                                                build_marker_message, extract_summary_from_marker,
                                                select_markers_for_consolidation)
 from agent_cascade.llm.schema import SYSTEM, USER, Message
-from agent_cascade.prompts.dna import COMPRESSION_BASELINE_TEMPLATE, COMPRESSION_MARKER
+from agent_cascade.prompts.dna import (COMPRESSION_BASELINE_TEMPLATE, COMPRESSION_END_MARKER,
+                                       COMPRESSION_MARKER)
 
 # ── Helper factories ────────────────────────────────────────────────────────
 
@@ -1708,6 +1710,180 @@ class TestConsolidateMarkersFailureModes:
                     _consolidate_markers(mock_pool, 'TestAgent')
 
                     assert mock_inst.rebuild_conversation.called
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# 8b. BUG_0633 — L2 consolidation bounded retry + char-based oversized guard
+# ────────────────────────────────────────────────────────────────────────────
+
+
+@contextmanager
+def _consolidation_mock_env(num_markers: int = 8):
+    """Shared harness for _consolidate_markers unit tests (BUG_0633).
+
+    Yields (mock_pool, mock_inst) with AgentPool's marker finder and the count threshold
+    patched so consolidation always proceeds past the Phase-1 gate. The caller patches
+    invoke_consolidation_agent inside the returned context. The data-integrity reviewer gate
+    is left to the caller (retry-success tests disable it so invoke call-counts stay
+    attributable to the Phase-2 retry loop alone)."""
+    history = _build_history_with_markers(num_markers=num_markers, msgs_between=2)
+    mock_inst = MagicMock()
+    mock_inst.conversation = history
+    mock_inst._compression_lock = threading.Lock()
+    mock_inst.rebuild_conversation = MagicMock()
+
+    mock_pool = MagicMock()
+    mock_pool.get_instance.return_value = mock_inst
+
+    with patch('agent_cascade.agent_pool.AgentPool') as MockAgentPoolClass:
+        MockAgentPoolClass.find_all_marker_indices.side_effect = lambda h: [
+            i for i, m in enumerate(h) if _is_compression_marker(m)
+        ]
+        with patch('agent_cascade.settings.COMPRESSION_CONSOLIDATION_THRESHOLD', 5):
+            yield mock_pool, mock_inst
+
+
+class TestConsolidationBoundedRetry:
+    """BUG_0633: Phase-2 consolidation retries a failed/empty summary up to
+    CONSOLIDATION_MAX_RETRIES extra times; the no-retry path stays byte-identical; a
+    char-size guard aborts pathological input before any Compressor call. All outcomes
+    remain non-fatal (markers stay, re-attempted on the next trigger)."""
+
+    @pytest.fixture(autouse=True)
+    def reset_consolidation_state(self):
+        from agent_cascade.compression.core import _consolidating_agents, _consolidation_lock
+        with _consolidation_lock:
+            _consolidating_agents.clear()
+        yield
+        with _consolidation_lock:
+            _consolidating_agents.clear()
+
+    def test_missing_end_marker_then_success(self):
+        """1. First attempt raises a missing-end-marker RuntimeError, second succeeds.
+
+        The roll-up must be committed (pool mutated) and the function return True. Pin
+        CONSOLIDATION_MAX_RETRIES=2 so the attempt count is env-independent."""
+        from agent_cascade.compression.core import _consolidate_markers
+
+        with _consolidation_mock_env() as (mock_pool, mock_inst):
+            with patch('agent_cascade.compression.core.CONSOLIDATION_MAX_RETRIES', 2), \
+                 patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', False), \
+                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
+                mock_invoke.side_effect = [
+                    RuntimeError('Consolidation failed: output missing end marker '
+                                 "'--- END SUMMARY ---' — compressor may have hallucinated"),
+                    ('Consolidated summary', 'caption'),
+                ]
+                result = _consolidate_markers(mock_pool, 'TestAgent')
+
+                assert result is True, 'retry-then-success must commit the L2 roll-up'
+                assert mock_invoke.call_count == 2, 'failed attempt 1 then success on attempt 2'
+                mock_inst.rebuild_conversation.assert_called_once()
+
+    def test_all_retries_exhausted_returns_false(self):
+        """2. Every attempt raises → return False, no exception propagates, pool untouched."""
+        from agent_cascade.compression.core import _consolidate_markers
+
+        err = RuntimeError("Consolidation failed: output missing end marker '--- END SUMMARY ---'")
+        with _consolidation_mock_env() as (mock_pool, mock_inst):
+            with patch('agent_cascade.compression.core.CONSOLIDATION_MAX_RETRIES', 2), \
+                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
+                mock_invoke.side_effect = [err, err, err]
+                # Must NOT raise out of _consolidate_markers.
+                result = _consolidate_markers(mock_pool, 'TestAgent')
+
+                assert result is False, 'exhausted retries are non-fatal → False'
+                assert mock_invoke.call_count == 3, '1 initial + 2 retries (CONSOLIDATION_MAX_RETRIES=2)'
+                mock_inst.rebuild_conversation.assert_not_called()
+
+    def test_byte_identical_no_retry_path_and_warm_lifecycle(self):
+        """3. Attempt 0 uses the acquired warm session with NO preserve_items; a retry uses
+        warm_session=None (fresh spawn) and the tightening end-marker preserve_items."""
+        from agent_cascade.compression.core import _consolidate_markers
+
+        fake_session = MagicMock(name='warm_session')
+        with _consolidation_mock_env() as (mock_pool, mock_inst):
+            with patch('agent_cascade.compression.core.CONSOLIDATION_MAX_RETRIES', 2), \
+                 patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', False), \
+                 patch('agent_cascade.compressor_reuse.acquire_warm_consolidation',
+                       return_value=fake_session), \
+                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
+                mock_invoke.side_effect = [
+                    RuntimeError("Consolidation failed: output missing end marker '--- END SUMMARY ---'"),
+                    ('Consolidated summary', 'caption'),
+                ]
+                result = _consolidate_markers(mock_pool, 'TestAgent')
+
+                assert result is True
+                first, second = mock_invoke.call_args_list[0], mock_invoke.call_args_list[1]
+                # Attempt 0: byte-identical (no preserve_items) + reuse the warm session.
+                assert first.kwargs['preserve_items'] is None
+                assert first.kwargs['warm_session'] is fake_session
+                # Retry: fresh spawn (warm_session dropped) + tightened end-marker reminder.
+                assert second.kwargs['preserve_items'] == [COMPRESSION_END_MARKER]
+                assert second.kwargs['warm_session'] is None
+                # Warm claim released exactly once by the outer finally (no leak).
+                fake_session.release.assert_called_once()
+
+    def test_char_guard_aborts_before_invoke(self):
+        """4. Input exceeding COMPRESSION_MAX_CONSOLIDATION_CHARS → return False before any
+        Compressor call (markers untouched)."""
+        from agent_cascade.compression.core import _consolidate_markers
+
+        with _consolidation_mock_env() as (mock_pool, mock_inst):
+            # Pin the char cap tiny so the (short) 7 extracted summaries exceed it.
+            with patch('agent_cascade.compression.core.COMPRESSION_MAX_CONSOLIDATION_CHARS', 10), \
+                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
+                result = _consolidate_markers(mock_pool, 'TestAgent')
+
+                assert result is False, 'oversized-char input aborts non-fatally'
+                mock_invoke.assert_not_called()
+                mock_inst.rebuild_conversation.assert_not_called()
+
+    def test_empty_summary_then_success(self):
+        """5. First attempt returns an empty/whitespace summary, second returns a real
+        summary → success (the empty check is retryable, not an immediate abort)."""
+        from agent_cascade.compression.core import _consolidate_markers
+
+        with _consolidation_mock_env() as (mock_pool, mock_inst):
+            with patch('agent_cascade.compression.core.CONSOLIDATION_MAX_RETRIES', 2), \
+                 patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', False), \
+                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
+                mock_invoke.side_effect = [('   \n  ', ''), ('Consolidated summary', 'caption')]
+                result = _consolidate_markers(mock_pool, 'TestAgent')
+
+                assert result is True, 'empty first attempt recovers on the retry'
+                assert mock_invoke.call_count == 2
+                mock_inst.rebuild_conversation.assert_called_once()
+
+    def test_retry_win_does_not_refine_stale_warm_session(self):
+        """BUG_0633 regression guard: when a retry (fresh spawn) wins, the Phase-2.5 gate must
+        NOT be handed the outer warm session — its last generation is the rejected attempt-0
+        context, so refining it would corrupt the LOSS correction. The warm-win control (gate
+        DOES receive the session when attempt 0 succeeds) is covered by
+        test_compressor_instance_reuse::test_pass_path_releases."""
+        from agent_cascade.compression.core import _consolidate_markers
+
+        fake_session = MagicMock(name='warm_session')
+        with _consolidation_mock_env() as (mock_pool, mock_inst):
+            with patch('agent_cascade.compression.core.CONSOLIDATION_MAX_RETRIES', 2), \
+                 patch('agent_cascade.compressor_reuse.acquire_warm_consolidation',
+                       return_value=fake_session), \
+                 patch('agent_cascade.compression.core._validate_and_reconsolidate',
+                       return_value=('Consolidated summary', 'caption')) as mock_gate, \
+                 patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
+                mock_invoke.side_effect = [
+                    RuntimeError("Consolidation failed: output missing end marker '--- END SUMMARY ---'"),
+                    ('Consolidated summary', 'caption'),
+                ]
+                result = _consolidate_markers(mock_pool, 'TestAgent')
+
+                assert result is True
+                assert mock_gate.call_count == 1, 'roll-up reached Phase 2.5'
+                # A retry won via a fresh spawn → the stale warm session is not passed to refine.
+                assert mock_gate.call_args.kwargs['warm_session'] is None
+                # The acquired warm claim is still released exactly once by the finally.
+                fake_session.release.assert_called_once()
 
 
 # ────────────────────────────────────────────────────────────────────────────
