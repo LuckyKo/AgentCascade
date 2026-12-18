@@ -1,22 +1,23 @@
-"""BUG_0631 — same-agent L1 self-compression tests.
+"""BUG_0631 / BUG_0641 — same-agent L1 self-compression tests.
 
 Two layers, both driving the REAL implementation (no re-implemented logic):
 
-  1. Helper-level (``agent_cascade.compression.self_compressor``): prefix-cache cut identity, the
-     spine-ToC head-boundary skip, log integrity (the ephemeral turn never touches
+  1. Helper-level (``agent_cascade.compression.self_compressor``): prefix-cache identity (the
+     leading ephemeral prompt is exactly the warm working view the engine last prefilled, only the
+     appended instruction is a MISS), log integrity (the ephemeral turn never touches
      ``instance.conversation``), N-turn / non-retryable failure handling, cold-context gate, and
      instance-state restore. The only doubles are a tiny fake ``engine`` exposing
      ``_call_llm_with_injection`` and a minimal fake ``instance`` carrying exactly the attributes
      the helper reads (``_cached_llm_messages``, ``_last_actual_token_count``,
      ``_allocated_max_input_tokens``, ``conversation``).
   2. ``compress_context``-level gate integration (``compression/core.py``): the toggle-OFF
-     byte-for-byte fallback, the toggle-ON same-agent path (helper entered with L1's
-     ``target_discard_count``, Compressor NOT invoked, marker built, ``l1_session`` stays None), and
-     the Compressor fallback when the helper raises ``SelfCompressionFailed``.
+     byte-for-byte fallback, the toggle-ON same-agent path (helper entered with ``compress_pct``,
+     Compressor NOT invoked, marker built, ``l1_session`` stays None), and the Compressor fallback
+     when the helper raises ``SelfCompressionFailed``.
 
 Each test is discriminating: removing the feature (or its wiring) flips the relevant assertion —
-the spine-ToC head test fails without the structural skip (head would be 2, not 3) and the
-cold-context test fails without the warm-view gate (the refusal reason changes).
+the cold-context test fails without the warm-view gate (the refusal reason changes), and the gate
+tests fail without the toggle read or the patch target.
 """
 from __future__ import annotations
 
@@ -29,21 +30,14 @@ from agent_cascade import settings
 from agent_cascade.compression.helpers import get_message_role
 from agent_cascade.compression.self_compressor import (
     SelfCompressionFailed,
-    _head_boundary_in_view,
-    _is_spine_toc,
     _msg_content,
-    build_self_summarize_instruction,
-    summarize_via_same_agent,
+    summarize_self_compression,
 )
 from agent_cascade.compression.core import _self_compression_enabled, compress_context
 from agent_cascade.exceptions import FallbackCompressionRequired
 from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER
-from agent_cascade.prompts.dna import COMPRESSION_END_MARKER, COMPRESSION_MARKER, SELF_COMPRESS_PROMPT
+from agent_cascade.prompts.dna import COMPRESSION_END_MARKER, COMPRESSION_MARKER
 from tests.conftest import MockAgentPool
-
-# Literal first line of the rendered spine ToC — mirrors pool/conversation.py SPINE_TOC_HEADER /
-# _render_spine_toc so the ToC-shaped fixture is structurally indistinguishable from a real one.
-_SPINE_TOC_HEADER = 'SESSION SPINE (archived L2 segments — open the file to drill in):'
 
 # Literal history delimiter embedded in COMPRESSION_PROMPT (not a named constant there).
 _HISTORY_START_MARKER = '--- START HISTORY ---'
@@ -62,35 +56,16 @@ def _assistant(content):
     return {'role': ASSISTANT, 'content': content}
 
 
-def _marker_msg():
-    return {'role': USER, 'content': COMPRESSION_MARKER + ' [snapshot]'}
-
-
-def _toc_msg():
-    """A structural spine-ToC user message (header line mirrors _render_spine_toc output)."""
-    return {'role': USER, 'content': _SPINE_TOC_HEADER + '\n[L2#1] "prior session" -> l2_1.jsonl'}
-
-
-def _make_view(marker=False, toc=False):
-    """A realistic sliced working view: [SYS][U0][maybe ToC][maybe marker][tail turns].
-
-    ``toc=True`` inserts the transient spine-ToC immediately after U0, exactly where
-    pool/conversation.py _maybe_insert_spine_toc places it — the offset that drives the head
-    boundary when no compression marker is present.
-    """
-    view = [_sys(), _user('U0: original task')]
-    if toc:
-        view.append(_toc_msg())
-    if marker:
-        view.append(_marker_msg())
-    view += [
+def _make_view():
+    """A realistic sliced working view: [SYS][U0][tail turns]."""
+    return [
+        _sys(), _user('U0: original task'),
         _assistant('A1: done step one'),
         _user('U1: do step two'),
         _assistant('A2: step two done'),
         _user('U2: and step three'),
         _assistant('A3: step three done'),
     ]
-    return view
 
 
 class _FakeInstance:
@@ -143,25 +118,23 @@ def _valid_assistant(body, caption=None):
     return _assistant(f'{body}{COMPRESSION_END_MARKER}')
 
 
-# ── 1. prefix-cache identity: the leading ephemeral prompt == the working-view prefix ─
+# ── 1. prefix-cache identity: the leading ephemeral prompt == the warm working view ────
 def test_cache_hit_prefix_identity():
     view = _make_view()
     inst = _FakeInstance(view)
-    # head == 2 (no marker). target_discard_count=3 → cut=5 → retained_view == view[:5].
-    target_discard = 3
     engine = _FakeEngine([[_valid_assistant('The deployment history.')]])
-    body, caption = summarize_via_same_agent(
-        engine, inst, target_discard, want_caption=False, max_turns=1)
+    body, caption = summarize_self_compression(
+        engine, inst, want_caption=False, max_turns=1)
 
     assert engine.calls, 'the ephemeral turn must have been driven'
     captured = engine.calls[0]
-    cut = _head_boundary_in_view(view) + target_discard
-    # Byte-identity (value AND object identity): the leading prompt is the exact prefix the
-    # engine last prefilled, so only the appended instruction is a cache MISS.
-    assert captured[:cut] == inst._cached_llm_messages[:cut]
-    assert all(a is b for a, b in zip(captured[:cut], inst._cached_llm_messages[:cut]))
+    # Byte-identity (value AND object identity): the leading ephemeral prompt is exactly the
+    # working view the engine last prefilled, so only the appended instruction is a cache MISS.
+    assert captured[:-1] == inst._cached_llm_messages
+    assert all(a is b for a, b in zip(captured[:-1], inst._cached_llm_messages))
+    # Ephemeral length == cached view + exactly one appended instruction (no cut).
+    assert len(captured) == len(inst._cached_llm_messages) + 1
     # The trailing message is the appended instruction (a USER turn), NOT part of the prefix.
-    assert len(captured) == cut + 1
     assert get_message_role(captured[-1]) == USER
     # History is already in the KV prefix, so the instruction carries no re-embedded history.
     assert _HISTORY_START_MARKER not in _msg_content(captured[-1])
@@ -169,58 +142,18 @@ def test_cache_hit_prefix_identity():
     assert caption == ''
 
 
-# ── 2. cut == head + target_discard_count; head boundary maps markers correctly ────────
-def test_cut_point_matches_target_discard_count():
-    # No marker: active region starts after [SYS][U0] → head == 2.
-    view = _make_view()
-    head = _head_boundary_in_view(view)
-    assert head == 2
-    # Marker present: region begins after the LAST compression marker → head == 3.
-    view_m = _make_view(marker=True)
-    assert _head_boundary_in_view(view_m) == 3
-
-    # Drive the real helper and assert the ephemeral length is cut + 1 (instruction).
-    inst = _FakeInstance(view)
-    target_discard = 3
-    engine = _FakeEngine([[_valid_assistant('summary.')]])
-    summarize_via_same_agent(engine, inst, target_discard, want_caption=False, max_turns=1)
-    assert len(engine.calls[0]) == (head + target_discard) + 1
-
-    # ── ToC-shaped view (transient spine-ToC inserted after U0) ──
-    # With a spine-ToC present the active region begins after [SYS][U0][ToC] → head == 3. A
-    # positional skip (or skipping only U0) would return 2 and silently drop the last discarded
-    # message — RED against the pre-fix mapper, which returns 2 here.
-    view_t = _make_view(toc=True)
-    head_t = _head_boundary_in_view(view_t)
-    assert head_t == 3, f'ToC present must skip U0 AND the ToC, got head={head_t}'
-    assert _is_spine_toc(view_t[2]) is True and _is_spine_toc(view_t[1]) is False
-    inst_t = _FakeInstance(view_t)
-    engine_t = _FakeEngine([[_valid_assistant('summary.')]])
-    summarize_via_same_agent(engine_t, inst_t, target_discard, want_caption=False, max_turns=1)
-    cut_t = head_t + target_discard
-    captured_t = engine_t.calls[0]
-    # Ephemeral prefix is byte- AND object-identical to view[:cut] (the ToC sits inside the
-    # retained prefix), followed by exactly one appended instruction.
-    assert len(captured_t) == cut_t + 1
-    assert captured_t[:cut_t] == view_t[:cut_t]
-    assert all(a is b for a, b in zip(captured_t[:cut_t], view_t[:cut_t]))
-    # The discard window is exactly target_discard long — no off-by-one silent content loss.
-    assert len(view_t) - cut_t >= 1  # tail retained beyond the discarded window
-    assert len(view_t[head_t:cut_t]) == target_discard
-
-
-# ── 3. log integrity: the ephemeral turn never touches instance.conversation ──────────
+# ── 2. log integrity: the ephemeral turn never touches instance.conversation ──────────
 def test_log_integrity_ephemeral_turn_absent():
     view = _make_view()
     inst = _FakeInstance(view, conversation=[_sys(), _user('U0'), _assistant('A1')])
     before = list(inst.conversation)
     engine = _FakeEngine([[_valid_assistant('a concise summary.')]])
-    summarize_via_same_agent(engine, inst, 3, want_caption=False, max_turns=1)
+    summarize_self_compression(engine, inst, want_caption=False, max_turns=1)
     assert inst.conversation == before
     assert len(inst.conversation) == 3
 
 
-# ── 4. default-OFF toggle: live double-getattr read of pool.settings ──────────────────
+# ── 3. default-OFF toggle: live double-getattr read of pool.settings ──────────────────
 def test_default_off_flag_flip_control_arm():
     # SimpleNamespace (NOT MagicMock): a MagicMock would auto-create truthy children.
     off_pool = type('P', (), {'settings': type('S', (), {'self_compression_enabled': False})})()
@@ -240,7 +173,7 @@ def test_default_off_flag_flip_control_arm():
         assert _self_compression_enabled(pool) is True
 
 
-# ── 5. N-turn exhaustion → SelfCompressionFailed, exactly max_turns calls ─────────────
+# ── 4. N-turn exhaustion → SelfCompressionFailed, exactly max_turns calls ─────────────
 def test_n_turn_exhaustion_raises():
     view = _make_view()
     inst = _FakeInstance(view)
@@ -250,23 +183,23 @@ def test_n_turn_exhaustion_raises():
         [_assistant('incomplete again, no marker here either')],
     ])
     with pytest.raises(SelfCompressionFailed):
-        summarize_via_same_agent(engine, inst, 3, want_caption=False, max_turns=2)
+        summarize_self_compression(engine, inst, want_caption=False, max_turns=2)
     assert len(engine.calls) == 2
 
 
-# ── 6. valid same-agent path returns (body, caption), single drive ────────────────────
+# ── 5. valid same-agent path returns (body, caption), single drive ────────────────────
 def test_valid_same_agent_path():
     view = _make_view()
     inst = _FakeInstance(view)
     engine = _FakeEngine([[_valid_assistant('full recap of work.', caption='rollout recap')]])
-    body, caption = summarize_via_same_agent(
-        engine, inst, 3, want_caption=True, max_turns=3)
+    body, caption = summarize_self_compression(
+        engine, inst, want_caption=True, max_turns=3)
     assert body == 'full recap of work.'
     assert caption == 'rollout recap'
     assert len(engine.calls) == 1
 
 
-# ── 7. settings wiring: pool key, config handler, PoolSettings field default OFF ──────
+# ── 6. settings wiring: pool key, config handler, PoolSettings field default OFF ──────
 def test_settings_wiring():
     from agent_cascade import config_handlers, settings_registry
     from agent_cascade.agent_instance import PoolSettings
@@ -283,13 +216,13 @@ def test_settings_wiring():
     assert settings.SELF_COMPRESSION_ENABLED is False  # documented default-off contract
 
 
-# ── 8. mandatory SDK-kwarg leak guard ─────────────────────────────────────────────────
+# ── 7. mandatory SDK-kwarg leak guard ─────────────────────────────────────────────────
 def test_non_llm_keys_leak_guard():
     from agent_cascade.constants import NON_LLM_KEYS
     assert 'self_compression_enabled' in NON_LLM_KEYS
 
 
-# ── 9. instance-state restore + FallbackCompressionRequired conversion ────────────────
+# ── 8. instance-state restore + FallbackCompressionRequired conversion ────────────────
 def test_instance_state_restore_and_fallback_conversion():
     # (a) primitive overwrites token caches → helper must restore them in finally.
     view = _make_view()
@@ -303,8 +236,8 @@ def test_instance_state_restore_and_fallback_conversion():
 
     engine = _FakeEngine(
         [[_valid_assistant('good summary.')]], on_call=_mutate)
-    body, caption = summarize_via_same_agent(
-        engine, inst, 3, want_caption=False, max_turns=1)
+    body, caption = summarize_self_compression(
+        engine, inst, want_caption=False, max_turns=1, compress_pct=55)
     assert body == 'good summary.'
     assert inst._last_actual_token_count == 1000
     assert inst._allocated_max_input_tokens == 20000
@@ -317,35 +250,35 @@ def test_instance_state_restore_and_fallback_conversion():
     engine2 = _FakeEngine([FallbackCompressionRequired(
         'bug0631-test', 'coder', 'lmstudio')])
     with pytest.raises(SelfCompressionFailed):
-        summarize_via_same_agent(engine2, inst2, 3, want_caption=False, max_turns=1)
+        summarize_self_compression(engine2, inst2, want_caption=False, max_turns=1)
     # Restored on the failure path too (finally always runs).
     assert inst2._last_actual_token_count == 1000
     assert inst2._allocated_max_input_tokens == 20000
 
 
-# ── 10. inert guards: engine/instance None and cold context ──────────────────────────
+# ── 9. inert guards: engine/instance None and cold context ──────────────────────────
 def test_engine_none_inert():
     inst = _FakeInstance(_make_view())
     with pytest.raises(SelfCompressionFailed):
-        summarize_via_same_agent(None, inst, 3, want_caption=False, max_turns=1)
+        summarize_self_compression(None, inst, want_caption=False, max_turns=1)
     with pytest.raises(SelfCompressionFailed):
-        summarize_via_same_agent(_FakeEngine([[]]), None, 3, want_caption=False, max_turns=1)
+        summarize_self_compression(_FakeEngine([[]]), None, want_caption=False, max_turns=1)
 
     # Cold context (warm gate): falsy _cached_llm_messages → no prefix HIT possible → refuse.
     # Discriminating: we pin the *refusal reason* — with the warm-view gate deleted, a cold []
-    # view falls through to the invalid-cut guard (message 'invalid cut …'), so the 'cold context'
-    # assertion flips RED. engine.calls == [] confirms the primitive was never driven.
+    # view would fall through and DRIVE the primitive, so both the 'cold context' reason and the
+    # empty engine.calls flip RED if the gate guard is dead.
     cold_engine = _FakeEngine([[]])
     cold = _FakeInstance([])
     with pytest.raises(SelfCompressionFailed) as excinfo:
-        summarize_via_same_agent(cold_engine, cold, 0, want_caption=False, max_turns=1)
+        summarize_self_compression(cold_engine, cold, want_caption=False, max_turns=1)
     assert 'cold context' in str(excinfo.value), (
         f'expected warm-gate refusal reason, got {excinfo.value!r} '
-        '(the gate guard would be dead — cold input would raise an invalid-cut error instead)')
+        '(the gate guard would be dead — cold input would drive the primitive instead)')
     assert cold_engine.calls == []
 
 
-# ── 11. BUG_0203 class: engine-error and empty-completion turns are NON-retryable ─────
+# ── 10. BUG_0203 class: engine-error and empty-completion turns are NON-retryable ─────
 def test_engine_error_turn_is_non_retryable():
     # A primitive that raises mid-turn must NOT re-send the byte-identical ephemeral prompt:
     # exactly ONE engine drive, then SelfCompressionFailed. The old code re-sent up to max_turns
@@ -353,7 +286,7 @@ def test_engine_error_turn_is_non_retryable():
     inst = _FakeInstance(_make_view())
     engine = _FakeEngine([RuntimeError('transport blew up')])
     with pytest.raises(SelfCompressionFailed):
-        summarize_via_same_agent(engine, inst, 3, want_caption=False, max_turns=5)
+        summarize_self_compression(engine, inst, want_caption=False, max_turns=5)
     assert len(engine.calls) == 1, 'engine-error turn must not be retried'
 
 
@@ -363,11 +296,11 @@ def test_empty_completion_turn_is_non_retryable():
     inst = _FakeInstance(_make_view())
     engine = _FakeEngine([[_assistant('[SYSTEM ERROR: upstream 503]')]])
     with pytest.raises(SelfCompressionFailed):
-        summarize_via_same_agent(engine, inst, 3, want_caption=False, max_turns=5)
+        summarize_self_compression(engine, inst, want_caption=False, max_turns=5)
     assert len(engine.calls) == 1, 'no-usable-content turn must not be retried'
 
 
-# ── 12. compress_context gate wiring (core.py) ────────────────────────────────────────
+# ── 11. compress_context gate wiring (core.py) ────────────────────────────────────────
 class _LiveInst:
     """Minimal live instance returned by the gate pool (helper is double-spied in these tests)."""
     agent_class = 'coder'
@@ -439,7 +372,7 @@ def test_compress_context_toggle_off_byte_identical():
     invocations, helpers = [], []
     with patch('agent_cascade.compression.core.invoke_compression_agent',
                side_effect=_make_capture_invoke(invocations)), \
-         patch('agent_cascade.compression.self_compressor.summarize_via_same_agent',
+         patch('agent_cascade.compression.self_compressor.summarize_self_compression',
                side_effect=_make_helper_spy(helpers)):
         result = compress_context(pool, 'TestAgent', fraction=0.5, mode='auto',
                                   trigger='user', engine=object())
@@ -450,22 +383,22 @@ def test_compress_context_toggle_off_byte_identical():
 
 
 def test_compress_context_toggle_on_same_agent_path():
-    """Toggle ON + valid summary: helper entered with L1's discard count, Compressor NOT invoked,
-    marker built, and ``l1_session`` stays None (the sole session producer never ran)."""
+    """Toggle ON + valid summary: helper entered with the resolved compress_pct, Compressor NOT
+    invoked, marker built, and ``l1_session`` stays None (the sole session producer never ran)."""
     pool = _GatePool(_history(), enabled=True)
     helpers, invocations = [], []
     with patch('agent_cascade.compression.core.invoke_compression_agent',
                side_effect=_make_capture_invoke(invocations)), \
-         patch('agent_cascade.compression.self_compressor.summarize_via_same_agent',
+         patch('agent_cascade.compression.self_compressor.summarize_self_compression',
                side_effect=_make_helper_spy(helpers, return_value=('Self summary body', ''))):
         result = compress_context(pool, 'TestAgent', fraction=0.5, mode='auto',
                                   trigger='user', engine=object())
     assert result.success is True
     assert len(invocations) == 0, 'Compressor must NOT be invoked when the same-agent path succeeds'
     assert len(helpers) == 1, 'the same-agent helper must be entered exactly once'
-    # The helper receives L1's discard count verbatim — self-compression changes only the FEEDING
-    # mechanism, never the cut. messages_discarded is the same value the marker/trim use.
-    assert helpers[0]['target_discard_count'] == result.messages_discarded
+    # The helper receives the runtime compress_pct (fraction 0.5 → 50) — self-compression changed
+    # the FEEDING mechanism, not the resolved fraction the prompt focuses on.
+    assert helpers[0]['compress_pct'] == 50
     # Marker built from the same-agent summary (COMPRESSION_MARKER present), summary threaded.
     assert result.marker_message is not None
     assert COMPRESSION_MARKER in _msg_content(result.marker_message)
@@ -481,7 +414,7 @@ def test_compress_context_helper_failure_identical_fallback():
     off_inv, off_helpers = [], []
     with patch('agent_cascade.compression.core.invoke_compression_agent',
                side_effect=_make_capture_invoke(off_inv)), \
-         patch('agent_cascade.compression.self_compressor.summarize_via_same_agent',
+         patch('agent_cascade.compression.self_compressor.summarize_self_compression',
                side_effect=_make_helper_spy(off_helpers)):
         compress_context(off_pool, 'TestAgent', fraction=0.5, mode='auto',
                          trigger='user', engine=object())
@@ -491,7 +424,7 @@ def test_compress_context_helper_failure_identical_fallback():
     on_inv, on_helpers = [], []
     with patch('agent_cascade.compression.core.invoke_compression_agent',
                side_effect=_make_capture_invoke(on_inv)), \
-         patch('agent_cascade.compression.self_compressor.summarize_via_same_agent',
+         patch('agent_cascade.compression.self_compressor.summarize_self_compression',
                side_effect=_make_helper_spy(on_helpers, raises=SelfCompressionFailed('cold'))):
         result = compress_context(on_pool, 'TestAgent', fraction=0.5, mode='auto',
                                   trigger='user', engine=object())
@@ -541,84 +474,6 @@ def test_handle_compress_tool_threads_engine():
         assert mock_cc.call_args.kwargs['engine'] is engine, 'handle_compress_tool must thread self.engine'
 
 
-class _FakePublisher:
-    def __init__(self, instance=None):
-        self.calls = []
-        self._instance = instance
-
-    def push_periodic_update(self, caller):
-        proj = getattr(self._instance, '_ui_projection', None) if self._instance is not None else None
-        streaming = list(getattr(self._instance, '_streaming_responses', [])) if self._instance is not None else []
-        self.calls.append((caller, proj is not None, len(streaming)))
-
-
-def test_projection_lifecycle_rolls_history_appends_prompt_and_streams_ticks():
-    view = _make_view()
-    inst = _FakeInstance(view, conversation=[_sys(), _user('persisted')])
-    persisted_before = [dict(m) for m in inst.conversation]
-    engine = _FakeEngine([[_valid_assistant('summary body')]])
-    publisher = _FakePublisher(inst)
-    engine.stream_publisher = publisher
-    seen = {}
-
-    def _on_call(instance, _msgs):
-        # Projection is installed (and prior streaming cleared) before the ephemeral call.
-        seen['projection'] = dict(instance._ui_projection)
-        seen['streaming'] = list(instance._streaming_responses)
-        instance._streaming_responses = [_assistant('streaming summary...')]
-
-    engine._on_call = _on_call
-    # First response yields a live UI tick (None) before the final assistant message.
-    engine._responses = [[None, _valid_assistant('summary body')]]
-
-    with patch('agent_cascade.compression.self_compressor.STREAM_UPDATE_MIN_INTERVAL_SEC', 0.0):
-        body, _caption = summarize_via_same_agent(
-            engine, inst, 3, want_caption=False, max_turns=1)
-
-    assert body == 'summary body'
-    proj = seen['projection']
-    assert proj['kind'] == 'self_compression'
-    head = _head_boundary_in_view(view)
-    cut = head + 3
-    expected = list(view[:head]) + list(view[cut:]) + [build_self_summarize_instruction(False)]
-    assert [m['content'] for m in proj['messages']] == [m['content'] for m in expected]
-    assert proj['messages'][-1]['role'] == USER
-    assert proj['messages'][-1]['content'].startswith(
-        SELF_COMPRESS_PROMPT.split('{end_instruction}')[0][:40])
-    assert seen['streaming'] == []
-
-    # Initial roll frame (projected, no partial) + one forwarded live tick (projected,
-    # with the growing summary partial). Success path adds no restore frame.
-    assert publisher.calls == [
-        (inst.instance_name, True, 0),
-        (inst.instance_name, True, 1),
-    ]
-
-    # Ephemeral turn never touched persisted conversation; projection/partial cleared in finally.
-    assert inst.conversation == persisted_before
-    assert inst._ui_projection is None
-    assert inst._streaming_responses == []
-
-
-def test_projection_failure_clears_and_pushes_restore_frame():
-    view = _make_view()
-    inst = _FakeInstance(view, conversation=[_sys(), _user('persisted')])
-    engine = _FakeEngine([ValueError('transport down')])
-    publisher = _FakePublisher(inst)
-    engine.stream_publisher = publisher
-
-    with pytest.raises(SelfCompressionFailed):
-        summarize_via_same_agent(engine, inst, 3, want_caption=False, max_turns=1)
-
-    # Initial projected frame, then a restore frame pushed only after clearing the overlay.
-    assert publisher.calls == [
-        (inst.instance_name, True, 0),
-        (inst.instance_name, False, 0),
-    ]
-    assert inst._ui_projection is None
-    assert inst._streaming_responses == []
-
-
 def test_self_compress_prompt_is_distinct_from_compressor_prompt():
     """SELF_COMPRESS_PROMPT is an INDEPENDENT prompt (a single instruction appended to the
     KV-cached working view), NOT a variant of COMPRESSION_PROMPT: it must not re-embed the
@@ -632,9 +487,14 @@ def test_self_compress_prompt_is_distinct_from_compressor_prompt():
     assert 'START HISTORY' not in SELF_COMPRESS_PROMPT
     # It points at the conversation already in context.
     assert 'already in your context' in SELF_COMPRESS_PROMPT
+    # The compress_pct focus hint is a dynamic placeholder filled at build time, not baked in.
+    assert '{compress_pct}' in SELF_COMPRESS_PROMPT
     # The Compressor prompt, by contrast, re-embeds the history.
     assert '{history_text}' in COMPRESSION_PROMPT
-    # build_self_summarize_instruction yields a single USER message with no history block.
+    # build_self_summarize_instruction yields a single USER message with no history block, and the
+    # percentage placeholder is rendered (default 70) rather than left literal.
     msg = build_self_summarize_instruction(want_caption=False)
     assert msg.role == USER
     assert 'START HISTORY' not in msg.content
+    assert '70%' in msg.content
+    assert '{compress_pct}' not in msg.content

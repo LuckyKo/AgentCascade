@@ -1526,9 +1526,8 @@ def _handle_self_compression_enabled(ui_cfg: dict, agent_pool: Optional[Any], ag
 
 @register_config_handler('compression_kv_precheckpoint')
 def _handle_compression_kv_precheckpoint(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    # Warm-prefix KV checkpoint toggle: sets pool.settings so compression_exec / core read it live
-    # (engine/compression_exec.py: _get_pool_setting; compression/core.py:
-    # _compression_kv_precheckpoint_enabled). Persisted via save_trigger.
+    # Warm-prefix KV checkpoint toggle: sets pool.settings so compression_exec reads it live
+    # (engine/compression_exec.py: _get_pool_setting). Persisted via save_trigger.
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
         agent_pool.settings.compression_kv_precheckpoint = bool(ui_cfg['compression_kv_precheckpoint'])
 

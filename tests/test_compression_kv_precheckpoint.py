@@ -17,9 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from agent_cascade.compression.self_compressor import (
-    SelfCompressionFailed, summarize_via_same_agent)
-from agent_cascade.llm.schema import SYSTEM, USER, Message
+from agent_cascade.llm.schema import USER, Message
 
 TOKENS_PER_MSG = 900
 MAX_TOKENS = 100_000
@@ -303,87 +301,6 @@ class TestSettingRoundTrip:
         assert 'setting-compression-precheckpoint-threshold' in html
         assert js.count('setting-compression-precheckpoint-threshold') >= 2  # MAP + getGenerateCfg
         assert 'compression_kv_precheckpoint_threshold' in js
-
-
-# ── Restore half: gated on _preckpt_saved_this_window, placement, and label safety ──
-
-_RESTORE_SUMM_PATCH = 'agent_cascade.compression.self_compressor.restore_precompression_checkpoint'
-
-
-def _warm_view():
-    """A [SYS][U0][tail…] working view → _head_boundary_in_view gives head=2 (no markers)."""
-    return [
-        Message(role=SYSTEM, content='sys'),
-        Message(role=USER, content='u0'),
-        Message(role=USER, content='t1'),
-        Message(role=USER, content='t2'),
-    ]
-
-
-def _summ_instance(saved_this_window=False, cold=False):
-    """Minimal live-instance stand-in for summarize_via_same_agent.
-
-    cold=True leaves _cached_llm_messages empty so summarize bails at the warm-view guard (the
-    exact SelfCompressionFailed core.py catches to fall back to the Compressor) BEFORE the restore
-    point. saved_this_window=True mirrors the once-gate flag the engine sets after a real pre-save.
-    """
-    inst = SimpleNamespace(
-        instance_name='test-agent',
-        _compression_lock=threading.RLock(),
-        _last_actual_token_count=500,
-        _allocated_max_input_tokens=100_000,
-        _cached_llm_messages=None if cold else _warm_view(),
-    )
-    if saved_this_window:
-        inst._preckpt_saved_this_window = True
-    return inst
-
-
-def _drive_summarize(inst, preckpt_enabled):
-    """Run summarize_via_same_agent with an ephemeral turn that raises, so only the PRE-TURN
-    restore decision is observable. The raise becomes SelfCompressionFailed exactly as core.py
-    catches it to fall back to the Compressor; returns the patched restore mock."""
-    engine = MagicMock()
-    # Side-effect raises at CALL time (inside the retry-loop try) → SelfCompressionFailed.
-    engine._call_llm_with_injection = MagicMock(side_effect=RuntimeError('stub transport failure'))
-    with patch(_RESTORE_SUMM_PATCH) as restore:
-        try:
-            summarize_via_same_agent(
-                engine=engine, instance=inst, target_discard_count=1,
-                want_caption=False, max_turns=1, preckpt_enabled=preckpt_enabled,
-            )
-        except SelfCompressionFailed:
-            pass
-        return restore
-
-
-def test_restore_gated_on_saved_flag_not_toggle_alone():
-    """The gate is (preckpt_enabled AND _preckpt_saved_this_window), not preckpt_enabled alone.
-
-    A checkpoint can exist on disk from an EARLIER conversation state; firing restore on the toggle
-    would load that stale prefix (and load_state would register _last_manual_restore, suppressing the
-    .auto.bin auto-restore for 300 s). Only restore when THIS window actually wrote the checkpoint.
-    """
-    # Toggle ON, nothing saved this window → NO restore.
-    _drive_summarize(_summ_instance(saved_this_window=False), preckpt_enabled=True).assert_not_called()
-    # Toggle ON AND checkpoint saved this window → restore called exactly once.
-    _drive_summarize(_summ_instance(saved_this_window=True), preckpt_enabled=True).assert_called_once()
-    # Toggle OFF never restores regardless of the save flag (byte-identical OFF).
-    _drive_summarize(_summ_instance(saved_this_window=True), preckpt_enabled=False).assert_not_called()
-
-
-def test_compressor_fallback_does_not_restore():
-    """The Compressor-fallback path (SelfCompressionFailed → core falls through to
-    invoke_compression_agent) never touches the autoloader: no restore on an EARLY bail (before
-    the attempt), and no SECOND restore when a saved checkpoint's attempt raises (fallback)."""
-    # Early bail: cold context raises at the warm-view guard, before the restore point.
-    _drive_summarize(_summ_instance(saved_this_window=True, cold=True),
-                     preckpt_enabled=True).assert_not_called()
-    # Late bail: checkpoint saved, ephemeral turn raises. This mirrors test (a)'s positive case
-    # (same drive, same assert_called_once) but here it asserts the SPECIFIC invariant: the
-    # single PRE-TURN restore stands and the failure/fallback handling never adds a SECOND restore.
-    _drive_summarize(_summ_instance(saved_this_window=True),
-                     preckpt_enabled=True).assert_called_once()
 
 
 def test_restore_checkpoint_never_touches_state_label():

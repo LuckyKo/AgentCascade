@@ -1164,21 +1164,6 @@ def _self_compression_enabled(agent_pool) -> bool:
                         settings.SELF_COMPRESSION_ENABLED))
 
 
-def _compression_kv_precheckpoint_enabled(agent_pool) -> bool:
-    """Pool-safe live read of the COMPRESSION_KV_PRECHECKPOINT warm-prefix toggle.
-
-    Same double-getattr shape as _self_compression_enabled: a pool-less caller or one whose
-    settings lacks the field falls back to the module constant (off by default). Does NOT defeat a
-    MagicMock pool (whose auto-created children are truthy) — pass a real pool/settings. The value
-    is threaded into summarize_via_same_agent as `preckpt_enabled` so the same-agent path can
-    restore the warm L1ckp_<name> checkpoint before the ephemeral turn; the Compressor fallback
-    path never sees it (it never enters the same-agent branch).
-    """
-    _pool_settings = getattr(agent_pool, 'settings', None)
-    return bool(getattr(_pool_settings, 'compression_kv_precheckpoint',
-                        settings.COMPRESSION_KV_PRECHECKPOINT))
-
-
 def _maybe_unload_unused_mcp_tools(agent_pool, target_agent_name: str, summary_text) -> None:
     """Gate + best-effort wrapper around :func:`_unload_unused_mcp_tools` (L2-consolidation only).
 
@@ -1558,17 +1543,16 @@ def compress_context(
             generated_summary = None
             if engine is not None and not dry_run and _self_compression_enabled(agent_pool):
                 from agent_cascade.compression.self_compressor import (
-                    SelfCompressionFailed, summarize_via_same_agent)
+                    SelfCompressionFailed, summarize_self_compression)
                 _live_inst = agent_pool.get_instance(target_agent_name)
                 if _live_inst is not None:
                     try:
-                        generated_summary, generated_caption = summarize_via_same_agent(
+                        generated_summary, generated_caption = summarize_self_compression(
                             engine=engine,
                             instance=_live_inst,
-                            target_discard_count=target_discard_count,
                             want_caption=_want_caption,
                             max_turns=settings.SELF_COMPRESSION_MAX_TURNS,
-                            preckpt_enabled=_compression_kv_precheckpoint_enabled(agent_pool),
+                            compress_pct=int(round(fraction * 100)),
                         )
                     except SelfCompressionFailed as _sce:
                         logger.info(f"[SELF-COMP] '{target_agent_name}' falling back to Compressor: {_sce}")

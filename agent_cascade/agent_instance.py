@@ -1331,8 +1331,8 @@ class PoolSettings:
     # dedicated ``L1ckp_<instance>`` checkpoint at the compression warning threshold and restores
     # it before the same-agent self-compression turn so the prefix cache hits the warm prefix.
     # Default seeded from AGENT_CASCADE_COMPRESSION_KV_PRECHECKPOINT (False when unset); a UI
-    # change overrides it live and persists. Consumers read pool.settings live (engine/compression_exec.py,
-    # compression/core.py: _compression_kv_precheckpoint_enabled). When False, no save/restore at all.
+    # change overrides it live and persists. Consumers read pool.settings live
+    # (engine/compression_exec.py: _get_pool_setting). When False, no save/restore at all.
     # The L1ckp_ label does NOT match _cleanup_old_states' <instance>_ pattern and AC does no
     # cleanup here — the autoloader's eviction reaps old checkpoints; the file is kept for reuse.
     compression_kv_precheckpoint: bool = COMPRESSION_KV_PRECHECKPOINT

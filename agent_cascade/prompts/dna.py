@@ -236,7 +236,9 @@ COMPRESSION_PROMPT = (
 # prefix-cache hit depends on. So this prompt points at the conversation already in context and
 # carries no history block. The summarization rules mirror COMPRESSION_PROMPT (keep them in sync).
 SELF_COMPRESS_PROMPT = (
-    'Summarize the ENTIRE conversation already in your context.\n'
+    'Summarize the conversation already in your context.\n'
+    'Summarize the earliest ~{compress_pct}% of it; the most recent messages are kept verbatim '
+    'after your summary, so concentrate on the older history and do not restate the latest turns.\n'
     'Focus strictly on key decisions, important facts, established context, and the current state of tasks.\n'
     'CRITICAL RULES:\n'
     '1. Output ONLY the summary — no intro/outro remarks, no meta-commentary, no thinking process.\n'
