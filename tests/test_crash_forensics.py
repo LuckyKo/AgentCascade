@@ -423,3 +423,116 @@ class TestHeartbeatLastState:
         raw = self._wait_for_heartbeat(forensic_path)
         assert '[FOR] HEARTBEAT' in raw, 'heartbeat must still run without a valid descriptor'
         assert 'state=' not in raw, 'a cleared descriptor must not emit a state field'
+
+
+class TestCompressRssBracket:
+
+    def test_bracket_writes_uppercase_marker_with_rss(self, forensic_path):
+        """compress_rss_bracket('llm_call') writes '[FOR] COMPRESS_LLM_CALL' to the
+        forensic file; rss_kb is present when psutil is available (assert the marker,
+        not the value — psutil may be absent on a runner)."""
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        cf.compress_rss_bracket('llm_call')
+        raw = forensic_path.read_text(encoding='utf-8')
+        assert '[FOR] COMPRESS_LLM_CALL' in raw, 'uppercase COMPRESS_<TAG> marker must land'
+        # rss_kb field only present when psutil is importable; assert it gracefully.
+        import agent_cascade.crash_forensics as _cfm
+        if _cfm._current_rss_kb() is not None:
+            assert 'rss_kb=' in raw, 'rss_kb field must appear when psutil is available'
+
+    def test_bracket_is_guarded_never_raises(self, forensic_path):
+        """A non-string tag is upper-cased defensively and a write failure is
+        swallowed: compress_rss_bracket never raises (capture-only contract)."""
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        cf.compress_rss_bracket(None)   # uppercases 'None' -> COMPRESS_NONE
+        raw = forensic_path.read_text(encoding='utf-8')
+        assert '[FOR] COMPRESS_NONE' in raw
+
+
+class TestCompressRssSampler:
+
+    def _wait_for_heartbeat(self, forensic_path, timeout=3.0):
+        deadline = time.time() + timeout
+        raw = ''
+        while time.time() < deadline:
+            try:
+                raw = forensic_path.read_text(encoding='utf-8')
+            except OSError:
+                raw = ''
+            if '[FOR] HEARTBEAT' in raw:
+                return raw
+            time.sleep(0.02)
+        return raw
+
+    def test_start_idempotent_single_daemon(self, forensic_path):
+        """start_compress_sampler() is idempotent: second call spawns no new thread
+        and the sampler thread is a daemon."""
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        cf.start_compress_sampler()
+        first = cf._COMPRESS_SAMPLER_THREAD
+        assert cf._COMPRESS_SAMPLER_STARTED is True
+        assert first is not None and first.daemon is True, 'sampler thread must be a daemon'
+        cf.start_compress_sampler()                 # idempotent no-op
+        assert cf._COMPRESS_SAMPLER_THREAD is first, 'second start must not spawn a new thread'
+        cf.stop_compress_sampler()
+
+    def test_stop_stops_sampling_and_is_idempotent(self, forensic_path):
+        """After stop_compress_sampler() the sampler stops emitting HEARTBEAT lines
+        (a bounded quiet window, longer than the 1 s interval, proves it — no new
+        lines appear), and a second stop is a harmless no-op."""
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+
+        def _hb_count():
+            try:
+                return forensic_path.read_text(encoding='utf-8').count('[FOR] HEARTBEAT')
+            except OSError:
+                return 0
+
+        cf.start_compress_sampler()
+        self._wait_for_heartbeat(forensic_path)        # wait for the first tick to land
+        cf.stop_compress_sampler()
+        assert cf._COMPRESS_SAMPLER_STARTED is False
+        assert cf._COMPRESS_SAMPLER_THREAD is None
+        assert cf._COMPRESS_SAMPLER_STOP is None
+        after_stop = _hb_count()
+        # Second stop when not running must be a no-op and never raise.
+        cf.stop_compress_sampler()
+        # Bounded quiet window: sleep past one 1 s tick; no further sampler lines.
+        time.sleep(1.2)
+        assert _hb_count() == after_stop, \
+            'no HEARTBEAT lines must be written after stop_compress_sampler()'
+
+    def test_sampler_writes_heartbeat_while_running(self, forensic_path):
+        """While running the sampler emits HEARTBEAT lines (same loop body as the
+        main heartbeat); a state descriptor set makes them carry it."""
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        cf.set_state_descriptor(lambda: 'restore=- compress=llm_call')
+        cf.start_compress_sampler()
+        try:
+            raw = self._wait_for_heartbeat(forensic_path)
+            assert '[FOR] HEARTBEAT' in raw
+            assert 'state=restore=- compress=llm_call' in raw
+        finally:
+            cf.stop_compress_sampler()
+
+
+class TestCompressForensicsKillSwitch:
+
+    def test_kill_switch_disables_bracket_and_sampler(self, forensic_path, monkeypatch):
+        """With CRASH_FORENSICS == 0, compress_rss_bracket writes nothing and
+        start_compress_sampler spawns no thread (mirror of the install() kill switch).
+
+        install() runs FIRST (default switch ON) so the handle points at the tmp
+        file, THEN the switch is flipped to 0 — otherwise a regressed guard would
+        open the default production log instead of tmp and the absence assert would
+        pass vacuously."""
+        from agent_cascade import settings
+        assert cf.install(log_path=forensic_path, install_native=False) is True
+        monkeypatch.setattr(settings, 'CRASH_FORENSICS', 0, raising=False)
+        cf.compress_rss_bracket('llm_call')
+        cf.start_compress_sampler()
+        assert cf._COMPRESS_SAMPLER_STARTED is False, 'no sampler start under the kill switch'
+        assert cf._COMPRESS_SAMPLER_THREAD is None, 'no sampler thread under the kill switch'
+        raw = forensic_path.read_text(encoding='utf-8')
+        assert '[FOR] COMPRESS_LLM_CALL' not in raw, \
+            'no bracket line must reach the file under the kill switch'

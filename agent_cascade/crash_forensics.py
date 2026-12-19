@@ -84,6 +84,12 @@ _STATE_DESCRIPTOR = None         # zero-arg callable -> short state string, or N
 _HEARTBEAT_STARTED = False       # idempotency guard for start_heartbeat()
 _HEARTBEAT_THREAD = None         # strong ref so the daemon thread is not GC'd mid-life
 _HEARTBEAT_STOP = None           # threading.Event gating the current heartbeat loop
+# BUG_0353 §6.3 compression-scoped RSS sampler: a second 1 s daemon thread, active
+# only while a /compress is in flight, reusing the heartbeat loop body. Managed by
+# set_compress_phase (None <-> phase transitions); mirrors the heartbeat globals.
+_COMPRESS_SAMPLER_STARTED = False  # idempotency guard for start_compress_sampler()
+_COMPRESS_SAMPLER_THREAD = None    # strong ref so the 1 s sampler daemon is not GC'd
+_COMPRESS_SAMPLER_STOP = None      # threading.Event gating the current sampler loop
 
 
 # Default log name + directory resolver (mirrors log.py logs-dir resolver).
@@ -412,12 +418,8 @@ def install(log_name: str = _DEFAULT_LOG_NAME, log_path=None, install_native: bo
     global _PREV_THREADING_HOOK, _THREADING_HOOK_INSTALLED
     try:
         # Kill switch: 0 disables the whole layer (server runs with no capture).
-        try:
-            from agent_cascade import settings
-            if int(getattr(settings, 'CRASH_FORENSICS', 1)) == 0:
-                return False
-        except Exception:
-            pass
+        if _forensics_disabled():
+            return False
         with _LOG_LOCK:
             if _INSTALLED:
                 return True
@@ -612,6 +614,90 @@ def start_heartbeat(interval_s: float = 5.0) -> None:
         pass
 
 
+def _forensics_disabled() -> bool:
+    """True when the CRASH_FORENSICS kill switch is 0 (mirror of install()). Never raises."""
+    try:
+        from agent_cascade import settings
+        return int(getattr(settings, 'CRASH_FORENSICS', 1)) == 0
+    except Exception:
+        return False
+
+
+def compress_rss_bracket(tag) -> None:
+    """Emit one ``[FOR] COMPRESS_<TAG> rss_kb=…`` bracket line (BUG_0353 §6.2).
+
+    A capture-only per-phase RSS reading at each compression boundary, so the 5 s
+    heartbeat ambiguity becomes per-phase RSS deltas. Uppercases ``tag``; omits
+    the rss_kb field gracefully if psutil is unavailable. Honors the kill switch.
+    Never raises (all work is inside ``_write_line`` / guards).
+    """
+    try:
+        if _forensics_disabled():
+            return
+        tag_str = str(tag).upper()
+        _write_line(_format_line('COMPRESS_' + tag_str, {'rss_kb': _current_rss_kb()}))
+    except Exception:
+        pass
+
+
+def start_compress_sampler() -> None:
+    """Start a DAEMON 1 s RSS sampler (BUG_0353 §6.3), active only during /compress.
+
+    Reuses the existing ``_heartbeat_loop`` body (same descriptor-read +
+    ``_format_line`` + ``_write_line`` path) at a 1.0 s interval, so sampled lines
+    carry ``state=… compress=<phase>`` once the descriptor is extended. Idempotent:
+    a second call is a no-op. The compression phase marker (see
+    ``agent_cascade.compression.forensics.set_compress_phase``) drives start/stop,
+    bounding the extra lines to the compression window. Honors the kill switch.
+    Never raises: any handle/threading failure is swallowed.
+    """
+    global _COMPRESS_SAMPLER_STARTED, _COMPRESS_SAMPLER_THREAD, _COMPRESS_SAMPLER_STOP
+    try:
+        if _forensics_disabled():
+            return
+        with _LOG_LOCK:
+            if _COMPRESS_SAMPLER_STARTED:
+                return
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=_heartbeat_loop, args=(stop, 1.0),
+                name='crash_forensics_compress_sampler', daemon=True)
+            _COMPRESS_SAMPLER_STOP = stop
+            thread.start()
+            _COMPRESS_SAMPLER_THREAD = thread
+            _COMPRESS_SAMPLER_STARTED = True
+    except Exception:
+        pass
+
+
+def stop_compress_sampler() -> None:
+    """Stop the 1 s RSS sampler (no-op when not running). Bounded join so it can
+    never hang the caller. Clears the sampler globals so a later compression can
+    restart it. Never raises."""
+    global _COMPRESS_SAMPLER_STARTED, _COMPRESS_SAMPLER_THREAD, _COMPRESS_SAMPLER_STOP
+    try:
+        # Signal stop OUTSIDE the forensic lock (same no-deadlock reasoning as the
+        # heartbeat teardown) so the sampler's handle writes never race our cleanup.
+        with _LOG_LOCK:
+            stop = _COMPRESS_SAMPLER_STOP
+            thread = _COMPRESS_SAMPLER_THREAD
+            _COMPRESS_SAMPLER_STOP = None
+            _COMPRESS_SAMPLER_THREAD = None
+            _COMPRESS_SAMPLER_STARTED = False
+        if stop is not None:
+            try:
+                stop.set()
+            except Exception:
+                pass
+        if thread is not None:
+            try:
+                thread.join(timeout=1.0)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def _atexit_marker() -> None:
     try:
         _write_line(_format_line('PROCESS_EXIT', {}))
@@ -627,6 +713,7 @@ def _reset_state() -> None:
     global _PREV_THREADING_HOOK, _THREADING_HOOK_INSTALLED
     global _NATIVE_FILTER_REF, _NATIVE_FILTER_RAW, _NATIVE_FILTER_INSTALLED, _NATIVE_FILTER_IS_REAL
     global _STATE_DESCRIPTOR, _HEARTBEAT_STARTED, _HEARTBEAT_THREAD, _HEARTBEAT_STOP
+    global _COMPRESS_SAMPLER_STARTED, _COMPRESS_SAMPLER_THREAD, _COMPRESS_SAMPLER_STOP
     # Stop the BUG_0353 heartbeat OUTSIDE the forensic lock first and wait (bounded)
     # for the tick loop to exit, so no heartbeat write races with — or reopens — the
     # handle we are about to close (Windows file-in-use). The loop's stop-check and
@@ -644,10 +731,27 @@ def _reset_state() -> None:
             thread.join(timeout=1.0)
         except Exception:
             pass
+    # Same teardown for the compression RSS sampler (shares the heartbeat loop body,
+    # so its writes can reopen the handle too) before we close anything.
+    sampler_stop = _COMPRESS_SAMPLER_STOP
+    sampler_thread = _COMPRESS_SAMPLER_THREAD
+    if sampler_stop is not None:
+        try:
+            sampler_stop.set()
+        except Exception:
+            pass
+    if sampler_thread is not None:
+        try:
+            sampler_thread.join(timeout=1.0)
+        except Exception:
+            pass
     with _LOG_LOCK:
         _HEARTBEAT_STARTED = False
         _HEARTBEAT_THREAD = None
         _HEARTBEAT_STOP = None
+        _COMPRESS_SAMPLER_STARTED = False
+        _COMPRESS_SAMPLER_THREAD = None
+        _COMPRESS_SAMPLER_STOP = None
         _STATE_DESCRIPTOR = None
         # Detach faulthandler from our fd BEFORE closing it: otherwise faulthandler
         # writes to a closed descriptor at worker exit (xdist 'Not properly terminated').

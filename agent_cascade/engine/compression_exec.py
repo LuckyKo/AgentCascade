@@ -18,6 +18,7 @@ from typing import List, Optional, Tuple
 
 from agent_cascade.agent_instance import AgentInstance
 from agent_cascade.compression.helpers import compute_discard_count, rebuild_working_set
+from agent_cascade.compression.forensics import compress_phase
 from agent_cascade.engine.helpers import _invalidate_token_cache
 from agent_cascade.exceptions import ContextWindowExceeded
 from agent_cascade.llm.schema import USER, Message
@@ -472,6 +473,16 @@ class CompressionExecMixin:
         response.clear()
 
 
+    # BUG_0353 capture-only phase marker. CAVEAT for forensic triage: this method is
+    # the shared rebuild primitive, so ``compress=rebuild_enter`` and the
+    # COMPRESS_REBUILD_ENTER bracket also fire on NON-compression rebuilds (truncation
+    # auto-continue rollback, loop-detection rollback, pool recovery). A real /compress
+    # rebuild runs sequentially AFTER compress_context returns (not nested under
+    # compress_enter), so this site is the only capture point for the rebuild phase —
+    # removing it would lose §6.2's REBUILD_ENTER bracket. Treat a lone rebuild_enter
+    # bracket as "a working-set rebuild happened," corroborate against compress_enter /
+    # the LLM-call bracket before attributing it to /compress.
+    @compress_phase('rebuild_enter')
     def _rebuild_working_set(
         self, messages: List[Message], llm_messages: List[Message], inst_name: str
     ):

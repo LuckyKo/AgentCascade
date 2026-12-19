@@ -425,6 +425,16 @@ if __name__ == '__main__':
         def _state_descriptor():
             label = _state_ops.current_restore_label()
             desc = ('restore=' + label) if label else 'restore=-'
+            # BUG_0353: append the in-flight /compress phase only when one is active,
+            # so idle heartbeats stay byte-identical. Lazy, guarded import — a
+            # forensics failure must never affect the descriptor or the heartbeat.
+            try:
+                from agent_cascade.compression.forensics import current_compress_phase
+                phase = current_compress_phase()
+                if phase:
+                    desc += ' compress=' + phase
+            except Exception:
+                pass
             try:
                 pool = globals().get('agent_pool')
                 if pool is not None:

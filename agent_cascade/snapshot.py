@@ -58,6 +58,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotation-only
     from agent_cascade.session_file import SessionFile
 
 from agent_cascade import settings
+from agent_cascade.compression.forensics import compress_phase
 
 logger = _AppLoggerProxy()
 
@@ -1479,6 +1480,7 @@ def find_birth_ts_for_log(pool, log_path) -> Optional[str]:
     return best_ts
 
 
+@compress_phase('swap_enter')
 def retire_snapshots_for_log(pool, log_path) -> int:
     """Clear the embedded ``stack_state`` of every stack whose captured log matches ``log_path``.
 

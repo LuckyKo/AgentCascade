@@ -16,6 +16,7 @@ from agent_cascade.agent_instance import AgentState
 # Import shared broadcast helper (replaces duplicated inline broadcast loops)
 from agent_cascade.api_integration import broadcast_stream_update
 from agent_cascade.compression.helpers import _effective_review_retries, _is_transient_compression_miss, format_marker_timestamp
+from agent_cascade.compression.forensics import compress_phase
 from agent_cascade.exceptions import AgentTerminatedError
 from agent_cascade.llm.schema import ASSISTANT
 from agent_cascade.prompts.dna import (COMPACTION_REVIEWER_PROMPT, COMPRESSION_END_MARKER, COMPRESSION_PROMPT,
@@ -676,6 +677,7 @@ def _ensure_compressor_loaded(agent_pool) -> None:
         raise RuntimeError('Compressor is None after loading')
 
 
+@compress_phase('llm_call')
 def invoke_compression_agent(
     agent_pool: Any,
     target_messages: List[Any],

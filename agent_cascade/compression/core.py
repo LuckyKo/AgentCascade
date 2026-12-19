@@ -9,6 +9,7 @@ import threading
 import time
 
 from agent_cascade.compression.agent_invoker import invoke_compression_agent
+from agent_cascade.compression.forensics import compress_phase
 from agent_cascade.compression.helpers import (_effective_review_retries,
                                                _is_transient_compression_miss,
                                                _refine_tool_call_boundary,
@@ -1178,6 +1179,7 @@ def _maybe_unload_unused_mcp_tools(agent_pool, target_agent_name: str, summary_t
         logger.debug(f"[UNLOAD] post-consolidation unload failed for '{target_agent_name}': {e}")
 
 
+@compress_phase('compress_enter')
 def compress_context(
         agent_pool,
         target_agent_name: str,  # Which agent's context to compress
