@@ -1146,8 +1146,10 @@ class TestKillProcessTreeExpectRootExited:
                               side_effect=[[2000], []]):
                 tracker._kill_process_tree(proc, 'test_agent', 1, expect_root_exited=True)
 
-            # Not early-returned despite a dead root: descendant discovery ran.
-            mock_desc.assert_called_once_with(1000)
+            # Not early-returned despite a dead root: descendant discovery ran, and it
+            # stops at the protected boundary (exclude_pids = never-kill set; here only
+            # our own PID, since the empty ppid map yields no ancestors).
+            mock_desc.assert_called_once_with(1000, exclude_pids={os.getpid()})
 
         # Root is dead → no tree taskkill (/T) on the wrapper PID.
         root_tree_kills = [c for c in taskkill_calls if c[-1] == '1000' and '/T' in c]
