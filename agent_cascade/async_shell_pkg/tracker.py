@@ -17,7 +17,7 @@ import subprocess
 import threading
 import time
 import weakref
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from agent_cascade.async_shell_pkg import constants
 # Bare-name timing constants (never patched by tests). KILL_WAIT_TIMEOUT is deliberately
@@ -1271,7 +1271,8 @@ class AsyncShellTracker:
             AsyncShellTracker._kill_viewer_now(viewer)
 
     # ────────────────────────────────────────────────────────────────
-    def _get_windows_descendant_pids(self, parent_pid: int) -> List[int]:
+    def _get_windows_descendant_pids(self, parent_pid: int,
+                                     exclude_pids: Optional[Iterable[int]] = None) -> List[int]:
         """Get all descendant PIDs of a process on Windows using WMI via PowerShell.
 
         Uses Get-CimInstance Win32_Process to get PID/PPID mapping for all processes,
@@ -1280,6 +1281,9 @@ class AsyncShellTracker:
 
         Args:
             parent_pid: The root PID whose descendants to find.
+            exclude_pids: Optional PIDs at which to stop the walk. A child in this set is
+                neither collected nor descended into, so the protected subtree beneath it
+                is never enumerated. Omit (or pass an empty iterable) for the full walk.
 
         Returns:
             List of descendant PIDs (children, grandchildren, etc.), excluding parent itself.
@@ -1314,6 +1318,10 @@ class AsyncShellTracker:
                 except (ValueError, IndexError):
                     continue
 
+            # Normalize the never-kill boundary once for O(1) membership checks.
+            # An empty iterable is treated as "no exclusions" (None).
+            excluded = set(exclude_pids) if exclude_pids else None
+
             # Recursively collect descendants starting from parent_pid
             # Use visited set to prevent infinite loops from process tree cycles
             descendants: List[int] = []
@@ -1326,6 +1334,10 @@ class AsyncShellTracker:
                 visited.add(current)
                 for child in ppid_to_children.get(current, []):
                     if child != parent_pid and child not in visited:  # Exclude root + prevent duplicates
+                        if excluded is not None and child in excluded:
+                            # Protected PID boundary: neither collect it nor descend
+                            # into its subtree, so collateral kills are impossible.
+                            continue
                         descendants.append(child)
                         to_visit.append(child)
 
@@ -1572,8 +1584,11 @@ class AsyncShellTracker:
             protected_pids = build_protected_kill_pids(
                 pid, self._get_windows_ppid_map().get) - {pid}
 
-            # Capture descendant PIDs before killing to verify later
-            descendant_pids = [p for p in self._get_windows_descendant_pids(pid)
+            # Capture descendant PIDs before killing to verify later. The walk
+            # stops at the protected boundary (exclude_pids) so it never descends
+            # through the server/ancestry; the output filter is defense-in-depth.
+            descendant_pids = [p for p in self._get_windows_descendant_pids(
+                pid, exclude_pids=protected_pids)
                                if p not in protected_pids]
             all_target_pids = [pid] + descendant_pids
             if descendant_pids:
