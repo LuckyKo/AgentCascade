@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from agent_cascade.agent_identity import get_display_name
-from agent_cascade.agent_instance import AgentInstance
+from agent_cascade.agent_instance import AgentInstance, is_quick_job_instance
 from agent_cascade.agent_pool import AgentPool
 from agent_cascade.api_integration_pkg.state_builder import _apply_ui_config
 from agent_cascade.exceptions import AgentTerminatedError
@@ -125,6 +125,12 @@ def create_main_agent_instance(
     # already live; every downstream key/log must use the canonical identity, not
     # the proposed display name.
     instance_name = instance.instance_name
+
+    # ── Mark the session root ──
+    # The session main is the ONLY instance exempt from idle dismissal. Quick jobs are
+    # minted through this same helper (also parentless) but must stay reappable, so they
+    # keep is_root=False.
+    instance.is_root = not is_quick_job_instance(instance_name)
 
     # ── BUG_0568: preserve a caller-authored base on a fresh root/job ──
     # A caller's explicit prompt is ALWAYS bespoke (kept verbatim as the head). A class soul is

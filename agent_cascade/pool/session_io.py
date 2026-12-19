@@ -22,7 +22,7 @@ from agent_cascade.prompts.dna import COMPRESSION_MARKER
 from agent_cascade.settings import DEFAULT_WORKSPACE
 from agent_cascade.shared_init import maybe_check_stale_tool_modules
 
-from ..agent_instance import AgentInstance
+from ..agent_instance import AgentInstance, is_quick_job_instance
 
 
 def _rederive_discovered_mcp_tools(messages, unloaded_out: 'list | None' = None,
@@ -899,6 +899,9 @@ class SessionIOMixin:
             compression_summary=None,
             latest_marker_index=-1,
         )
+        # A top-level resumed main is the session root; quick-job personas (also parentless)
+        # keep is_root=False so they remain reappable.
+        new_inst.is_root = not is_quick_job_instance(instance_name)
         self.instances[instance_name] = new_inst
         _known = getattr(self, '_known_instance_names', None)
         if _known is not None:

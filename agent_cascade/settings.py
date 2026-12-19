@@ -452,6 +452,13 @@ COMPRESSOR_WARM_NAME: str = os.getenv('AGENT_CASCADE_COMPRESSOR_WARM_NAME', 'Com
 # (tool-less, max_turns=1), and a distinct claim keeps a held summarizer from blocking a review.
 COMPRESSOR_REVIEWER_WARM_NAME: str = os.getenv(
     'AGENT_CASCADE_COMPRESSOR_REVIEWER_WARM_NAME', 'CompressorReviewer_warm')
+# The single source of truth for the fixed warm-reuse instance names. Idle-dismissal
+# (pool/idle_manager.py) and boot-restore warm-agent reset (snapshot.py) both key on this
+# frozenset instead of re-listing the four constants, so a new warm name is defined once.
+WARM_REUSE_INSTANCE_NAMES: frozenset[str] = frozenset({
+    SECURITY_REUSE_APPROVAL_NAME, SECURITY_REUSE_SKILL_ADVISOR_NAME,
+    COMPRESSOR_WARM_NAME, COMPRESSOR_REVIEWER_WARM_NAME,
+})
 # Insurance cap (defense-in-depth): N > 0 retires + re-seeds the warm instances after N
 # successful reuses. Default 0 = off, matching Security's uncapped warm behavior. Revisit only
 # if telemetry shows a prompt-DNA drift signal (start at N=100 then).
@@ -834,6 +841,13 @@ AGENT_IDLE_TIMEOUT: float = float(os.getenv('AGENT_CASCADE_IDLE_TIMEOUT',
                                             1600.0))  # Auto-dismiss regular agents after X seconds inactivity
 SYSTEM_AGENT_IDLE_TIMEOUT: float = float(os.getenv('AGENT_CASCADE_SYSTEM_AGENT_IDLE_TIMEOUT',
                                                     300.0))  # Auto-dismiss Compressor/Security after X seconds inactivity (5 min)
+# Warm-reuse system agents (Security guard/advisor, warm Compressor/reviewer) get their OWN,
+# deliberately long idle-dismiss window so the byte-identical prompt/KV prefix stays hot across a
+# practical gap of back-to-back work, then the idle reaper finally reclaims one that has been
+# genuinely idle the whole time (they used to be exempt forever, which leaked one zombie per warm
+# name per server lifetime). Units: seconds. Default 3600.0 (60 min) — well above both
+# AGENT_IDLE_TIMEOUT and SYSTEM_AGENT_IDLE_TIMEOUT. 0 = off (never auto-dismiss).
+WARM_AGENT_IDLE_TIMEOUT: float = float(os.getenv('AGENT_CASCADE_WARM_AGENT_IDLE_TIMEOUT', 3600.0))
 AGENT_IDLE_CHECK_INTERVAL: float = float(os.getenv('AGENT_CASCADE_IDLE_CHECK_INTERVAL', 60.0))  # Check every N seconds
 # Holder-side dead-man's-switch window: a conc=0 slot holder with NO turn-progress
 # (last_activity) for >= this many seconds while NOT in a legitimately-bounded operation

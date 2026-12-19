@@ -22,6 +22,8 @@ import pytest
 
 from agent_cascade import snapshot
 from agent_cascade.agent_instance import AgentState
+from agent_cascade.llm.schema import Message, SYSTEM, USER
+from agent_cascade.settings import WARM_REUSE_INSTANCE_NAMES
 from agent_cascade.snapshot import (
     CURRENT_SCHEMA_VERSION,
     capture_fleet_snapshot,
@@ -768,3 +770,130 @@ class TestLoadedKvSet:
         assert reloaded.instances['coder_B'].kv is None
         assert reloaded.instances['Maine_20261115_143022'].kv is None
         assert reloaded.instances['coder_C'].kv is not None  # the loaded leaf keeps its KV
+
+
+# ── root_instance tag + is_root restore (BUG_0645) ──────────────────────────
+
+def test_envelope_roundtrip_preserves_root_instance():
+    env = snapshot.SnapshotEnvelope(
+        snapshot_id='s1', stack_id='st', created_at=1.0, trigger='t', root_instance='Main')
+    assert snapshot.SnapshotEnvelope.from_dict(env.to_dict()).root_instance == 'Main'
+
+
+def test_envelope_legacy_payload_without_root_instance_defaults_none():
+    """A pre-root_instance snapshot must still load (backward-compatible schema)."""
+    d = snapshot.SnapshotEnvelope(
+        snapshot_id='s1', stack_id='st', created_at=1.0, trigger='t').to_dict()
+    assert d.pop('root_instance', None) is None  # field was emitted
+    assert snapshot.SnapshotEnvelope.from_dict(d).root_instance is None
+
+
+def test_capture_root_name_prefers_is_root_marker():
+    from types import SimpleNamespace as NS
+    insts = {
+        'Compressor_warm': NS(is_root=False, parent_instance=None),
+        'Main': NS(is_root=True, parent_instance=None),
+    }
+    # Both parentless; the is_root tag wins over the first-parentless heuristic.
+    assert snapshot._capture_root_name(insts) == 'Main'
+
+
+def test_capture_root_name_falls_back_to_parentless_when_untagged():
+    from types import SimpleNamespace as NS
+    insts = {'Compressor_warm': NS(is_root=False, parent_instance=None)}
+    assert snapshot._capture_root_name(insts) == 'Compressor_warm'
+
+
+def test_restore_is_root_honors_tag():
+    from types import SimpleNamespace as NS
+    assert snapshot._restore_is_root('Main', 'Main', NS(parent_instance='Main')) is True
+    assert snapshot._restore_is_root('Main', 'Child', NS(parent_instance='Main')) is False
+
+
+def test_restore_is_root_legacy_derivation_skips_warm_and_quick():
+    """No tag (legacy snapshot): the ONE parentless non-warm non-quick instance is the root;
+    parentless warm/quick zombies must not be promoted."""
+    from types import SimpleNamespace as NS
+    from agent_cascade.settings import COMPRESSOR_WARM_NAME
+    assert snapshot._restore_is_root(None, COMPRESSOR_WARM_NAME, NS(parent_instance=None)) is False
+    assert snapshot._restore_is_root(None, 'job-quick_x', NS(parent_instance=None)) is False
+    assert snapshot._restore_is_root(None, 'Main', NS(parent_instance=None)) is True
+
+
+# ── Boot-restore warm-agent reset (BUG_0645 / BUG_0646) ──────────────────────────
+
+def _dirty_warm_inst(name):
+    """An instance double left DIRTY after a snapshot restore: RUNNING, a non-clean
+    conversation head ([system, user]), a live slot permit, and an unfrozen system
+    prompt — exactly the shape that fails the warm reuse gates and that
+    _reset_restored_warm_system_agents must clean up. Uses SimpleNamespace (not
+    MagicMock) so the guard reads its explicit fields; rebuild_conversation mirrors
+    AgentInstance's contract (replace self.conversation with the new list)."""
+    inst = SimpleNamespace(
+        instance_name=name,
+        state=AgentState.RUNNING,
+        conversation=[
+            Message(role=SYSTEM, content='sys'),
+            Message(role=USER, content='do the thing'),
+        ],
+        is_root=False,
+        is_terminated=False,
+        _system_prompt_frozen=False,
+        _slot_key='live-slot-key',
+        _slot_release=object(),
+        _state_lock=threading.RLock(),
+    )
+    inst.rebuild_conversation = lambda msgs: setattr(inst, 'conversation', list(msgs))
+    return inst
+
+
+class _ResetPool:
+    """Pool surface _reset_restored_warm_system_agents reads: instances + terminated check."""
+
+    def __init__(self):
+        self.instances = {}
+        self.terminated_instances = set()
+
+    def is_instance_terminated(self, name):
+        return name in self.terminated_instances
+
+
+class TestResetRestoredWarmSystemAgents:
+    """A restored warm-reuse system agent must be reset to the clean reusable shape so the
+    warm reuse gates pass; ordinary and terminated instances are left verbatim."""
+
+    @pytest.mark.parametrize('warm_name', sorted(WARM_REUSE_INSTANCE_NAMES))
+    def test_dirty_warm_agent_reset_others_untouched(self, warm_name):
+        warm = _dirty_warm_inst(warm_name)
+        # An ordinary, non-warm name: also dirty, but must be skipped by the warm-name gate.
+        ordinary = _dirty_warm_inst('Main')
+        # A second warm name, terminated via the pool's registry: also must be left alone.
+        terminated_warm = _dirty_warm_inst(
+            next(w for w in WARM_REUSE_INSTANCE_NAMES if w != warm_name))
+        pool = _ResetPool()
+        pool.terminated_instances.add(terminated_warm.instance_name)
+        for inst in (warm, ordinary, terminated_warm):
+            pool.instances[inst.instance_name] = inst
+
+        sys_head = warm.conversation[0]
+        snapshot._reset_restored_warm_system_agents(pool)
+
+        # Warm agent -> clean, reusable shape (state IDLE, system head only, frozen prompt,
+        # slot permit cleared).
+        assert warm.state == AgentState.IDLE
+        assert warm.conversation == [sys_head]
+        assert warm._system_prompt_frozen is True
+        assert warm._slot_key is None
+        assert warm._slot_release is None
+
+        # Ordinary (non-warm) instance kept verbatim.
+        assert ordinary.state == AgentState.RUNNING
+        assert len(ordinary.conversation) == 2
+        assert ordinary._system_prompt_frozen is False
+        assert ordinary._slot_key == 'live-slot-key'
+
+        # Terminated warm agent kept verbatim (pool is_instance_terminated gate).
+        assert terminated_warm.state == AgentState.RUNNING
+        assert len(terminated_warm.conversation) == 2
+        assert terminated_warm._system_prompt_frozen is False
+        assert terminated_warm._slot_key == 'live-slot-key'

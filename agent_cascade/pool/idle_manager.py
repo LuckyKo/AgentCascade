@@ -9,15 +9,10 @@ import time
 from typing import TYPE_CHECKING, Optional
 
 from agent_cascade.log import logger
-from agent_cascade.settings import (
-    COMPRESSOR_REVIEWER_WARM_NAME,
-    COMPRESSOR_WARM_NAME,
-    SECURITY_REUSE_APPROVAL_NAME,
-    SECURITY_REUSE_SKILL_ADVISOR_NAME,
-)
+from agent_cascade.settings import WARM_REUSE_INSTANCE_NAMES
 from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
 
-from ..agent_instance import AgentState, is_quick_job_instance
+from ..agent_instance import AgentState
 from ..slot_queue import _holder_activity_context
 
 # ── Holder-side dead-man's-switch: bounded-blocking-tool bounds (plan t220 §3.4, generalized t292) ──
@@ -150,9 +145,13 @@ class IdleManager:
     their conversations cleared and dismissal callbacks fired for real-time UI tab removal.
 
     Safety rules:
-    - Never dismisses the main orchestrator (parent_instance is None), except
-      quick-job instances (job-quick_*) which are also parentless but must be
-      idle-reaped (BUG_0505)
+    - Never dismisses the session root (the only instance with ``is_root=True``). is_root
+      is the authoritative non-dismissable marker, so — unlike a bare parent_instance-is-None
+      check — quick-job (job-quick_*) and warm-reuse instances, which are also minted
+      parentless, are NOT wrongly exempted (BUG_0505).
+    - Warm-reuse system agents get their own deliberately long but FINITE window
+      (``_idle_policy``) rather than a permanent exemption, so a genuinely idle one is
+      eventually reaped.
     - Never dismisses active agents (in active_stack)
     - Never dismisses halted agents (intentionally paused)
     """
@@ -242,17 +241,34 @@ class IdleManager:
             # Wait for next check interval (or until stop event fires)
             self._stop_event.wait(timeout=self.pool.settings.idle_check_interval)
 
+    def _idle_policy(self, instance_name: str, agent_class: str) -> tuple[float, str]:
+        """Effective idle-dismiss timeout (seconds) and a human label for one instance.
+
+        Single source of truth so _is_idle and _auto_dismiss never disagree on the
+        threshold. Warm-reuse system agents get their own, deliberately long window so
+        their byte-identical prompt/KV prefix stays hot across a practical gap before the
+        reaper reclaims a genuinely-idle one; they are ALSO system-class, so the warm check
+        must precede the system-agent check. 0 = off (never auto-dismiss), matching the
+        sibling timeout knobs.
+        """
+        s = self.pool.settings
+        if instance_name in WARM_REUSE_INSTANCE_NAMES:
+            return s.warm_agent_idle_timeout_seconds, f"warm system agent ({agent_class})"
+        if IdleManager._is_system_agent(agent_class):
+            return s.system_agent_idle_timeout_seconds, f"system agent ({agent_class})"
+        return s.idle_timeout_seconds, 'agent'
+
     def _is_idle(self, instance_name: str) -> bool:
         """Determine whether an agent is idle and eligible for auto-dismissal."""
         inst = self.pool.instances.get(instance_name)
         if not inst:
             return False
 
-        # Never dismiss the session's root orchestrator, but DO allow quick-job
-        # instances (job-quick_*) to be idle-dismissed (BUG_0505). Quick jobs are
-        # minted parentless (solo), so a bare parent_instance is None check wrongly
-        # protected them from idle reaping.
-        if inst.parent_instance is None and not is_quick_job_instance(instance_name):
+        # Only the session root is exempt from idle dismissal. is_root is the authoritative
+        # marker (set at creation in runner/session_io and by boot-restore from the snapshot's
+        # root_instance tag), so unlike a bare parent_instance-is-None check it does not wrongly
+        # protect quick-job or warm-reuse instances, which are also minted parentless (BUG_0505).
+        if getattr(inst, 'is_root', False):
             return False
 
         # Read state, last_activity, and agent_class under same lock for consistency (prevents TOCTOU race)
@@ -274,19 +290,11 @@ class IdleManager:
         if self.pool.is_instance_halted(instance_name):
             return False
 
-        # Warm-reuse instances are reserved for prefix-cache reuse; never reclaim them via
-        # idle-dismissal or every gap > SYSTEM_AGENT_IDLE_TIMEOUT forces a cold re-seed (BUG_0265).
-        # BUG_0330 adds the warm Compressor + warm compaction Reviewer (matched only when reuse
-        # is ON and they have been seeded).
-        if instance_name in (SECURITY_REUSE_APPROVAL_NAME, SECURITY_REUSE_SKILL_ADVISOR_NAME,
-                             COMPRESSOR_WARM_NAME, COMPRESSOR_REVIEWER_WARM_NAME):
-            return False
-
-        # Must have exceeded the idle timeout threshold
-        # System agents (Compressor, Security) use a separate timeout setting
+        # Must have exceeded the idle timeout threshold. The effective timeout and label come
+        # from _idle_policy so this and _auto_dismiss never disagree; warm-reuse names get their
+        # own (long) window there rather than being exempt forever.
         idle_secs = time.monotonic() - last_activity
-        is_system_agent = IdleManager._is_system_agent(agent_class)
-        effective_timeout = self.pool.settings.system_agent_idle_timeout_seconds if is_system_agent else self.pool.settings.idle_timeout_seconds
+        effective_timeout, _ = self._idle_policy(instance_name, agent_class)
 
         # 0 means "off" — never auto-dismiss; NaN/inf treated as always idle
         if effective_timeout == 0:
@@ -305,11 +313,9 @@ class IdleManager:
 
         idle_secs = time.monotonic() - inst.last_activity
 
-        # Determine which timeout threshold applies to this agent
-        is_system_agent = IdleManager._is_system_agent(inst.agent_class)
-        effective_timeout = self.pool.settings.system_agent_idle_timeout_seconds if is_system_agent else self.pool.settings.idle_timeout_seconds
-
-        agent_type_label = f"system agent ({inst.agent_class})" if is_system_agent else 'agent'
+        # Same policy source as _is_idle, so the logged threshold never disagrees with the
+        # decision that led us here.
+        effective_timeout, agent_type_label = self._idle_policy(instance_name, inst.agent_class)
         logger.info(f"[idle_checker] Auto-dismissing idle {agent_type_label} '{instance_name}' "
                     f"(idle for {idle_secs:.0f}s, threshold={effective_timeout:.0f}s)")
 
@@ -471,11 +477,11 @@ class IdleManager:
         """
         holder_name = ctx['holder_name']
 
-        # No `parent_instance is None` guard here (unlike _is_idle): a parent/orchestrator normally OWNS
+        # No `is_root` guard here (unlike _is_idle): a parent/orchestrator normally OWNS
         # instances rather than holding a conc=0 slot, so the holder registry rarely yields one. BUG_0433
         # exception: a ROOT CAN hold the conc=0 shared slot (e.g. a sync call_agent self-deadlock,
         # BUG_0430) — the holder pass collects it, and the act loop tags it with a recoverable reason
-        # when it is a root (parent_instance is None).
+        # when it is a root (is_root=True).
 
         # Only a live RUNNING holder can be wedged (IDLE/TERMINATED → terminate would be a no-op).
         if ctx.get('holder_state') != 'RUNNING':

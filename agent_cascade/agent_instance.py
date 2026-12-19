@@ -26,7 +26,7 @@ from agent_cascade.settings import (
     DEFAULT_AUTO_SKILL_MODE, DEFAULT_COMPRESSION_CONTEXT_RESERVE_TOKENS, DEFAULT_COMPRESSION_COOLDOWN_SECONDS,
     DEFAULT_COMPRESSION_MAX_ATTEMPTS, DEFAULT_COMPRESSION_PROACTIVE_THRESHOLD, DEFAULT_LOAD_SKILL_MODE,
     DEFAULT_MAX_TURNS, DEFAULT_TOKEN_BUDGET, DISMISS_THREAD_JOIN_TIMEOUT, EFFORT_LEVEL_DEFAULT, MAX_CLI_AGENT_CHILDREN, SAFE_MODE_AUTO_RAM_FLOOR_MB, SAFE_MODE_AUTO_VRAM_FLOOR_MB, SELF_COMPRESSION_ENABLED, SKILL_BANDIT_WEIGHT, SKILL_SELECTOR_MODE_KEYWORD, SOFT_TURN_LIMIT, STREAM_MAX_SILENCE_SECONDS,
-    STREAM_MAX_TOTAL_SECONDS, SYSTEM_AGENT_IDLE_TIMEOUT, TOOL_LOOP_DETECTION_ENABLED, TOOL_LOOP_SIM_THRESHOLD,
+    STREAM_MAX_TOTAL_SECONDS, SYSTEM_AGENT_IDLE_TIMEOUT, WARM_AGENT_IDLE_TIMEOUT, TOOL_LOOP_DETECTION_ENABLED, TOOL_LOOP_SIM_THRESHOLD,
     LOOP_EXACT_ROLLBACK_ENABLED, LOOP_FUZZY_WARNING_ENABLED, TOOL_LOOP_FUZZY_ROLLBACK_ENABLED,
     UNLOAD_UNUSED_TOOLS_POST_COMPRESSION)
 
@@ -337,6 +337,12 @@ class AgentInstance:
         default=False
     )  # True once a run() consumes its first turn; reset at each run() start so the first consumption counts as one user turn in telemetry
     parent_instance: Optional[str] = None  # Who called this agent (None for root/main)
+    # Authoritative "this is the session root" marker — the ONLY instance exempt from idle
+    # dismissal (pool/idle_manager.py). Unlike parent_instance, it does not wrongly catch the
+    # warm-reuse and quick-job instances, which are also minted parentless. Set True by
+    # create_main_agent_instance / session resume for the session main, and by boot-restore from
+    # the snapshot's root_instance tag; every child and warm agent keeps the False default.
+    is_root: bool = False
     # Cross-run delegation-tree id (BUG_0508): one hex token shared by every instance in a
     # single delegation tree, so the whole run is joinable with one key instead of walking
     # parent_instance chains. Minted ONCE at root creation and inherited VERBATIM by every
@@ -1106,6 +1112,11 @@ class PoolSettings:
 
     idle_timeout_seconds: float = AGENT_IDLE_TIMEOUT  # Auto-dismiss regular agents after this much inactivity
     system_agent_idle_timeout_seconds: float = SYSTEM_AGENT_IDLE_TIMEOUT  # Auto-dismiss Compressor/Security after this much inactivity
+    # Idle-dismiss window for warm-reuse system agents (Security guard/advisor, warm Compressor/
+    # reviewer) — their own long window so the cached prompt/KV prefix stays hot across a practical
+    # gap, then an idle one is reaped instead of living forever. Units: seconds. Default from
+    # WARM_AGENT_IDLE_TIMEOUT (3600s), deliberately longer than the two timeouts above. 0 = off.
+    warm_agent_idle_timeout_seconds: float = WARM_AGENT_IDLE_TIMEOUT
     idle_check_interval: float = AGENT_IDLE_CHECK_INTERVAL  # Check every N seconds
     # Holder-side dead-man's-switch window. 0 disables the watchdog.
     holder_dms_window_s: float = HOLDER_DMS_WINDOW_S

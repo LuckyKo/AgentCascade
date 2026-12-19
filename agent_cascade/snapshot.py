@@ -264,6 +264,10 @@ class SnapshotEnvelope:
     trigger: str
     instances: Dict[str, InstanceSnapshot] = field(default_factory=dict)
     pool_state: PoolStateSnapshot = field(default_factory=PoolStateSnapshot)
+    # Name of the true session root captured at snapshot time. Boot-restore uses it to mark
+    # exactly one instance non-dismissable; None for snapshots taken before this field existed,
+    # in which case restore falls back to deriving the root from the parentless graph.
+    root_instance: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -274,6 +278,7 @@ class SnapshotEnvelope:
             'trigger': self.trigger,
             'instances': {name: snap.to_dict() for name, snap in self.instances.items()},
             'pool_state': self.pool_state.to_dict(),
+            'root_instance': self.root_instance,
         }
 
     @classmethod
@@ -293,6 +298,7 @@ class SnapshotEnvelope:
             trigger=raw['trigger'],
             instances={name: InstanceSnapshot.from_dict(v) for name, v in instances_raw.items()},
             pool_state=PoolStateSnapshot.from_dict(raw['pool_state']),
+            root_instance=raw.get('root_instance'),
         )
 
 
@@ -1364,8 +1370,22 @@ def capture_fleet_snapshot(
         trigger=trigger,
         instances=inst_snapshots,
         pool_state=pool_state,
+        root_instance=_capture_root_name(instances),
     )
     return envelope
+
+
+def _capture_root_name(instances: Dict[str, Any]) -> str:
+    """Name of the true session root at capture time.
+
+    Prefers the authoritative ``is_root`` marker; falls back to the legacy best-effort
+    ``_root_instance_name`` (first parentless instance) when nothing is tagged, so snapshots
+    of fleets minted before is_root existed still record a sensible root.
+    """
+    for name, inst in instances.items():
+        if getattr(inst, 'is_root', False):
+            return name
+    return _root_instance_name(instances)
 
 
 def _root_instance_name(instances: Dict[str, Any]) -> str:
@@ -1514,6 +1534,57 @@ def retire_snapshots_for_log(pool, log_path) -> int:
         logger.info('[STACK_SWAP] retired %d stack_state(s) invalidated by log rewrite %s',
                     retired, log_path)
     return retired
+
+
+def _restore_is_root(tagged_root: Optional[str], name: str, inst) -> bool:
+    """Whether a restored instance is the session root.
+
+    Honors the snapshot's authoritative ``root_instance`` tag when present. For legacy
+    snapshots with no tag, derive the single non-dismissable root the old way (the one
+    parentless instance that is neither a quick job nor a warm-reuse name), so old behavior
+    is preserved rather than wrongly tagging a warm/quick zombie as root.
+    """
+    from agent_cascade.agent_instance import is_quick_job_instance
+
+    if tagged_root is not None:
+        return name == tagged_root
+    return (not inst.parent_instance
+            and not is_quick_job_instance(name)
+            and name not in settings.WARM_REUSE_INSTANCE_NAMES)
+
+
+def _reset_restored_warm_system_agents(pool) -> None:
+    """Put restored warm-reuse system agents back into the clean, reusable shape a freshly
+    seeded warm agent has, so the reuse gates (state=IDLE, cleared slot permit, conversation
+    head = [system], _system_prompt_frozen=True) pass after boot-restore.
+
+    Only warm-named, non-root, non-terminated instances are touched; ordinary restored
+    instances keep whatever state the snapshot carried. The conversation head is trimmed to
+    its existing system message (the byte-identical prompt prefix), and KV/prefix cache is
+    left untouched. Best-effort: any instance that cannot be reset is skipped silently.
+    """
+    from agent_cascade.agent_instance import AgentState, is_quick_job_instance  # noqa: F401
+    from agent_cascade.llm.schema import SYSTEM
+
+    for name, inst in list(getattr(pool, 'instances', {}).items()):
+        if (name not in settings.WARM_REUSE_INSTANCE_NAMES
+                or getattr(inst, 'is_root', False)
+                or getattr(inst, 'is_terminated', False)
+                or pool.is_instance_terminated(name)):
+            continue
+        conv = getattr(inst, 'conversation', None)
+        if not conv or getattr(conv[0], 'role', None) != SYSTEM:
+            continue
+        try:
+            if len(conv) > 1:
+                inst.rebuild_conversation([conv[0]])
+            inst._system_prompt_frozen = True
+            inst._slot_release = None
+            inst._slot_key = None
+            with inst._state_lock:
+                inst.state = AgentState.IDLE
+        except Exception:  # noqa: BLE001 — best-effort; leave any instance we can't reset alone
+            logger.warning('[STACK_SWAP] could not reset restored warm agent %r', name, exc_info=True)
 
 
 def _instantiate_instance(
@@ -1703,6 +1774,7 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
 
     for name, snap in envelope.instances.items():
         inst = _instantiate_instance(snap, pool, now_wall, now_mono)
+        inst.is_root = _restore_is_root(envelope.root_instance, name, inst)
         with pool._pool_lock:
             pool.instances[name] = inst
             _known = getattr(pool, '_known_instance_names', None)
@@ -1848,6 +1920,11 @@ def restore_fleet_snapshot(pool, envelope: SnapshotEnvelope, *,
         if not state_ops.verify_and_restore_instance_kv(pool, inst, snap.kv):
             logger.info(
                 '[FLEET_RESTORE] %s — KV not restorable, falling back to message-only cold start', name)
+
+    # Warm-reset — after KV arm (so prefix cache is preserved) and after state normalization,
+    # put restored warm-reuse system agents back into the clean reusable shape so the warm
+    # reuse gates pass. Runs before Phase 7 message re-enqueue.
+    _reset_restored_warm_system_agents(pool)
 
     # Phase 7 — message re-enqueue (self-locking, OUTSIDE pool locks). Per-instance FIFO
     # order is preserved by enqueue; terminated/dead names drop their queued messages.
