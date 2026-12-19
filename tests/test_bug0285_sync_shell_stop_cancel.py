@@ -99,6 +99,33 @@ def _record_tree_kills(monkeypatch, proc):
     return killed
 
 
+def _fake_killer_run(calls, children=(987,), parent=4):
+    """subprocess.run stand-in for the Windows tree-killer's query layer.
+
+    Records every invocation and answers the three command shapes the killer
+    issues: the root/leaf ``taskkill`` calls, the WMIC child sweep
+    (``ParentProcessId=<pid>``) and the WMIC ancestor walk used to build the
+    never-kill protected set (``ProcessId=<pid>``). ``parent`` is the wrapper's
+    parent (the executor), NOT a descendant, so the leaf sweep must still kill
+    ``children``.
+    """
+
+    def _run(args, **kwargs):
+        cmd = list(args)
+        calls.append(cmd)
+        joined = ' '.join(cmd)
+        if joined.startswith('taskkill'):
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        if 'ParentProcessId=' in joined:  # child sweep (check before ProcessId=)
+            body = ''.join(f'{p}\n' for p in children)
+            return subprocess.CompletedProcess(cmd, 0, f'ProcessId\n{body}', '')
+        if 'ProcessId=' in joined:  # ancestor walk
+            return subprocess.CompletedProcess(cmd, 0, f'ParentProcessId\n{parent}\n', '')
+        return subprocess.CompletedProcess(cmd, 0, '', '')
+
+    return _run
+
+
 # ────────────────────────────────────────────────────────────────────────────────
 # Cancellation behaviour
 # ────────────────────────────────────────────────────────────────────────────────
@@ -213,16 +240,7 @@ class TestTreeKillTaskkillFlags:
 
     def test_first_pass_uses_tree_and_leaf_sweep_does_not(self, monkeypatch):
         calls = []
-
-        class _Completed:
-            returncode = 0
-            stdout = 'ProcessId\n987\n'
-
-        def _fake_run(args, **kwargs):
-            calls.append(args)
-            return _Completed()
-
-        monkeypatch.setattr(shell_mod.subprocess, 'run', _fake_run)
+        monkeypatch.setattr(shell_mod.subprocess, 'run', _fake_killer_run(calls))
         monkeypatch.setattr(shell_mod.time, 'sleep', lambda s: None)
 
         om = _make_om(_FakePool())
@@ -251,16 +269,7 @@ class TestReapOnExitExpectRootExited:
 
     def test_windows_skips_root_taskkill_still_sweeps_wmic(self, monkeypatch):
         calls = []
-
-        class _Completed:
-            returncode = 0
-            stdout = 'ProcessId\n987\n'
-
-        def _fake_run(args, **kwargs):
-            calls.append(list(args))
-            return _Completed()
-
-        monkeypatch.setattr(shell_mod.subprocess, 'run', _fake_run)
+        monkeypatch.setattr(shell_mod.subprocess, 'run', _fake_killer_run(calls))
         monkeypatch.setattr(shell_mod.time, 'sleep', lambda s: None)
 
         _make_om(_FakePool())._terminate_process_tree_windows(100, expect_root_exited=True)

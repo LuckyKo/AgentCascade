@@ -34,8 +34,8 @@ from agent_cascade.settings import (ASYNC_SHELL_DEFAULT_TIMEOUT, EARLY_OUTPUT_CH
 # attributes so tests can monkeypatch them on the tracker namespace. See settings.py rationale.
 from agent_cascade.settings import (ASYNC_SHELL_STALL_KILL_DEFAULT, ASYNC_SHELL_STALL_KILL_FRACTION,
                                     ASYNC_SHELL_STALL_WARN_FRACTION)
-from agent_cascade.shell_utils import (DRAIN_THREAD_JOIN_TIMEOUT, build_shell_env, configure_windows_utf8,
-                                       drain_pipe_lines, git_autogc_hint_for_output)
+from agent_cascade.shell_utils import (DRAIN_THREAD_JOIN_TIMEOUT, build_protected_kill_pids, build_shell_env,
+                                       configure_windows_utf8, drain_pipe_lines, git_autogc_hint_for_output)
 from agent_cascade.tool_utils import truncate_with_spillover
 
 
@@ -1334,6 +1334,39 @@ class AsyncShellTracker:
             logger.debug(f"[AsyncShell] Failed to get descendant PIDs for {parent_pid}: {e}")
             return []
 
+    def _get_windows_ppid_map(self) -> Dict[int, int]:
+        """Map every live PID to its parent PID (PowerShell/CIM); empty on failure.
+
+        Single query, used to build the never-kill protected set for the Windows
+        kill paths (see ``_kill_process_tree``). Kept separate from
+        ``_get_windows_descendant_pids`` on purpose: that function's contract and
+        mocked-by-tests behavior must not shift.
+        """
+        try:
+            ps_cmd = ('Get-CimInstance Win32_Process | '
+                      'Select-Object ProcessId, ParentProcessId | '
+                      'ConvertTo-Csv -NoTypeInformation')
+            result = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=10)
+            if result.returncode != 0 or not result.stdout.strip():
+                return {}
+            ppid_map: Dict[int, int] = {}
+            reader = csv.reader(io.StringIO(result.stdout))
+            next(reader, None)  # Skip header row
+            for row in reader:
+                if len(row) < 2:
+                    continue
+                try:
+                    ppid_map[int(row[0])] = int(row[1])
+                except (ValueError, IndexError):
+                    continue
+            return ppid_map
+        except Exception as e:
+            logger.debug(f"[AsyncShell] Failed to get PID/PPID map: {e}")
+            return {}
+
     # ────────────────────────────────────────────────────────────────
     def _check_windows_pids_alive(self, pids: List[int]) -> List[int]:
         """Check which of the given PIDs are still alive on Windows.
@@ -1530,8 +1563,18 @@ class AsyncShellTracker:
             return
 
         if ON_WINDOWS:
+            # Kill-safety guard: this process and its ancestors must never be
+            # reaped, even when PID reuse makes them appear in the descendant
+            # closure or the survivor check. See build_protected_kill_pids.
+            # The root is subtracted: it is the tracked *child*, and a root that
+            # survives the /T pass is deliberately reaped by the survivor sweep —
+            # only our own process/ancestry are off-limits.
+            protected_pids = build_protected_kill_pids(
+                pid, self._get_windows_ppid_map().get) - {pid}
+
             # Capture descendant PIDs before killing to verify later
-            descendant_pids = self._get_windows_descendant_pids(pid)
+            descendant_pids = [p for p in self._get_windows_descendant_pids(pid)
+                               if p not in protected_pids]
             all_target_pids = [pid] + descendant_pids
             if descendant_pids:
                 logger.debug(
@@ -1568,7 +1611,14 @@ class AsyncShellTracker:
             # (not gated on descendant_pids) so a surviving main process with no descendants
             # still gets the second-pass kill + orphan warning.
             time.sleep(0.3)  # Allow process table to update after kill
-            survivors = self._check_windows_pids_alive(all_target_pids)
+            survivors_reported = self._check_windows_pids_alive(all_target_pids)
+            # Second guard: the survivor list can name our own PID/ancestors when the
+            # wrapper PID was recycled, so filter it again immediately before killing.
+            survivors = [p for p in survivors_reported if p not in protected_pids]
+            skipped_protected = [p for p in survivors_reported if p in protected_pids]
+            if skipped_protected:
+                logger.debug(f"[ProcessKill] survivor-sweep: skipping protected PID(s) "
+                             f"{skipped_protected} for tool_id={tool_id}")
             if survivors:
                 # Second pass: individually re-kill each survivor. These are
                 # already-identified leaf processes, so we use plain taskkill /F
@@ -1620,6 +1670,13 @@ class AsyncShellTracker:
                         for p, (cur_ct, _name) in current.items():
                             if p == pid:
                                 continue  # root is handled by the tree kill above
+                            if p in protected_pids:
+                                # Defense in depth: a tracked PID that is our own
+                                # process or an ancestor is never a stray — skip it
+                                # regardless of what the creation-time gate says.
+                                logger.debug(f"[AsyncShell] Stray gate: PID {p} for tool_id={tool_id} is this "
+                                             f"process or an ancestor — skipping.")
+                                continue
                             # No usable creation-time baseline on either side means we cannot
                             # prove this PID is still the process we captured — treat it as
                             # ungatatable and skip, rather than letting an empty ``'' == ''``

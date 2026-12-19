@@ -4,12 +4,13 @@ This module eliminates duplication between the async shell tracker (background e
 and the sync shell executor (blocking execution). Both share:
 - Common pipe read sizes, timeouts, and Windows UTF-8 configuration
 - Pipe draining logic for stdout/stderr capture
+- The never-kill protected set for process-tree reaps
 """
 
 import os
 import subprocess
 import threading
-from typing import List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from agent_cascade.log import logger
 
@@ -264,3 +265,52 @@ def configure_windows_utf8(command: str, create_new_console: bool = False) -> Tu
     # strips when the first character is literally `&`.
     translated = _strip_leading_ampersands_for_cmd(translated)
     return (f'chcp {WINDOWS_UTF8_CODE_PAGE} > nul 2>&1 & {translated}', flags)
+
+
+def build_protected_kill_pids(root_pid: int, get_parent_pid: Callable[[int], Optional[int]],
+                              max_depth: int = 10) -> set:
+    """PIDs a process-tree reap must NEVER terminate.
+
+    Always contains the current process (``os.getpid()``) and ``root_pid`` itself,
+    then walks the parent chain of ``root_pid`` upward collecting every ancestor.
+
+    Why this exists: a descendant sweep walks the ParentProcessId map downward from
+    a shell wrapper that has exited (or is about to). Windows recycles PIDs eagerly,
+    so the map can name a process that is actually OURS — the AgentCascade server,
+    or one of its ancestors — as a child of that wrapper. An unguarded sweep then
+    taskkills the server and the whole instance dies silently (empty stderr, no
+    atexit). Excluding this set before any kill makes the sweep safe against its
+    own host. Skipping at *discovery* time (not just at kill time) also stops the
+    walk from descending into the server's subtree and enumerating its children.
+
+    Args:
+        root_pid: PID of the process tree being reaped.
+        get_parent_pid: Returns the parent PID of ``pid``, or None when the lookup
+            fails or the process is gone. Best-effort: a raising lookup ends the
+            walk rather than propagating into the caller's kill flow.
+        max_depth: Hard bound on the upward walk, so a malformed or cyclic parent
+            chain cannot loop.
+
+    Returns:
+        Set of PIDs to exclude from every kill decision. A stopped or failed
+        ancestor walk still yields ``{os.getpid(), root_pid}``, which alone blocks
+        the catastrophic self-kill.
+    """
+    protected: set = {os.getpid()}
+    if not root_pid:
+        return protected
+    protected.add(root_pid)
+
+    current = root_pid
+    visited: set = {current}
+    for _ in range(max_depth):
+        try:
+            parent = get_parent_pid(current)
+        except Exception:
+            break  # Best-effort: an unusable lookup leaves the partial chain.
+        if not parent or parent in visited:
+            break  # Gone / System (0) / already-seen (cycle) — chain complete.
+        protected.add(parent)
+        visited.add(parent)
+        current = parent
+    return protected

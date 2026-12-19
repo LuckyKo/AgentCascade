@@ -12,8 +12,8 @@ from typing import Callable, List, Optional, Tuple
 # Project imports (used by ShellMixin.execute_shell_command)
 from agent_cascade.log import logger
 from agent_cascade.settings import SHELL_STOP_POLL_INTERVAL
-from agent_cascade.shell_utils import (DRAIN_THREAD_JOIN_TIMEOUT, build_shell_env, configure_windows_utf8,
-                                       drain_pipe_chunks, git_autogc_hint_for_output)
+from agent_cascade.shell_utils import (DRAIN_THREAD_JOIN_TIMEOUT, build_protected_kill_pids, build_shell_env,
+                                       configure_windows_utf8, drain_pipe_chunks, git_autogc_hint_for_output)
 from agent_cascade.tool_utils import truncate_with_spillover
 
 # ─── Named constants (avoid magic numbers) ──────────────────────────────
@@ -79,6 +79,33 @@ def _run_taskkill(pid: int, timeout: int = 10, tree: bool = False) -> subprocess
         encoding='utf-8',
         errors='replace',
     )
+
+
+def _get_parent_pid_windows(pid: int) -> Optional[int]:
+    """Parent PID of ``pid`` via WMIC, or None when the lookup yields nothing.
+
+    Best-effort by design: ``wmic`` is a deprecated Windows 11 dependency and the
+    process may already be gone, so callers treat None as "chain ends here". The
+    only consumer is the never-kill protected set in
+    ``ShellMixin._terminate_process_tree_windows``.
+    """
+    try:
+        res = subprocess.run(
+            ['wmic', 'process', 'where', f'ProcessId={pid}', 'get', 'ParentProcessId'],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            encoding='utf-8',
+            errors='replace',
+        )
+    except Exception as e:
+        logger.debug(f"[ProcessKill] Parent-PID query for pid={pid} failed (non-critical): {e}")
+        return None
+    for line in res.stdout.strip().split('\n'):
+        line = line.strip()
+        if line.isdigit():
+            return int(line)
+    return None
 
 
 def _sync_shell_superseded(pool, generation) -> bool:
@@ -1301,7 +1328,10 @@ class ShellMixin:
              since a dying process can fork new children before it fully terminates.
           3. WMIC sweep — discovers deeper descendants (grandchildren+) that may
              have been created during passes 1–2 and kills them individually
-             (plain /F: these are leaf PIDs, see _run_taskkill).
+             (plain /F: these are leaf PIDs, see _run_taskkill). Discovered PIDs
+             that are this process or an ancestor of ``pid`` are skipped: PID reuse
+             can make the server look like a descendant of a dead wrapper, and
+             killing it would take down the whole AgentCascade instance.
 
         When ``expect_root_exited`` is True the root is known already dead (a
         blocking command that finished normally), so passes 1 and 2 are skipped:
@@ -1351,6 +1381,16 @@ class ShellMixin:
                         pids.append(int(line))
                 return pids
 
+            # Kill-safety guard: build the never-kill set BEFORE the closure runs.
+            # Windows PID reuse can hand the (recently exited) wrapper's PID slot —
+            # or a query race can report — a process that is actually ours (the
+            # AgentCascade server, or one of its ancestors) as a child of that
+            # wrapper; the unguarded sweep would then taskkill the server and the
+            # instance dies silently. Filtering at discovery also prevents the walk
+            # from descending into the server's subtree and enumerating its children.
+            protected_pids = build_protected_kill_pids(pid, _get_parent_pid_windows,
+                                                       max_depth=MAX_PROCESS_TREE_DEPTH)
+
             descendants: set = set()
             to_check = [pid]
             depth = 0
@@ -1361,6 +1401,11 @@ class ShellMixin:
                 for check_pid in to_check:
                     children = _get_child_pids(check_pid)
                     for cpid in children:
+                        if cpid in protected_pids:
+                            logger.debug(
+                                f"[ProcessKill] WMIC sweep: skipping protected PID {cpid} "
+                                f"(this process or an ancestor of tree root {pid})")
+                            continue
                         if cpid not in descendants and cpid != pid:
                             descendants.add(cpid)
                             next_level.append(cpid)

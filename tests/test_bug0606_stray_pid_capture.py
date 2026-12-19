@@ -66,7 +66,10 @@ class TestStrayReapGate:
         taskkill_calls = []
 
         def mock_run(cmd, **kwargs):
-            if '/T' not in str(cmd):
+            s = str(cmd)
+            # Record only the kill-by-PID calls (taskkill without /T). The query layer
+            # (CIM/PowerShell PID/PPID lookups) also lands here and must not pollute.
+            if 'taskkill' in s and '/T' not in s:
                 taskkill_calls.append(cmd)
             return MagicMock(returncode=0, stdout='', stderr='')
 
