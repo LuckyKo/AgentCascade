@@ -66,8 +66,15 @@ from agent_cascade.engine.helpers import (_get_active_functions_from_template,
 #: (0.9): compress_context bounds explicit fractions to [0, 1] and does not apply the
 #: [0.1, 0.9] runtime clamp, which only governs set_compression_fraction writers.
 _LOOP_RECOVERY_COMPRESSION_FRACTION = 0.99
-#: Note appended to the terminal loop message, and only when that fallback
-#: compression actually fired.
+#: Times per LLM call the loop-recovery compression may reset the retry budget and
+#: resume, so the model gets a fresh attempt on the compressed context. Bounds the
+#: continue path against a livelock: a genuinely looping model gets one compressed
+#: retry, after which exhaustion terminates as normal. 1 = a single recovery attempt.
+_LOOP_RECOVERY_MAX_RESUMES = 1
+#: Note appended to the loop message when the recovery compression actually ran.
+#: On a successful recovery it rides the in-turn [RETRYING] message (no terminal
+#: error is emitted); it is not appended to a terminal message because a fired
+#: recovery resumes rather than terminates.
 _LOOP_RECOVERY_FALLBACK_NOTE = ' — max compression fired as loop-recovery fallback'
 
 
@@ -112,6 +119,9 @@ class _LLMCallState:
     """
     retry_count: int = 0
     loop_retry_count: int = 0
+    # Times the last-resort loop-recovery compression ran this call and resumed the
+    # retry loop (bounded by _LOOP_RECOVERY_MAX_RESUMES).
+    loop_recovery_count: int = 0
     last_output: Optional[List[Message]] = None
     # Set when the finalization message has already been handled — yielded by an error branch, or intentionally suppressed by a clean-termination/terminal-stop branch.
     error_already_yielded: bool = False
@@ -608,7 +618,8 @@ class LLMCallMixin:
 
                 except Exception as e:
                     _break = yield from self._handle_llm_retry_failure(
-                        instance, inst_name, e, state, _max_attempts, _retry_policy, _deadline)
+                        instance, inst_name, e, state, _max_attempts, _retry_policy, _deadline,
+                        llm_messages)
                     if _break:
                         break
 
@@ -1030,12 +1041,16 @@ class LLMCallMixin:
         max_attempts: int,
         retry_policy: RetryPolicy,
         deadline: float,
+        llm_messages: List[Message],
     ) -> Iterator[Optional[Message]]:
         """Handle a failed LLM attempt: termination clean-exits, retry-budget
         exhaustion, error classification, backoff and the [RETRYING] UI signal.
 
         Extracted from _execute_llm_call_with_retry (Phase 7 A3). Returns True
         when the caller should break out of the retry loop, False to continue.
+        On a successful last-resort loop-recovery compression the compressed
+        context is written back into ``llm_messages`` (in place) so the caller's
+        next attempt runs against the shortened working set.
         """
         with instance._compression_lock:
             instance._streaming_responses = []
@@ -1147,14 +1162,41 @@ class LLMCallMixin:
             # Any plain-raising exception that exhausted the retry budget
             # (slot timeouts included) produced a useless message. `>=` makes
             # this informative terminal branch actually reachable.
-            # Telemetry: record LLM call end for exhausted retries (non-blocking)
-            self._record_telemetry_event(inst_name, 'end', output_tokens_est=0)
             error_msg = str(e).split('\n')[0] if e else 'Unknown error'
-            # Give clearer message for loop detection failures
+            # Last-resort loop recovery: when the inner-loop budget is spent, a
+            # max-fraction forced compression shortens the context — exactly what
+            # breaks a character-run loop — so when it actually runs, refresh the LLM
+            # working set, reset the retry budget, and return False so the caller
+            # re-enters with the shorter context instead of ending the turn (bounded by
+            # _LOOP_RECOVERY_MAX_RESUMES). The aborted attempt's telemetry 'end' already
+            # fired in _abort_llm_stream and the next attempt records a fresh 'start', so
+            # no 'end' is recorded on this resumed path.
+            if (isinstance(e, CharacterRunDetected) and 'inner_loop_exhausted' in error_msg
+                    and state.loop_recovery_count < _LOOP_RECOVERY_MAX_RESUMES
+                    and self._fire_loop_recovery_compression(instance, inst_name)):
+                state.loop_recovery_count += 1
+                state.retry_count = 0
+                state.loop_retry_count = 0
+                _rc_messages: List[Message] = []
+                # Preserve object identity with caller's list
+                llm_messages.clear()
+                self._rebuild_working_set(_rc_messages, llm_messages, inst_name)
+                logger.info(f"[LOOP-RECOVERY] Resuming {inst_name} with the compressed context "
+                            f"(recovery {state.loop_recovery_count}/{_LOOP_RECOVERY_MAX_RESUMES})")
+                yield Message(
+                    role=ASSISTANT,
+                    content=(f"[RETRYING] LLM generation loop detected (exceeded {max_attempts} "
+                             f"max attempts){_LOOP_RECOVERY_FALLBACK_NOTE}; retrying with the "
+                             f"compressed context."))
+                return False
+
+            # Telemetry: record LLM call end for exhausted retries (non-blocking).
+            # Deferred past the recovery branch above so a resumed attempt does not
+            # prematurely close the in-flight call.
+            self._record_telemetry_event(inst_name, 'end', output_tokens_est=0)
+            # Give clearer message for loop detection failures.
             if isinstance(e, CharacterRunDetected) and 'inner_loop_exhausted' in error_msg:
                 display_msg = f"LLM generation loop detected (exceeded {max_attempts} max attempts)"
-                if self._fire_loop_recovery_compression(instance, inst_name):
-                    display_msg += _LOOP_RECOVERY_FALLBACK_NOTE
             elif isinstance(e, CharacterRunDetected):
                 display_msg = f"LLM generation loop detected (tried {max_attempts} times)"
             elif isinstance(e, MaxTokenExceeded):

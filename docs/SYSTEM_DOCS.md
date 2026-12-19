@@ -332,7 +332,7 @@ Two complementary systems catch stuck agents early:
 
 **Intra-generation detection** (`inner_loop_detect.py` + `two_phase_loop_detect.py`):
 - Fresh detector per LLM call, fed every streaming delta in priority order: max-chars guard → repeated character-run guard → two-phase n-gram semantic loop detector (with cooldown).
-- On hit, saves a debug sample, aborts the stream, and retries within budget; on exhaustion, fires a last-resort forced compression before returning a terminal error. A separate max-output-token guard serves as an independent backstop.
+- On hit, saves a debug sample, aborts the stream, and retries within budget; on exhaustion, fires a last-resort forced compression — when it runs, the retry budget resets and the attempt resumes on the compressed context (bounded to one recovery per call); a terminal error is emitted only when the compression is suppressed or the bound is spent. A separate max-output-token guard serves as an independent backstop.
 
 ### 5.3 Parallel Execution & Effort Control
 
