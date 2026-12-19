@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test the _is_safe_readonly_shell_command logic in OperationManager."""
 
+import os
 import sys
 
 from agent_cascade.operation_manager import OperationManager
@@ -461,8 +462,12 @@ def test_unsafe_commands():
         'ls >nul.txt',                    # NUL-prefixed real filename is not the null device
         'ls >',                           # malformed / no target → reject on uncertainty
         'echo "a>b"',                     # quoted '>' is not quote-parsed → conservative reject
-        'ls 2>nul & echo x',              # background '&' guard, independent of the redirect fix
     ]
+    if os.name != 'nt':
+        # POSIX: a standalone '&' backgrounds the pipeline → always rejected.
+        # (On Windows cmd.exe '&' is a sequential separator, handled by the chain
+        # split and covered in test_bug0658_windows_single_ampersand_chain.py.)
+        unsafe.append('ls 2>nul & echo x')
 
     print('\n=== Testing UNSAFE commands (should all be False) ===')
     failed = []

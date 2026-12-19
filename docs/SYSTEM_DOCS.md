@@ -374,6 +374,8 @@ Sensitive tool calls are gated by `operation_manager/approval.py`:
 
 **Additional defense-in-depth:** trust-wrapping of untrusted tool output, SSRF egress guard (`utils/ssrf_guard.py`) that fail-closes and re-validates redirects, restricted-agent network denial, tool disabling after ingesting untrusted content, and read-only floors for Reviewer/Admin agents.
 
+**Shell auto-approval classification (`operation_manager/shell.py`):** pure structural classifier over read-only command allow-lists, safe pipelines, and redirect targets (new file inside a writable root only). On Windows a standalone `&` outside double quotes is a cmd.exe sequential chain separator: each segment must independently pass the same classifier (unsafe tails are rejected; POSIX keeps rejecting standalone `&` as backgrounding). Conditionally-safe `curl`/`python` primaries and restricted-agent network detection both split on the same chain separators, so a safe leading segment cannot smuggle a network/unsafe tail.
+
 ### 5.8 Smart Truncation & System Notification Queues
 
 Oversized tool results are truncated to keep budget headroom, leaving a clear truncation notice and keeping full source files re-readable.

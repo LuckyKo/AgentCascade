@@ -178,11 +178,11 @@ def test_allow_append_new_file():
 def test_background_redirect_still_prompts():
     """§8.2 case 6 / plan row 17 — DEVIATION.
 
-    The plan claims `git status &> status.txt` auto-approves. But the background
-    guard regex (?<![>&])&(?!&) is explicitly NOT touched (coupled
-    to the redirect guard per .agent_lessons/shell-redirect-guard-fd-dup-and-background-coupling.md),
-    and it matches the `&` in `&>` (preceded by a space, followed by `>`), so the
-    command is structurally rejected and still PROMPTS. We lock the ACTUAL behaviour.
+    The plan claims `git status &> status.txt` auto-approves, but it stays
+    structurally rejected and still PROMPTS: on POSIX the background guard rejects
+    the standalone `&`; on Windows the `&` chain split leaves a redirect-only `>
+    status.txt` segment whose primary is not an allow-listed command. We lock the
+    ACTUAL behaviour.
     """
     base = tempfile.mkdtemp()
     om, _pool = _make_om(base)
@@ -246,8 +246,12 @@ def test_prompt_unresolvable_and_locks():
     locks = [
         'ls > $OUT', 'ls > *.txt', 'ls > ~/x', 'ls > >(wc -l)',
         'ls >', 'echo "a>b"', "git log --format='%h>%s'",
-        'sort -k>1', "awk 'a>b'", 'ls 2>nul & echo x',
+        'sort -k>1', "awk 'a>b'",
     ]
+    if os.name != 'nt':
+        # POSIX background '&' guard. On Windows '&' is a sequential separator;
+        # the BUG_0658 coverage lives in test_bug0658_windows_single_ampersand_chain.py.
+        locks.append('ls 2>nul & echo x')
     for cmd in locks:
         is_safe, _targets = om.evaluate_shell_command_safety(
             cmd, cwd=base, agent_name='test_agent')

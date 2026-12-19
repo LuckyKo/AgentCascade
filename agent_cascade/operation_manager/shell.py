@@ -525,6 +525,54 @@ class ShellMixin:
         return (True, targets)
 
     @staticmethod
+    def _windows_single_ampersand_positions(cmd: str) -> list[int]:
+        """Indices of standalone cmd.exe ``&`` separators in ``cmd``.
+
+        Unlike POSIX, a Windows cmd.exe ``&`` is an unconditional sequential
+        command separator, not backgrounding. Only ``&`` outside double quotes
+        counts (cmd.exe does not treat single quotes as quoting). The ``&`` of an
+        fd-duplication (``2>&1`` / ``>&2``) and both ampersands of ``&&`` are not
+        standalone separators.
+        """
+        positions: list[int] = []
+        in_double_quotes = False
+        for i, ch in enumerate(cmd):
+            if ch == '"':
+                in_double_quotes = not in_double_quotes
+                continue
+            if ch != '&' or in_double_quotes:
+                continue
+            prev_ch = cmd[i - 1] if i > 0 else ''
+            next_ch = cmd[i + 1] if i + 1 < len(cmd) else ''
+            if prev_ch not in ('&', '>') and next_ch != '&':
+                positions.append(i)
+        return positions
+
+    @staticmethod
+    def _has_windows_single_ampersand_separator(cmd: str) -> bool:
+        """True if ``cmd`` contains a standalone cmd.exe ``&`` chain separator."""
+        return bool(ShellMixin._windows_single_ampersand_positions(cmd))
+
+    @staticmethod
+    def _split_command_chain(cmd: str) -> list[str]:
+        """Split a command into its chained segments.
+
+        Recognizes ``&&``, ``;`` and ``||`` everywhere (the prior behavior) and,
+        on Windows, a standalone cmd.exe ``&`` separator outside double quotes.
+        """
+        segments = re.split(r'\s*(?:&&|;|\|\|)\s*', cmd)
+        if not ON_WINDOWS:
+            return segments
+        pieces: list[str] = []
+        for segment in segments:
+            start = 0
+            for pos in ShellMixin._windows_single_ampersand_positions(segment):
+                pieces.append(segment[start:pos].strip())
+                start = pos + 1
+            pieces.append(segment[start:].strip())
+        return [piece for piece in pieces if piece]
+
+    @staticmethod
     def _is_structurally_safe_shell_command(command: str) -> bool:
         """Structural (pure) safety check — no filesystem, no instance state.
 
@@ -562,9 +610,11 @@ class ShellMixin:
             return False
 
         # Background processes: standalone & that is not part of && nor part of an
-        # fd-duplication (i.e. a & directly following a >, as in 2>&1 or >&2). A genuine
-        # background & is never preceded by > so it still rejects here.
-        if re.search(r'(?<![>&])&(?!&)', cmd):
+        # fd-duplication (i.e. a & directly following a >, as in 2>&1 or >&2). On
+        # POSIX a standalone & backgrounds the pipeline so reject it. On Windows
+        # cmd.exe the same token is an unconditional sequential command separator
+        # (not background); the chain split below validates each segment instead.
+        if not ON_WINDOWS and re.search(r'(?<![>&])&(?!&)', cmd):
             return False
 
         # ── Strip "cd <path> &&" prefix ──
@@ -601,11 +651,16 @@ class ShellMixin:
             return False
 
         # Handle remaining chaining after stripping cd prefix: split on &&, ;, ||
-        # and recursively validate each segment. Since the global checks (subshells,
-        # redirects, background) already ran on the full command above, each segment
+        # and (on Windows) a standalone cmd.exe & separator, then recursively
+        # validate each segment. Since the global checks (subshells, redirects,
+        # POSIX background) already ran on the full command above, each segment
         # is independently validated here for primary + pipeline safety.
-        if '&&' in stripped_cmd or ';' in stripped_cmd or '||' in stripped_cmd:
-            segments = re.split(r'\s*(?:&&|;|\|\|)\s*', stripped_cmd)
+        has_windows_amp_chain = (
+            ON_WINDOWS and ShellMixin._has_windows_single_ampersand_separator(stripped_cmd)
+        )
+        if ('&&' in stripped_cmd or ';' in stripped_cmd or '||' in stripped_cmd
+                or has_windows_amp_chain):
+            segments = ShellMixin._split_command_chain(stripped_cmd)
             for seg in segments:
                 seg = seg.strip()
                 if not seg:
@@ -823,9 +878,11 @@ class ShellMixin:
             f"  {_join(ShellMixin._CONTROL_COMMANDS)}, __heartbeat=N",
             '  (these require a tool_id from a previously launched async shell)',
             '',
-            "NOT allowed: subshells $(...)/`...`, background '&', redirections that overwrite an existing file",
+            "NOT allowed: subshells $(...)/`...`, background '&' (POSIX), redirections that overwrite an existing file",
             "  or target a non-writable/unresolvable path ($VAR, globs, ~, quoted or glued '>' as in \"a>b\"),",
             "  cmd/command.com wrappers, chained '&&'/'||'/';' beyond the cd prefix.",
+            "  On Windows a standalone '&' is a sequential cmd.exe separator (not background), auto-approved",
+            "  only when every '&'-separated segment is independently safe.",
             "  PowerShell — a single read-only pipeline IS auto-approved: 'powershell/pwsh -Command \"<program>\"'",
             "  (double quotes only; no embedded '\"' and no cmd metacharacters '%', '!', '^' or control chars).",
             "  Every '|'-separated stage must begin with an allow-listed read-only cmdlet and the program must",
@@ -937,14 +994,20 @@ class ShellMixin:
                     quote = None
                 i += 1
                 continue
-            if c in ('"', "'"):
+            if c == '"' or (c == "'" and not ON_WINDOWS):
                 quote = c
                 i += 1
                 continue
             if c == ';':
                 return True
-            if c == '&' and i + 1 < n and cmd[i + 1] == '&':
-                return True
+            if c == '&':
+                # && and a standalone & (Windows cmd.exe chain separator, or POSIX
+                # background) both chain statements. The & of an fd-duplication
+                # (2>&1 / >&2) is not a separator.
+                if i + 1 < n and cmd[i + 1] == '&':
+                    return True
+                if i == 0 or cmd[i - 1] != '>':
+                    return True
             if c == '|' and i + 1 < n and cmd[i + 1] == '|':
                 return True
             i += 1
@@ -982,7 +1045,7 @@ class ShellMixin:
         """
         stripped = ShellMixin._strip_cd_prefix(command)
         cond = ShellMixin._CONDITIONALLY_SAFE_COMMANDS
-        for seg in re.split(r'\s*(?:&&|;|\|\|)\s*', stripped):
+        for seg in ShellMixin._split_command_chain(stripped):
             for stage in seg.split('|'):
                 words = stage.split()
                 if not words:
