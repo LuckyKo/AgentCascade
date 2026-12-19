@@ -398,7 +398,7 @@ When `afk_enabled=True` and `afk_mode='admin'`, an idle supervisor triggers a se
 
 ### 5.11 Grep Search & Scope Filtering
 
-`operation_manager/grep.py` pairs a **ripgrep (`--json`) fast path** with a **pure-Python fallback** sharing identical ignore and output semantics (`grep_ignore.py`). A single argv builder feeds line search, count mode, and zero-match `--no-ignore` probes. `IgnoreResolver` caches parsed specs, applies repo-gated `.gitignore` / unconditional `.ignore`/`.rgignore`, and caches `git ls-files -z` per repo root for tracked-file exemptions.
+`operation_manager/grep.py` pairs a **ripgrep (`--json`) fast path** with a **pure-Python fallback** sharing identical ignore and output semantics (`grep_ignore.py`). A single argv builder feeds line search, count mode, and zero-match `--no-ignore` probes. `IgnoreResolver` caches parsed specs, applies repo-gated `.gitignore` / unconditional `.ignore`/`.rgignore`, and caches `git ls-files -z` per repo root for tracked-file exemptions. `_sanitize_glob_pattern` rejects unusable `include`/`exclude` globs loudly instead of returning a silent false-zero: path-prefixed globs (use `path`), and brace alternation such as `*.{cpp,h}` (use comma-separated globs `*.cpp,*.h`).
 
 ---
 

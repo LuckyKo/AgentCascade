@@ -611,6 +611,17 @@ class GrepMixin:
                     "(e.g. '*.py'); use the 'path' argument to scope to a directory "
                     "instead of a path-prefixed glob like '.agent_lessons/*.md'"
                 )
+            # BUG_0655: brace alternation (e.g. "*.{cpp,h}") is not expanded by the
+            # Python fallback's fnmatch (and would be matched differently by the
+            # backends), so it silently filters every candidate out — a confident
+            # false-zero. Reject it loudly and point at the comma-separated syntax,
+            # which all backends support.
+            if '{' in cleaned or '}' in cleaned:
+                raise ValueError(
+                    'brace alternation (e.g. "*.{cpp,h}") is not supported in a '
+                    'file-name glob; use comma-separated globs instead '
+                    "(e.g. '*.cpp,*.h')"
+                )
             parts = cleaned.split('/')
             for part in parts:
                 if part == '..':
