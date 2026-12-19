@@ -471,3 +471,89 @@ class TestRestoreDedupRegression:
             inst, ['skill-gone'], {'skill-gone': 'BODY-GONE'})
         assert len(enqueued) == 1  # legitimately re-injected (no longer in context)
         assert 'Successfully loaded 1 skill(s)' in result
+
+
+# ===========================================================================
+# Change D — load_skill dead end points to a memory lesson when one exists
+# ===========================================================================
+
+
+def _pool_with_vault(inst, skill_bodies, vault_root):
+    """``_make_pool`` plus an ``operation_manager`` whose ``base_dir`` exposes a
+    ``.agent_lessons/`` vault, so the lesson-pointer lookup in ``LoadSkill.call``
+    resolves against ``vault_root``. The pool/om pair is exactly what the production
+    gate reads (``self.agent_pool.operation_manager``); the skill channel stays a
+    pure in-memory stub so the predicate under test (filesystem file existence) is
+    the only thing the vault drives."""
+    pool, enqueued = _make_pool(inst, skill_bodies)
+    pool.operation_manager = SimpleNamespace(
+        base_dir=str(vault_root),
+        extra_work_folders_ro=None,
+        extra_work_folders_rw=None,
+    )
+    return pool, enqueued
+
+
+class TestLoadSkillLessonPointer:
+    """A failed ``load_skill`` of a MEMORY LESSON name must redirect to ``read_file``.
+
+    The reported bug: an agent treated a memory-hint entry as a ``load_skill`` target
+    and hit a dead-end ``"not found"`` with no next step. The fix is self-correcting:
+    for each name that (a) actually failed to load AND (b) has an on-disk lesson file
+    under a discovered vault, append a pointer line telling the agent to ``read_file``
+    it. The predicate keys on loadability (the name is already in ``failed``) plus real
+    file existence — NOT on stem coincidence — so a loadable skill that shares a stem
+    with a lesson is never touched.
+    """
+
+    def test_load_skill_failed_name_matching_lesson_points_to_vault(self, tmp_path):
+        """A failed name that IS a lesson file must yield its absolute vault path + read_file."""
+        vault = tmp_path / '.agent_lessons'
+        vault.mkdir()
+        lesson = vault / 'some-lesson.md'
+        lesson.write_text('# Some lesson\n\ncontent.\n', encoding='utf-8')
+        inst = _make_inst(None)
+        # skill_bodies empty → 'some-lesson' fails to load → enters `failed`.
+        pool, _ = _pool_with_vault(inst, {}, tmp_path)
+        tool = LoadSkill(agent_pool=pool)
+        result = tool.call({'skill_names': ['some-lesson']}, agent_instance_name='Main')
+        expected = str(lesson.resolve())
+        # Failure line is always kept, AND the pointer is appended (not only the dead end).
+        assert 'Failed to load 1 skill(s) (not found): some-lesson' in result
+        assert 'is not a skill; it is a memory' in result
+        assert 'read_file' in result
+        assert expected in result, f'expected absolute lesson path {expected!r} in {result!r}'
+
+    def test_load_skill_unknown_name_without_lesson_unchanged(self, tmp_path):
+        """A failed name with no lesson file must be byte-identical to today's dead end."""
+        vault = tmp_path / '.agent_lessons'
+        vault.mkdir()
+        (vault / 'other-lesson.md').write_text('# Other\n', encoding='utf-8')
+        inst = _make_inst(None)
+        pool, _ = _pool_with_vault(inst, {}, tmp_path)
+        tool = LoadSkill(agent_pool=pool)
+        result = tool.call({'skill_names': ['nonexistent-thing']}, agent_instance_name='Main')
+        assert result == 'Failed to load 1 skill(s) (not found): nonexistent-thing'
+
+    def test_loadable_skill_sharing_lesson_stem_stays_on_skill_channel(self, tmp_path):
+        """Discriminating case: the predicate is loadability, not stem coincidence.
+
+        A loadable skill `dupe-slug` and a lesson `dupe-slug.md` coexist. The skill
+        loads successfully (so it never enters `failed`), and NO memory pointer is
+        emitted — proving the pointer keys on "actually failed to load", not on a
+        same-named lesson file existing."""
+        vault = tmp_path / '.agent_lessons'
+        vault.mkdir()
+        (vault / 'dupe-slug.md').write_text('# Dupe lesson\n', encoding='utf-8')
+        # Mirror the stem as a real skill dir too (harmless; load is driven by skill_bodies).
+        skill_dir = tmp_path / 'dupe-slug'
+        skill_dir.mkdir()
+        (skill_dir / 'SKILL.md').write_text('---\nname: dupe-slug\n---\nbody\n', encoding='utf-8')
+        inst = _make_inst(None)
+        pool, _ = _pool_with_vault(inst, {'dupe-slug': 'BODY-DUPE'}, tmp_path)
+        tool = LoadSkill(agent_pool=pool)
+        result = tool.call({'skill_names': ['dupe-slug']}, agent_instance_name='Main')
+        assert 'Successfully loaded 1 skill(s): dupe-slug' in result
+        assert 'is not a skill' not in result
+        assert 'it is a memory' not in result
+        assert 'Failed to load' not in result

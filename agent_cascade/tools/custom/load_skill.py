@@ -164,5 +164,50 @@ class LoadSkill(BaseTool):
             lines.append(f"Re-enabled (was disabled): {', '.join(dict.fromkeys(re_enabled))}")
         if failed:
             lines.append(f"Failed to load {len(failed)} skill(s) (not found): {', '.join(failed)}")
+            lines.extend(self._lesson_pointer_lines(failed))
 
         return '\n'.join(lines)
+
+    def _lesson_pointer_lines(self, failed):
+        """Turn a dead-end 'not found' into a self-correcting pointer.
+
+        A name that failed to load may not be a skill at all but a memory lesson
+        (``.agent_lessons/<name>.md``) that an agent reached via the wrong tool.
+        For each failed name that is an actual lesson file, emit a line telling the
+        agent to ``read_file`` the absolute vault path instead.
+
+        Keys on *loadability* (these names already failed the load) plus *actual
+        file existence*, resolved through the operation manager's vault roots — never
+        through ``skill_manager`` attributes, so a stubbed pool cannot fool it. Only
+        names that actually failed are consulted, so a loadable skill that happens to
+        share a stem with a lesson is never touched. Any lookup error degrades to no
+        extra output (today's exact message).
+        """
+        try:
+            om = getattr(self.agent_pool, 'operation_manager', None)
+            if om is None:
+                return []
+            # Lazy import to avoid any import-cycle with the memory-hint subsystem.
+            from agent_cascade.memory_hint.vault import discover_vaults
+            vaults = discover_vaults(om)
+            if not vaults:
+                return []
+            pointers = []
+            for raw_name in failed:
+                # Only regex-valid slugs can name a lesson; this also keeps path
+                # separators / traversal out of the filesystem lookup.
+                name = raw_name.strip() if isinstance(raw_name, str) else ''
+                if not name or not VALID_SKILL_NAME_RE.match(name):
+                    continue
+                for vault in vaults:
+                    lesson = vault / f'{name}.md'
+                    if lesson.is_file():
+                        pointers.append(
+                            f"'{name}' is not a skill; it is a memory: "
+                            f"read_file(\"{lesson.resolve()}\")"
+                        )
+                        break
+            return pointers
+        except Exception as e:  # noqa: BLE001 — pointer is best-effort, never breaks load
+            logger.warning(f'[SKILLS] lesson-pointer lookup failed: {e}')
+            return []

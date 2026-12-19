@@ -3314,3 +3314,94 @@ class TestBug0382SameTurn:
         monkeypatch.setattr('agent_cascade.settings.MEMORY_HINT_INLINE', True)
         mgr, _inst = self._mgr_for_finalize(tmp_path)
         assert mgr.submit('w', '   ', 'c', turn=1) is None
+
+
+# ── BUG_0636: skill channel is closed; memory header disambiguates ──────────
+
+
+class TestMemoryHintSkillChannelClosureBug0636:
+    """The reported symptom (a memory-lesson name rendered as "Suggested skill:"
+    that `load_skill` cannot resolve) cannot be produced by the skill channel.
+
+    `_match_skills_for_hint` draws names only from `skill_manager.match_skills*`,
+    whose index is built solely from parseable ``SKILL.md`` files — a lesson file
+    (or a name that cannot be loaded) never enters that index, so it is never
+    surfaced. The only theoretical window is the F7 race (a registered entry whose
+    ``SKILL.md`` goes unreadable between ``discover()`` and a load), which has no
+    producer. The remediable defect was the dead-end `load_skill` error (fixed
+    separately) plus the conflating memory header (fixed in ``_build_hint``).
+    """
+
+    @staticmethod
+    def _mgr(tmp_path, skill_manager):
+        v = tmp_path / 'proj' / '.agent_lessons'
+        v.mkdir(parents=True)
+        _write_lesson(v, 'refute-agent-claimed-root-cause.md', 'Refute',
+                      'how to empirically refute a claimed root cause',
+                      'refute agent claimed root cause hypothesis before fixing')
+        inst = _FakeInst()
+        pool = MagicMock()
+        pool.llm_cfg = {'memory_hint_enabled': True,
+                        'memory_hint_max_entries': 3,
+                        'memory_hint_cooldown_seconds': 600,
+                        'memory_hint_query_chars': 1000,
+                        'memory_hint_skill_suggestions': True}
+        pool.skill_manager = skill_manager
+        pool.operation_manager = _make_om(v.parent)
+        pool.get_instance.return_value = inst
+        mgr = MemoryHintManager(pool)
+        mgr.rescan_vaults()
+        return mgr, inst
+
+    def test_unloadable_name_is_not_suggested_as_skill(self, tmp_path):
+        """Regression pin for the F7 path only (registry hit + unreadable SKILL.md);
+        no producer can reach it today.
+
+        A lesson-named dir with an UNREADABLE/garbage SKILL.md is registered on disk
+        but is never indexed (a loadable ``SKILL.md`` is a precondition for matchable
+        vocabulary), so `_match_skills_for_hint` never returns it and the skill label
+        is never rendered. (The real defect was the `load_skill` dead-end message,
+        fixed separately; this pins the channel invariant the reverted guard wrongly
+        keyed on lesson-existence.)"""
+        from tests.conftest import make_hermetic_skill_manager
+        sm = make_hermetic_skill_manager(tmp_path)
+        root = tmp_path / 'skills'
+        bad = root / 'refute-agent-claimed-root-cause'
+        bad.mkdir(parents=True)
+        # Unparseable/garbage SKILL.md -> registered dir, but never matchable.
+        (bad / 'SKILL.md').write_text('not-valid-frontmatter\nno-name\nno-triggers\n',
+                                      encoding='utf-8')
+        sm.discover([root])
+        query = 'refute agent claimed root cause hypothesis before fixing'
+        # Closure precondition: a garbage-SKILL entry never enters the matchable
+        # vocabulary, so no producer can surface it. (The genuine "load returns None"
+        # F7 state needs an out-of-band deletion between discover() and load, which
+        # has no producer today — and an unparseable-but-present SKILL.md is still
+        # loadable as raw body, so loadability is the wrong signal here.)
+        assert 'refute-agent-claimed-root-cause' not in [
+            n for n, _ in sm.match_skills(query)]
+        mgr, _inst = self._mgr(tmp_path, sm)
+        names = mgr._match_skills_for_hint(
+            {'instance_name': 'w', 'query': query},
+            {'skill_suggestions': True, 'skill_threshold': 0.0, 'cooldown_seconds': 600},
+            _inst)
+        assert 'refute-agent-claimed-root-cause' not in names
+        # And the rendered skill block never carries the misleading label for it.
+        assert 'Suggested skill: refute-agent-claimed-root-cause' not in mgr._skill_block(names)
+
+    def test_memory_hint_header_disambiguates_loader(self, tmp_path):
+        """The memory-hint header names read_file (not load_skill) as the loader, while
+        the skill-channel label remains `Suggested skill:` unchanged.
+
+        Both emitters live in `manager.py`; the conflation observed in the reported
+        session came from the memory header showing lesson paths but never naming a
+        tool. The header now disambiguates; the skill label is correct as-is and must
+        not change."""
+        mgr, _inst = self._mgr(tmp_path, None)
+        mem = mgr._build_hint(['proj/.agent_lessons/refute-agent-claimed-root-cause.md'])
+        assert '[MEMORY HINT]' in mem
+        assert 'read_file' in mem          # names the correct loader
+        assert 'not load_skill targets' in mem
+        # The skill-channel label is unchanged (still the correct wording).
+        skill = mgr._skill_block(['docker-best-practices'])
+        assert skill == 'Suggested skill: docker-best-practices'

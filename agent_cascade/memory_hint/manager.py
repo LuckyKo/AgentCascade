@@ -1999,7 +1999,7 @@ class MemoryHintManager:
         """
         if not paths:
             return ''
-        header = f'[MEMORY HINT] Relevant memories you may want to re-read ({len(paths)}):'
+        header = f'[MEMORY HINT] Relevant memories you may want to re-read ({len(paths)}) — files to read_file, not load_skill targets:'
 
         def _clip(p: str) -> str:
             p = str(p)
