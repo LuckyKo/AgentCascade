@@ -2655,6 +2655,95 @@ class TestSessionContinuity:
             dict(snap['_session_stats']['tool_calls_by_name'])
         c2.close()
 
+    # ── BUG_0388: boot probe gated on positive resume evidence ──────────
+
+    def _seed_keyed_file(self, tmp_path, monkeypatch):
+        """Seed ``telemetry_stackA.jsonl`` in the collector's actual log_dir.
+
+        The real dir depends on ``make_instance_dir`` (instance_id is set), so a
+        swap-disabled throwaway collector discovers it, then the keyed file is
+        seeded. Returns the seeded path. The throwaway writes only a timestamp
+        file (probe-skipped), never touching ``telemetry_stackA.jsonl``.
+        """
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', False)
+        c0 = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
+        log_dir = c0.log_dir
+        c0.close()
+        seed = log_dir / 'telemetry_stackA.jsonl'
+        seed.write_text('{"type":"session_start"}\n', encoding='utf-8')
+        return seed
+
+    def test_fresh_session_does_not_adopt_existing_keyed_file(self, tmp_path, monkeypatch):
+        """A fresh boot (empty persisted id) mints its own timestamp file rather
+        than continuing a previous session's keyed file."""
+        import re
+        seed = self._seed_keyed_file(tmp_path, monkeypatch)
+        before = seed.read_bytes()
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+        monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: '')
+        c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
+        assert re.fullmatch(r'telemetry_\d{8}_\d{8,}\.jsonl', c.log_path.name)
+        assert c._stack_id is None
+        c.record_auto_continue('w', 'x')
+        c.close()
+        assert seed.read_bytes() == before  # prior session's keyed file untouched
+
+    def test_probe_fires_only_on_unusable_persisted_id(self, tmp_path, monkeypatch):
+        """The only trigger for adopting a keyed file is a present-but-unkeyable
+        persisted id — positive evidence of a prior keyed session."""
+        seed = self._seed_keyed_file(tmp_path, monkeypatch)
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+        # 'stack/A' fails _SESSION_KEY_RE (path-unsafe slash) → triggers the probe.
+        monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: 'stack/A')
+        c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
+        assert c.log_path == seed
+        assert c._stack_id == 'stackA'
+        c.close()
+
+    def test_no_probe_when_swap_disabled_with_keyed_file_present(self, tmp_path, monkeypatch):
+        """With the feature off the probe must not fire even when a keyed file
+        exists — a fresh boot mints a timestamp file."""
+        import re
+        seed = self._seed_keyed_file(tmp_path, monkeypatch)
+        before = seed.read_bytes()
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', False)
+        c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
+        assert re.fullmatch(r'telemetry_\d{8}_\d{8,}\.jsonl', c.log_path.name)
+        c.close()
+        assert seed.read_bytes() == before
+
+    def test_hyphenated_persisted_id_keys_directly_no_adoption(self, tmp_path, monkeypatch):
+        """Hyphens are legitimate in persisted ids (job-v1-build-N): such an id
+        keys directly to telemetry_<id>.jsonl and must NOT trigger the probe or
+        adopt an unrelated other-keyed file."""
+        seed = self._seed_keyed_file(tmp_path, monkeypatch)  # seeds telemetry_stackA.jsonl
+        before = seed.read_bytes()
+        self._enable_keyed(monkeypatch, 'job-v1-build-3')
+        c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
+        assert c.log_path.name == 'telemetry_job-v1-build-3.jsonl'
+        assert c._stack_id == 'job-v1-build-3'
+        c.close()
+        # Unrelated prior-keyed file untouched — no adoption happened.
+        assert seed.read_bytes() == before
+
+    def test_load_active_stack_id_exception_falls_back_to_timestamp(self, tmp_path, monkeypatch):
+        """A read failure is a fresh boot, not resume evidence: mint a timestamp
+        file, leave _stack_id None, and never adopt a keyed file."""
+        import re
+        seed = self._seed_keyed_file(tmp_path, monkeypatch)
+        before = seed.read_bytes()
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+
+        def _boom():
+            raise RuntimeError('simulated store failure')
+
+        monkeypatch.setattr(session_state_store, 'load_active_stack_id', _boom)
+        c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
+        assert re.fullmatch(r'telemetry_\d{8}_\d{8,}\.jsonl', c.log_path.name)
+        assert c._stack_id is None
+        c.close()
+        assert seed.read_bytes() == before
+
 
 # ---------------------------------------------------------------------------
 # Skill-cache counters (task-aware cache telemetry slice)

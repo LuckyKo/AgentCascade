@@ -118,9 +118,12 @@ _CACHE_HIT_MIN_SHARE = 0.05
 #: Allow-list for the telemetry session key. The active-stack id is persisted by
 #: session_state_store but originates from user/UI text and is NOT sanitized
 #: upstream, so it is gated through this pattern before it can become a filename
-#: segment. Any non-matching character falls back to timestamp naming — this
-#: never mints a path-traversal-capable telemetry file.
-_SESSION_KEY_RE = re.compile(r'[A-Za-z0-9_]+')
+#: segment. Alphanumerics, underscore, and hyphen are kept — hyphens are
+#: filename-safe on POSIX and Windows and are never path separators, and real
+#: ids contain them (e.g. ``job-v1-build-N``, ``job-{slug}_{epoch_ms}``). Any
+#: non-matching character (path separators, dots, etc.) falls back to timestamp
+#: naming — this never mints a path-traversal-capable telemetry file.
+_SESSION_KEY_RE = re.compile(r'[A-Za-z0-9_-]+')
 
 #: Sub-fields of ``_session_stats`` that accumulate with ``+=`` on possibly-absent
 #: keys. Rebuilt as ``defaultdict``s on checkpoint load so a post-resume key never
@@ -386,21 +389,29 @@ class TelemetryCollector:
 
         When ``settings.ENABLE_STACK_SWAP`` is on and a non-empty active-stack id
         passes :data:`_SESSION_KEY_RE`, the session is keyed to that id so a
-        resumed/reattached stack continues ``telemetry_<stack_id>.jsonl``. Any
-        other case (feature off, no persisted id, or an id containing a
-        path-unsafe character) yields the historical ``telemetry_<timestamp>``
-        naming — the safety fallback that can never mint a traversal-capable
-        path. Reading the persisted id is a pure config read with no pool
-        dependency, so it is safe at construction time.
+        resumed/reattached stack continues ``telemetry_<stack_id>.jsonl``. A
+        feature-off boot, a missing/empty persisted id, or a read failure
+        yields the historical ``telemetry_<timestamp>`` naming — the safety
+        fallback that can never mint a traversal-capable path. Reading the
+        persisted id is a pure config read with no pool dependency, so it is
+        safe at construction time.
 
-        When no persisted id is available, probes for the most-recently-modified
-        keyed ``telemetry_<key>.jsonl`` file and continues it, so a restart that
-        lost the active-stack id does not silently start a zeroed fresh file.
-        The probe is safe under the per-session lock: if another process holds
-        the lock, ``_open_log_file`` degrades to a private timestamp file.
+        Hyphenated stack ids (e.g. ``job-v1-build-3``) are legitimate — hyphens
+        are filename-safe on POSIX and Windows and never path separators — so
+        they key directly once accepted by :data:`_SESSION_KEY_RE`. The boot
+        probe is a LAST-RESORT recovery only for an id that can never be a
+        filename segment: present and non-empty but rejected by
+        :data:`_SESSION_KEY_RE` (path separators, dots, etc.), in which case we
+        adopt the most-recently-modified keyed file. A genuinely fresh boot —
+        feature off, no/empty persisted id, or a read failure — mints its own
+        timestamp-named telemetry file instead of continuing a previous
+        session's keyed file (which would conflate aggregates). The probe
+        remains safe under the per-session lock: if another process holds the
+        lock, ``_open_log_file`` degrades to a private timestamp file.
         """
         timestamp_id = now_dt.strftime('%Y%m%d_%H%M%S%f')
         stack_key = None
+        persisted_id_unusable = False
         try:
             from agent_cascade import settings
             if settings.ENABLE_STACK_SWAP:
@@ -408,11 +419,17 @@ class TelemetryCollector:
                 candidate = (load_active_stack_id() or '').strip()
                 if candidate and _SESSION_KEY_RE.fullmatch(candidate):
                     stack_key = candidate
+                elif candidate:
+                    # Present but never a filename segment (path separator,
+                    # dot, etc.): cannot key directly — the only signal worth
+                    # a last-resort probe for a prior keyed file.
+                    persisted_id_unusable = True
         except Exception as e:
             _logger.warning('Telemetry could not resolve an active-stack key (%s); '
                             'falling back to timestamp naming', e)
-        if stack_key is None:
-            # Boot probe: no persisted id — find the most recent keyed file.
+        if stack_key is None and persisted_id_unusable:
+            # Last-resort recovery: the persisted id exists but can never be a
+            # filename segment, so try to continue the most recent keyed file.
             stack_key = self._probe_latest_keyed_file()
         session_id = stack_key if stack_key else timestamp_id
         return stack_key, session_id, self.log_dir / f'telemetry_{session_id}.jsonl'
@@ -435,7 +452,7 @@ class TelemetryCollector:
             for p in self.log_dir.glob('telemetry_*.jsonl'):
                 stem = p.name[len('telemetry_'):-len('.jsonl')]
                 if not _SESSION_KEY_RE.fullmatch(stem):
-                    continue  # skip non-alphanumeric stems
+                    continue  # skip non-key stems
                 if _ts_re.fullmatch(stem):
                     continue  # skip timestamp-named (legacy/fallback) files
                 mtime = p.stat().st_mtime
