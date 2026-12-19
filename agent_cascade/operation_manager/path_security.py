@@ -160,7 +160,8 @@ class PathSecurityMixin:
 
         Returns:
             Tuple of (folder_path, remaining_subpath) where remaining_subpath is
-            always relative (leading separators stripped).
+            always relative (leading separators stripped) and is empty for a bare
+            mount root (e.g. "/extra_rw_0"), so callers join it onto the folder.
 
         Raises:
             ValueError: If the path is malformed or index is out of range.
@@ -175,11 +176,17 @@ class PathSecurityMixin:
             sep_pos = alt_sep_pos
         elif alt_sep_pos != -1 and alt_sep_pos < sep_pos:
             sep_pos = alt_sep_pos
-        if sep_pos == -1:
-            raise ValueError(f"Path '{path}' is incomplete: '{prefix_label}' requires an index and subpath")
 
-        first_comp = suffix[:sep_pos]
-        remaining = suffix[sep_pos + 1:]
+        if sep_pos == -1:
+            # Bare mount root with no subpath (e.g. suffix "0" from "/extra_rw_0"): the
+            # whole suffix is the index. Resolve to the mount folder itself so list_dir /
+            # grep can enumerate it — only the subpath is optional, the index must still be
+            # a valid integer in range (validated below).
+            first_comp = suffix
+            remaining = ''
+        else:
+            first_comp = suffix[:sep_pos]
+            remaining = suffix[sep_pos + 1:]
 
         try:
             idx = int(first_comp)
