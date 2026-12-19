@@ -353,9 +353,26 @@ class SkillManager:
         # top-level ledger field (same clock pattern as global_activity_turns) is the only
         # way to count true deletions across restarts.
         self._pruned_total: int = 0
+        # BUG_0647 provenance read off the loaded ledger ({generated_at, host_root}). None
+        # when the file is absent or predates the provenance keys.
+        self._metrics_provenance: Optional[Dict[str, Any]] = None
         self._load_metrics()  # load on startup
 
     # ── Metrics Persistence (Batched Writes) ────────────────────────────────
+
+    def _ledger_host_root(self) -> str:
+        """Repo root this metrics ledger belongs to, derived from ``_metrics_file``.
+
+        The default ledger lives at ``<repo>/agents/global/skills-metrics.json``, so the root
+        is two levels above the file (``parents[2]``). Single source of truth for the
+        provenance ``host_root`` stamp written by ``_flush_metrics_to_disk`` and checked on
+        ``_load_metrics``. Falls back to the file's own directory when the path has too few
+        ancestors (e.g. a bare relative name), so it never raises.
+        """
+        try:
+            return str(self._metrics_file.resolve().parents[2])
+        except IndexError:
+            return str(self._metrics_file.parent)
 
     def _load_metrics(self) -> None:
         """Load activation metrics from disk (best-effort)."""
@@ -384,6 +401,22 @@ class SkillManager:
             for _name, _m in self._metrics.items():
                 if isinstance(_m, dict) and _m.get('status') == 'inactive':
                     self._disabled_names.add(str(_name).lower())
+            # BUG_0647 provenance: the writer stamps host_root (the checkout it belongs to)
+            # and generated_at. Absent keys (pre-provenance files) → stored as None, no warn.
+            self._metrics_provenance = {
+                'generated_at': data.get('generated_at'),
+                'host_root': data.get('host_root'),
+            }
+            # A present host_root that disagrees with this checkout's derived root means the
+            # file likely belongs to another checkout (a stale/duplicate twin). Warn but still
+            # load it — metrics are useful regardless, only the provenance is foreign.
+            _file_host_root = self._metrics_provenance['host_root']
+            _expected_host_root = self._ledger_host_root()
+            if _file_host_root and _file_host_root != _expected_host_root:
+                logger.warning(
+                    '[SKILLS] skills-metrics.json host_root mismatch: file=%s expected=%s — '
+                    'ledger may belong to another checkout; metrics loaded but provenance is foreign',
+                    _file_host_root, _expected_host_root)
             logger.debug('[SKILLS] Loaded metrics for %d skills (schema %s)', len(self._metrics),
                          data.get('schema_version', 'unknown'))
         except Exception as e:
@@ -443,7 +476,19 @@ class SkillManager:
                         # _flush serializes only this fixed set of top-level keys, so a new
                         # top-level counter that is not added to this dict silently does not
                         # persist. Per-skill evolution counters ride inside self._metrics.
-                        'pruned_total': self._pruned_total}
+                        'pruned_total': self._pruned_total,
+                        # BUG_0647 provenance (top-level, additive; no schema bump — readers
+                        # use .get). generated_at = when this snapshot was written; host_root =
+                        # the checkout this ledger belongs to, so a stale/foreign twin is
+                        # detectable on load (see _load_metrics mismatch check).
+                        'generated_at': _iso_utc(time.time()),
+                        'host_root': self._ledger_host_root()}
+                # Keep the in-memory provenance in sync with what was just written, so
+                # metrics_source() never reports a stale generated_at (from the startup load)
+                # next to a live file mtime on a long-running server. Written under the same
+                # lock that guards _metrics, since it describes the snapshot just serialized.
+                self._metrics_provenance = {'generated_at': data['generated_at'],
+                                            'host_root': data['host_root']}
 
             # Open temp file for writing with exclusive lock (POSIX only)
             fd = _os.open(str(tmp_path), _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, 0o644)
@@ -2127,6 +2172,30 @@ class SkillManager:
         """
         with self._metrics_lock:
             return self._pruned_total
+
+    def metrics_source(self) -> Dict[str, Any]:
+        """BUG_0647 provenance of the ledger backing this manager.
+
+        Returns ``{'path', 'mtime', 'generated_at', 'host_root'}``:
+          - ``path`` — resolved location of the metrics file (None if it cannot be resolved).
+          - ``mtime`` — ISO-8601 UTC last-modified of the file, or None when the file is absent.
+          - ``generated_at`` / ``host_root`` — the provenance embedded in the file by the
+            writer (``_flush_metrics_to_disk``), or None when the store predates the keys or
+            was never written. Read from ``_metrics_provenance`` populated on load.
+
+        Observability-only (surfaced in /api/telemetry hints); best-effort and never raises.
+        """
+        path: Optional[str] = None
+        mtime: Optional[str] = None
+        try:
+            path = str(self._metrics_file.resolve())
+            if self._metrics_file.exists():
+                mtime = _iso_utc(self._metrics_file.stat().st_mtime)
+        except Exception:  # noqa: BLE001 — accessor must never break a caller
+            pass
+        prov = self._metrics_provenance or {}
+        return {'path': path, 'mtime': mtime,
+                'generated_at': prov.get('generated_at'), 'host_root': prov.get('host_root')}
 
     def get_rating_info(self, skill_name: str) -> tuple:
         """Return (average or None, count) for a skill's ratings under one lock acquisition."""

@@ -3838,7 +3838,8 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         """Return session telemetry summary and per-config comparison data."""
         if not (agent_pool and hasattr(agent_pool, 'telemetry') and agent_pool.telemetry):
             return {'session': {}, 'configs': [], 'agent_classes': [], 'skills': [],
-                    'skill_cache': {}, 'recent_events': [], 'hints': {'hint_stats': {}, 'skill_table': []},
+                    'skill_cache': {}, 'recent_events': [],
+                    'hints': {'hint_stats': {}, 'skill_table': [], 'ledger_source': {}},
                     'evolution': _empty_skill_evolution_slice()}
         sess_summary = agent_pool.telemetry.get_session_summary()
         # The "hints" slice — read-only aggregation, no new counters, no schema
@@ -3860,8 +3861,10 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         )}
         skill_table: list = []
         evo_slice = _empty_skill_evolution_slice()
+        ledger_source: dict = {}  # BUG_0647 ledger provenance; always present in the payload
         try:
             sm = getattr(agent_pool, 'skill_manager', None)
+            ledger_source = sm.metrics_source() if hasattr(sm, 'metrics_source') else {}
             if sm is not None and hasattr(sm, 'get_metrics'):
                 metrics = sm.get_metrics()
                 # BUG_0617: session-scoped, hint-attributed loads (this session only) ride
@@ -3879,6 +3882,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         except Exception:  # noqa: BLE001 — observability must never break the API
             skill_table = []
             evo_slice = _empty_skill_evolution_slice()
+            ledger_source = {}
         return {
             'session': sess_summary,
             'configs': agent_pool.telemetry.get_config_comparison(),
@@ -3886,7 +3890,8 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             'skills': agent_pool.telemetry.get_skill_usage_summary(),
             'skill_cache': agent_pool.telemetry.get_skill_cache_summary(),
             'recent_events': agent_pool.telemetry.get_recent_events(50),
-            'hints': {'hint_stats': hint_stats, 'skill_table': skill_table},
+            'hints': {'hint_stats': hint_stats, 'skill_table': skill_table,
+                      'ledger_source': ledger_source},
             'evolution': evo_slice,
         }
 
