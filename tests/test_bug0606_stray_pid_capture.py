@@ -75,6 +75,7 @@ class TestStrayReapGate:
 
         with patch.object(tracker_mod, 'ON_WINDOWS', True), \
              patch.object(tracker, '_get_windows_descendant_pids', return_value=[]), \
+             patch.object(tracker, '_get_windows_ppid_map', return_value={proc.pid: 4, 4: 0}), \
              patch.object(tracker, '_check_windows_pids_alive', return_value=[]), \
              patch.object(tracker, '_get_windows_pid_ctimes', side_effect=_fake_ctimes(ctimes_responses)), \
              patch('subprocess.run', side_effect=mock_run), \

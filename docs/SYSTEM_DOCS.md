@@ -374,6 +374,8 @@ Sensitive tool calls are gated by `operation_manager/approval.py`:
 
 **Additional defense-in-depth:** trust-wrapping of untrusted tool output, SSRF egress guard (`utils/ssrf_guard.py`) that fail-closes and re-validates redirects, restricted-agent network denial, tool disabling after ingesting untrusted content, and read-only floors for Reviewer/Admin agents.
 
+**Windows process-tree kill guard:** kill paths build a never-kill set (`shell_utils.build_protected_kill_pids`: this process plus ancestors of the tree root) so PID reuse cannot make a reap kill the AgentCascade server. The async tracker stops its descendant walk at protected PIDs (exclude boundary, not just an output filter) and only uses `taskkill /F /T` when the PPID map is available and shows no protected PID in the root's closure; otherwise it kills the guarded closure leaf-by-leaf with plain `/F` per PID and still reaps survivors in the second pass.
+
 **Shell auto-approval classification (`operation_manager/shell.py`):** pure structural classifier over read-only command allow-lists, safe pipelines, and redirect targets (new file inside a writable root only). On Windows a standalone `&` outside double quotes is a cmd.exe sequential chain separator: each segment must independently pass the same classifier (unsafe tails are rejected; POSIX keeps rejecting standalone `&` as backgrounding). Conditionally-safe `curl`/`python` primaries and restricted-agent network detection both split on the same chain separators, so a safe leading segment cannot smuggle a network/unsafe tail.
 
 ### 5.8 Smart Truncation & System Notification Queues

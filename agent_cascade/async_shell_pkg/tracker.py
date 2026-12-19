@@ -1346,6 +1346,37 @@ class AsyncShellTracker:
             logger.debug(f"[AsyncShell] Failed to get descendant PIDs for {parent_pid}: {e}")
             return []
 
+    @staticmethod
+    def _ppid_closure_contains_any(ppid_map: Dict[int, int], root_pid: int,
+                                   targets: Iterable[int]) -> bool:
+        """True if any PID in ``targets`` is a descendant of ``root_pid`` per ``ppid_map``.
+
+        ``ppid_map`` maps ``{pid: parent_pid}``. Used before the Windows tree-kill
+        first pass to detect a protected PID (our process or an ancestor) that a
+        PID-reuse/query race exposed inside the root's closure: ``taskkill /T``
+        resolves the tree internally and cannot honor the exclusion set, so the
+        caller must fall back to individual kills of the guarded closure instead.
+        Cycle-safe and bounded by the live map size.
+        """
+        targets_set = set(targets)
+        if not ppid_map or not targets_set:
+            return False
+        children: Dict[int, List[int]] = {}
+        for child, parent in ppid_map.items():
+            children.setdefault(parent, []).append(child)
+        visited = {root_pid}
+        to_visit = [root_pid]
+        while to_visit:
+            current = to_visit.pop()
+            for child in children.get(current, ()):
+                if child in visited:
+                    continue
+                if child in targets_set:
+                    return True
+                visited.add(child)
+                to_visit.append(child)
+        return False
+
     def _get_windows_ppid_map(self) -> Dict[int, int]:
         """Map every live PID to its parent PID (PowerShell/CIM); empty on failure.
 
@@ -1537,7 +1568,11 @@ class AsyncShellTracker:
 
         Terminates the primary shell subprocess plus all descendants via taskkill/killpg.
         On Windows, captures descendant PIDs before killing, verifies after, and warns
-        about any survivors.
+        about any survivors. The ``taskkill /T`` first pass is used only when the PPID
+        map is available and shows no protected PID (this process or an ancestor) in
+        the root's closure; otherwise every PID of the guarded closure is killed
+        individually, because ``/T`` resolves the tree inside taskkill without
+        exclusion support.
 
         Known survivor scenarios (processes NOT in the kill tree):
         - cmd.exe & operator: spawns sibling processes under same parent, not children of cmd
@@ -1581,8 +1616,9 @@ class AsyncShellTracker:
             # The root is subtracted: it is the tracked *child*, and a root that
             # survives the /T pass is deliberately reaped by the survivor sweep —
             # only our own process/ancestry are off-limits.
+            ppid_map = self._get_windows_ppid_map()
             protected_pids = build_protected_kill_pids(
-                pid, self._get_windows_ppid_map().get) - {pid}
+                pid, ppid_map.get) - {pid}
 
             # Capture descendant PIDs before killing to verify later. The walk
             # stops at the protected boundary (exclude_pids) so it never descends
@@ -1596,31 +1632,74 @@ class AsyncShellTracker:
                     f"[AsyncShell] Captured {len(descendant_pids)} descendant PID(s) for tool_id={tool_id}: {descendant_pids}"
                 )
 
+            # ``taskkill /T`` resolves the tree internally with no exclusion support,
+            # so it can still reach a protected PID that PID reuse/query race placed
+            # in the root's closure even though the enumeration is guarded. Only use
+            # it when the PPID map is available and proves the closure is clean;
+            # otherwise fall back to individual kills of the guarded closure.
+            tree_flag_safe = (
+                pid in ppid_map
+                and not self._ppid_closure_contains_any(ppid_map, pid, protected_pids)
+            )
+
             if not expect_root_exited:
-                try:
-                    # First pass: taskkill with tree flag (main process). Only when the
-                    # root is alive — under expect_root_exited it is already dead, so this
-                    # would only log a spurious failure; the survivor/second-pass below
-                    # reaps the still-running descendants instead.
-                    logger.debug(
-                        f"[ProcessKill] tree: taskkill /F /T pid={pid} "
-                        f"+ {len(descendant_pids)} descendant(s) {descendant_pids}"
-                    )
-                    result = subprocess.run(
-                        ['taskkill', '/F', '/T', '/PID', str(pid)],
-                        capture_output=True,
-                        timeout=10,
-                        text=True,
-                    )
-                    time.sleep(PROCESS_KILL_SETTLE_DELAY)
-                    if result.returncode == 0:
-                        logger.debug(f"[AsyncShell] Successfully killed PID {pid} (taskkill succeeded)")
-                    else:
-                        logger.warning(
-                            f"[AsyncShell] taskkill for PID {pid} failed with rc={result.returncode}: {result.stderr.strip()}"
+                if tree_flag_safe:
+                    try:
+                        # First pass: taskkill with tree flag (main process). Only when the
+                        # root is alive — under expect_root_exited it is already dead, so this
+                        # would only log a spurious failure; the survivor/second-pass below
+                        # reaps the still-running descendants instead.
+                        logger.debug(
+                            f"[ProcessKill] tree: taskkill /F /T pid={pid} "
+                            f"+ {len(descendant_pids)} descendant(s) {descendant_pids}"
                         )
-                except Exception as e:
-                    logger.warning(f"[AsyncShell] taskkill for PID {pid}: {e}")
+                        result = subprocess.run(
+                            ['taskkill', '/F', '/T', '/PID', str(pid)],
+                            capture_output=True,
+                            timeout=10,
+                            text=True,
+                        )
+                        time.sleep(PROCESS_KILL_SETTLE_DELAY)
+                        if result.returncode == 0:
+                            logger.debug(f"[AsyncShell] Successfully killed PID {pid} (taskkill succeeded)")
+                        else:
+                            logger.warning(
+                                f"[AsyncShell] taskkill for PID {pid} failed with rc={result.returncode}: {result.stderr.strip()}"
+                            )
+                    except Exception as e:
+                        logger.warning(f"[AsyncShell] taskkill for PID {pid}: {e}")
+                else:
+                    # Guarded fallback: kill the known closure leaf-by-leaf (root
+                    # last), never asking taskkill to walk a tree itself. The
+                    # survivor sweep below still runs unconditionally.
+                    guarded_targets = list(reversed(all_target_pids))
+                    logger.debug(
+                        f"[ProcessKill] guarded tree: taskkill /F per-PID "
+                        f"pids={guarded_targets} (no /T)"
+                    )
+                    try:
+                        for target_pid in guarded_targets:
+                            try:
+                                result = subprocess.run(
+                                    ['taskkill', '/F', '/PID', str(target_pid)],
+                                    capture_output=True,
+                                    timeout=10,
+                                    text=True,
+                                )
+                                if result.returncode == 0:
+                                    logger.debug(
+                                        f"[AsyncShell] Successfully killed PID {target_pid} (taskkill succeeded)"
+                                    )
+                                else:
+                                    logger.warning(
+                                        f"[AsyncShell] taskkill for PID {target_pid} failed with rc={result.returncode}: {result.stderr.strip()}"
+                                    )
+                            except Exception as e:
+                                logger.warning(f"[AsyncShell] taskkill for PID {target_pid}: {e}")
+                        time.sleep(PROCESS_KILL_SETTLE_DELAY)
+                    except Exception as e:
+                        logger.warning(
+                            f"[AsyncShell] guarded tree kill failed for PID {pid}: {e}")
 
             # Verify all captured PIDs are dead; warn about survivors. Runs unconditionally
             # (not gated on descendant_pids) so a surviving main process with no descendants
