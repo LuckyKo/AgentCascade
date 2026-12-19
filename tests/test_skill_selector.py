@@ -39,10 +39,16 @@ def _reset_selector_throttle():
     with sel._fail_log_lock:
         sel._fail_log_last.clear()
         sel._fail_log_suppressed.clear()
+    with sel._backoff_lock:
+        sel._endpoint_failures.clear()
+        sel._endpoint_backoff_until.clear()
     yield
     with sel._fail_log_lock:
         sel._fail_log_last.clear()
         sel._fail_log_suppressed.clear()
+    with sel._backoff_lock:
+        sel._endpoint_failures.clear()
+        sel._endpoint_backoff_until.clear()
 
 
 # ── Test doubles ──────────────────────────────────────────────────────────────
@@ -425,3 +431,83 @@ def test_throttle_reemit_warning_names_suppressed_count():
     rendered = [c.args[0] % c.args[1:] for c in warns]
     assert 'suppressed' not in rendered[0]         # first emit: no suppressed note
     assert 'suppressed 1 in between' in rendered[1]
+
+
+# ── 7. BUG_0649: circuit-breaker backoff + hot-path decoupling ──────────────
+
+
+def test_transient_429_triggers_exponential_backoff_and_resets_on_success():
+    ep = APIEndpoint(id='ep-429', name='Codiv', api_base='https://api.codiv.ai/v1/systemone',
+                     api_key='k', model='m')
+    times = [100.0]
+
+    resp_429 = MagicMock()
+    resp_429.status_code = 429
+    err_429 = _requests.exceptions.HTTPError('429 Client Error: Too Many Requests', response=resp_429)
+
+    with patch.object(sel, 'time') as mock_time, \
+         patch.object(sel, 'SKILL_SELECTOR_BACKOFF_BASE_SECONDS', 30.0), \
+         patch.object(sel, 'SKILL_SELECTOR_BACKOFF_MAX_SECONDS', 300.0), \
+         patch('agent_cascade.skills.selector.requests.post', side_effect=err_429) as mock_post:
+        mock_time.monotonic.side_effect = lambda: times[0]
+        # First call fails -> schedules 30s backoff (until t=130).
+        assert sel.ask_decision_model(ep, 'm', 's', 'pick', 'i', {'none': ''}) is None
+        assert mock_post.call_count == 1
+
+        # Inside cooldown -> short-circuits with NO HTTP call.
+        times[0] = 110.0
+        assert sel.ask_decision_model(ep, 'm', 's', 'pick', 'i', {'none': ''}) is None
+        assert mock_post.call_count == 1
+
+        # After 30s -> retries, fails -> doubles backoff to 60s (until t=191).
+        times[0] = 131.0
+        assert sel.ask_decision_model(ep, 'm', 's', 'pick', 'i', {'none': ''}) is None
+        assert mock_post.call_count == 2
+
+        times[0] = 170.0
+        assert sel.ask_decision_model(ep, 'm', 's', 'pick', 'i', {'none': ''}) is None
+        assert mock_post.call_count == 2
+
+    # After cooldown expires, success clears failure count and backoff.
+    times[0] = 200.0
+    with patch.object(sel, 'time') as mock_time, \
+         patch.object(sel, 'SKILL_SELECTOR_BACKOFF_BASE_SECONDS', 30.0), \
+         patch('agent_cascade.skills.selector.requests.post', return_value=_post_ok('beta')) as mock_post:
+        mock_time.monotonic.side_effect = lambda: times[0]
+        assert sel.ask_decision_model(ep, 'm', 's', 'pick', 'i', {'beta': 'b', 'none': ''}) == 'beta'
+        assert mock_post.call_count == 1
+    assert sel._endpoint_in_backoff('ep-429') is None
+    assert 'ep-429' not in sel._endpoint_failures
+
+
+def test_hot_path_callers_use_keyword_match_not_api_selector():
+    """prefetch_for_task, _keyword_match_with_stats, advisor pre-filter, and propose_skill
+    overlap check must NOT invoke ApiSelector even when skill_selector_mode='api'."""
+    from types import SimpleNamespace
+    from agent_cascade.skills.advisor import build_skill_advisor_prompt
+    from agent_cascade.memory_hint.manager import MemoryHintManager
+
+    router = _make_router([('ep1', 'Codiv', 'https://api.codiv.ai/v1/systemone', 'm')], priorities=['ep1'])
+    mgr = _make_manager(mode='api', router=router)
+    mgr._matcher.match.return_value = []
+    mgr._matcher.match_with_stats.return_value = ([], 2, 0)
+    mgr._ensure_discovered = lambda: None
+    mgr.get_advisor_candidate_names = lambda: set()
+    mgr.get_all_metadata = lambda include_active_only=False: []
+    mgr._cache_enabled = lambda: True
+    mgr._cache_num = lambda key, default: default
+    mgr._scoring_kwargs = lambda: {'classify': {}}
+
+    with patch('agent_cascade.skills.selector.requests.post') as mock_post:
+        assert mgr._keyword_match_with_stats('zebra quantum') == ([], 2, 0)
+        assert mgr.prefetch_for_task('zebra quantum', commit=False) == []
+        build_skill_advisor_prompt(mgr, 'zebra quantum', '', 'coder', 'root')
+        # MemoryHintManager must NOT fall through to ApiSelector when _keyword_match_with_stats returns [].
+        mh = MemoryHintManager.__new__(MemoryHintManager)
+        mh._pool = SimpleNamespace(skill_manager=mgr)
+        mh._last_skill_match_scores = {}
+        inst = SimpleNamespace(_compression_lock=MagicMock(), _loaded_skill_names=[], _recently_skill_hinted={})
+        assert mh._match_skills_for_hint({'instance_name': 'i', 'query': 'zebra quantum'},
+                                         {'skill_suggestions': True, 'skill_threshold': 0.0, 'cooldown_seconds': 0},
+                                         inst) == []
+    mock_post.assert_not_called()

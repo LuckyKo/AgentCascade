@@ -57,12 +57,18 @@ def skill_score(n: int, avg, L: int, A: int, *,
 
 
 def skill_classify(n: int, avg, A: int, *,
-                   q0=5.0, kq=5, dq=0.5, n_min=5, fair_window_turns=50) -> str:
+                   q0=5.0, kq=5, dq=0.5, n_min=5, fair_window_turns=50,
+                   hints: int = 0, agent_selected_loads: int = 0,
+                   hint_useless_min: int = 0) -> str:
     """Pure quality-gated classification (research §7).
 
     Precedence: BAD > PROTECTED > {USEFUL, USELESS} > UNPROVEN. A demonstrably harmful skill
     (n>=n_min and clearly below baseline) is evicted even if young; the fair window shields only
     the unproven from retirement. Keys off ``q̂``, ``n`` and ``A`` — NOT off the raw score.
+
+    When ``hint_useless_min > 0``, a skill past its fair window that has been hinted at least
+    ``hint_useless_min`` times with zero deliberate ``agent_selected_loads`` is classified
+    ``CLASS_USELESS`` even without ratings.
 
     BUG_0314 (OD-4=a): UNPROVEN is still outside the ABSOLUTE GATE here — the gate never mass-evicts
     it. But the value-driven active-count CAP (manager._VALUE_CLASSES = {PROTECTED, USEFUL}) treats
@@ -77,6 +83,8 @@ def skill_classify(n: int, avg, A: int, *,
         return CLASS_PROTECTED                            # <N user-turns since last chance (unless BAD)
     if qhat >= q0 + dq and n >= n_min:
         return CLASS_USEFUL                               # above baseline + meaningfully used
+    if hint_useless_min > 0 and hints >= hint_useless_min and agent_selected_loads == 0:
+        return CLASS_USELESS                              # persistently hinted, never deliberately loaded
     if abs(qhat - q0) <= dq:
         return CLASS_USELESS                              # neutral quality, not earning its keep
     return CLASS_UNPROVEN                                 # monitor / gate keeps it (exploration); cap-evictable under BUG_0314 (OD-4=a)

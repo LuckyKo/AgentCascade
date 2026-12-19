@@ -27,13 +27,18 @@ except ImportError:
 from agent_cascade.log import logger
 from agent_cascade.prompts.dna import AUTO_SKILL_REFLECTION_PROMPT
 from agent_cascade.settings import (AUTO_SKILL_AUTO_PROMOTE, AUTO_SKILL_MIN_TURNS, CANDIDATE_EVAL_INTERVAL_SECONDS,
-                                    CANDIDATE_MAX_PENDING_DAYS, CANDIDATE_MIN_RATINGS, LOAD_SKILL_AUTO,
+                                    CANDIDATE_EXPIRY_POLICY, CANDIDATE_MAX_PENDING_DAYS, CANDIDATE_MIN_RATINGS,
+                                    LOAD_SKILL_AUTO,
                                     LOAD_SKILL_NONE, MAX_AUTO_SKILLS_PER_CALL, SKILL_ACTIVE_MAX_CAP,
                                     SKILL_ACTIVE_MIN_CAP, SKILL_ACTIVE_TARGET_K, SKILL_ALWAYS_PROTECTED_DEFAULT,
+                                    SKILL_ARCHIVE_COLD_DAYS,
                                     SKILL_CACHE_ACTIVE_ENABLED, SKILL_CACHE_COMMIT_ENABLED,
                                     SKILL_CACHE_MAX_EVICT_PER_TICK,
+                                    SKILL_CACHE_PREFETCH_MIN_SCORE,
+                                    SKILL_CACHE_PREFETCH_SPAM_HINTS_MIN,
                                     SKILL_CACHE_PREFETCH_TOP_K, SKILL_CACHE_PROBATION_TTL_TURNS,
                                     SKILL_CACHE_TARGET_SIZE, SKILL_CACHE_TTL_SECONDS, SKILL_FAIR_WINDOW_TURNS,
+                                    SKILL_HINT_USELESS_MIN,
                                     SKILL_MATCH_THRESHOLD, SKILL_WALLCLOCK_SECONDS_PER_TURN,
                                     SKILLS_DISABLED, parse_skill_always_protected)
 
@@ -202,6 +207,7 @@ def _default_metrics_entry(status: str = 'active') -> dict:
             # (evaluate_candidates), updates = candidate registered (SKILL.md rewrite /
             # version bump), transitions = lifetime promote/discard/disable/enable.
             'transitions': 0, 'promotions': 0, 'discards': 0, 'updates': 0,
+            'aged_out_promotions': 0, 'aged_out_discards': 0,
             # BUG_0356: deliberate agent-selected loads — the SUBSET of total_loads that
             # the agent (or an orchestrator naming skills in call_agent) chose on purpose,
             # as opposed to harness auto-loads. The skill-hint precision demote + Thompson
@@ -399,8 +405,13 @@ class SkillManager:
             # Persisted status=inactive (schema 1.3) → exclude from discovery this startup.
             # (Env-var SKILLS_DISABLED already seeded _disabled_names in __init__; both are lowercase.)
             for _name, _m in self._metrics.items():
-                if isinstance(_m, dict) and _m.get('status') == 'inactive':
+                if not isinstance(_m, dict):
+                    continue
+                if _m.get('status') == 'inactive':
                     self._disabled_names.add(str(_name).lower())
+                elif _m.get('status') == 'active' and _m.get('inactive_reason') is not None:
+                    # Normalize stale inactive_reason residue left on active skills.
+                    _m['inactive_reason'] = None
             # BUG_0647 provenance: the writer stamps host_root (the checkout it belongs to)
             # and generated_at. Absent keys (pre-provenance files) → stored as None, no warn.
             self._metrics_provenance = {
@@ -910,7 +921,11 @@ class SkillManager:
             avg = (r_['sum'] / n) if n else None
             L = m.get('total_loads', 0) if isinstance(m, dict) else 0
             A = self._activity_age(m, global_turns_snap, now)
-            cls = skill_classify(n, avg, A, **score_kw['classify'])
+            hints_n = int((m.get('hints', 0) or 0) if isinstance(m, dict) else 0)
+            asl_n = int((m.get('agent_selected_loads', 0) or 0) if isinstance(m, dict) else 0)
+            cls = skill_classify(n, avg, A, **score_kw['classify'],
+                                 hints=hints_n, agent_selected_loads=asl_n,
+                                 hint_useless_min=SKILL_HINT_USELESS_MIN)
             # Always-protected (unremovable) meta-skills are FORCED to PROTECTED here — this single
             # override beats BAD (which normally wins the §7 precedence) and everything else. Because
             # both the real pass and the read-only preview build their eviction candidate set from
@@ -1215,9 +1230,16 @@ class SkillManager:
                 # §3b (OD-6): the re-enable budget is measured against VALUABLE actives that SURVIVED the
                 # eviction, not total survivors, so the slots freed by evicted junk are refilled with
                 # valuable inactive skills (closing the residue gap) instead of left to drift.
+                # When the task-aware skill cache owns eviction, honor its target size so boot
+                # rebalance does not re-enable dozens of cache-evicted skills above target.
                 valuable_active_after = sum(1 for nm in active_names
                                             if nm not in to_evict and info[nm]['class'] in _VALUE_CLASSES)
-                to_reenable = inactive_ranked[:max(0, reenable_target - valuable_active_after)]
+                if cache_owns_eviction:
+                    cache_cap = min(reenable_target, self._cache_target())
+                    reenable_budget = max(0, cache_cap - active_now)
+                else:
+                    reenable_budget = max(0, reenable_target - valuable_active_after)
+                to_reenable = inactive_ranked[:reenable_budget]
 
                 # (d) NO-PROGRESS break: nothing to evict AND nothing to re-enable → the pool is settled
                 # (this is the single-iteration exit for healthy / tiny / max_ev=0 / at-target pools).
@@ -1236,7 +1258,12 @@ class SkillManager:
                         for nm in to_evict:
                             self._metrics.setdefault(nm, _default_metrics_entry('active'))['status'] = 'inactive'
                         for nm in to_reenable:
-                            self._metrics.setdefault(nm, _default_metrics_entry('active'))['status'] = 'active'
+                            ent = self._metrics.setdefault(nm, _default_metrics_entry('active'))
+                            ent['status'] = 'active'
+                            ent['inactive_reason'] = None
+                            if ent.get('origin') == ORIGIN_PROBATION:
+                                ent['origin'] = ORIGIN_DEMAND
+                                ent['prefetched_turn'] = None
                 self._flush_metrics_to_disk()
                 # Registry refresh (invalidate_cache + _ensure_discovered) is DEFERRED to a single
                 # post-loop call below: the convergence loop reads _metrics + the pre-captured
@@ -1426,7 +1453,8 @@ class SkillManager:
         return result
 
     def _increment_load_count(self, skill_name: str, version: str,
-                              agent_selected: bool = False) -> None:
+                              agent_selected: bool = False,
+                              refresh_load_turn: bool = False) -> None:
         """Increment load counter for a skill+version combo (buffered).
 
         ``agent_selected=True`` additionally bumps ``agent_selected_loads`` — the
@@ -1451,14 +1479,6 @@ class SkillManager:
                 # .get() so a legacy hand-built fresh-entry lacking the additive field
                 # still increments (BUG_0312 pattern — no schema bump / no migration).
                 entry['agent_selected_loads'] = entry.get('agent_selected_loads', 0) + 1
-                # BUG_0404 Phase 1 (root cause): a DELIBERATE load (load_skill tool /
-                # call_agent(load_skill=[...]) → agent_selected=True) is an applied use, so
-                # refresh this skill's fair-window clock to the current global counter
-                # (activity-age A → 0), mirroring _record_rating. Harness auto-loads
-                # (init-AUTO / advisor / keyword / memory-hint, agent_selected=False) do NOT
-                # reset it — they must keep aging to USELESS or auto-load-only skills never
-                # expire and the active set bloats. last_load_turn is the usage-keyed recency
-                # stamp read by the Phase 2 §2.4 eviction protection (only demand loads earn it).
                 entry['last_activity_turn'] = self._global_activity_turns
                 entry['last_load_turn'] = self._global_activity_turns
                 # Cache Phase 2: a deliberate load "confirms" a speculatively prefetched skill,
@@ -1469,6 +1489,10 @@ class SkillManager:
                     entry['origin'] = ORIGIN_DEMAND
                     entry['prefetched_turn'] = None
                     promoted = True
+            elif refresh_load_turn:
+                # Advisor-picked loads refresh LRU recency so the cache does not evict actively
+                # delegated skills, without inflating deliberate agent_selected_loads.
+                entry['last_load_turn'] = self._global_activity_turns
             entry['by_version'][version] = entry['by_version'].get(version, 0) + 1
             # Real "last used" supersedes any migration seed (schema 1.3). Multi-instance
             # last-writer-wins = most recently used; runs under _metrics_lock like the counters.
@@ -2062,6 +2086,14 @@ class SkillManager:
                 results = results[:cap]
             return results
 
+    def _keyword_match_with_stats(self, query: str, include_inactive: bool = False,
+                                 cap: Optional[int] = None
+                                 ) -> Tuple[List[Tuple[str, float]], int, int]:
+        """Fast pure-keyword sibling of ``match_skills_with_stats`` (never hits ApiSelector)."""
+        results = self._keyword_match(query, include_inactive=include_inactive, cap=cap)
+        _, n_tokens, n_in_vocab = self._matcher.match_with_stats(query)
+        return results, n_tokens, n_in_vocab
+
     def match_skills_with_stats(self, query: str, include_inactive: bool = False,
                                 cap: Optional[int] = None
                                 ) -> Tuple[List[Tuple[str, float]], int, int]:
@@ -2217,7 +2249,8 @@ class SkillManager:
     # ── Tier 2 Loading (Full Instructions) ───────────────────────────────────
 
     def load_full_instructions(self, skill_name: str, count_load: bool = True,
-                               agent_selected: bool = False) -> Optional[str]:
+                               agent_selected: bool = False,
+                               refresh_load_turn: bool = False) -> Optional[str]:
         """Load full SKILL.md body (Tier 2) for a skill.
 
         Supports case-insensitive matching to tolerate LLM input variations.
@@ -2267,7 +2300,8 @@ class SkillManager:
                         if count_load:
                             # §5.3: the fallback counts a real load — using an evicted skill
                             # should give it a chance to be re-rated / re-enabled.
-                            self._increment_load_count(skill_name, version, agent_selected=agent_selected)
+                            self._increment_load_count(skill_name, version, agent_selected=agent_selected,
+                                                       refresh_load_turn=refresh_load_turn)
                         logger.debug("[SKILLS] Loaded evicted skill '%s' from servable disk (%d chars)",
                                      skill_name, len(body))
                         return body or None
@@ -2286,7 +2320,8 @@ class SkillManager:
                 body = parsed['body']
                 logger.debug("[SKILLS] Loaded Tier 2 instructions for '%s' (%d chars)", skill_name, len(body))
                 if count_load:
-                    self._increment_load_count(skill_name, version, agent_selected=agent_selected)
+                    self._increment_load_count(skill_name, version, agent_selected=agent_selected,
+                                               refresh_load_turn=refresh_load_turn)
                 return body or None
 
             # Fallback: re-read from disk
@@ -2298,7 +2333,8 @@ class SkillManager:
                     body = parsed.get('body', '')
                     logger.debug("[SKILLS] Re-parsed '%s' from disk (%d chars)", skill_name, len(body))
                     if count_load:
-                        self._increment_load_count(skill_name, version, agent_selected=agent_selected)
+                        self._increment_load_count(skill_name, version, agent_selected=agent_selected,
+                                                   refresh_load_turn=refresh_load_turn)
                     return body or None
                 except (FileNotFoundError, OSError, UnicodeDecodeError) as e:
                     # Non-loadable skills are expected during AUTO matching — keep this
@@ -2492,7 +2528,7 @@ class SkillManager:
         score_kw = self._scoring_kwargs()
         now = time.time()
         try:
-            cands = self.match_skills(task_text, include_inactive=True, cap=top_k)
+            cands = self._keyword_match(task_text, include_inactive=True, cap=top_k)
         except Exception as e:  # noqa: BLE001 — prefetch must never break the loop
             logger.warning('[SKILL-CACHE] prefetch match failed: %s', e)
             return []
@@ -2512,7 +2548,9 @@ class SkillManager:
             return skill_classify(n, avg, A, **score_kw['classify'])
 
         decided: List[str] = []
-        for name, _score in cands:
+        for name, score in cands:
+            if SKILL_CACHE_PREFETCH_MIN_SCORE > 0.0 and score < SKILL_CACHE_PREFETCH_MIN_SCORE:
+                continue
             key = str(name).lower()
             if key in env_disabled or key not in disabled:  # env-disabled or already active → skip
                 continue
@@ -2520,6 +2558,10 @@ class SkillManager:
             if entry.get('inactive_reason') == REASON_MANUAL:  # operator-disabled: never auto-revive
                 continue
             if _cls_key(entry) == CLASS_BAD:  # hard veto: never speculate on known-bad
+                continue
+            if (SKILL_CACHE_PREFETCH_SPAM_HINTS_MIN > 0
+                    and (entry.get('hints', 0) or 0) >= SKILL_CACHE_PREFETCH_SPAM_HINTS_MIN
+                    and (entry.get('agent_selected_loads', 0) or 0) == 0):
                 continue
             decided.append(name)
             if len(decided) >= top_k:
@@ -2564,7 +2606,7 @@ class SkillManager:
                         entry['inactive_reason'] = None  # cache-evicted → serving again
                     admitted.append(name)
         if admitted:
-            self._refresh_registry_after_flip()
+            self._refresh_registry_after_flip(admitted=admitted)
         return admitted
 
     def cache_evict_tick(self, *, commit: bool = False) -> List[str]:
@@ -2585,6 +2627,8 @@ class SkillManager:
             return []
         ttl = self._cache_num('skill_cache_probation_ttl_turns', SKILL_CACHE_PROBATION_TTL_TURNS)
         target = self._cache_target()
+        always_protected = self._always_protected_set()
+        pending_cands = {n.lower() for n in self.get_candidate_names()}
         with self._metrics_lock:
             global_turns = self._global_activity_turns
             rows = [(str(k).lower(), {
@@ -2601,6 +2645,8 @@ class SkillManager:
         budget = min(max_ev, len(rows) - target)
         prob, demand = [], []
         for name, d in rows:
+            if name in always_protected or name in pending_cands:
+                continue
             if d['origin'] == ORIGIN_PROBATION:
                 prob.append((global_turns - (d['prefetched_turn'] or 0), name))
             elif d['last_load_turn'] is None or (global_turns - d['last_load_turn']) > SKILL_FAIR_WINDOW_TURNS:
@@ -2646,12 +2692,48 @@ class SkillManager:
                     entry['inactive_reason'] = REASON_CACHE
                     evicted.append(name)
         if evicted:
-            self._refresh_registry_after_flip()
+            self._refresh_registry_after_flip(evicted=evicted)
         return evicted
 
-    def _refresh_registry_after_flip(self) -> None:
-        """Make an in-memory active/inactive flip immediately servable (same post-flip step as
-        _apply_status_flip): invalidate the discovery cache and re-scan the registry."""
+    def _refresh_registry_after_flip(self, *, admitted: Optional[List[str]] = None,
+                                     evicted: Optional[List[str]] = None) -> None:
+        """Apply active/inactive flips to the in-memory registry and matcher index.
+
+        Uses ``_servable_index`` in memory when available so cache boundary ticks do not
+        re-parse every SKILL.md on disk; falls back to full discovery if no index exists.
+        """
+        if self._servable_index and (admitted or evicted):
+            try:
+                evict_set = {str(n).lower() for n in (evicted or [])}
+                admit_list = [str(n) for n in (admitted or [])]
+                needs_full_scan = False
+                with self._write_lock:
+                    if evict_set:
+                        drop_keys = [k for k in self._skills_registry if k.lower() in evict_set]
+                        for k in drop_keys:
+                            del self._skills_registry[k]
+                    for nm in admit_list:
+                        hit = self._servable_index.get(nm.lower())
+                        if hit is None:
+                            needs_full_scan = True
+                            break
+                        skill_file, parsed = hit
+                        fm = parsed.get('frontmatter', {})
+                        if not _skill_matches_platform(fm):
+                            continue
+                        reg_name = fm.get('name', skill_file.parent.name)
+                        prio = _priority_for_root(skill_file.parent.parent)
+                        self._skills_registry[reg_name] = self._build_registry_entry(
+                            name=reg_name, parsed=parsed, file_path=skill_file, priority=prio)
+                    if not needs_full_scan:
+                        self._rebuild_index()
+                        if self._skill_paths:
+                            self._cache_signature = compute_scan_signature(
+                                self._skill_paths, frozenset(self._disabled_names))
+                            self._cache_timestamp = time.monotonic()
+                        return
+            except Exception as e:  # noqa: BLE001 — fall back to full discovery on any surprise
+                logger.debug('[SKILL-CACHE] incremental refresh fell back to discovery: %s', e)
         self.invalidate_cache()
         try:
             self._ensure_discovered()
@@ -2931,6 +3013,79 @@ class SkillManager:
             return False, [f"Registration failed: {e}"]
 
 
+    def archive_cold_skills(self, cold_days: Optional[int] = None,
+                            dry_run: bool = False) -> List[str]:
+        """Reversibly move cold global skills into ``<production>/INACTIVE/`` (metrics kept).
+
+        A skill qualifies when it is NOT always-protected, has NO pending candidate, and has
+        file mtime older than ``cold_days`` with either:
+          - ``total_loads == 0`` and ``ratings.count == 0``, OR
+          - ``hints >= SKILL_HINT_USELESS_MIN`` and ``agent_selected_loads == 0``.
+
+        When ``cold_days`` is None, reads ``SKILL_ARCHIVE_COLD_DAYS`` (0 = disabled/no-op).
+        Returns the archived (or would-archive when ``dry_run=True``) skill directory names.
+        """
+        import shutil
+
+        days = SKILL_ARCHIVE_COLD_DAYS if cold_days is None else int(cold_days)
+        if days <= 0:
+            return []
+        _, prod_root = self._candidate_dirs()
+        if not prod_root.exists():
+            return []
+        inactive_root = prod_root / 'INACTIVE'
+        cutoff = time.time() - (days * 86400.0)
+        always_protected = self._always_protected_set()
+        pending_cands = {n.lower() for n in self.get_candidate_names()}
+        with self._metrics_lock:
+            metrics_snap = {str(k).lower(): v for k, v in self._metrics.items() if isinstance(v, dict)}
+
+        archived: List[str] = []
+        for entry_dir in sorted(prod_root.iterdir()):
+            if not entry_dir.is_dir() or entry_dir.name == 'INACTIVE':
+                continue
+            skill_file = entry_dir / 'SKILL.md'
+            if not skill_file.exists():
+                continue
+            key = entry_dir.name.lower()
+            if key in always_protected or key in pending_cands:
+                continue
+            try:
+                if skill_file.stat().st_mtime > cutoff:
+                    continue
+            except OSError:
+                continue
+            m = metrics_snap.get(key, {})
+            loads = int(m.get('total_loads', 0) or 0)
+            asl = int(m.get('agent_selected_loads', 0) or 0)
+            hints = int(m.get('hints', 0) or 0)
+            r_cnt = int(((m.get('ratings') or {}).get('count', 0)) or 0)
+            never_used = (loads == 0 and r_cnt == 0)
+            spam_ignored = (SKILL_HINT_USELESS_MIN > 0 and hints >= SKILL_HINT_USELESS_MIN and asl == 0)
+            if not (never_used or spam_ignored):
+                continue
+            if not dry_run:
+                dst = inactive_root / entry_dir.name
+                if dst.exists():
+                    continue
+                try:
+                    inactive_root.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(entry_dir), str(dst))
+                    with self._write_lock:
+                        drop_keys = [k for k in self._skills_registry if k.lower() == key]
+                        for k in drop_keys:
+                            del self._skills_registry[k]
+                except OSError as e:
+                    logger.warning('[SKILLS] Could not archive cold skill %s: %s', entry_dir.name, e)
+                    continue
+            archived.append(entry_dir.name)
+        if archived and not dry_run:
+            with self._write_lock:
+                self._rebuild_index()
+            self.invalidate_cache()
+            logger.info('[SKILLS] Archived %d cold skill(s) (>%dd) to %s', len(archived), days, inactive_root)
+        return archived
+
     # ── Candidate flow (live-serving upgrade candidates) ────────────────────
 
     def _candidate_dirs(self):
@@ -3160,7 +3315,8 @@ class SkillManager:
                     time.sleep(0.1 * (attempt + 1))
         logger.warning('[SKILLS] Could not delete candidate dir for %s', name)
 
-    def _promote_candidate(self, name: str, cand_file: Path, parsed: dict, prod_version: str) -> None:
+    def _promote_candidate(self, name: str, cand_file: Path, parsed: dict, prod_version: str,
+                           aged_out: bool = False) -> None:
         """Promote a candidate over the incumbent (caller holds _write_lock).
 
         Copies the candidate file over the production file (atomic tmp+replace), deletes
@@ -3214,16 +3370,27 @@ class SkillManager:
                         'latest': winner.get('latest'),
                         'last_version': new_version
                     }
-                # BUG_0312 Gate B ACCEPT: candidate promoted over the incumbent.
-                entry['promotions'] = entry.get('promotions', 0) + 1
+                # Separate rating-gate wins from deadline-expiry promotions.
+                if aged_out:
+                    entry['aged_out_promotions'] = entry.get('aged_out_promotions', 0) + 1
+                else:
+                    entry['promotions'] = entry.get('promotions', 0) + 1
                 entry['transitions'] = entry.get('transitions', 0) + 1
 
         avg_cand, cand_n = self._version_rating_avg(name, new_version)
         avg_prod, prod_n = self._version_rating_avg(name, prod_version)
+        tel = self._cache_tel()
+        if tel is not None and hasattr(tel, 'record_skill_evolution_event'):
+            try:
+                tel.record_skill_evolution_event(
+                    'candidate_aged_out_promoted' if aged_out else 'candidate_promoted',
+                    skill_name=name, version=new_version, rating=avg_cand)
+            except Exception:
+                pass
         logger.info("[SKILLS] Candidate '%s' v%s promoted over v%s (avg %s×%d vs %s×%d)", name, new_version,
                     prod_version, avg_cand, cand_n, avg_prod, prod_n)
 
-    def _discard_candidate(self, name: str, prod_version: str) -> None:
+    def _discard_candidate(self, name: str, prod_version: str, aged_out: bool = False) -> None:
         """Discard a candidate (caller holds _write_lock).
 
         Deletes candidates/<name>/ and restores the incumbent to the registry IMMEDIATELY by
@@ -3269,10 +3436,21 @@ class SkillManager:
                         'last_version': prod_version
                     }
                 # else: legacy fallback — keep the existing aggregate as-is
-                # BUG_0312 Gate B REJECT: candidate discarded (rating-gate loss or orphan).
-                entry['discards'] = entry.get('discards', 0) + 1
+                # Separate rating-gate rejections from deadline-expiry discards.
+                if aged_out:
+                    entry['aged_out_discards'] = entry.get('aged_out_discards', 0) + 1
+                else:
+                    entry['discards'] = entry.get('discards', 0) + 1
                 entry['transitions'] = entry.get('transitions', 0) + 1
 
+        tel = self._cache_tel()
+        if tel is not None and hasattr(tel, 'record_skill_evolution_event'):
+            try:
+                tel.record_skill_evolution_event(
+                    'candidate_aged_out_discarded' if aged_out else 'candidate_discarded',
+                    skill_name=name, version=prod_version)
+            except Exception:
+                pass
         logger.info("[SKILLS] Candidate '%s' discarded (incumbent v%s restored)", name, prod_version)
 
     def evaluate_candidates(self, refresh: bool = True) -> None:
@@ -3393,10 +3571,24 @@ class SkillManager:
                         continue
                     parsed = parse_skill_file(cand_file)
                     if cand_n < CANDIDATE_MIN_RATINGS:
-                        logger.info("[SKILLS] Candidate '%s' v%s aged out after %.1f days with %d/%d "
-                                    'ratings — promoting the version that was already serving',
-                                    name, candidate_version, age_days or 0.0, cand_n, CANDIDATE_MIN_RATINGS)
-                        self._promote_candidate(name, cand_file, parsed, prod_version)
+                        losing = (cand_n > 0 and prod_n > 0 and avg_cand is not None
+                                  and avg_cand < avg_prod)
+                        if losing:
+                            self._discard_candidate(name, prod_version, aged_out=True)
+                            logger.info("[SKILLS] Candidate '%s' v%s aged out after %.1f days losing to "
+                                        'incumbent v%s (avg %s×%d vs %s×%d) — discarded',
+                                        name, candidate_version, age_days or 0.0, prod_version,
+                                        avg_cand, cand_n, avg_prod, prod_n)
+                        elif cand_n == 0 and CANDIDATE_EXPIRY_POLICY == 'discard':
+                            self._discard_candidate(name, prod_version, aged_out=True)
+                            logger.info("[SKILLS] Candidate '%s' v%s aged out after %.1f days with 0/%d "
+                                        'ratings — discarded (CANDIDATE_EXPIRY_POLICY=discard)',
+                                        name, candidate_version, age_days or 0.0, CANDIDATE_MIN_RATINGS)
+                        else:
+                            logger.info("[SKILLS] Candidate '%s' v%s aged out after %.1f days with %d/%d "
+                                        'ratings — promoting the version that was already serving',
+                                        name, candidate_version, age_days or 0.0, cand_n, CANDIDATE_MIN_RATINGS)
+                            self._promote_candidate(name, cand_file, parsed, prod_version, aged_out=True)
                     elif avg_cand is None or avg_cand >= avg_prod:
                         self._promote_candidate(name, cand_file, parsed, prod_version)
                     else:

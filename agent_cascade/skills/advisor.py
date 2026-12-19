@@ -159,7 +159,11 @@ def build_skill_advisor_prompt(
         # candidate_keys filter it would also return env/operator/known-bad skills that aren't
         # on the surface — either way the ratio would be skewed and could drop the
         # cache-revivable surface this change exists to expose (BUG_0408).
-        matches = skill_manager.match_skills(query_text, include_inactive=True, cap=None)  # [(name, score)] sorted desc; score > 0 only
+        kw_fn = getattr(skill_manager, '_keyword_match', None)
+        if callable(kw_fn):
+            matches = kw_fn(query_text, include_inactive=True, cap=None)
+        else:
+            matches = skill_manager.match_skills(query_text, include_inactive=True, cap=None)  # [(name, score)] sorted desc; score > 0 only
         # self-augmentation is always injected by the engine — it must never occupy a candidate slot.
         # Restrict to the candidate surface so numerator and denominator rank the same set.
         matched_names = [n for n, _ in matches

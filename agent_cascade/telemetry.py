@@ -2756,6 +2756,36 @@ class TelemetryCollector:
             s = self._skill_cache_stats
             s['probation_promotions'] = s.get('probation_promotions', 0) + 1
 
+    def record_skill_evolution_event(
+        self,
+        event_kind: str,
+        skill_name: str = '',
+        version: str = '',
+        rating: Optional[float] = None,
+        outcome: str = '',
+        instance_name: str = '',
+        reason: str = '',
+    ) -> None:
+        """Emit a structured ``skill_evolution`` JSONL event (best-effort)."""
+        event: Dict = {
+            'type': 'skill_evolution',
+            'event_kind': str(event_kind),
+            'timestamp': _now_iso(),
+        }
+        if skill_name:
+            event['skill'] = str(skill_name)
+        if version:
+            event['version'] = str(version)
+        if rating is not None:
+            event['rating'] = float(rating)
+        if outcome:
+            event['outcome'] = str(outcome)
+        if instance_name:
+            event['instance'] = str(instance_name)
+        if reason:
+            event['reason'] = str(reason)[:MAX_ERROR_MESSAGE_LENGTH]
+        self._write_event(event)
+
     def set_skill_cache_active_size(self, size: int) -> None:
         """Gauge: active-pool size observed at the last eviction tick."""
         with _telemetry_lock:

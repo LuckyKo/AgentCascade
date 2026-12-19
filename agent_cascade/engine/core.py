@@ -149,7 +149,10 @@ class ExecutionEngine(LLMCallMixin, CompressionExecMixin, ToolExecMixin, MemoryH
                 # Acts only when both skill_cache_active_enabled and skill_cache_commit_enabled are
                 # on (the commit flag is resolved live in the worker); when either is OFF it is a
                 # shadow/no-op. Off the LLM path: no turn-pipeline delay.
-                if sm._cache_enabled():
+                # Skip transient oversight/housekeeping classes (security, compressor) so
+                # internal guard/advisor checks do not churn the active skill working set.
+                _ac = str(getattr(instance, 'agent_class', '') or '').lower()
+                if _ac not in ('security', 'compressor') and sm._cache_enabled():
                     task_text = self._extract_cache_task_text(instance)
                     threading.Thread(
                         target=self._run_skill_cache_boundary,

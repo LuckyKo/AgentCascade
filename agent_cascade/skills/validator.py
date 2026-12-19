@@ -17,6 +17,8 @@ from .parser import parse_frontmatter, strict_frontmatter_check
 
 # Snake-case pattern: starts with lowercase letter, allows lowercase digits, underscore, hyphen
 _SNAKE_CASE_RE = re.compile(r'^[a-z][a-z0-9_-]*$')
+# Project/ticket-specific names belong in .agent_lessons/ or workspace/skills/, not global skills/.
+_PROJECT_SPECIFIC_NAME_RE = re.compile(r'^(ac-|agentcascade)|bug[-_]?\d{3,}', re.IGNORECASE)
 
 
 def _frontmatter_failure_reason(skill_content: str) -> str:
@@ -119,6 +121,12 @@ def validate_skill(
         errors.append('Skill body is empty')
     elif len(body) < MIN_SKILL_BODY_LENGTH:
         errors.append(f"Skill body too short ({len(body)} chars, minimum {MIN_SKILL_BODY_LENGTH})")
+
+    # Project-specificity advisory: warn when a global skill name looks tied to one repo/ticket.
+    if name and _PROJECT_SPECIFIC_NAME_RE.search(name):
+        warnings.append(
+            f"Skill name '{name}' looks project- or ticket-specific — prefer general cross-project "
+            f"naming, or record repo/ticket findings in `.agent_lessons/` instead of global skills.")
 
     # Prompt injection check (require 2+ matches to avoid false positives)
     if check_injection:

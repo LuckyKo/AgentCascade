@@ -165,6 +165,13 @@ class AutoSkillMixin:
 
             logger.info('[AUTO-SKILL] In-loop trigger fired for %s (turns=%d)', instance.instance_name,
                         instance._current_turn)
+            tel = getattr(self.pool, 'telemetry', None)
+            if tel is not None and hasattr(tel, 'record_skill_evolution_event'):
+                try:
+                    tel.record_skill_evolution_event('auto_skill_triggered',
+                                                     instance_name=instance.instance_name)
+                except Exception:
+                    pass
             return True
         except Exception as e:
             logger.warning('[AUTO-SKILL] In-loop trigger failed for %s: %s', getattr(instance, 'instance_name', '?'), e)

@@ -15,6 +15,7 @@ from agent_cascade.prompts.dna import TOOL_METADATA
 from agent_cascade.settings import (
     SKILL_DUP_SIM_THRESHOLD,
     SKILL_MATCH_THRESHOLD,
+    SKILL_OUTCOME_RATINGS,
     SKILL_REF_MAX_REPORT,
     SKILL_REF_SCAN_MODE,
     SKILL_REF_SUGGEST_CUTOFF,
@@ -356,6 +357,7 @@ class ProposeSkill(BaseTool):
                 'description': TOOL_METADATA['propose_skill']['parameters']['justification'],
             },
             'rating': TOOL_METADATA['propose_skill']['parameters']['rating'],
+            'outcome': TOOL_METADATA['propose_skill']['parameters']['outcome'],
         },
         # 'name' is always required. Two valid call modes (enforced by the in-tool guard in
         # call(), which is authoritative — the model-facing schema is deliberately FLAT, not an
@@ -392,6 +394,13 @@ class ProposeSkill(BaseTool):
         proposed_name = (parsed.get('name') or '').strip()
         skill_content = parsed.get('skill_content', '')
         rating_value = parsed.get('rating')
+        outcome_value = parsed.get('outcome')
+        if rating_value is None and outcome_value is not None:
+            outcome_key = str(outcome_value).strip().lower()
+            if outcome_key not in SKILL_OUTCOME_RATINGS:
+                return (f"ERROR: Invalid outcome {outcome_value!r} "
+                        f"(expected one of: {', '.join(SKILL_OUTCOME_RATINGS)})")
+            rating_value = SKILL_OUTCOME_RATINGS[outcome_key]
 
         if not proposed_name:
             return "ERROR: The 'name' argument is required for propose_skill."
@@ -418,6 +427,19 @@ class ProposeSkill(BaseTool):
             if err:
                 return err
             skill_manager.record_rating(proposed_name, rating_float)
+            tel = getattr(self.agent_pool, 'telemetry', None)
+            if tel is not None and hasattr(tel, 'record_skill_evolution_event'):
+                try:
+                    tel.record_skill_evolution_event(
+                        'propose_rate',
+                        skill_name=proposed_name,
+                        version=str(installed_version or (existing_meta or {}).get('version', '')),
+                        rating=rating_float,
+                        outcome=str(outcome_value or ''),
+                        instance_name=str(kwargs.get('agent_instance_name', '')),
+                    )
+                except Exception:
+                    pass
             logger.info('[PROPOSE-SKILL] Rating-only: %s -> %s', proposed_name, rating_value)
             # Report the INSTALLED version — authoritative; the registry copy drifts when a SKILL.md is
             # edited in place. Show both when they disagree. BUG_0234.
@@ -562,7 +584,11 @@ class ProposeSkill(BaseTool):
             prop_fm.get('triggers'),
         )
         try:
-            all_matches = skill_manager.match_skills(overlap_query, include_inactive=True)   # FULL list incl. inactive
+            kw_fn = getattr(skill_manager, '_keyword_match', None)
+            if callable(kw_fn):
+                all_matches = kw_fn(overlap_query, include_inactive=True)
+            else:
+                all_matches = skill_manager.match_skills(overlap_query, include_inactive=True)   # FULL list incl. inactive
         except Exception as e:  # pragma: no cover - defensive; gate must not break propose
             logger.warning('[PROPOSE-SKILL] overlap gate skipped (match_skills failed): %s', e)
             all_matches = []
@@ -605,9 +631,9 @@ class ProposeSkill(BaseTool):
                 installed_version = skill_manager.get_installed_version(proposed_name)
                 proposed_key = _version_tuple(effective_version)
                 installed_key = _version_tuple(installed_version) if installed_version else None
-                if proposed_key and installed_key and proposed_key < installed_key:
+                if proposed_key and installed_key and proposed_key <= installed_key:
                     effective_version = _next_patch_version(installed_version)
-                    logger.info('[PROPOSE-SKILL] %s: proposed v%s is older than installed v%s; using v%s',
+                    logger.info('[PROPOSE-SKILL] %s: proposed v%s <= installed v%s; using v%s',
                                 proposed_name, normalize_version(proposed_version), installed_version,
                                 effective_version)
 
@@ -772,12 +798,39 @@ class ProposeSkill(BaseTool):
             if is_update:
                 # Be explicit about the candidate flow: the production file is NOT changed yet,
                 # and the update may be discarded by the gate (BUG_0122).
+                tel = getattr(self.agent_pool, 'telemetry', None)
+                if tel is not None and hasattr(tel, 'record_skill_evolution_event'):
+                    try:
+                        tel.record_skill_evolution_event(
+                            'propose_update', skill_name=proposed_name,
+                            version=effective_version, rating=content_rating,
+                            outcome=str(outcome_value or ''), instance_name=str(agent_name))
+                    except Exception:
+                        pass
                 return (f"Skill '{proposed_name}' updated successfully: candidate v{effective_version} "
                         f"is now serving and will be promoted or discarded after enough ratings."
                         f"{reenabled_note}{yaml_warn}{ref_warn}")
+            tel = getattr(self.agent_pool, 'telemetry', None)
+            if tel is not None and hasattr(tel, 'record_skill_evolution_event'):
+                try:
+                    tel.record_skill_evolution_event(
+                        'propose_new', skill_name=proposed_name,
+                        version=effective_version, rating=content_rating,
+                        outcome=str(outcome_value or ''), instance_name=str(agent_name))
+                except Exception:
+                    pass
             return (f"Skill '{proposed_name}' registered successfully (v{effective_version})."
                     f"{reenabled_note}{yaml_warn}{ref_warn}")
         else:
             error_detail = '; '.join(errors) if errors else 'Unknown error'
             action = 'update' if is_update else 'register'
+            tel = getattr(self.agent_pool, 'telemetry', None)
+            if tel is not None and hasattr(tel, 'record_skill_evolution_event'):
+                try:
+                    tel.record_skill_evolution_event(
+                        'propose_rejected', skill_name=proposed_name,
+                        version=effective_version, instance_name=str(agent_name),
+                        reason=error_detail)
+                except Exception:
+                    pass
             return f"ERROR: Failed to {action} skill '{proposed_name}': {error_detail}"

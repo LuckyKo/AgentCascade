@@ -504,35 +504,32 @@ def _build_skill_action_table(metrics: dict, hint_loaded_map: Optional[dict] = N
 
     Pure helper (reads only its arguments) so the ordering/exclusion/rounding rules can be
     unit-tested directly, independent of the FastAPI route. Given ``skill_manager.
-    get_metrics()`` output it returns ``[{skill, hinted, total_loads, hint_loaded, action_rate}]``:
+    get_metrics()`` output it returns
+    ``[{skill, hinted, total_loads, agent_selected_loads, hint_loaded, action_rate,
+    deliberate_action_rate}]``:
 
     - EXCLUDES the synthetic ``'self-augmentation'`` entry.
     - ``action_rate = round(total_loads / hinted, 3)`` when ``hinted > 0`` else ``None``.
+    - ``deliberate_action_rate = round(agent_selected_loads / hinted, 3)`` when ``hinted > 0``
+      else ``None`` (excludes init/advisor auto-loads).
     - Sorted by ``hinted`` descending.
-
-    SCOPING (BUG_0616 / BUG_0617): ``hinted`` and ``total_loads`` are DURABLE-ledger counters
-    (``skills-metrics.json``), NOT session-scoped — the "Most-missed" ranking is over the
-    durable ledger, so a high-total-load skill (e.g. 531 total loads) is never misread as
-    clutter. ``total_loads`` is a SUPERSET of runtime ``load_skill`` (counts init-time
-    AUTO/advisor/explicit loads too), so ``action_rate`` can exceed 1.0 and is an
-    approximation of hint effectiveness — not a strict hit rate. ``hint_loaded`` is the
-    BUG_0617 SESSION-scoped, hint-attributed count (loads that followed a hint for this
-    skill THIS session), read from the per-session telemetry map, NOT the durable ledger —
-    so it resets on session start and is deliberately a different axis from the durable
-    columns. Looks the name up lower-cased. Tolerates ``None`` / empty metrics (returns ``[]``).
     """
     rows: list = []
     for name, m in (metrics or {}).items():
         if name == 'self-augmentation':
             continue
-        hints = (m or {}).get('hints', 0) or 0
-        loads = (m or {}).get('total_loads', 0) or 0
+        m = m or {}
+        hints = m.get('hints', 0) or 0
+        loads = m.get('total_loads', 0) or 0
+        asl = m.get('agent_selected_loads', 0) or 0
         rows.append({
             'skill': name,
             'hinted': hints,
             'total_loads': loads,
+            'agent_selected_loads': asl,
             'hint_loaded': (hint_loaded_map or {}).get(str(name).lower(), 0),   # BUG_0617 session-scoped
             'action_rate': round(loads / hints, 3) if hints > 0 else None,
+            'deliberate_action_rate': round(asl / hints, 3) if hints > 0 else None,
         })
     rows.sort(key=lambda r: r['hinted'], reverse=True)
     return rows
@@ -564,6 +561,8 @@ def _build_skill_evolution_table(metrics: dict) -> list:
             'updates': m.get('updates', 0) or 0,
             'promotions': m.get('promotions', 0) or 0,
             'discards': m.get('discards', 0) or 0,
+            'aged_out_promotions': m.get('aged_out_promotions', 0) or 0,
+            'aged_out_discards': m.get('aged_out_discards', 0) or 0,
             'transitions': m.get('transitions', 0) or 0,
             'status': m.get('status'),
         })
@@ -591,6 +590,8 @@ def _build_skill_evolution_aggregate(table: list, pruned_total: int = 0) -> dict
     return {
         'promotions': promotions,
         'discards': discards,
+        'aged_out_promotions': sum(r.get('aged_out_promotions', 0) or 0 for r in table),
+        'aged_out_discards': sum(r.get('aged_out_discards', 0) or 0 for r in table),
         'updates': sum(r['updates'] for r in table),
         'net_inactive': sum(1 for r in table if r['status'] == 'inactive'),
         'pruned_total': int(pruned_total or 0),
@@ -605,7 +606,8 @@ def _empty_skill_evolution_slice() -> dict:
     ``undefined`` — so the panel degrades to its empty state instead of NaN-ing.
     """
     return {
-        'aggregate': {'promotions': 0, 'discards': 0, 'updates': 0, 'net_inactive': 0,
+        'aggregate': {'promotions': 0, 'discards': 0, 'aged_out_promotions': 0,
+                      'aged_out_discards': 0, 'updates': 0, 'net_inactive': 0,
                       'pruned_total': 0, 'acceptance_rate': None},
         'table': [],
     }

@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.8.1'
+DNA_VERSION: str = '1.9.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -520,16 +520,18 @@ AFK_ADMIN_PROMPT = (
 AUTO_SKILL_REFLECTION_PROMPT = (
     '## Skill Reflection\n\n'
     'You just finished a task. Before wrapping up, do the following.\n\n'
-    '### 1. Rate the skills you actually used\n'
+    '### 1. Rate the skills loaded this run\n'
     'Skills loaded this run:\n{loaded_skills}\n\n'
-    'For EACH skill above that you ACTUALLY applied during the run, call `propose_skill` with '
-    '`name` and a numeric `rating` (0-10, 0.5 steps) — do NOT include skill_content.\n'
-    'Rate honestly on what happened, not on how good the documentation reads:\n'
-    '- used AND it clearly helped → high rating (6-10)\n'
-    '- loaded but you barely needed / ignored it → no rating / skip\n'
-    '- actively misleading or harmful → very low (0-4)\n'
-    'Discourage generosity bias: a skill that was merely present but not needed should NOT get a '
-    'high rating. Do NOT rate skills you did not apply.\n\n'
+    'For EACH non-meta skill above, call `propose_skill` with `name` and an `outcome` '
+    '(`helped`, `redundant`, `stale`, or `harmful`) — or an explicit numeric `rating` (0-10, '
+    '0.5 steps) — do NOT include skill_content.\n'
+    'Use this anchored rubric honestly on what happened, not on how good the prose reads:\n'
+    '- `helped` (8.0; use 9.0 if it prevented a concrete mistake): materially guided execution\n'
+    '- `redundant` (4.0): loaded, but barely needed / already obvious / did not affect the work\n'
+    '- `stale` (3.0): outdated, noisy, or incomplete instructions\n'
+    '- `harmful` (1.0; 0-2): misleading, caused an error, or wasted turns\n'
+    'Do NOT skip redundant or unused loaded skills — recording them is how low-value skills are '
+    'pruned and noise is reduced. Avoid generosity bias (do not default to 7-9 for passive reads).\n\n'
     '### 2. Update skills\n'
     'If you notice that any used skills could be improved with the additional experience you gained, '
     'that they could use tighter or clearer prose, or if they provide contradictory or erroneous instructions, '
@@ -1343,6 +1345,12 @@ TOOL_METADATA = {
                 'maximum': 10,
                 'description': 'Optional quality rating 0-10 for an existing skill. Use alone with `name`, '
                                'or with content after registration/update.'
+            },
+            'outcome': {
+                'type': 'string',
+                'enum': ['helped', 'redundant', 'stale', 'harmful'],
+                'description': 'Optional anchored reflection outcome mapped to a 0-10 score when `rating` '
+                               'is omitted: helped=8.0, redundant=4.0, stale=3.0, harmful=1.0.'
             },
         }
     },

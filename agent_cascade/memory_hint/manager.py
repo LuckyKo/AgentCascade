@@ -1700,13 +1700,22 @@ class MemoryHintManager:
         # zeroed (which would pin the floor to SKILL_FLOOR_MIN).
         matches, n_tokens, n_in_vocab = [], 0, 0
         try:
-            raw = getattr(sm, 'match_skills_with_stats', None)
-            if callable(raw):
-                out = raw(job['query'])
+            # Prefer pure-keyword stats so per-turn background hinting never hammers ApiSelector.
+            kw_used = False
+            kw_raw = getattr(sm, '_keyword_match_with_stats', None)
+            if callable(kw_raw):
+                out = kw_raw(job['query'])
                 if isinstance(out, tuple) and len(out) == 3 and isinstance(out[0], list):
                     matches, n_tokens, n_in_vocab = out
-            if not matches:
-                matches = sm.match_skills(job['query'])     # [(name, score)] desc
+                    kw_used = True
+            if not kw_used:
+                raw = getattr(sm, 'match_skills_with_stats', None)
+                if callable(raw):
+                    out = raw(job['query'])
+                    if isinstance(out, tuple) and len(out) == 3 and isinstance(out[0], list):
+                        matches, n_tokens, n_in_vocab = out
+                if not matches:
+                    matches = sm.match_skills(job['query'])     # [(name, score)] desc
         except Exception as e:                          # plan §D6 — never break the memory path
             logger.debug('[MEMORY_HINT] %s: skill match failed: %s', name, e)
             return []

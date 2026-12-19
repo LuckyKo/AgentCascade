@@ -248,7 +248,7 @@ SKILL_ADVISOR_MAX_TURNS: int = int(
 # corpus grows well past ~100 and token budget demands a tighter cap.
 SKILL_ADVISOR_MAX_CANDIDATES: int = int(
     os.getenv('AGENT_CASCADE_SKILL_ADVISOR_MAX_CANDIDATES',
-              20))  # Top-N skill candidates in the advisor prompt (keyword pre-filter)
+              12))  # Top-N skill candidates in the advisor prompt (keyword pre-filter)
 
 # ── Debug-verbosity switches (BUG_0291) ──────────────────────────────────────────
 # Extra per-module slot/scheduler tracing, OFF by default ('0'/unset = off). A normal
@@ -1672,6 +1672,12 @@ DEFAULT_AUTO_LOAD_SKILLS: list[str] = ['self-augmentation']
 DEFAULT_SKILL_SELECTOR_MODE: str = os.getenv('AGENT_CASCADE_DEFAULT_SKILL_SELECTOR_MODE', 'keyword')
 SKILL_SELECTOR_MODE_KEYWORD: str = 'keyword'
 SKILL_SELECTOR_MODE_API: str = 'api'
+# Exponential backoff base/max seconds for ApiSelector / decision-model endpoints on
+# HTTP 429/5xx/timeouts/connection errors; 0.0 disables circuit-breaker backoff.
+SKILL_SELECTOR_BACKOFF_BASE_SECONDS: float = float(
+    os.getenv('AGENT_CASCADE_SKILL_SELECTOR_BACKOFF_BASE_SECONDS', '30.0'))
+SKILL_SELECTOR_BACKOFF_MAX_SECONDS: float = float(
+    os.getenv('AGENT_CASCADE_SKILL_SELECTOR_BACKOFF_MAX_SECONDS', '300.0'))
 SKILL_MATCH_THRESHOLD: float = float(os.getenv('AGENT_CASCADE_SKILL_MATCH_THRESHOLD',
                                                 '0.25'))  # Minimum relevance score for AUTO mode skill loading
 MAX_AUTO_SKILLS_PER_CALL: int = 3  # Hard cap on Basic AUTO keyword-matched skills per call (self-augmentation excluded)
@@ -1766,14 +1772,14 @@ SKILL_BANDIT_THETA_MAX: float = float(os.getenv('AGENT_CASCADE_SKILL_BANDIT_THET
 
 # SKILL_CONVERSION_METRIC: master toggle for the skill-hint→load CONVERSION metric
 # (top-1 recommendation from admin_suggestion_box/tier7-skill-hint-load-conversion.md).
-# 0 = OFF (default) ⇒ zero overhead: the memory-hint manager records NO per-skill
+# 1/true = ON (default) ⇒ the manager records a per-(instance,skill) ledger (first-hint
+# turn, total hints, first-observed-loaded turn) at the existing hint choke point and
+# emits a periodic "loads within N turns / total hints" summary.
+# 0/false = OFF ⇒ zero overhead: the memory-hint manager records NO per-skill
 # hint→load ledger and emits NO summary (deploy-time behaviour byte-identical to today).
-# 1/true = ON ⇒ the manager records a per-(instance,skill) ledger (first-hint turn, total
-# hints, first-observed-loaded turn) at the existing hint choke point and emits a periodic
-# "loads within N turns / total hints" summary. PURELY ADDITIVE / OBSERVABILITY-ONLY: it
-# never feeds back into hinting, thresholds, the bandit, or hint emission. Set to 1/true
-# to enable; everything else (including unset) is OFF.
-SKILL_CONVERSION_METRIC: bool = os.getenv('AGENT_CASCADE_SKILL_CONVERSION_METRIC', '0').strip().lower() in ('1', 'true')
+# PURELY ADDITIVE / OBSERVABILITY-ONLY: it never feeds back into hinting, thresholds,
+# the bandit, or hint emission. Any value other than 1/true is OFF.
+SKILL_CONVERSION_METRIC: bool = os.getenv('AGENT_CASCADE_SKILL_CONVERSION_METRIC', '1').strip().lower() in ('1', 'true')
 
 # ── Memory-hint Thompson-Sampling bandit (self-adapting value ranking, BUG_0317) ──
 # A ranking-only layer applied in _match_memories between the dedup/cooldown result
@@ -1924,9 +1930,16 @@ SKILL_CACHE_COMMIT_ENABLED: bool = (
 # Desired steady-state size of the active-skill pool (skills). Operating band 50-80.
 SKILL_CACHE_TARGET_SIZE: int = int(os.getenv('AGENT_CASCADE_SKILL_CACHE_TARGET_SIZE', '60'))
 # Number of top-ranked inactive skills a root-task-boundary prefetch speculatively
-# admits (as probation). Demand recall peaks ~12; noise stays bounded by
-# MAX_AUTO_SKILLS_PER_CALL at hint delivery, so a larger K is harmless.
-SKILL_CACHE_PREFETCH_TOP_K: int = int(os.getenv('AGENT_CASCADE_SKILL_CACHE_PREFETCH_TOP_K', '12'))
+# admits (as probation). Kept small (3) so speculative admission does not flood
+# the active pool with >99% unconfirmed churn. 0 disables prefetch admission.
+SKILL_CACHE_PREFETCH_TOP_K: int = int(os.getenv('AGENT_CASCADE_SKILL_CACHE_PREFETCH_TOP_K', '3'))
+# Minimum keyword-match score required for speculative prefetch admission; 0.0 = off.
+SKILL_CACHE_PREFETCH_MIN_SCORE: float = float(
+    os.getenv('AGENT_CASCADE_SKILL_CACHE_PREFETCH_MIN_SCORE', str(SKILL_MATCH_THRESHOLD)))
+# Skip speculative prefetch for skills hinted at least this many times with 0
+# deliberate agent_selected_loads (known hint-noise candidates); 0 = off.
+SKILL_CACHE_PREFETCH_SPAM_HINTS_MIN: int = int(
+    os.getenv('AGENT_CASCADE_SKILL_CACHE_PREFETCH_SPAM_HINTS_MIN', '20'))
 # How long (global activity-turns) a prefetched probation skill may idle before it
 # becomes eligible to evict first. Bounds idle-prefetch churn; insensitive to hit-rate.
 SKILL_CACHE_PROBATION_TTL_TURNS: int = int(os.getenv('AGENT_CASCADE_SKILL_CACHE_PROBATION_TTL_TURNS', '50'))
@@ -1953,6 +1966,20 @@ SKILL_SCORE_DQ: float = float(os.getenv('AGENT_CASCADE_SKILL_SCORE_DQ', '0.5')) 
 SKILL_SCORE_NMIN: int = int(os.getenv('AGENT_CASCADE_SKILL_SCORE_NMIN', '5'))  # meaningful-use bar
 SKILL_FAIR_WINDOW_TURNS: int = int(os.getenv('AGENT_CASCADE_SKILL_FAIR_WINDOW_TURNS', '50'))  # PROTECTED window
 SKILL_MAX_EVICTIONS_PER_PASS: int = int(os.getenv('AGENT_CASCADE_SKILL_MAX_EVICTIONS_PER_PASS', '25'))  # max evictions per pass
+# Minimum hint count with zero deliberate agent_selected_loads (past the fair window)
+# before skill_classify marks a skill CLASS_USELESS; 0 disables the non-conversion rule.
+SKILL_HINT_USELESS_MIN: int = int(os.getenv('AGENT_CASCADE_SKILL_HINT_USELESS_MIN', '25'))
+# Days of zero loads and zero ratings before archive_cold_skills() may move a global skill
+# into INACTIVE/ (reversible; metrics kept). 0 = off.
+SKILL_ARCHIVE_COLD_DAYS: int = int(os.getenv('AGENT_CASCADE_SKILL_ARCHIVE_COLD_DAYS', '0'))
+# Anchored outcome-to-rating mapping used by propose_skill when `outcome` is supplied
+# without an explicit numeric `rating` (0-10 scale).
+SKILL_OUTCOME_RATINGS: dict[str, float] = {
+    'helped': 8.0,
+    'redundant': 4.0,
+    'stale': 3.0,
+    'harmful': 1.0,
+}
 
 # Meta/process skills that must NEVER be evicted by the rebalance pass, even if their metrics
 # would classify them BAD (BAD normally overrides the fair-window PROTECTED). This is a STRING
@@ -2062,8 +2089,11 @@ CANDIDATE_EVAL_INTERVAL_SECONDS: float = float(os.getenv(
     'AGENT_CASCADE_CANDIDATE_EVAL_INTERVAL', 30.0))  # Safety-net interval for the candidate evaluation timer
 CANDIDATE_MAX_PENDING_DAYS: float = float(os.getenv(
     'AGENT_CASCADE_CANDIDATE_MAX_PENDING_DAYS', 14.0))  # A candidate still short of CANDIDATE_MIN_RATINGS after this
-# many days is finalized (promoted) instead of hanging forever: it has already been serving since registration.
-# 0 disables the deadline (candidates then wait for ratings only).
+# many days is resolved by expiry policy instead of hanging forever; 0 disables the deadline.
+# Policy for UNRATED (0-rating) candidates on expiry: 'promote' | 'discard'.
+# Candidates with >=1 rating that trail the incumbent (avg_cand < avg_prod) are always discarded on expiry.
+CANDIDATE_EXPIRY_POLICY: str = os.getenv(
+    'AGENT_CASCADE_CANDIDATE_EXPIRY_POLICY', 'promote').strip().lower()
 AUTO_SKILL_MAX_SIZE_KB: int = 16  # Maximum SKILL.md file size in KB (16384 bytes = 2^14, a clean power-of-two boundary)
 MIN_SKILL_BODY_LENGTH: int = 100  # Minimum body char count for skill validation
 MIN_DESCRIPTION_LENGTH: int = 20  # Minimum description length for skill validation

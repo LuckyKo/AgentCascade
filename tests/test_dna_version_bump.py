@@ -103,6 +103,9 @@ _KNOWN_DNA_PAIRS = {
     # shell_cmd TOOL_METADATA description. TOOL_METADATA-only edit; PROMPT_HASH
     # UNCHANGED (dict is hash-invisible, same case as 1.4.2–1.4.5).
     ('1.8.1', 'f8561d1276507c5d'): 'shell_cmd: stall-watchdog guidance (hash-invisible dict; hash unchanged)',
+    # 1.9.0: BUG_0651 — anchored 4-outcome reflection rubric in AUTO_SKILL_REFLECTION_PROMPT
+    # (uppercase str constant -> PROMPT_HASH changed) + propose_skill `outcome` param.
+    ('1.9.0', 'af479208377123f7'): 'AUTO_SKILL_REFLECTION_PROMPT calibrated rubric + propose_skill outcome (BUG_0651)',
 }
 
 

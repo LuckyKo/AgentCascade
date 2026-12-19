@@ -33,6 +33,11 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import requests
 
+from agent_cascade.settings import (
+    SKILL_SELECTOR_BACKOFF_BASE_SECONDS,
+    SKILL_SELECTOR_BACKOFF_MAX_SECONDS,
+)
+
 if TYPE_CHECKING:  # pragma: no cover - type hints only, avoids a runtime import cycle
     from agent_cascade.api_router_pkg.endpoints import APIEndpoint
 
@@ -91,6 +96,55 @@ _SKILL_PICK_INSTRUCTIONS = (
 _fail_log_lock = threading.Lock()
 _fail_log_last: Dict[str, float] = {}
 _fail_log_suppressed: Dict[str, int] = {}
+
+# Per-endpoint circuit-breaker backoff state for transient 429/5xx/timeout errors.
+_backoff_lock = threading.Lock()
+_endpoint_failures: Dict[str, int] = {}
+_endpoint_backoff_until: Dict[str, float] = {}
+
+
+def _is_transient_selector_error(exc: Exception) -> bool:
+    """True when an endpoint exception warrants exponential backoff (429/5xx/timeout/network)."""
+    if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+        return True
+    resp = getattr(exc, 'response', None)
+    status = getattr(resp, 'status_code', None)
+    if isinstance(status, int) and (status == 429 or status >= 500):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ('429', 'too many requests', '529', 'timed out', 'timeout'))
+
+
+def _endpoint_in_backoff(ep_id: str) -> Optional[float]:
+    """Return remaining backoff seconds if ``ep_id`` is cooling down, else None."""
+    if SKILL_SELECTOR_BACKOFF_BASE_SECONDS <= 0.0:
+        return None
+    now = time.monotonic()
+    with _backoff_lock:
+        until = _endpoint_backoff_until.get(ep_id, 0.0)
+        if now < until:
+            return until - now
+    return None
+
+
+def _record_endpoint_success(ep_id: str) -> None:
+    with _backoff_lock:
+        _endpoint_failures.pop(ep_id, None)
+        _endpoint_backoff_until.pop(ep_id, None)
+
+
+def _record_endpoint_backoff(ep_id: str) -> Optional[float]:
+    """Advance backoff for ``ep_id`` and return the scheduled delay in seconds, or None if off."""
+    base = SKILL_SELECTOR_BACKOFF_BASE_SECONDS
+    if base <= 0.0:
+        return None
+    max_s = max(base, SKILL_SELECTOR_BACKOFF_MAX_SECONDS)
+    with _backoff_lock:
+        fails = _endpoint_failures.get(ep_id, 0) + 1
+        _endpoint_failures[ep_id] = fails
+        delay = min(max_s, base * (2 ** min(fails - 1, 10)))
+        _endpoint_backoff_until[ep_id] = time.monotonic() + delay
+        return delay
 
 
 def _should_log(key: str) -> Optional[int]:
@@ -154,6 +208,9 @@ def ask_decision_model(endpoint, model: str, state: str, question_key: str,
     ``log_prefix`` names the calling subsystem in the failure log line (see
     :func:`resolve_endpoints`).
     """
+    ep_id = getattr(endpoint, 'id', '?')
+    if _endpoint_in_backoff(ep_id) is not None:
+        return None
     url = ApiSelector._endpoint_url(getattr(endpoint, 'api_base', ''))
     payload = {
         'model': model,
@@ -177,17 +234,19 @@ def ask_decision_model(endpoint, model: str, state: str, question_key: str,
                              headers=headers, timeout=timeout)
         resp.raise_for_status()
         body = resp.json()
+        _record_endpoint_success(ep_id)
         answer = (body.get('answers') or {}).get(question_key, {})
         choice = answer.get('choice')
         if not choice:
             return None
         return str(choice)
     except Exception as e:  # noqa: BLE001 — per-endpoint failure → no opinion
-        ep_id = getattr(endpoint, 'id', '?')
+        delay = _record_endpoint_backoff(ep_id) if _is_transient_selector_error(e) else None
         suppressed = _should_log(f'{log_prefix}:{ep_id}')
         if suppressed is not None:
-            logger.warning('[%s] endpoint %s failed: %s%s', log_prefix, ep_id, e,
-                           _suppressed_note(suppressed))
+            backoff_note = f' [backoff {delay:.0f}s]' if delay is not None else ''
+            logger.warning('[%s] endpoint %s failed: %s%s%s', log_prefix, ep_id, e,
+                           backoff_note, _suppressed_note(suppressed))
         return None
 
 

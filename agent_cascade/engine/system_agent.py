@@ -300,7 +300,7 @@ class SystemAgentMixin:
                         # already validated against the registry by the advisor.
                         _advisor_loaded_names = []
                         for _name in advisor_recommended_skills:
-                            _body = skill_manager.load_full_instructions(_name)
+                            _body = skill_manager.load_full_instructions(_name, refresh_load_turn=True)
                             if _body is None:
                                 # Skill was removed from the registry between the advisor
                                 # run and injection - skip it (Self-Augmentation still loads).

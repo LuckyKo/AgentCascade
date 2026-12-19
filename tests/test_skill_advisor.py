@@ -334,14 +334,14 @@ class TestBuildSkillAdvisorPromptFiltering:
         assert 'additional skills exist but were filtered' in prompt
 
     def test_filters_to_top_n_by_score(self):
-        """total (30) > N=20 and 14 match (< 50% of corpus) → show exactly 14 (focused)."""
+        """total (30) > N and 14 match (< 50% of corpus) → show min(14, N) (focused, capped)."""
         names = self._names(30)
         matches = {f"skill-{i:02d}": (i + 1) / 14.0 for i in range(14)}
         sm = FilteringMockSkillManager(names, matches=matches)
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
         skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
         shown = {l[2:].split(' ')[0] for l in skill_lines}
-        assert len(shown) == 14  # all matched skills shown (focused subset < N)
+        assert len(shown) == min(14, SKILL_ADVISOR_MAX_CANDIDATES)
 
     def test_broad_match_falls_back_to_name_slice(self):
         """total (30) > N and 25 match (≥ 50% of corpus) → deterministic first-N-by-name."""
@@ -359,12 +359,13 @@ class TestBuildSkillAdvisorPromptFiltering:
             assert f"skill-{i:02d}" not in shown
 
     def test_overflow_note_count_is_correct(self):
-        """total=30, N=20, 14 match (focused) → note reports 16 filtered."""
+        """total=30, 14 match (focused) → note reports total - min(14, N) filtered."""
         names = self._names(30)
         matches = {f"skill-{i:02d}": 1.0 for i in range(14)}
         sm = FilteringMockSkillManager(names, matches=matches)
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        assert 'Note: 16 additional skills exist but were filtered' in prompt
+        expected_filtered = 30 - min(14, SKILL_ADVISOR_MAX_CANDIDATES)
+        assert f'Note: {expected_filtered} additional skills exist but were filtered' in prompt
         assert '[SKILLS] none' in prompt  # the note's escape-hatch hint
 
     def test_rating_order_preserved_within_filtered_subset(self):
@@ -397,8 +398,8 @@ class TestBuildSkillAdvisorPromptFiltering:
         skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
         shown = {l[2:].split(' ')[0] for l in skill_lines}
         assert 'self-augmentation' not in shown
-        # 14 real skills matched, self-aug stripped → exactly 14 real candidates.
-        assert len(shown) == 14
+        # 14 real skills matched, self-aug stripped → min(14, N) real candidates.
+        assert len(shown) == min(14, SKILL_ADVISOR_MAX_CANDIDATES)
 
     def test_fallback_when_match_skills_missing(self):
         """A manager without match_skills (e.g. base MockSkillManager) → exception path;
