@@ -424,6 +424,8 @@ Turn boundary (engine/core.py)
 - **Separate scales:** Memory cosine similarity and skill keyword-fraction are never mixed; each pipeline has independent locks, cooldowns, and failure isolation.
 - **Vault discovery (`vault.py`):** Scans `.agent_lessons/` under the base dir and extra work folders with mtime-cached incremental rebuilds. Records which vault root each lesson came from so hint paths stay accurate.
 - **Read tracking:** Reading a lesson marks it in `_memories_read` (never re-hinted this session) and updates the `memory_stats.json` sidecar.
+- **Skill hints & attribution:** The skill sub-pipeline renders only the single top-scoring skill (`Suggested skill: <name>`); the remaining Gate-4 survivors are dropped from the hint. Cooldown, per-session hint counts, the durable `hints` ledger, auto-load, and hint telemetry (`hint_posted` / `hinted_this_session`) are booked for that rendered skill only.
+- **Hint telemetry:** `TelemetryCollector.record_hint` emits `hint_posted` events and session counters (`total_hints_posted`, `hint_*_entries`, `total_hint_chars`, `hinted_this_session`, `hint_loaded`); `record_memory_actioned` emits `memory_actioned` on the first read of a hinted lesson.
 - **No USER-message injection:** Hints ride `_tool_warnings` to preserve KV-cache prefixes and turn structure.
 
 ### 6.2 Skill System

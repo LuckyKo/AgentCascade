@@ -1123,6 +1123,13 @@ class MemoryHintManager:
 
         # ── Skill sub-pipeline (NEW independent gate; returns skill names) ──
         skill_names = self._match_skills_for_hint(job, settings, inst)
+        # Top-1 delivery: _skill_block renders ONLY skill_names[0] (the list is already
+        # sorted by Gate-4 effective score). Canonicalize to that single rendered skill
+        # before ANY bookkeeping or side effect below — cooldown/counts, ledger bump,
+        # telemetry record_hint/hinted_this_session, auto-load gate and conversion ledger
+        # must never credit a skill the agent was not shown.
+        if len(skill_names) > 1:
+            skill_names = skill_names[:1]
         # BUG_0469 Option A: _match_skills_for_hint stashes THIS turn's surviving per-skill
         # relevance scores on self._last_skill_match_scores just before it returns. Read it
         # here (same worker thread → race-free) and thread it to the auto-load gate. The
@@ -1921,7 +1928,9 @@ class MemoryHintManager:
         tier7 §(c) top-1: only the single top-scoring skill (``names[0]`` — the list is
         already sorted by Gate-4 effective score) is rendered. The rest are dropped
         from the hint to cut weak-signal noise; they still pass Gate-4 but the
-        quality-bar rule (P2) says surface ONE, gate the rest.
+        quality-bar rule (P2) says surface ONE, gate the rest. ``_process_job``
+        canonicalizes the list to this same top-1 before all attribution / auto-load
+        bookkeeping, so only the rendered skill is ever counted or loaded.
         """
         if not names:
             return ''
