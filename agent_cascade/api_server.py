@@ -1209,15 +1209,23 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
     Mirrors :func:`build_stacks_router`: an ``APIRouter`` closing over only its
     ``agent_pool`` parameter, with FastAPI bits lazily imported and the job logic
     living in :mod:`agent_cascade.job_driver` / :mod:`agent_cascade.job_registry` so
-    the REST, WS and Telegram surfaces never drift. ALL routes are gated on
-    ``settings.ENABLE_STACK_SWAP`` — a job parks and restores the live stack, so the
-    feature is meaningless (and unsafe) with swap off, hence 501 Not Implemented.
+    the REST, WS and Telegram surfaces never drift. The park-path routes (upsert /
+    list) are gated on ``settings.ENABLE_STACK_SWAP`` — a job parks and restores the
+    live stack, so that feature is meaningless (and unsafe) with swap off, hence 501
+    Not Implemented. ``POST /api/jobs/trigger`` and the schedule CRUD family below are
+    **swap-independent**: the built-in ``quick`` job runs on the parent-less SOLO
+    driver (no swap) and schedules are inert persisted records a timer thread acts on,
+    so those routes check only for a live pool (precedent: ``api_trigger_job`` already
+    skips the uniform ``_guard()``).
 
     Routes:
       POST /api/jobs           register/update a job definition (upsert)
       GET  /api/jobs           list all job definitions
       POST /api/jobs/trigger   { "job_id": str, "payload": any, "effort"?: str } -> queue a run
                                202 stacked / 404 unknown-or-disabled / 503 stack full
+      GET    /api/jobs/schedule            list all schedules (pool-only)
+      POST   /api/jobs/schedule            full-replacement upsert (pool-only)
+      DELETE /api/jobs/schedule/{job_id}   remove a schedule (pool-only)
     """
     from fastapi import APIRouter
     from fastapi.responses import JSONResponse
@@ -1235,6 +1243,13 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
         if agent_pool is None:
             return JSONResponse(status_code=500, content={'message': NO_AGENT_POOL_MSG})
         return None
+
+    def _bad_effort(effort) -> bool:
+        """Shared validation for trigger and schedule effort values."""
+        return effort is not None and (
+            not isinstance(effort, str)
+            or effort.strip().lower() not in settings.EFFORT_LEVELS
+        )
 
     @router.post('/api/jobs')
     async def api_upsert_job(data: dict):
@@ -1287,8 +1302,7 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
         if not job_id or not isinstance(job_id, str):
             return JSONResponse(status_code=400, content={'message': "'job_id' (str) required"})
         effort = body.get('effort')
-        if effort is not None and (not isinstance(effort, str)
-                                   or effort.strip().lower() not in settings.EFFORT_LEVELS):
+        if _bad_effort(effort):
             return JSONResponse(status_code=400, content={
                 'message': f"'effort' must be one of {'|'.join(settings.EFFORT_LEVELS)}"})
         from agent_cascade.job_driver import JobNotFound, JobStackFull
@@ -1321,6 +1335,117 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
             logger.exception('[JOBS] REST trigger of %r failed', job_id)
             return JSONResponse(status_code=500, content={'message': f'trigger failed: {e}'})
         return JSONResponse(status_code=202, content={'status': 'queued', 'job_id': job_id, 'stack_depth': depth})
+
+    # -- Schedule CRUD (BUG_0659) — swap-independent, pool-only ---------------
+    # These routes edit persisted schedule records only; the timer thread (when
+    # ENABLE_JOB_SCHEDULER is on) is the sole firing path. Editing a schedule parks
+    # or swaps nothing, so — following api_trigger_job above, which skips the uniform
+    # _guard() — they gate on a live pool and nothing else. They never touch
+    # ENABLE_STACK_SWAP / ENABLE_JOB_SCHEDULER and never start the scheduler.
+
+    def _pool_guard() -> 'JSONResponse | None':
+        """500 when no pool; None otherwise (schedule routes are swap-independent)."""
+        if agent_pool is None:
+            return JSONResponse(status_code=500, content={'message': NO_AGENT_POOL_MSG})
+        return None
+
+    @router.get('/api/jobs/schedule')
+    async def api_list_schedules():
+        """List all stored schedules as ``job_id -> schedule`` (raw epoch fields)."""
+        fail = _pool_guard()
+        if fail is not None:
+            return fail
+        from agent_cascade.job_scheduler import _ensure_schedule_store
+        try:
+            return await asyncio.to_thread(lambda: _ensure_schedule_store(agent_pool).all())
+        except Exception as e:  # noqa: BLE001 — clean JSON body instead of a raw 500 traceback
+            logger.exception('[SCHED] REST list failed')
+            return JSONResponse(status_code=500, content={'message': f'schedule list failed: {e}'})
+
+    @router.post('/api/jobs/schedule')
+    async def api_upsert_schedule(data: dict):
+        """Create or replace a schedule (full-replacement semantics).
+
+        Body: ``{ "job_id": str, "schedule": { "type": "cron|interval|once", ... } }``.
+        The whole schedule object must be resent on every edit (no merge), so
+        enable/disable means flipping ``enabled``, and re-enabling an exhausted
+        ``once`` requires a NEW future ``run_at`` — posting the whole record back.
+        ``schedule.effort`` is optional; when present it must name a valid level
+        (same guard as ``api_trigger_job``) and is stored lower-cased.
+
+        ``next_fire_at`` is computed by ``normalize_new_schedule`` so a freshly
+        created schedule is visible to the tick loop. Status codes: 400 missing /
+        invalid ``job_id`` / ``schedule`` / ``effort``, or a schedule with no valid
+        future fire (nothing stored); 404 unknown-or-disabled ``job_id``; on success
+        200 with the stored record echoing ``next_fire_at``.
+        """
+        fail = _pool_guard()
+        if fail is not None:
+            return fail
+        body = data or {}
+        job_id = body.get('job_id')
+        if not isinstance(job_id, str) or not job_id.strip():
+            return JSONResponse(status_code=400, content={'message': "'job_id' (str) required"})
+        job_id = job_id.strip()
+        schedule = body.get('schedule')
+        if not isinstance(schedule, dict):
+            return JSONResponse(status_code=400, content={'message': "'schedule' (dict) required"})
+        effort = schedule.get('effort')
+        if _bad_effort(effort):
+            return JSONResponse(status_code=400, content={
+                'message': f"'effort' must be one of {'|'.join(settings.EFFORT_LEVELS)}"})
+        if effort is not None:
+            schedule['effort'] = effort.strip().lower()
+        # Registry check mirrors trigger_solo_quick: unknown/disabled job -> 404.
+        from agent_cascade.job_registry import _ensure_job_registry
+        try:
+            job_def = await asyncio.to_thread(
+                lambda: _ensure_job_registry(agent_pool).get(job_id))
+        except Exception as e:  # noqa: BLE001 — clean JSON body instead of a raw 500 traceback
+            logger.exception('[SCHED] REST upsert registry check failed')
+            return JSONResponse(status_code=500, content={'message': f'schedule upsert failed: {e}'})
+        if job_def is None or not job_def.get('enabled', True):
+            return JSONResponse(status_code=404,
+                                content={'message': f"job {job_id!r} not found or disabled"})
+        # No future fire (unknown/malformed type, inert interval, past once) -> 400, not stored.
+        from agent_cascade.job_scheduler import normalize_new_schedule
+        normalized = normalize_new_schedule(schedule, now=time.time())
+        if normalized is None:
+            stype = schedule.get('type')
+            return JSONResponse(status_code=400, content={
+                'message': f"schedule for {job_id!r} has no valid future fire "
+                           f"(unknown type / inert interval / malformed cron / past run_at); "
+                           f"got type={stype!r}"})
+        from agent_cascade.job_scheduler import _ensure_schedule_store
+        try:
+            stored = await asyncio.to_thread(
+                lambda: _ensure_schedule_store(agent_pool).upsert(job_id, normalized))
+        except Exception as e:  # noqa: BLE001 — clean JSON body instead of a raw 500 traceback
+            logger.exception('[SCHED] REST upsert failed')
+            return JSONResponse(status_code=500, content={'message': f'schedule upsert failed: {e}'})
+        if stored is None:
+            return JSONResponse(status_code=400, content={'message': "'job_id' (str) required"})
+        return {'status': 'ok', 'job_id': job_id, 'schedule': stored}
+
+    @router.delete('/api/jobs/schedule/{job_id}')
+    async def api_delete_schedule(job_id: str):
+        """Remove ``job_id``'s schedule. 200 when it existed, 404 when it did not."""
+        fail = _pool_guard()
+        if fail is not None:
+            return fail
+        if not isinstance(job_id, str) or not job_id.strip():
+            return JSONResponse(status_code=400, content={'message': "'job_id' (str) required"})
+        job_id = job_id.strip()
+        from agent_cascade.job_scheduler import _ensure_schedule_store
+        try:
+            existed = await asyncio.to_thread(
+                lambda: _ensure_schedule_store(agent_pool).remove(job_id))
+        except Exception as e:  # noqa: BLE001 — clean JSON body instead of a raw 500 traceback
+            logger.exception('[SCHED] REST delete failed')
+            return JSONResponse(status_code=500, content={'message': f'schedule delete failed: {e}'})
+        if not existed:
+            return JSONResponse(status_code=404, content={'message': f'no schedule for {job_id}'})
+        return {'status': 'removed', 'job_id': job_id, 'existed': True}
 
     return router
 

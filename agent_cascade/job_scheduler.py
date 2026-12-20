@@ -248,6 +248,34 @@ def parse_next_fire(schedule: dict, *, now: float) -> Optional[float]:
     return None
 
 
+def normalize_new_schedule(schedule: dict, *, now: float) -> Optional[dict]:
+    """Prepare a client-supplied schedule for storage (compute-only, BUG_0659).
+
+    Returns a **copy** of ``schedule`` with ``enabled`` defaulted to ``True``
+    (only when absent — an explicit ``False`` is preserved) and ``next_fire_at``
+    computed by :func:`parse_next_fire`. The caller persists the result.
+
+    This performs NO type/cron/interval/once validation of its own — it delegates
+    all of that to :func:`parse_next_fire`. It returns ``None`` when the input is
+    not a dict or when ``parse_next_fire`` finds no future fire (unknown/malformed
+    ``type``, inert ``interval``, malformed ``cron``, exhausted/past ``once``), so
+    the REST layer can reject the body without storing an inert record.
+
+    Pass ``now=time.time()`` on create/upsert; the engine's ``mark_fire`` stores the
+    *next* fire (computed via :func:`parse_next_fire`), so this helper exists only
+    for initial insert.
+    """
+    if not isinstance(schedule, dict):
+        return None
+    next_fire_at = parse_next_fire(schedule, now=now)
+    if next_fire_at is None:
+        return None
+    normalized = dict(schedule)
+    normalized.setdefault('enabled', True)
+    normalized['next_fire_at'] = next_fire_at
+    return normalized
+
+
 # ---------------------------------------------------------------------------
 # persistence (Option B) — own file, same idiom as JobRegistry
 # ---------------------------------------------------------------------------

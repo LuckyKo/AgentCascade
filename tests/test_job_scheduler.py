@@ -503,3 +503,33 @@ def test_reconcile_inert_without_file(tmp_path):
     p._job_schedule_store = js.JobScheduleStore(tmp_path / 'nope.json')
     out = js.reconcile_scheduler_boot(p)
     assert out == {'loaded': 0, 'recomputed': 0}
+
+
+# ── normalize_new_schedule (BUG_0659) ─────────────────────────────────────────
+# Compute-only helper the REST upsert uses to give a freshly created schedule a
+# valid next_fire_at; returns None on any no-fire schedule so the route rejects.
+
+def test_normalize_new_schedule_valid_cron_sets_enabled_and_next_fire():
+    now = time.time()
+    sched = {'type': 'cron', 'cron': '0 9 * * 1', 'payload': {'x': 1}}
+    out = js.normalize_new_schedule(sched, now=now)
+    assert out is not None
+    assert out['enabled'] is True                      # defaulted
+    assert out['next_fire_at'] is not None and out['next_fire_at'] > now
+    assert out['payload'] == {'x': 1}                  # copied verbatim
+    assert 'next_fire_at' not in sched                 # input not mutated (copy)
+
+
+def test_normalize_new_schedule_invalid_cron_returns_none():
+    assert js.normalize_new_schedule({'type': 'cron', 'cron': '0 9 * * 1 5'}, now=time.time()) is None
+
+
+def test_normalize_new_schedule_bad_interval_returns_none():
+    now = time.time()
+    assert js.normalize_new_schedule({'type': 'interval', 'interval_seconds': 0}, now=now) is None
+    assert js.normalize_new_schedule({'type': 'interval', 'interval_seconds': -5}, now=now) is None
+    assert js.normalize_new_schedule({'type': 'interval', 'interval_seconds': 'abc'}, now=now) is None
+
+
+def test_normalize_new_schedule_past_once_returns_none():
+    assert js.normalize_new_schedule({'type': 'once', 'run_at': time.time() - 3600}, now=time.time()) is None

@@ -23,7 +23,9 @@ from fastapi.testclient import TestClient
 from agent_cascade import job_driver
 from agent_cascade.api_server import build_jobs_router
 from agent_cascade.job_driver import JobNotFound, JobStackFull, trigger_job
+from agent_cascade import job_scheduler
 from agent_cascade.job_registry import JobRegistry
+from agent_cascade.job_scheduler import JobScheduleStore
 
 
 @pytest.fixture(autouse=True)
@@ -418,3 +420,134 @@ def test_rest_jobs_gated_off_returns_501(monkeypatch, tmp_path):
     assert client.get('/api/jobs').status_code == 501
     assert client.post('/api/jobs', json={'job_id': 'x'}).status_code == 501
     assert client.post('/api/jobs/trigger', json={'job_id': 'parked'}).status_code == 501
+
+
+# ── Schedule CRUD REST surfaces (BUG_0659) ────────────────────────────────────
+# Routes use the SHARED pool store and the registry check; swap-independent.
+# We patch _ensure_schedule_store to a temp store so no production
+# job_schedules.json is ever touched.
+
+def _schedule_store(monkeypatch, tmp_path):
+    """Route _ensure_schedule_store -> a temp store (isolated from prod log dir)."""
+    store = JobScheduleStore(tmp_path / 'job_schedules.json')
+    store.load()
+    monkeypatch.setattr(job_scheduler, '_ensure_schedule_store', lambda pool: store)
+    return store
+
+
+def test_rest_schedule_upsert_valid_returns_200(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    store = _schedule_store(monkeypatch, tmp_path)
+    client = _make_app(pool)
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick', 'schedule': {'type': 'cron', 'cron': '0 9 * * 1'}})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body['status'] == 'ok'
+    assert body['job_id'] == 'quick'
+    assert body['schedule']['next_fire_at'] is not None   # regression: computed on create
+    assert body['schedule']['enabled'] is True
+    assert 'quick' in store.all()                         # persisted to the shared store
+
+
+def test_rest_schedule_upsert_unknown_job_returns_404(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    store = _schedule_store(monkeypatch, tmp_path)
+    client = _make_app(pool)
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'ghost', 'schedule': {'type': 'cron', 'cron': '0 9 * * 1'}})
+    assert r.status_code == 404, r.text
+    assert 'ghost' not in store.all()
+
+
+def test_rest_schedule_upsert_invalid_effort_returns_400(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    store = _schedule_store(monkeypatch, tmp_path)
+    client = _make_app(pool)
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick',
+                          'schedule': {'type': 'cron', 'cron': '0 9 * * 1', 'effort': 'mega'}})
+    assert r.status_code == 400, r.text
+    assert "effort' must be one of" in r.json()['message']   # same wording as trigger route
+    assert 'quick' not in store.all()
+
+
+def test_rest_schedule_upsert_invalid_schedule_not_stored(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    store = _schedule_store(monkeypatch, tmp_path)
+    client = _make_app(pool)
+    # malformed cron (6 fields) -> 400, nothing stored
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick', 'schedule': {'type': 'cron', 'cron': '0 9 * * 1 5'}})
+    assert r.status_code == 400, r.text
+    # 'once' with a past run_at -> 400, nothing stored
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick', 'schedule': {'type': 'once', 'run_at': time.time() - 3600}})
+    assert r.status_code == 400, r.text
+    assert 'quick' not in store.all()
+
+
+def test_rest_schedule_reenable_past_once_without_new_run_at_not_revived(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    store = _schedule_store(monkeypatch, tmp_path)
+    client = _make_app(pool)
+    past = time.time() - 3600
+    # Simulate an exhausted once already persisted (enabled flipped off by mark_fire).
+    store.upsert('quick', {'type': 'once', 'run_at': past, 'enabled': False})
+    # Re-enable with the SAME past run_at -> rejected, NOT revived (full replacement).
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick', 'schedule': {'type': 'once', 'run_at': past, 'enabled': True}})
+    assert r.status_code == 400, r.text
+    rec = store.all()['quick']
+    assert rec['enabled'] is False                        # not flipped, original record intact
+
+
+def test_rest_schedule_list_shows_stored(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    _schedule_store(monkeypatch, tmp_path)
+    client = _make_app(pool)
+    client.post('/api/jobs/schedule',
+                json={'job_id': 'quick', 'schedule': {'type': 'cron', 'cron': '0 9 * * 1'}})
+    r = client.get('/api/jobs/schedule')
+    assert r.status_code == 200, r.text
+    sch = r.json()['quick']
+    assert sch['next_fire_at'] is not None
+    assert sch['enabled'] is True
+
+
+def test_rest_schedule_delete_existing_and_absent(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    store = _schedule_store(monkeypatch, tmp_path)
+    client = _make_app(pool)
+    client.post('/api/jobs/schedule',
+                json={'job_id': 'quick', 'schedule': {'type': 'cron', 'cron': '0 9 * * 1'}})
+    r = client.delete('/api/jobs/schedule/quick')
+    assert r.status_code == 200, r.text
+    assert r.json()['existed'] is True
+    assert 'quick' not in store.all()
+    r = client.delete('/api/jobs/schedule/quick')
+    assert r.status_code == 404, r.text
+
+
+def test_rest_schedule_crud_does_not_start_scheduler(monkeypatch, tmp_path):
+    """CRUD must not attach/start the scheduler (ENABLE_JOB_SCHEDULER default-off preserved)."""
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)   # SimpleNamespace, no scheduler attrs
+    _schedule_store(monkeypatch, tmp_path)
+    client = _make_app(pool)
+    started = []
+    monkeypatch.setattr(job_scheduler, '_ensure_job_scheduler',
+                        lambda pool, *a, **k: started.append(pool))
+    client.post('/api/jobs/schedule',
+                json={'job_id': 'quick', 'schedule': {'type': 'cron', 'cron': '0 9 * * 1'}})
+    client.get('/api/jobs/schedule')
+    client.delete('/api/jobs/schedule/quick')
+    assert '_job_scheduler' not in vars(pool)     # never attached
+    assert started == []                          # scheduler startup never invoked
