@@ -81,7 +81,7 @@ For example, a coder agent might prioritize a local model for speed, with a clou
 
 ### Prerequisites
 
-- Python 3.10+
+- Python 3.12+ (the codebase uses PEP 701 same-quote nested f-strings, e.g. in `agent_cascade/dna_cohort.py`; parsing requires 3.12. The floor is declared in `setup.py:python_requires` and the CI pin in `.github/workflows/tests.yml`, and guarded by `tests/test_python_floor_consistency.py`.)
 - Docker Engine 20.10+ (required for `code_interpreter` tool) ([installation docs](https://docs.docker.com/engine/install/))
 - A running LLM API server. Options include:
   - Local: [LM Studio](https://lmstudio.ai/) (user-friendly), [llama-autoloader](https://github.com/LuckyKo/llama-autoloader) (optimized for AgentCascade), or llama.cpp

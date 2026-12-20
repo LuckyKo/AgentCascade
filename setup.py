@@ -116,4 +116,8 @@ setup(
 
     },
     url='https://github.com/QwenLM/AgentCascade',
+    # Floor is 3.12: the codebase uses PEP 701 same-quote nested f-strings
+    # (e.g. agent_cascade/dna_cohort.py:635, :643), which pre-3.12 cannot parse at all.
+    # Agrees with the CI pin in .github/workflows/tests.yml.
+    python_requires='>=3.12',
 )
