@@ -689,6 +689,30 @@ let _mcpConfigFetchInFlight = false;
 // Latest /api/mcp-status result, cached for server-list rendering.
 let _mcpStatusCache = [];
 
+// ─── Scheduled Jobs Tab State ───────────────────────────────────────────
+// Static UI tab — job schedule CRUD via /api/jobs/schedule. Persisting schedules is all
+// it does; the scheduler engine applies them only when the server was started with
+// ENABLE_JOB_SCHEDULER=true, and this panel never starts, stops, or edits that flag.
+const SCHEDULED_JOBS_TAB_NAME = 'scheduled-jobs';
+// Single clobber guard shared by list refresh, save, delete and enable/disable so no
+// action can fire while a fetch is in flight (mirrors _mcpConfigFetchInFlight).
+let _schedFetchInFlight = false;
+// Latest GET /api/jobs/schedule result ({job_id: schedule,...}) — the ONLY source the
+// editor uses as the full-replacement base (there is no GET-by-id route).
+let _schedListCache = {};
+// Enabled job ids from GET /api/jobs for the editor selector.
+let _schedJobIds = [];
+// While non-null the editor is REPLACING this existing schedule: {jobId, schedule} with a
+// private copy of the stored schedule object, so fields the form does not render
+// (skip_on_overlap, engine history last_fire_at/last_status, ...) round-trip verbatim.
+let _schedEditing = null;
+// Client-side UX set only — presence/format checks, never schedule evaluation. The
+// backend is authoritative for validity and its 400 message is shown verbatim.
+const SCHEDULE_TYPES = ['interval', 'once', 'cron'];
+// settings.EFFORT_LEVELS: low/medium/high/ultra. The sidebar's synthetic 'auto' is not
+// a stored backend effort level; the editor adds a "(none)" sentinel separately.
+const EFFORT_LEVELS_UI = Object.keys(EFFORT_LABELS);
+
 // Load messages from localStorage
 function loadAgentMessages() {
   try {
@@ -884,8 +908,9 @@ function getActiveAgentName() {
     const prefix = 'sub-';
     if (!state.activeSubTab.startsWith(prefix)) return getSessionPrimaryInstanceName();
     const name = state.activeSubTab.slice(prefix.length);
-    // Guard: 'agent-messages' is a static UI tab, not an agent
+    // Guard: static UI tabs are not agents
     if (name === AGENT_MESSAGES_TAB_NAME) return getSessionPrimaryInstanceName();
+    if (name === SCHEDULED_JOBS_TAB_NAME) return getSessionPrimaryInstanceName();
     return name;
 }
 
@@ -917,9 +942,10 @@ function cleanupStaleSubAgents(data, state) {
     }
   }
   // Reset active tab if it points to a now-dismissed agent — prevents blank panel rendering
-  // Guard: skip static UI tabs (e.g., Agent Messages) that aren't real agents
+  // Guard: skip static UI tabs (e.g., Agent Messages, Scheduled Jobs) that aren't real agents
   const _tabName = state.activeSubTab?.startsWith('sub-') ? state.activeSubTab.slice(4) : null;
-  const activeAgentName = (_tabName && _tabName !== AGENT_MESSAGES_TAB_NAME) ? _tabName : null;
+  const _staticTabs = [AGENT_MESSAGES_TAB_NAME, SCHEDULED_JOBS_TAB_NAME];
+  const activeAgentName = (_tabName && !_staticTabs.includes(_tabName)) ? _tabName : null;
   if (activeAgentName && !(activeAgentName in data.agent_instances)) {
     state.activeSubTab = null;
   }
@@ -5308,6 +5334,747 @@ async function onMcpToggleChange(checkbox, enabled) {
   }
 }
 
+// ── Scheduled Jobs Tab (job schedule CRUD via /api/jobs/schedule) ─────────────
+// Static tab mirroring the MCP Config tab, opened on demand from the settings modal.
+// It PERSISTS schedules only: the scheduler engine applies them when the server was
+// started with ENABLE_JOB_SCHEDULER=true (default off), and nothing here starts, stops
+// or edits that flag. It talks to exactly three routes: GET /api/jobs,
+// GET/POST /api/jobs/schedule, DELETE /api/jobs/schedule/{id}.
+//
+// POST /api/jobs/schedule is a FULL REPLACEMENT — there is no merge and no GET-by-id.
+// Every write therefore resends a copy of the fetched row spread with the edited fields,
+// so fields the form does not render (skip_on_overlap, engine history last_fire_at /
+// last_status) survive an edit. That carry-over is the single most important invariant
+// in this tab; the pure builders below are pinned by test_bug0659_schedule_panel.js.
+
+// Pure (no DOM): spread `base` ({} on create) with the edited fields and normalise the
+// optional keys. Also drops the other schedule types' fields so switching type in the
+// editor cannot leave a stale interval_seconds / run_at / cron behind.
+function _schedBuildScheduleBody(jobId, base, fields) {
+  const schedule = Object.assign({}, base || {}, fields);
+  const typeFields = { interval: ['interval_seconds'], once: ['run_at'], cron: ['cron'] };
+  for (const t in typeFields) {
+    if (t !== schedule.type) typeFields[t].forEach((k) => { delete schedule[k]; });
+  }
+  // "(none)" effort and an empty payload both mean "use the job default" → omit the key
+  // entirely rather than send an empty value the backend would reject.
+  if (schedule.effort == null || schedule.effort === '') delete schedule.effort;
+  if (schedule.payload == null || schedule.payload === '') delete schedule.payload;
+  return { job_id: jobId, schedule: schedule };
+}
+
+// Enable/disable has no dedicated route: flip `enabled` and resend the stored schedule.
+function _schedBuildToggleBody(jobId, base, enabled) {
+  return _schedBuildScheduleBody(jobId, base, { enabled: !!enabled });
+}
+
+/**
+ * Pure (no DOM): validate raw editor values and build the POST body.
+ * Checks are presence/format only — a UX guard. We never evaluate cron or compute fire
+ * times; the backend re-validates everything and renders its 400 message verbatim.
+ * @param {string} jobId
+ * @param {object|null} base  stored schedule being replaced (null on create)
+ * @param {object} values  raw input strings: {type, enabled, interval_seconds, run_at,
+ *   cron, effort, payload}
+ * @returns {{error:string}|{job_id:string, schedule:object}}
+ */
+function _schedValidateAndBuild(jobId, base, values) {
+  if (!jobId) return { error: 'Select a job first' };
+  const type = values.type;
+  if (SCHEDULE_TYPES.indexOf(type) === -1) return { error: 'Unknown schedule type: ' + type };
+
+  const fields = { type: type, enabled: !!values.enabled };
+
+  if (type === 'interval') {
+    const n = Number(values.interval_seconds);
+    if (!Number.isFinite(n) || n <= 0) return { error: 'interval_seconds must be a number greater than 0' };
+    fields.interval_seconds = n;
+  } else if (type === 'once') {
+    // A datetime-local value carries no timezone, so Date.parse reads it as LOCAL — the
+    // same interpretation the backend applies to an epoch number for `once`.
+    const ms = Date.parse(values.run_at || '');
+    if (!values.run_at || isNaN(ms)) return { error: 'run_at must be a valid local date/time' };
+    fields.run_at = Math.floor(ms / 1000);
+  } else { // cron
+    const parts = String(values.cron || '').trim().split(/\s+/).filter(Boolean);
+    if (parts.length !== 5) return { error: 'cron needs exactly 5 whitespace-separated fields (min hour dom mon dow)' };
+    fields.cron = parts.join(' ');
+  }
+
+  // The editor is authoritative for these two optional keys: choosing "(none)" effort or
+  // clearing the payload box on an EXISTING schedule must remove the stored value, not
+  // inherit it from the base spread. They are therefore always present in `fields`
+  // (empty = delete), so the override below beats the base value in the merge.
+  if (values.effort) {
+    if (EFFORT_LEVELS_UI.indexOf(values.effort) === -1) return { error: 'Unknown effort level: ' + values.effort };
+    fields.effort = values.effort;
+  } else {
+    fields.effort = '';
+  }
+
+  const payloadRaw = String(values.payload || '').trim();
+  if (payloadRaw) {
+    try {
+      fields.payload = JSON.parse(payloadRaw);
+    } catch (e) {
+      return { error: 'Invalid payload JSON: ' + e.message };
+    }
+  } else {
+    fields.payload = '';
+  }
+
+  return _schedBuildScheduleBody(jobId, base, fields);
+}
+
+// Epoch seconds → <input type="datetime-local"> value. Absent/null/invalid → ''.
+// The backend stores `once.run_at` as an epoch number OR accepts an ISO string, so both
+// forms are handled here: an externally-created row must still come back editable rather
+// than render as an empty control.
+function _schedEpochToLocalInput(v) {
+  if (v == null || v === '') return '';
+  const num = Number(v);
+  const ms = Number.isFinite(num) ? num * 1000 : Date.parse(v);
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+// ── Display formatters. last_fire_at / last_status are keys ABSENT (undefined, not null)
+// on a schedule that has never fired — only the engine's mark_fire writes them — so every
+// formatter must tolerate undefined as well as null and never print "undefined".
+function _schedFmtEpoch(v) {
+  if (v == null || v === '') return '—';
+  // The backend stores run_at verbatim and accepts epoch numbers OR ISO strings, so resolve
+  // both here (same rule as _schedEpochToLocalInput) — otherwise an externally-created `once`
+  // row shows 'once —', which reads as "never set".
+  const num = Number(v);
+  const ms = Number.isFinite(num) ? num * 1000 : Date.parse(v);
+  if (!Number.isFinite(ms)) return '—';
+  return new Date(ms).toLocaleString();
+}
+function _schedFmtNextFire(sch) {
+  if (!sch || !('next_fire_at' in sch) || sch.next_fire_at === undefined) return '—';
+  if (sch.next_fire_at === null) return '— (exhausted/disabled)';
+  return _schedFmtEpoch(sch.next_fire_at);
+}
+function _schedFmtLastFire(v) {
+  return (v == null) ? 'never' : _schedFmtEpoch(v);
+}
+function _schedFmtLastStatus(v) {
+  return (v == null || v === '') ? '—' : String(v);
+}
+function _schedTypeSummary(sch) {
+  const t = (sch && sch.type) || '?';
+  if (t === 'interval') return 'interval ' + (sch.interval_seconds != null ? sch.interval_seconds + 's' : '?');
+  if (t === 'once') return 'once ' + _schedFmtEpoch(sch.run_at);
+  if (t === 'cron') return 'cron `' + (sch.cron || '?') + '`';
+  return t;
+}
+
+function _schedSetStatus(msg, type) {
+  const el = document.getElementById('sched-status');
+  if (!el) return;
+  // A newer message must never be wiped by the pending "✓ Saved" auto-clear.
+  clearTimeout(_schedShowSaved._t);
+  const colors = { ok: 'var(--accent)', error: 'var(--danger)', info: 'var(--text-muted)' };
+  el.style.color = colors[type] || colors.info;
+  el.textContent = msg || '';
+}
+
+function _schedShowSaved() {
+  _schedSetStatus('✓ Saved', 'ok');
+  _schedShowSaved._t = setTimeout(() => { _schedSetStatus('', 'info'); _schedShowSaved._t = null; }, 2500);
+}
+
+// Disable Save / Refresh while a request is in flight (clobber prevention). Row actions
+// (Edit / Delete / enable-disable) stay clickable; their handlers early-return on the
+// shared _schedFetchInFlight guard, which is what actually prevents a concurrent POST/DELETE.
+function _schedSetControlsEnabled(enabled) {
+  ['sched-save', 'sched-refresh-btn'].forEach((id) => {
+    const b = document.getElementById(id);
+    if (b) b.disabled = !enabled;
+  });
+}
+
+function _schedSetVisible(id, show) {
+  const el = document.getElementById(id);
+  if (el) el.style.display = show ? '' : 'none';
+}
+
+// Show only the field(s) belonging to the selected schedule type.
+function _schedApplyTypeVisibility() {
+  const sel = document.getElementById('sched-type');
+  const t = sel ? sel.value : '';
+  _schedSetVisible('sched-interval-field', t === 'interval');
+  _schedSetVisible('sched-runat-field', t === 'once');
+  _schedSetVisible('sched-cron-field', t === 'cron');
+}
+
+// Snapshot the editor into plain raw strings so _schedValidateAndBuild can be tested
+// without a DOM. Missing elements read as '' rather than throwing.
+function _schedReadFormValues() {
+  const val = (id, prop) => {
+    const el = document.getElementById(id);
+    return el ? el[prop] : '';
+  };
+  return {
+    type: val('sched-type', 'value') || '',
+    enabled: !!val('sched-enabled', 'checked'),
+    interval_seconds: val('sched-interval', 'value') || '',
+    run_at: val('sched-runat', 'value') || '',
+    cron: val('sched-cron', 'value') || '',
+    effort: val('sched-effort', 'value') || '',
+    payload: val('sched-payload', 'value') || '',
+  };
+}
+
+// Populate the job_id <select> from GET /api/jobs, enabled jobs only — POST /schedule
+// 404s on a disabled job, so offering one would only produce errors. While editing, the
+// edited id is re-added and the select disabled: job_id is the record key and immutable.
+function _schedPopulateJobSelect() {
+  const sel = document.getElementById('sched-job-select');
+  if (!sel) return;
+  const keep = _schedEditing ? _schedEditing.jobId : null;
+  const ids = _schedJobIds.slice();
+  if (keep && ids.indexOf(keep) === -1) ids.unshift(keep);
+
+  sel.innerHTML = '';
+  if (!ids.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '(no enabled jobs)';
+    sel.appendChild(opt);
+  }
+  for (const jid of ids) {
+    const opt = document.createElement('option');
+    opt.value = jid;
+    opt.textContent = jid;
+    sel.appendChild(opt);
+  }
+  if (keep) {
+    sel.value = keep;
+    sel.disabled = true;
+  } else {
+    sel.disabled = false;
+    sel.value = '';
+  }
+}
+
+// Load the editor from the editing base (replace mode) or create-mode defaults.
+function _schedFillForm() {
+  const base = _schedEditing ? _schedEditing.schedule : {};
+  const type = (base.type && SCHEDULE_TYPES.indexOf(base.type) !== -1) ? base.type : 'interval';
+  const set = (id, prop, v) => {
+    const el = document.getElementById(id);
+    if (el) el[prop] = v;
+  };
+  // enabled defaults to true on create; an explicit false is preserved on edit.
+  set('sched-enabled', 'checked', base.enabled !== false);
+  set('sched-type', 'value', type);
+  set('sched-interval', 'value', base.interval_seconds != null ? base.interval_seconds : '');
+  set('sched-runat', 'value', _schedEpochToLocalInput(base.run_at));
+  set('sched-cron', 'value', base.cron || '');
+  set('sched-effort', 'value', base.effort || '');
+  // Round-trip ANY non-null payload: the box accepts arbitrary JSON and scalar payloads are
+  // legitimate (the backend renders a non-dict payload directly as the prompt). An
+  // object-only gate blanks the box for scalars, and the save path's empty-delete rule
+  // (_schedValidateAndBuild → _schedBuildScheduleBody) would then silently delete them.
+  set('sched-payload', 'value', base.payload == null ? '' : JSON.stringify(base.payload, null, 2));
+  _schedApplyTypeVisibility();
+  _schedPopulateJobSelect();
+}
+
+// Edit an existing row: snapshot the fetched schedule as the full-replacement base.
+function schedEditSchedule(jobId) {
+  if (_schedFetchInFlight) return;
+  const sch = _schedListCache[jobId];
+  if (!sch) {
+    _schedSetStatus('✕ Schedule for "' + jobId + '" is not loaded — Refresh first', 'error');
+    return;
+  }
+  // Deep copy: editing must never mutate the cached row (it is also the toggle base).
+  _schedEditing = { jobId: jobId, schedule: JSON.parse(JSON.stringify(sch)) };
+  _schedFillForm();
+  _schedSetStatus('Editing "' + jobId + '" — Save replaces it, New returns to create mode', 'info');
+  const ed = document.getElementById('sched-editor');
+  if (ed && ed.scrollIntoView) ed.scrollIntoView({ block: 'nearest' });
+}
+
+// Leave edit mode and reset the editor to create defaults.
+function schedNewSchedule() {
+  _schedEditing = null;
+  _schedFillForm();
+  _schedSetStatus('', 'info');
+}
+
+async function saveScheduledJob() {
+  if (_schedFetchInFlight) return;
+
+  const editing = _schedEditing;
+  const sel = document.getElementById('sched-job-select');
+  const jobId = editing ? editing.jobId : ((sel && sel.value) || '');
+  const base = editing ? editing.schedule : null;
+  const built = _schedValidateAndBuild(jobId, base, _schedReadFormValues());
+  if (built.error) {
+    _schedSetStatus('✕ ' + built.error, 'error');
+    return;
+  }
+
+  _schedFetchInFlight = true;
+  _schedSetControlsEnabled(false);
+  let ok = false;
+  try {
+    const res = await fetch('/api/jobs/schedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(built),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (e) { /* non-JSON error body */ }
+
+    if (res.ok) {
+      ok = true;
+      _schedEditing = null;  // replaced → back to create mode
+    } else {
+      // Backend is authoritative (bad effort / no future fire / unknown or disabled job).
+      const msg = data.message || data.error || ('Save failed (' + res.status + ')');
+      _schedSetStatus('✕ ' + msg, 'error');
+    }
+  } catch (e) {
+    _schedSetStatus('✕ Save failed: ' + e.message, 'error');
+  } finally {
+    // Clear the guard BEFORE refreshing so the refresh is not blocked (MCP toggle pattern).
+    _schedFetchInFlight = false;
+    _schedSetControlsEnabled(true);
+  }
+
+  if (ok) _schedShowSaved();
+  refreshScheduledJobsPanel();  // re-sync the list and next_fire_at to server truth
+}
+
+// Enable/disable = full-replacement upsert with `enabled` flipped in the stored base
+// (no dedicated route). A past/exhausted `once` cannot be revived without a new run_at;
+// the backend's 400 is surfaced, the local flip reverted, and the list re-synced.
+async function onSchedToggleEnabled(jobId, checkbox, enabled) {
+  if (_schedFetchInFlight) return;
+
+  const base = _schedListCache[jobId];
+  if (!base) {
+    _schedSetStatus('✕ Schedule for "' + jobId + '" is not loaded — Refresh first', 'error');
+    checkbox.checked = !enabled;
+    return;
+  }
+
+  // Disable the toggle to prevent double-click.
+  _schedFetchInFlight = true;
+  checkbox.disabled = true;
+  _schedSetControlsEnabled(false);
+
+  let ok = false;
+  try {
+    const res = await fetch('/api/jobs/schedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(_schedBuildToggleBody(jobId, base, enabled)),
+    });
+    if (res.ok) {
+      ok = true;
+    } else {
+      let msg = 'Toggle failed (' + res.status + ')';
+      try {
+        const data = await res.json();
+        msg = data.message || data.error || msg;
+      } catch (e) { /* non-JSON body */ }
+      _schedSetStatus('✕ ' + msg, 'error');
+    }
+  } catch (e) {
+    _schedSetStatus('✕ Toggle failed: ' + e.message, 'error');
+  } finally {
+    // Clear the guard BEFORE refreshing so the refresh is not blocked.
+    _schedFetchInFlight = false;
+    _schedSetControlsEnabled(true);
+    checkbox.disabled = false;
+    if (!ok) checkbox.checked = !enabled;  // revert the local flip on rejection
+  }
+
+  refreshScheduledJobsPanel();  // always re-sync — a rejected flip must not look applied
+}
+
+async function deleteScheduledJob(jobId) {
+  if (_schedFetchInFlight) return;
+  if (!confirm('Delete the schedule for "' + jobId + '"? This cannot be undone.')) return;
+
+  _schedFetchInFlight = true;
+  _schedSetControlsEnabled(false);
+  try {
+    const res = await fetch('/api/jobs/schedule/' + encodeURIComponent(jobId), { method: 'DELETE' });
+    let data = {};
+    try { data = await res.json(); } catch (e) { /* non-JSON body */ }
+
+    if (res.ok) {
+      if (_schedEditing && _schedEditing.jobId === jobId) _schedEditing = null;
+      _schedSetStatus('Deleted "' + jobId + '"', 'ok');
+    } else {
+      const msg = data.message || data.error || ('Delete failed (' + res.status + ')');
+      _schedSetStatus('✕ ' + msg, 'error');
+    }
+  } catch (e) {
+    _schedSetStatus('✕ Delete failed: ' + e.message, 'error');
+  } finally {
+    // Clear the guard BEFORE refreshing so the refresh is not blocked.
+    _schedFetchInFlight = false;
+    _schedSetControlsEnabled(true);
+  }
+
+  refreshScheduledJobsPanel();
+}
+
+// Pull both sources under the shared guard: stored schedules (the only full-replacement
+// base, there is no GET-by-id) and the enabled-job list for the selector. A /api/jobs
+// failure (501 when ENABLE_STACK_SWAP is off) degrades the selector only — existing rows
+// still render, edit, toggle and delete.
+async function refreshScheduledJobsPanel() {
+  if (_schedFetchInFlight) return;
+  if (!document.getElementById('sched-list')) return; // tab not created yet
+
+  _schedFetchInFlight = true;
+  _schedSetControlsEnabled(false);
+  try {
+    try {
+      const res = await fetch('/api/jobs/schedule');
+      if (res.ok) {
+        _schedListCache = (await res.json()) || {};
+      } else {
+        _schedSetStatus('⚠ Schedules unavailable (' + res.status + ')', 'error');
+      }
+    } catch (e) {
+      console.warn('[sched] schedule list fetch failed:', e);
+      _schedSetStatus('⚠ Could not load schedules', 'error');
+    }
+
+    try {
+      const res = await fetch('/api/jobs');
+      if (res.ok) {
+        const jobs = (await res.json()) || {};
+        _schedJobIds = Object.keys(jobs).filter((jid) => jobs[jid] && jobs[jid].enabled !== false);
+      } else {
+        _schedJobIds = [];
+        _schedSetStatus('⚠ Job list unavailable (' + res.status + ') — existing rows still work', 'info');
+      }
+    } catch (e) {
+      console.warn('[sched] /api/jobs fetch failed:', e);
+      _schedJobIds = [];
+      _schedSetStatus('⚠ Job list unavailable — existing rows still work', 'info');
+    }
+  } finally {
+    _schedFetchInFlight = false;
+    _schedSetControlsEnabled(true);
+  }
+
+  renderScheduledJobsList();
+  _schedPopulateJobSelect();
+}
+
+// One "label: value" cell inside a schedule row.
+function _schedMeta(label, value) {
+  const el = document.createElement('span');
+  el.className = 'sched-meta';
+  const l = document.createElement('span');
+  l.className = 'sched-meta-label';
+  l.textContent = label;
+  const v = document.createElement('span');
+  v.className = 'sched-meta-value';
+  v.textContent = value;
+  el.appendChild(l);
+  el.appendChild(v);
+  return el;
+}
+
+// Label wrapper for an editor field; `forId` ties the label to the control.
+function _schedFieldWrap(labelText, forId) {
+  const wrap = document.createElement('div');
+  wrap.className = 'sched-field';
+  const lab = document.createElement('label');
+  lab.className = 'sched-field-label';
+  lab.textContent = labelText;
+  if (forId) lab.setAttribute('for', forId);
+  wrap.appendChild(lab);
+  return wrap;
+}
+
+// Render the stored-schedule list: job_id, type summary, enabled toggle, next fire,
+// last fire, last status, Edit / Delete.
+function renderScheduledJobsList() {
+  const container = document.getElementById('sched-list');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const ids = Object.keys(_schedListCache).sort();
+  if (!ids.length) {
+    const empty = document.createElement('div');
+    empty.className = 'sched-empty';
+    empty.textContent = 'No schedules yet.';
+    container.appendChild(empty);
+    return;
+  }
+
+  for (const jobId of ids) {
+    const sch = _schedListCache[jobId] || {};
+    const row = document.createElement('div');
+    row.className = 'sched-row' + (sch.enabled === false ? ' sched-row-off' : '');
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'sched-job-name';
+    nameSpan.textContent = jobId;
+    row.appendChild(nameSpan);
+
+    const typeSpan = document.createElement('span');
+    typeSpan.className = 'sched-summary';
+    typeSpan.textContent = _schedTypeSummary(sch);
+    row.appendChild(typeSpan);
+
+    const toggle = document.createElement('label');
+    toggle.className = 'mcp-toggle';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = sch.enabled !== false;
+    checkbox.title = 'Enable / disable this schedule';
+    checkbox.addEventListener('change', () => onSchedToggleEnabled(jobId, checkbox, checkbox.checked));
+    const toggleText = document.createElement('span');
+    toggleText.textContent = 'Enabled';
+    toggle.appendChild(checkbox);
+    toggle.appendChild(toggleText);
+    row.appendChild(toggle);
+
+    row.appendChild(_schedMeta('next', _schedFmtNextFire(sch)));
+    row.appendChild(_schedMeta('last fire', _schedFmtLastFire(sch.last_fire_at)));
+    row.appendChild(_schedMeta('status', _schedFmtLastStatus(sch.last_status)));
+
+    const actions = document.createElement('span');
+    actions.className = 'sched-row-actions';
+
+    const editBtn = document.createElement('button');
+    editBtn.className = 'btn btn-secondary sched-edit';
+    editBtn.textContent = 'Edit';
+    editBtn.onclick = () => schedEditSchedule(jobId);
+    actions.appendChild(editBtn);
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'btn btn-danger sched-delete';
+    delBtn.textContent = 'Delete';
+    delBtn.onclick = () => deleteScheduledJob(jobId);
+    actions.appendChild(delBtn);
+
+    row.appendChild(actions);
+    container.appendChild(row);
+  }
+}
+
+function initScheduledJobsTab() {
+  if (!mainTabBar || !mainTabPanels) {
+    console.error('[ScheduledJobs] DOM elements not ready: mainTabBar=', !!mainTabBar, 'mainTabPanels=', !!mainTabPanels);
+    return;
+  }
+
+  const tabId = 'sub-' + SCHEDULED_JOBS_TAB_NAME;
+
+  // Tab button
+  const tabBtn = document.createElement('button');
+  tabBtn.className = 'main-tab';
+  tabBtn.dataset.tab = tabId;
+  tabBtn.onclick = () => switchMainTab(tabId);
+
+  const iconSpan = document.createElement('span');
+  iconSpan.className = 'tab-icon-container';
+  iconSpan.innerHTML = '<span class="main-tab-icon">⏰</span>';
+  tabBtn.appendChild(iconSpan);
+
+  const labelSpan = document.createElement('span');
+  labelSpan.className = 'tab-label';
+  labelSpan.textContent = ' Scheduled Jobs';
+  tabBtn.appendChild(labelSpan);
+
+  // Panel
+  const panel = document.createElement('div');
+  panel.className = 'main-tab-panel sched-panel';
+  panel.id = 'panelSub-' + SCHEDULED_JOBS_TAB_NAME;
+
+  // Static banner: this panel persists schedules; the engine is opt-in at server boot and
+  // is never started from here.
+  const banner = document.createElement('div');
+  banner.className = 'sched-banner';
+  banner.innerHTML = 'Schedules are stored here. The scheduler engine applies them only when the server was '
+    + 'started with <code>ENABLE_JOB_SCHEDULER=true</code> (default off). This panel never starts the scheduler.';
+  panel.appendChild(banner);
+
+  // Stored-schedules header row with the manual Refresh control.
+  const listHeader = document.createElement('div');
+  listHeader.className = 'sched-list-header';
+  const listTitle = document.createElement('span');
+  listTitle.className = 'sched-list-title';
+  listTitle.textContent = 'Stored schedules';
+  listHeader.appendChild(listTitle);
+  const refreshBtn = document.createElement('button');
+  refreshBtn.className = 'btn btn-secondary sched-refresh';
+  refreshBtn.id = 'sched-refresh-btn';
+  refreshBtn.textContent = 'Refresh';
+  refreshBtn.onclick = () => refreshScheduledJobsPanel();
+  listHeader.appendChild(refreshBtn);
+  panel.appendChild(listHeader);
+
+  // List container — populated by renderScheduledJobsList().
+  const list = document.createElement('div');
+  list.className = 'sched-list';
+  list.id = 'sched-list';
+  panel.appendChild(list);
+
+  // Editor form — creates a schedule, or replaces the row last clicked with Edit.
+  const editor = document.createElement('div');
+  editor.className = 'sched-editor';
+  editor.id = 'sched-editor';
+
+  // job_id — locked while editing an existing schedule (it is the record key).
+  const jobIdWrap = _schedFieldWrap('job_id', 'sched-job-select');
+  const jobSelect = document.createElement('select');
+  jobSelect.id = 'sched-job-select';
+  jobSelect.className = 'sched-input';
+  jobIdWrap.appendChild(jobSelect);
+  editor.appendChild(jobIdWrap);
+
+  // enabled — defaults to true on create.
+  const enabledWrap = _schedFieldWrap('enabled', 'sched-enabled');
+  enabledWrap.className = 'sched-field sched-field-inline';
+  const enabledInput = document.createElement('input');
+  enabledInput.type = 'checkbox';
+  enabledInput.id = 'sched-enabled';
+  enabledInput.checked = true;
+  enabledWrap.appendChild(enabledInput);
+  editor.appendChild(enabledWrap);
+
+  // type
+  const typeWrap = _schedFieldWrap('type', 'sched-type');
+  const typeSelect = document.createElement('select');
+  typeSelect.id = 'sched-type';
+  typeSelect.className = 'sched-input';
+  for (const t of SCHEDULE_TYPES) {
+    const opt = document.createElement('option');
+    opt.value = t;
+    opt.textContent = t;
+    typeSelect.appendChild(opt);
+  }
+  typeSelect.addEventListener('change', _schedApplyTypeVisibility);
+  typeWrap.appendChild(typeSelect);
+  editor.appendChild(typeWrap);
+
+  // interval_seconds — shown for interval only.
+  const intervalWrap = _schedFieldWrap('interval_seconds', 'sched-interval');
+  intervalWrap.id = 'sched-interval-field';
+  const intervalInput = document.createElement('input');
+  intervalInput.type = 'number';
+  intervalInput.id = 'sched-interval';
+  intervalInput.className = 'sched-input';
+  intervalInput.min = '1';
+  intervalInput.step = '1';
+  intervalInput.placeholder = 'seconds, e.g. 3600';
+  intervalWrap.appendChild(intervalInput);
+  editor.appendChild(intervalWrap);
+
+  // run_at — shown for once only; the datetime-local value becomes epoch seconds on save.
+  const runAtWrap = _schedFieldWrap('run_at (local time)', 'sched-runat');
+  runAtWrap.id = 'sched-runat-field';
+  const runAtInput = document.createElement('input');
+  runAtInput.type = 'datetime-local';
+  runAtInput.id = 'sched-runat';
+  runAtInput.className = 'sched-input';
+  runAtWrap.appendChild(runAtInput);
+  editor.appendChild(runAtWrap);
+
+  // cron — shown for cron only; presence of 5 fields is checked, nothing is evaluated.
+  const cronWrap = _schedFieldWrap('cron', 'sched-cron');
+  cronWrap.id = 'sched-cron-field';
+  const cronInput = document.createElement('input');
+  cronInput.type = 'text';
+  cronInput.id = 'sched-cron';
+  cronInput.className = 'sched-input';
+  cronInput.placeholder = 'min hour dom mon dow';
+  cronWrap.appendChild(cronInput);
+  editor.appendChild(cronWrap);
+
+  // effort — backend EFFORT_LEVELS only; no 'auto' (the backend rejects it).
+  const effortWrap = _schedFieldWrap('effort', 'sched-effort');
+  const effortSelect = document.createElement('select');
+  effortSelect.id = 'sched-effort';
+  effortSelect.className = 'sched-input';
+  const noneOpt = document.createElement('option');
+  noneOpt.value = '';
+  noneOpt.textContent = '(none)';
+  effortSelect.appendChild(noneOpt);
+  for (const lvl of EFFORT_LEVELS_UI) {
+    const opt = document.createElement('option');
+    opt.value = lvl;
+    opt.textContent = lvl;
+    effortSelect.appendChild(opt);
+  }
+  effortWrap.appendChild(effortSelect);
+  editor.appendChild(effortWrap);
+
+  // payload — optional JSON object handed to the job.
+  const payloadWrap = _schedFieldWrap('payload (optional JSON)', 'sched-payload');
+  payloadWrap.className = 'sched-field sched-field-wide';
+  const payloadInput = document.createElement('textarea');
+  payloadInput.id = 'sched-payload';
+  payloadInput.rows = 4;
+  payloadInput.setAttribute('placeholder', '{"message": "..."}');
+  payloadWrap.appendChild(payloadInput);
+  editor.appendChild(payloadWrap);
+
+  // Action row: Save + New + status line.
+  const actionRow = document.createElement('div');
+  actionRow.className = 'sched-actions-row';
+  const saveBtn = document.createElement('button');
+  saveBtn.className = 'btn btn-primary';
+  saveBtn.id = 'sched-save';
+  saveBtn.textContent = 'Save';
+  saveBtn.onclick = () => saveScheduledJob();
+  actionRow.appendChild(saveBtn);
+  const newBtn = document.createElement('button');
+  newBtn.className = 'btn btn-secondary';
+  newBtn.id = 'sched-new-btn';
+  newBtn.textContent = 'New';
+  newBtn.onclick = () => schedNewSchedule();
+  actionRow.appendChild(newBtn);
+  const statusEl = document.createElement('span');
+  statusEl.className = 'sched-status';
+  statusEl.id = 'sched-status';
+  actionRow.appendChild(statusEl);
+  editor.appendChild(actionRow);
+
+  panel.appendChild(editor);
+  mainTabPanels.appendChild(panel);
+
+  // Close button (matches the agent/MCP tab close pattern). Created after the panel
+  // exists so its handler can reference panel.
+  const closeBtn = document.createElement('span');
+  closeBtn.className = 'close-tab';
+  closeBtn.title = 'Close Scheduled Jobs tab';
+  closeBtn.textContent = '\u00d7';
+  closeBtn.onclick = (e) => {
+    e.stopPropagation();
+    _schedEditing = null; // drop any in-progress edit with the panel
+    tabBtn.remove();
+    panel.remove();
+    const remaining = mainTabBar.querySelectorAll('.main-tab');
+    if (remaining.length > 0) {
+      switchMainTab(remaining[0].dataset.tab);
+    }
+  };
+  tabBtn.appendChild(closeBtn);
+
+  mainTabBar.appendChild(tabBtn);
+  _schedApplyTypeVisibility(); // interval shown, once/cron hidden
+}
+
 // ── Sub-agents ───────────────────────────────────────────────────────────────
 
 function renderSubAgents() {
@@ -5342,6 +6109,7 @@ function renderSubAgents() {
     const agentName = tab.dataset.tab.substring(4);
     if (agentName === AGENT_MESSAGES_TAB_NAME) return; // skip static UI tab
     if (agentName === MCP_CONFIG_TAB_NAME) return; // skip static UI tab
+    if (agentName === SCHEDULED_JOBS_TAB_NAME) return; // skip static UI tab
     if (!namesArr.includes(agentName)) {
       tab.remove();
       const panel = document.getElementById('panelSub-' + agentName);
@@ -5865,6 +6633,12 @@ function switchMainTab(tabId) {
   // always reflects on-disk truth (also serves as the clobber-refresh after any change).
   if (tabId === 'sub-' + MCP_CONFIG_TAB_NAME) {
     refreshMcpConfigPanel();
+  }
+
+  // Re-fetch stored schedules + the job list when the Scheduled Jobs tab is opened, so the
+  // editor's full-replacement base always reflects on-disk truth.
+  if (tabId === 'sub-' + SCHEDULED_JOBS_TAB_NAME) {
+    refreshScheduledJobsPanel();
   }
 
   // Update panels — all tabs use the same dynamic panel system now
@@ -7628,6 +8402,18 @@ if ($('#open-mcp-config-btn')) {
       initMcpConfigTab();
     }
     switchMainTab('sub-' + MCP_CONFIG_TAB_NAME);
+  });
+}
+
+// Scheduled Jobs tab is intentionally NOT created at startup — it opens only on request
+// via the "Open Scheduled Jobs" button handler below (initScheduledJobsTab() on demand).
+if ($('#open-scheduled-jobs-btn')) {
+  $('#open-scheduled-jobs-btn').addEventListener('click', () => {
+    // Re-create the tab if it was closed
+    if (!document.getElementById('panelSub-' + SCHEDULED_JOBS_TAB_NAME)) {
+      initScheduledJobsTab();
+    }
+    switchMainTab('sub-' + SCHEDULED_JOBS_TAB_NAME);
   });
 }
 
