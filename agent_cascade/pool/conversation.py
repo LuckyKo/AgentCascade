@@ -15,9 +15,8 @@ from .conversation_map import _InstanceConversationMapping
 # Header line emitted by ConversationMixin._render_spine_toc: the first line of the transient
 # spine table-of-contents USER message that ``slice_history_for_llm`` inserts immediately after
 # [SYS][U0]. Single source of truth — downstream code detects the spine-ToC STRUCTURALLY by this
-# prefix rather than by position (compression/self_compressor.py ``_head_boundary_in_view`` must
-# skip the ToC when mapping L1's cut point into the sliced view's index space; a positional skip
-# such as a hard-coded ``idx += 2`` would mis-slice every ToC-free view, which is the common case).
+# prefix rather than by position (a positional skip such as a hard-coded ``idx += 2`` would
+# mis-handle ToC-free views, which are the common case).
 SPINE_TOC_HEADER = 'SESSION SPINE (archived L2 segments — open the file to drill in):'
 
 

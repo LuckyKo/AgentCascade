@@ -20,11 +20,15 @@ for this turn — the only logged turn is the normal compacted-history feedback,
 toggle-OFF path. The marker build + pool push (compression/core.py step 9/10) then rebuilds
 ``[summary] + [tail]`` exactly as it does for the unchanged Compressor path.
 
-The primitive is *not* inert — ``_call_llm_with_injection`` overwrites
-``instance._last_actual_token_count`` / ``_allocated_max_input_tokens`` from the ephemeral prompt
-(``engine/helpers.py`` ``_on_token_count``/``_on_usage``), which the *next* real compression check
-reads. The helper snapshots those caches and restores them in a finally, so the fallback path
-starts from exactly the state a toggle-OFF run would see.
+The primitive is *not* inert: it overwrites token-cache fields
+(``_last_actual_token_count`` / ``_allocated_max_input_tokens``), may resolve and record a
+different endpoint (``_last_endpoint_config``), may sticky-escalate routing (``routed_tier``),
+and normally streams into ``instance._streaming_responses``. The helper therefore drives it in
+ephemeral mode (``ephemeral=True``), which suppresses streaming-UI writes, prevents the pool-
+mutating fallback/loop-recovery compression machinery from running, and re-raises
+``FallbackCompressionRequired``. The helper also snapshots and restores all of those instance
+fields in a finally, so the fallback path starts from exactly the state a toggle-OFF run would
+see.
 
 On any failure the helper raises :class:`SelfCompressionFailed` so ``compression/core.py`` falls
 through to the **unchanged** ``invoke_compression_agent`` path (byte-for-byte fallback). Failure
@@ -32,6 +36,8 @@ causes: cold context (nothing prefilled → a HIT is impossible), no usable assi
 the N-turn budget, or a ``FallbackCompressionRequired`` escaping the primitive (which would
 otherwise trigger real compression of the pool being summarized).
 """
+import copy
+from contextlib import nullcontext
 from typing import Any, List, Tuple
 
 from agent_cascade.compression.agent_invoker import _SUMMARY_PREFIXES, _parse_compression_output
@@ -50,6 +56,18 @@ class SelfCompressionFailed(Exception):
     The caller (compression/core.py) catches this and falls through to the unchanged
     ``invoke_compression_agent`` path. Never propagated past ``compress_context``.
     """
+
+
+# Instance fields mutated by the ephemeral LLM call that must be restored afterwards so the
+# caller/fallback observes exactly the state a toggle-OFF run would see.
+_EPHEMERAL_STATE_ATTRS = (
+    '_last_actual_token_count',
+    '_allocated_max_input_tokens',
+    '_last_endpoint_config',
+    'routed_tier',
+    '_streaming_responses',
+)
+_MISSING = object()
 
 
 def _msg_content(msg) -> Any:
@@ -85,7 +103,7 @@ def _last_assistant_summary(msgs: List[Any]) -> str:
             extract_text_from_message(msg_obj, add_upload_info=False)).strip()
         if not content:
             continue
-        if content.startswith('[SYSTEM ERROR'):
+        if content.startswith(('[SYSTEM ERROR', '[RETRYING]')):
             continue
         # Strip conversational filler prefixes, same rules as the Compressor extractor.
         lower = content.lower()
@@ -109,8 +127,12 @@ def summarize_self_compression(
     if not cached_view:
         raise SelfCompressionFailed('cold context: no warm working view prefilled (HIT impossible)')
 
-    _tok = getattr(instance, '_last_actual_token_count', 0)
-    _alloc = getattr(instance, '_allocated_max_input_tokens', None)
+    _snapshot = {}
+    for _name in _EPHEMERAL_STATE_ATTRS:
+        _value = getattr(instance, _name, _MISSING)
+        if _value is not _MISSING and _name in ('_last_endpoint_config', '_streaming_responses'):
+            _value = copy.deepcopy(_value)
+        _snapshot[_name] = _value
     try:
         instruction = build_self_summarize_instruction(want_caption, compress_pct)
         ephemeral = list(cached_view) + [instruction]
@@ -118,7 +140,8 @@ def summarize_self_compression(
         for attempt in range(1, max(1, int(max_turns)) + 1):
             turn_assistant = []
             try:
-                for msg in engine._call_llm_with_injection(instance, ephemeral):
+                for msg in engine._call_llm_with_injection(
+                        instance, ephemeral, ephemeral=True):
                     if msg is not None and get_message_role(msg) == ASSISTANT:
                         turn_assistant.append(msg)
             except FallbackCompressionRequired as fcr:
@@ -136,6 +159,14 @@ def summarize_self_compression(
             return parsed
         raise SelfCompressionFailed(f'no valid same-agent summary in {max(1, int(max_turns))} turns (last: {last_error})')
     finally:
-        instance._last_actual_token_count = _tok
-        if _alloc is not None:
-            instance._allocated_max_input_tokens = _alloc
+        _lock = getattr(instance, '_compression_lock', None)
+        with (_lock if _lock is not None else nullcontext()):
+            for _name, _value in _snapshot.items():
+                if _value is _MISSING:
+                    if hasattr(instance, _name):
+                        try:
+                            delattr(instance, _name)
+                        except (AttributeError, TypeError):
+                            pass
+                else:
+                    setattr(instance, _name, _value)

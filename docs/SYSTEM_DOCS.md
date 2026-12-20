@@ -318,7 +318,7 @@ Keeps conversations within model context limits without deleting history (`agent
 - **L2 hierarchical consolidation:** When markers accumulate past count or token-budget thresholds, older markers (all except the newest) are rolled up into one L2 marker preserving covered time spans and all raw message segments.
   - **Advisory integrity review:** By default, a tool-less Compressor reviewer audits the L2 summary (`[PASS]` / `[LOSS: ...]`) and retries with flagged items pinned verbatim. Fail-open — never blocks compaction.
   - **Chaptered logs (opt-in, `LOG_CHAPTERS_ENABLED`):** Turns consolidation into a chapter boundary by sealing the current JSONL log in place (`sealed: true`), starting a fresh top-level head with the post-consolidation working set, and repointing the session manifest's `active_log_path` and `chapter_log_paths`.
-  - **Optional self-compression:** Same-agent L1 summarization mode (default OFF) to hit the agent's own prefix cache.
+  - **Optional self-compression (default OFF, `self_compression_enabled`):** Same-agent L1 summarization appends `SELF_COMPRESS_PROMPT` to the warm working view and drives the engine's normal LLM-call path in ephemeral mode (`ephemeral=True`) to reuse the prefix cache without logging a turn. Ephemeral mode suppresses streaming-UI writes, skips pool-mutating fallback-compression and loop-recovery paths, and propagates `FallbackCompressionRequired` to the helper; the helper restores endpoint/tier/token/streaming instance state on every exit and falls back byte-for-byte to the Compressor on any failure.
 
 ### 5.2 Loop Detection & Recovery
 

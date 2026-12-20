@@ -35,7 +35,7 @@ from agent_cascade.compression.self_compressor import (
 )
 from agent_cascade.compression.core import _self_compression_enabled, compress_context
 from agent_cascade.exceptions import FallbackCompressionRequired
-from agent_cascade.llm.schema import ASSISTANT, SYSTEM, USER
+from agent_cascade.llm.schema import ASSISTANT, Message, SYSTEM, USER
 from agent_cascade.prompts.dna import COMPRESSION_END_MARKER, COMPRESSION_MARKER
 from tests.conftest import MockAgentPool
 
@@ -77,6 +77,8 @@ class _FakeInstance:
         self.instance_name = 'bug0631-test'
         self.parent_instance = None
         self._streaming_responses = []
+        self._last_endpoint_config = None
+        self.routed_tier = None
 
 
 class _FakeEngine:
@@ -92,12 +94,14 @@ class _FakeEngine:
     def __init__(self, responses, on_call=None):
         self._responses = list(responses)
         self.calls = []
+        self.ephemeral_flags = []
         self._idx = 0
         self._on_call = on_call
 
-    def _call_llm_with_injection(self, instance, messages):
+    def _call_llm_with_injection(self, instance, messages, *, ephemeral=False):
         msgs = list(messages)
         self.calls.append(msgs)
+        self.ephemeral_flags.append(ephemeral)
         if self._on_call is not None:
             self._on_call(instance, msgs)
         if self._idx >= len(self._responses):
@@ -139,6 +143,7 @@ def test_cache_hit_prefix_identity():
     assert _HISTORY_START_MARKER not in _msg_content(captured[-1])
     assert body == 'The deployment history.'
     assert caption == ''
+    assert engine.ephemeral_flags == [True], 'helper must drive the engine in ephemeral mode'
 
 
 # ── 2. log integrity: the ephemeral turn never touches instance.conversation ──────────
@@ -240,6 +245,30 @@ def test_instance_state_restore_and_fallback_conversion():
     assert body == 'good summary.'
     assert inst._last_actual_token_count == 1000
     assert inst._allocated_max_input_tokens == 20000
+
+    # (a2) Ephemeral state restore covers endpoint/tier/streaming and exact prior None tokens.
+    inst3 = _FakeInstance(view)
+    inst3._last_actual_token_count = 1000
+    inst3._allocated_max_input_tokens = None
+    inst3._last_endpoint_config = {'api_base': 'http://old', 'model': 'old'}
+    inst3.routed_tier = 'weak'
+    inst3._streaming_responses = [Message(role=ASSISTANT, content='real partial')]
+
+    def _mutate_more(instance, _msgs):
+        instance._last_actual_token_count = 999999
+        instance._allocated_max_input_tokens = 1
+        instance._last_endpoint_config = {'api_base': 'http://other', 'model': 'other'}
+        instance.routed_tier = 'strong'
+        instance._streaming_responses = [Message(role=ASSISTANT, content='stale summary')]
+
+    engine3 = _FakeEngine(
+        [[_valid_assistant('good summary.')]], on_call=_mutate_more)
+    summarize_self_compression(engine3, inst3, want_caption=False, max_turns=1)
+    assert inst3._last_actual_token_count == 1000
+    assert inst3._allocated_max_input_tokens is None
+    assert inst3._last_endpoint_config == {'api_base': 'http://old', 'model': 'old'}
+    assert inst3.routed_tier == 'weak'
+    assert inst3._streaming_responses == [Message(role=ASSISTANT, content='real partial')]
 
     # (b) FallbackCompressionRequired from the primitive must be converted to SelfCompressionFailed,
     #     not escape (re-compressing the very pool we are summarizing would be self-referential).

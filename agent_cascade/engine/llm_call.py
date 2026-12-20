@@ -469,7 +469,7 @@ class LLMCallMixin:
         return False  # Continue to LLM call normally
 
     def _execute_llm_call_with_retry(self, instance: AgentInstance, llm_messages: List[Message], template,
-                                     active_functions) -> Iterator[Message]:
+                                     active_functions, *, ephemeral: bool = False) -> Iterator[Message]:
         """Execute LLM call with retry logic and streaming injection.
 
         Extracted from _call_llm_with_injection() - Phase 3.6
@@ -486,6 +486,9 @@ class LLMCallMixin:
             llm_messages: Messages to send to LLM
             template: Template with LLM configuration
             active_functions: Active tool schemas
+            ephemeral: True for a non-logged helper call (self-compression): suppress
+                streaming-UI writes and pool-mutating recovery paths, and let
+                FallbackCompressionRequired propagate to the caller.
 
         Yields:
             Message objects or None for progress updates
@@ -550,7 +553,8 @@ class LLMCallMixin:
                 try:
                     _retry_before_attempt = state.retry_count
                     _got_output = yield from self._stream_llm_attempt(
-                        instance, inst_name, template, llm_messages, active_functions, _input_tokens_est, state, _max_attempts)
+                        instance, inst_name, template, llm_messages, active_functions, _input_tokens_est, state,
+                        _max_attempts, ephemeral=ephemeral)
                     if _got_output:
                         break
                     if state.retry_count > _retry_before_attempt:
@@ -602,6 +606,11 @@ class LLMCallMixin:
                     # Use SMART SLICE-FIRST iterative compression: before each compression,
                     # test whether the slice fits the compressor's window. If not, halve
                     # the fraction and retest. Only compress when we know it will succeed.
+                    # Ephemeral helper calls (self-compression) must NOT run this
+                    # pool-mutating machinery; propagate so the helper converts it into a
+                    # clean SelfCompressionFailed fallback.
+                    if ephemeral:
+                        raise
 
                     inst_name = fcr.instance_name
 
@@ -619,11 +628,11 @@ class LLMCallMixin:
                 except Exception as e:
                     _break = yield from self._handle_llm_retry_failure(
                         instance, inst_name, e, state, _max_attempts, _retry_policy, _deadline,
-                        llm_messages)
+                        llm_messages, ephemeral=ephemeral)
                     if _break:
                         break
 
-            yield from self._finalize_llm_result(instance, state)
+            yield from self._finalize_llm_result(instance, state, ephemeral=ephemeral)
         finally:
             # Turn-boundary cursor reset: the endpoint cursor is a transient
             # per-turn failover mechanism. Clear it unconditionally so the next
@@ -631,15 +640,16 @@ class LLMCallMixin:
             if hasattr(self.pool.api_router, 'reset_instance_endpoint'):
                 self.pool.api_router.reset_instance_endpoint(inst_name)
 
-    def _finalize_llm_result(self, instance, state) -> Iterator[Message]:
+    def _finalize_llm_result(self, instance, state, ephemeral: bool = False) -> Iterator[Message]:
         """Commit and yield the final turn output after the retry loop exits.
 
         Extracted from _execute_llm_call_with_retry (Phase 7 A5). Syncs any
-        remaining streaming responses, then yields either the empty-response
-        system error (unless an error was already surfaced) or the accumulated
-        messages. The owner's outer try/finally (cursor reset) is unchanged.
+        remaining streaming responses (unless ``ephemeral``), then yields either
+        the empty-response system error (unless an error was already surfaced)
+        or the accumulated messages. The owner's outer try/finally (cursor reset)
+        is unchanged.
         """
-        if state.last_output is not None:
+        if state.last_output is not None and not ephemeral:
             with instance._compression_lock:
                 self._update_streaming_responses(instance, state.last_output)
 
@@ -660,6 +670,7 @@ class LLMCallMixin:
         input_tokens_est: int,
         state: _LLMCallState,
         max_attempts: int,
+        ephemeral: bool = False,
     ) -> Iterator[Optional[Message]]:
         """Run one streaming LLM attempt: telemetry start, inner-loop/max-token
         guards, engine watchdog, mid-stream stop handling and UI throttling.
@@ -668,7 +679,7 @@ class LLMCallMixin:
         an attempt produced state.last_output (caller breaks the retry loop), False
         for empty/aborted attempts (caller retries). Does NOT catch FallbackCompression
         Required and does NOT own the outer while-break; the guard exceptions propagate
-        to the caller.
+        to the caller. ``ephemeral`` suppresses writes to ``instance._streaming_responses``.
         """
         # Telemetry: record LLM call start (non-blocking). Resolve the chain-head
         # endpoint's per-1M-token pricing and pass it through so telemetry can
@@ -779,13 +790,13 @@ class LLMCallMixin:
                     # yield from: _abort_llm_stream is a GENERATOR — a bare call is
                     # discarded and never runs, so the stream is never closed, no 'end'
                     # recorded, and the partial is wrongly committed as a success.
-                    yield from self._abort_llm_stream(instance, inst_name, gen, 'Engine watchdog: stream_stalled', state)
+                    yield from self._abort_llm_stream(instance, inst_name, gen, 'Engine watchdog: stream_stalled', state, ephemeral=ephemeral)
                     break  # Exit loop after aborting; will retry in outer while
             # Total timeout applies from stream start regardless of first output timing
             if (_now - _engine_stream_start) > _engine_max_total:
                 logger.info(f"[STREAM_WATCHDOG] {inst_name}: total duration exceeded "
                             f"{_engine_max_total:.0f}s (actual={_now - _engine_stream_start:.1f}s)")
-                yield from self._abort_llm_stream(instance, inst_name, gen, 'Engine watchdog: stream_stalled', state)
+                yield from self._abort_llm_stream(instance, inst_name, gen, 'Engine watchdog: stream_stalled', state, ephemeral=ephemeral)
                 break  # Exit loop after aborting; will retry in outer while
             if _engine_first_output:
                 _engine_first_output = False
@@ -846,7 +857,7 @@ class LLMCallMixin:
                                 yield from self._abort_llm_stream(
                                     instance, inst_name, gen,
                                     f"Detected generation loop: {_ev['reason']} (score={_ev['score']})",
-                                    state)
+                                    state, ephemeral=ephemeral)
                                 if _sample_path:
                                     logger.debug(f"  [LOOP_SAMPLE] Saved to {_sample_path}")
                                 # Check dedicated loop retry budget
@@ -876,7 +887,7 @@ class LLMCallMixin:
                             yield from self._abort_llm_stream(
                                 instance, inst_name, gen,
                                 f"Output token budget exceeded: ~{_est_tokens} tokens (limit {_max_output_tokens})",
-                                state)
+                                state, ephemeral=ephemeral)
                             if _sample_path:
                                 logger.debug(f"  [LOOP_SAMPLE] Saved to {_sample_path}")
                             _token_guard_triggered = True
@@ -902,7 +913,7 @@ class LLMCallMixin:
             # can also be triggered DURING the streaming call itself
             # (while chunks are arriving).
             if self._is_terminal_stop(inst_name):
-                self._stop_mid_stream(instance, inst_name, gen)
+                self._stop_mid_stream(instance, inst_name, gen, ephemeral=ephemeral)
                 yield None  # Signal UI that stop was detected mid-stream
                 break
             # Compression-halt during streaming: let the stream complete, handle at Site 3
@@ -916,8 +927,9 @@ class LLMCallMixin:
                              or (_chunks_since_last_update >= STREAM_UPDATE_MAX_CHUNKS) or
                              (_chars_since_last_update >= STREAM_UPDATE_MAX_CHARS))
             if should_update:
-                with instance._compression_lock:
-                    self._update_streaming_responses(instance, state.last_output)
+                if not ephemeral:
+                    with instance._compression_lock:
+                        self._update_streaming_responses(instance, state.last_output)
                 last_streaming_update_time = current_time
                 _chunks_since_last_update = 0
                 _chars_since_last_update = 0
@@ -925,7 +937,7 @@ class LLMCallMixin:
             # Re-check stop/halt after UI update (defense in depth —
             # catches stop during slow streaming)
             if self._is_terminal_stop(inst_name):
-                self._stop_mid_stream(instance, inst_name, gen)
+                self._stop_mid_stream(instance, inst_name, gen, ephemeral=ephemeral)
                 yield None  # Signal UI that stop was detected mid-stream
                 break
 
@@ -935,7 +947,7 @@ class LLMCallMixin:
 
         if state.last_output is not None:
             # Ensure any remaining in-flight tokens from the final burst are synced
-            if _chunks_since_last_update > 0:
+            if _chunks_since_last_update > 0 and not ephemeral:
                 with instance._compression_lock:
                     self._update_streaming_responses(instance, state.last_output)
             # Token counts captured at streaming layer via _on_usage callback.
@@ -947,17 +959,20 @@ class LLMCallMixin:
         self._record_telemetry_event(inst_name, 'end', output_tokens_est=0)
         return False
 
-    def _abort_llm_stream(self, instance, inst_name, gen, reason_msg, state) -> Iterator[None]:
+    def _abort_llm_stream(self, instance, inst_name, gen, reason_msg, state,
+                          ephemeral: bool = False) -> Iterator[None]:
         """Abort an in-flight stream from a stream guard (inner-loop, max-token, engine watchdog).
 
         Generator: must be consumed (`yield from`) — a bare call never runs.
 
         Replaces the nested _abort_stream closure (Phase 7 A4). Mutates state (clears
         last_output, bumps retry/loop counters) BEFORE yielding None so the counters
-        update even if the consumer drops the iterator mid-yield.
+        update even if the consumer drops the iterator mid-yield. ``ephemeral`` skips
+        clearing the instance's streaming-UI state.
         """
-        with instance._compression_lock:
-            instance._streaming_responses = []
+        if not ephemeral:
+            with instance._compression_lock:
+                instance._streaming_responses = []
         # Clean up async tasks (same as stop condition handler)
         if hasattr(self.pool, '_async_registry'):
             try:
@@ -978,16 +993,18 @@ class LLMCallMixin:
         state.loop_retry_count += 1
         yield None  # Signal UI
 
-    def _stop_mid_stream(self, instance, inst_name, gen) -> None:
+    def _stop_mid_stream(self, instance, inst_name, gen, ephemeral: bool = False) -> None:
         """Mid-stream stop cleanup: close the in-flight stream and clear pending state.
 
         Extracted from _execute_llm_call_with_retry (Phase 7 A4). Does NOT touch retry
         counters or state.last_output - the caller still breaks the loop itself.
+        ``ephemeral`` skips clearing the instance's streaming-UI state.
         """
         # Telemetry: record LLM call end for mid-stream stop (non-blocking)
         self._record_telemetry_event(inst_name, 'end', output_tokens_est=0)
-        with instance._compression_lock:
-            instance._streaming_responses = []
+        if not ephemeral:
+            with instance._compression_lock:
+                instance._streaming_responses = []
         # Clear pending async tool registrations so the stop is clean
         if hasattr(self.pool, '_async_registry'):
             try:
@@ -1042,6 +1059,8 @@ class LLMCallMixin:
         retry_policy: RetryPolicy,
         deadline: float,
         llm_messages: List[Message],
+        *,
+        ephemeral: bool = False,
     ) -> Iterator[Optional[Message]]:
         """Handle a failed LLM attempt: termination clean-exits, retry-budget
         exhaustion, error classification, backoff and the [RETRYING] UI signal.
@@ -1050,10 +1069,12 @@ class LLMCallMixin:
         when the caller should break out of the retry loop, False to continue.
         On a successful last-resort loop-recovery compression the compressed
         context is written back into ``llm_messages`` (in place) so the caller's
-        next attempt runs against the shortened working set.
+        next attempt runs against the shortened working set. ``ephemeral`` skips
+        the streaming-UI clears and the loop-recovery compression (pool mutation).
         """
-        with instance._compression_lock:
-            instance._streaming_responses = []
+        if not ephemeral:
+            with instance._compression_lock:
+                instance._streaming_responses = []
 
         # Handle AgentTerminatedError — clean abort signal from stop-checks during blocking ops.
         # This is NOT an error; exit cleanly without retry or error message.
@@ -1062,8 +1083,9 @@ class LLMCallMixin:
             # Close the in-flight telemetry call so its latency is counted
             # (BUG_0128) — every other abort path in this loop records 'end'.
             self._record_telemetry_event(inst_name, 'end', output_tokens_est=0)
-            with instance._compression_lock:
-                instance._streaming_responses = []
+            if not ephemeral:
+                with instance._compression_lock:
+                    instance._streaming_responses = []
             # A clean termination is not an error: mark it handled so _finalize_llm_result
             # does not emit the generic "[SYSTEM ERROR: Empty LLM response]" when last_output
             # is None (P8-3). The keep-partial re-yield still runs when a partial exists.
@@ -1079,8 +1101,9 @@ class LLMCallMixin:
             logger.debug(f"[TERMINATION] Aborting LLM call for {inst_name} due to instance termination")
             # Close the in-flight telemetry call (BUG_0128).
             self._record_telemetry_event(inst_name, 'end', output_tokens_est=0)
-            with instance._compression_lock:
-                instance._streaming_responses = []
+            if not ephemeral:
+                with instance._compression_lock:
+                    instance._streaming_responses = []
             # Same as the AgentTerminatedError path: a clean termination is not an error, so
             # suppress the generic empty-response message (P8-3).
             state.error_already_yielded = True
@@ -1171,7 +1194,8 @@ class LLMCallMixin:
             # _LOOP_RECOVERY_MAX_RESUMES). The aborted attempt's telemetry 'end' already
             # fired in _abort_llm_stream and the next attempt records a fresh 'start', so
             # no 'end' is recorded on this resumed path.
-            if (isinstance(e, CharacterRunDetected) and 'inner_loop_exhausted' in error_msg
+            if (not ephemeral and isinstance(e, CharacterRunDetected)
+                    and 'inner_loop_exhausted' in error_msg
                     and state.loop_recovery_count < _LOOP_RECOVERY_MAX_RESUMES
                     and self._fire_loop_recovery_compression(instance, inst_name)):
                 state.loop_recovery_count += 1
@@ -1691,7 +1715,8 @@ class LLMCallMixin:
                 f"Next turn may send stale payload.")
         return
 
-    def _call_llm_with_injection(self, instance: AgentInstance, llm_messages: List[Message]) -> Iterator[Message]:
+    def _call_llm_with_injection(self, instance: AgentInstance, llm_messages: List[Message],
+                                 *, ephemeral: bool = False) -> Iterator[Message]:
         """Delegate to retry logic — now ~15 lines.
 
         Extracted core logic to _execute_llm_call_with_retry() - Phase 3.6
@@ -1699,6 +1724,8 @@ class LLMCallMixin:
         Args:
             instance: Agent instance making the call
             llm_messages: Messages to send to LLM
+            ephemeral: True for a non-logged helper call (self-compression); see
+                ``_execute_llm_call_with_retry`` for the isolation contract.
 
         Yields:
             Message objects from LLM response
@@ -1713,7 +1740,8 @@ class LLMCallMixin:
         active_functions = _get_active_functions_from_template(template, instance, pool=self.pool)
 
         # Delegate to extracted method - Phase 3.6
-        yield from self._execute_llm_call_with_retry(instance, llm_messages, template, active_functions)
+        yield from self._execute_llm_call_with_retry(
+            instance, llm_messages, template, active_functions, ephemeral=ephemeral)
 
     @staticmethod
     def _build_merged_cfg(llm, instance, endpoint_cfg: dict = None) -> dict:
