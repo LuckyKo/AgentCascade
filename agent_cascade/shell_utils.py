@@ -8,9 +8,11 @@ and the sync shell executor (blocking execution). Both share:
 """
 
 import os
+import re
 import subprocess
 import threading
-from typing import Callable, List, Optional, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from agent_cascade.log import logger
 
@@ -314,3 +316,180 @@ def build_protected_kill_pids(root_pid: int, get_parent_pid: Callable[[int], Opt
         visited.add(parent)
         current = parent
     return protected
+
+
+# ─── BUG_0663: creation-time gate for descendant sweeps ──────────────────────
+# A descendant sweep walks the Windows ParentProcessId map downward from a shell
+# wrapper. That map is a mutable snapshot and can be wrong: PID reuse / stale
+# ParentProcessId can report a long-lived EXTERNAL process (e.g. a healthy LLM
+# backend) as a child of the wrapper's cursor, so a clean-exit reap taskkills it
+# (BUG_0663). The gate below is the second protection layer — distinct from
+# build_protected_kill_pids (which only guards the server + its ancestors). It
+# keys on a fact the PPID map cannot fake: a process created BEFORE the command
+# launched cannot have been spawned by that command, so it is never killed
+# regardless of what ParentProcessId claims.
+
+# CIM/WMIC ``CreationDate`` renders as ``YYYYMMDDHHMMSS.mmm+ZZZ`` (fractional
+# seconds and a UTC-minutes offset; the offset is omitted on some locales).
+# Parsed to a host-independent unix epoch so it can be compared to ``time.time()``.
+_WMIC_DATETIME_RE = re.compile(
+    r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.\d*)?(?:([+-]\d{1,4}))?')
+
+
+def parse_wmic_creation_date(raw: str) -> Optional[float]:
+    """Convert a WMIC/CIM ``CreationDate`` string to unix epoch seconds, or None.
+
+    Tolerant of a missing fractional part and a missing UTC-minutes offset; an
+    unusable value returns None so callers can treat it as "ungatatable" rather
+    than guessing. The offset (when present) is applied as real UTC minutes, so
+    the result is clock-locale independent and directly comparable to
+    ``time.time()``.
+    """
+    m = _WMIC_DATETIME_RE.match(raw.strip()) if raw else None
+    if not m:
+        return None
+    try:
+        year, mon, day, hh, mi, ss = (int(g) for g in m.groups()[:6])
+        offset = m.group(7)
+        if offset is not None:
+            dt = datetime(year, mon, day, hh, mi, ss,
+                          tzinfo=timezone(timedelta(minutes=int(offset))))
+        else:
+            # No offset: interpret as host-local wall time, which is the same
+            # reference time.time() uses, so the comparison still holds.
+            dt = datetime(year, mon, day, hh, mi, ss)
+        return dt.timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
+def query_windows_pid_creation_times(pids: Iterable[int], timeout: int = 5) -> Optional[Dict[int, float]]:
+    """``{pid: unix_epoch_seconds}`` for live ``pids`` via one batched WMIC call.
+
+    Single source of truth for the Windows ``CreationDate`` lookup used by the
+    descendant-sweep gate. WQL has no literal ``IN (...)`` verb (that idiom is
+    PowerShell CIM, NOT wmic), so the where-clause is an OR-joined equality
+    predicate, e.g. ``wmic process where "ProcessId=123 OR ProcessId=456" get
+    CreationDate,ProcessId``. A single call avoids a per-PID round-trip.
+
+    WMIC emits the two columns in a FIXED order (``CreationDate  ProcessId``)
+    regardless of the ``get`` order, so parsing locates each column by HEADER
+    NAME rather than by position.
+
+    Returns:
+        ``None`` when the query CANNOT answer at all (no pids, wmic missing,
+        non-zero exit, empty output, unparseable header, or any exception) —
+        callers must then fail OPEN and leave the sweep ungated, so a broken
+        query never silently under-reaps the command's real descendants. A dict
+        (possibly missing a given pid) means the query worked; a pid absent from
+        it is not alive / has no resolvable CreationDate and is treated as
+        ungatatable by the gate.
+    """
+    pids_int = [int(p) for p in pids if str(p).isdigit()]
+    if not pids_int:
+        return None
+    where = ' OR '.join(f'ProcessId={p}' for p in pids_int)
+    try:
+        res = subprocess.run(
+            ['wmic', 'process', 'where', where,
+             'get', 'CreationDate,ProcessId'],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            encoding='utf-8',
+            errors='replace',
+        )
+    except Exception as e:
+        logger.debug(f"[ProcessKill] CreationDate query failed (non-critical): {e}")
+        return None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    # WMIC pads rows with blank lines; collapse to non-empty ones.
+    lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
+    if not lines:
+        return None
+    header = lines[0].split()
+    try:
+        c_idx = header.index('CreationDate')
+        p_idx = header.index('ProcessId')
+    except ValueError:
+        # Unexpected table shape -> fail open rather than trust a guessed parse.
+        return None
+    out: Dict[int, float] = {}
+    last_idx = max(c_idx, p_idx)
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) <= last_idx or not parts[p_idx].isdigit():
+            continue
+        ts = parse_wmic_creation_date(parts[c_idx])
+        if ts is not None:
+            out[int(parts[p_idx])] = ts
+    return out
+
+
+def killable_descendants_by_creation_time(
+        candidate_pids: Set[int], exec_start: float, slack_s: float = 2.0,
+        query_func: Optional[Callable[[Iterable[int]], Optional[Dict[int, float]]]] = None
+) -> Tuple[Set[int], Dict[int, str]]:
+    """Split sweep candidates into killable vs gate-skipped by creation time.
+
+    A descendant is killable only if its ``Win32_Process.CreationDate`` falls at
+    or after ``exec_start - slack_s`` (the command's own lifetime window, bounded
+    above by "now" — anything reported alive in the snapshot is ≤ now). A process
+    that predates the command launch cannot belong to it, so it is spared
+    regardless of what the (possibly stale) ``ParentProcessId`` map asserted.
+
+    This is a WINDOW gate, deliberately NOT the async tracker's BUG_0606
+    equality-vs-spawn-baseline check: the sync sweep has no per-PID baseline to
+    compare against, and comparing to ``exec_start`` keeps a wedged-but-alive
+    command child (created after launch) killable.
+
+    Fail-safe rules (both kill-safe, in the direction of NOT over-killing an
+    unrelated process while never silently under-reaping the command's own tree):
+      (a) total query failure/empty -> return the FULL candidate set (gate not
+          applied), so a broken query cannot under-reap real descendants.
+      (b) a specific pid with no resolvable CreationDate -> excluded from the
+          killable set (ungatatable), reported under reason
+          ``'unresolvable creation time'``.
+
+    Trade-off of rule (b): on a timeout/abort path, a genuinely command-spawned
+    child whose CreationDate WMIC could not read would be SKIPPED rather than
+    reaped, risking a rare orphan leak. This exposure is nil in practice — WMIC
+    resolves CreationDate for any live process, so a missing row means the PID is
+    already gone (dead), not a still-running descendant we failed to capture.
+
+    Args:
+        candidate_pids: PIDs the sweep discovered (already protected-pid-filtered).
+        exec_start: ``time.time()`` captured before the command's Popen.
+        slack_s: Tolerance below ``exec_start`` for clock/launch ordering; a
+            process created at/after ``exec_start - slack_s`` is treated as
+            command-spawned (killable). Biases toward KILLING ambiguous near-launch
+            PIDs, so it never under-reaps a real command child.
+        query_func: Injectable CreationDate query (defaults to
+            ``query_windows_pid_creation_times``); used by tests to make the
+            decision deterministic without a live WMIC process table.
+
+    Returns:
+        ``(killable, skipped)`` where ``killable`` ⊆ candidates and ``skipped``
+        maps each excluded pid to its reason string (for house-style logging).
+        When the gate does not run (rule a), ``skipped`` is empty.
+    """
+    if not candidate_pids:
+        return set(), {}
+    query = query_func or query_windows_pid_creation_times
+    ctimes = query(list(candidate_pids))
+    if not ctimes:  # rule (a): query unusable -> fail open, do not gate.
+        return set(candidate_pids), {}
+    lower_bound = exec_start - slack_s
+    killable: Set[int] = set()
+    skipped: Dict[int, str] = {}
+    for pid in candidate_pids:
+        ts = ctimes.get(pid)
+        if ts is None:  # rule (b): unresolvable -> never "unknown = kill".
+            skipped[pid] = 'unresolvable creation time'
+            continue
+        if ts < lower_bound:
+            skipped[pid] = 'predates command launch'
+        else:
+            killable.add(pid)
+    return killable, skipped

@@ -512,6 +512,11 @@ class SlotsMixin:
         killed = 0
         for proc in handles:
             try:
+                # exec_start is deliberately NOT passed: foreground handles have no
+                # launch baseline captured here, so the WMIC sweep stays ungated
+                # (current behavior) — these are AC-owned foreground handles being
+                # terminated on request, not the clean-exit completion reap where
+                # the BUG_0663 creation-time gate applies.
                 terminate_fn(proc)
                 killed += 1
             except Exception as e:

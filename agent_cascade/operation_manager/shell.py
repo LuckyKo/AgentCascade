@@ -13,7 +13,8 @@ from typing import Callable, List, Optional, Tuple
 from agent_cascade.log import logger
 from agent_cascade.settings import SHELL_STOP_POLL_INTERVAL
 from agent_cascade.shell_utils import (DRAIN_THREAD_JOIN_TIMEOUT, build_protected_kill_pids, build_shell_env,
-                                       configure_windows_utf8, drain_pipe_chunks, git_autogc_hint_for_output)
+                                       configure_windows_utf8, drain_pipe_chunks, git_autogc_hint_for_output,
+                                       killable_descendants_by_creation_time)
 from agent_cascade.tool_utils import truncate_with_spillover
 
 # ─── Named constants (avoid magic numbers) ──────────────────────────────
@@ -1378,7 +1379,8 @@ class ShellMixin:
         return configure_windows_utf8(command, create_new_console=False)
 
     # ------------------------------------------------------------------
-    def _terminate_process_tree_windows(self, pid: int, expect_root_exited: bool = False):
+    def _terminate_process_tree_windows(self, pid: int, expect_root_exited: bool = False,
+                                        exec_start: Optional[float] = None):
         """Kill a Windows process and all its descendants.
 
         Three-stage strategy to handle race conditions where children spawn
@@ -1402,6 +1404,15 @@ class ShellMixin:
         alone reaches the still-running grandchildren — a dead wrapper still owns
         them in the parent-PID map. False (default) keeps the full three-stage
         live-root kill used by the timeout and user-Stop paths.
+
+        ``exec_start`` (``time.time()`` captured before the command launched)
+        enables the BUG_0663 creation-time gate on the WMIC sweep: a discovered
+        PID is killed only if its ``Win32_Process.CreationDate`` falls inside the
+        command's lifetime window ``[exec_start − slack, now]``. A long-lived
+        external process (e.g. a healthy backend) that predates the command is
+        spared even when a stale/reused ``ParentProcessId`` reports it under the
+        wrapper. ``None`` (default) leaves the sweep ungated — used by callers
+        that have no reliable launch baseline (e.g. foreground-handle kills).
         """
         if not expect_root_exited:
             # First pass: taskkill with tree flag
@@ -1475,6 +1486,21 @@ class ShellMixin:
                 to_check = next_level
                 depth += 1
 
+            # BUG_0663 creation-time gate: a long-lived EXTERNAL process can enter
+            # the descendants set through a stale/reused ParentProcessId (the sweep
+            # trusts the PPID map, which is a mutable snapshot). Kill only PIDs the
+            # gate confirms were created inside the command's lifetime window; a
+            # process older than exec_start cannot be ours. This is ADDITIVE to the
+            # protected_pids filter above and only ever REMOVES kill candidates.
+            if exec_start is not None and descendants:
+                killable, gate_skipped = killable_descendants_by_creation_time(
+                    descendants, exec_start)
+                for spid, reason in gate_skipped.items():
+                    logger.debug(
+                        f"[ProcessKill] WMIC sweep: skipped PID {spid} "
+                        f"(creation-time gate: {reason})")
+                descendants = killable
+
             # Kill discovered descendants individually (best effort)
             for dpid in descendants:
                 try:
@@ -1491,7 +1517,8 @@ class ShellMixin:
                 logger.warning(f"WMIC descendant sweep failed: {e}")
 
     # ------------------------------------------------------------------
-    def _terminate_shell_process(self, proc, expect_root_exited: bool = False) -> None:
+    def _terminate_shell_process(self, proc, expect_root_exited: bool = False,
+                                 exec_start: Optional[float] = None) -> None:
         """Force-terminate a Popen started by execute_shell_command (best effort).
 
         Windows: kill the whole process tree (taskkill /F /T + WMIC sweep) so the
@@ -1506,9 +1533,14 @@ class ShellMixin:
         in-group grandchild, and on Windows the dead-root taskkill passes are
         skipped (see _terminate_process_tree_windows). False (default) keeps the
         live-root kill used by timeout/Stop.
+
+        ``exec_start`` (``time.time()`` captured before the command launched) is
+        forwarded to the Windows tree-killer to enable the BUG_0663 creation-time
+        gate on its WMIC sweep. ``None`` (default) leaves that sweep ungated.
         """
         if ON_WINDOWS:
-            self._terminate_process_tree_windows(proc.pid, expect_root_exited=expect_root_exited)
+            self._terminate_process_tree_windows(proc.pid, expect_root_exited=expect_root_exited,
+                                                 exec_start=exec_start)
             return
         if expect_root_exited:
             # Leader already reaped → getpgid raises ESRCH; pgid == pid by
@@ -1902,7 +1934,7 @@ class ShellMixin:
                     while not watcher_done.wait(stop_poll):
                         if _sync_shell_superseded(pool_ref, run_generation):
                             cancelled.set()
-                            self._terminate_shell_process(proc)
+                            self._terminate_shell_process(proc, exec_start=exec_start)
                             return
 
                 stop_watcher = threading.Thread(target=_watch_user_stop,
@@ -1929,7 +1961,7 @@ class ShellMixin:
                 result_ok = False
                 # The watcher may have killed it a moment ago; never double-kill.
                 if not cancelled.is_set():
-                    self._terminate_shell_process(proc)
+                    self._terminate_shell_process(proc, exec_start=exec_start)
             finally:
                 watcher_done.set()
                 if stop_watcher is not None:
@@ -1947,7 +1979,7 @@ class ShellMixin:
             # button can no longer be holding this handle. result_ok excludes the timeout branch
             # (already tree-killed); not cancelled excludes the Stop-watcher path.
             if result_ok and not cancelled.is_set():
-                self._terminate_shell_process(proc, expect_root_exited=True)
+                self._terminate_shell_process(proc, expect_root_exited=True, exec_start=exec_start)
 
             # Wait for reader threads to drain remaining pipe buffers.
             t_out.join(timeout=DRAIN_THREAD_JOIN_TIMEOUT)
