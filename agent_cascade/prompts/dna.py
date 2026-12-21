@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.9.0'
+DNA_VERSION: str = '1.10.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -547,6 +547,14 @@ AUTO_SKILL_REFLECTION_PROMPT = (
     'Save it to the project `.agent_lessons/` vault using the `project-memory-writing` frontmatter '
     '(name, description, tags). One file per distinct lesson; skip if nothing genuinely new emerged.\n'
     '### 5. If you noticed any bugs/issues/unnecessary friction with the AgentCascade tooling/helper systems, log them using the established bug tracking methods.\n\n'
+    '### 6. Wishes (not bugs)\n'
+    'If you reinvented something AC should have provided in advance — a helper, a '
+    'convention, a tool, a skill — drop a short note in `.bug_tracker/nicetohave/` '
+    'as `WISH_NNNN_short-title.md` (next free WISH number; grep the folder first — '
+    'append to an existing wish instead of duplicating). One paragraph: what you '
+    'wished for, what you built instead, and the context. No repro or fix plan '
+    'needed — this is a wish, not a bug ticket; use BUG_ tickets only for things '
+    'that are actually broken.\n\n'
     '### Skill creation guide\n\n{skill_creator_body}\n')
 
 # ── Auto-effort difficulty classifier (per-dispatch effort notch) ──────────────

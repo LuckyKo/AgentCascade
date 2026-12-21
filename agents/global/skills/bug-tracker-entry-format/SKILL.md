@@ -2,7 +2,7 @@
 name: bug-tracker-entry-format
 description: "Consistent format + lifecycle for .bug_tracker/BUG_XXXX.md entries (one file per ticket, /fixed/ subfolder on resolution) and which tracker a ticket belongs to."
 source: auto-generated
-version: 1.2.3
+version: 1.3.0
 triggers:
   - "log a bug"
   - "file a bug"
@@ -40,11 +40,23 @@ Judge by **what the defect is in**, not where you happened to be when you notice
   BUG_0002_feat.md      # open feature request — filed at the root like a bug, marked "feature, not a defect"
   fixed/
     BUG_0003_title3.md  # resolved — MOVED here, never deleted
+  nicetohave/
+    WISH_0001_wish.md   # speculative ask, not a defect — see "Nicetohave lane"
 ```
 
 - **One file per ticket.** Name `BUG_NNNN_title.md`; `NNNN` is the next free number — scan the root AND **every numbered-ticket subfolder** (`fixed/`, `wontfix/`, `deferred/`, …), not just `fixed/`. Never reuse a number.
 - **Open tickets at the root; fixed bugs MOVED into `fixed/`.** Moving preserves history and keeps the root a live "what's open" list.
 - **Feature requests are filed at the root, not moved away.** A ticket that describes a *wanted feature* (not a broken behavior) is not a bug: it is NOT "fixed" (nothing was broken), but it is also NOT parked in a `deferred/` folder. File it at the root as a normal ticket, clearly marked as a feature request (e.g. `Status: OPEN` + a `Type: feature (not a defect)` line), and track it like any other open ticket. (Standing user convention: new tickets go in the root, never a `deferred/` folder.)
+
+## Nicetohave lane (wishes)
+
+Not every ask is a defect. A **wish** — "AC should have provided X in advance, so I rebuilt it by hand" — is speculative, has no owner, and requests no fix now. It lives in its own lane, separate from the `BUG_` sequence:
+
+- **Location**: `.bug_tracker/nicetohave/`.
+- **Numbering**: `WISH_NNNN_short-title.md`, its own independent sequence — never reuse a `BUG_` number.
+- **Format**: one minimal paragraph — what you wished for, what you built instead, and the context. No repro, no severity, no fix plan (that's a bug ticket).
+- **Dedup before write**: grep `nicetohave/` for the topic first; append to an existing wish instead of filing a duplicate.
+- **Promotion**: when a wish is picked up for real work, file a `BUG_` ticket for that work; the `WISH_` file stays in `nicetohave/` as the source note.
 
 ## File template
 

@@ -106,6 +106,9 @@ _KNOWN_DNA_PAIRS = {
     # 1.9.0: BUG_0651 — anchored 4-outcome reflection rubric in AUTO_SKILL_REFLECTION_PROMPT
     # (uppercase str constant -> PROMPT_HASH changed) + propose_skill `outcome` param.
     ('1.9.0', 'af479208377123f7'): 'AUTO_SKILL_REFLECTION_PROMPT calibrated rubric + propose_skill outcome (BUG_0651)',
+    # 1.10.0: reflection step 6 — wishes (nicetohave) lane in AUTO_SKILL_REFLECTION_PROMPT
+    # (uppercase str constant -> PROMPT_HASH changed).
+    ('1.10.0', 'ceef3b5343c0eb2c'): 'AUTO_SKILL_REFLECTION_PROMPT wishes lane (nicetohave)',
 }
 
 
