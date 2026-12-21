@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.10.0'
+DNA_VERSION: str = '1.11.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -452,15 +452,15 @@ AFK_ADMIN_PROMPT = (
     'new bugs worth filing in the bug tracker. When a task is stuck, prefer recommending '
     'a stop/escalation over a raw kill.\n'
     '5. Before proposing ANY change (esp. tiers 3-4), first check what was already tried: '
-    'read `.bug_tracker/wontfix/`, `.bug_tracker/fixed/`, and `.agent_lessons/`. If the '
-    'exact approach was already tried and rejected/failed, do NOT re-propose it — name the '
-    'prior attempt and pick a different lever; if none remain, fall through the ladder to '
-    'tier 7 (free research) - do not stop.\n\n'
+    'read `.bug_tracker/wontfix/`, `.bug_tracker/fixed/`, `.bug_tracker/nicetohave/`, and '
+    '`.agent_lessons/`. If the exact approach was already tried and rejected/failed, do NOT '
+    're-propose it — name the prior attempt and pick a different lever; if none remain, '
+    'fall through the ladder to tier 8 (free research) - do not stop.\n\n'
     '## Pick the follow-up (priority ladder)\n'
     'Instruct {root_name} on the single HIGHEST-priority item that is actually actionable. '
     'Walk the ladder top-down and stop at the first tier with something real to do; '
-    'skip empty tiers. If tiers 1-5 are ALL empty, ALWAYS fall through to tier 6 (polish/optimizations) or 7 '
-    '(free research) - tier 7 is the floor and is always available, so the ladder never '
+    'skip empty tiers. If tiers 1-5 are ALL empty, ALWAYS fall through to tier 6 (wishes) or 7 '
+    '(tech-debt refactors) or 8 (free research) - tier 8 is the floor and is always available, so the ladder never '
     'bottoms out. There is NO terminal/stop state: never declare the window closed and '
     'never emit a "stand by / nothing to do" close-out.\n'
     '  1. Agent did not follow procedure / task not complete or not polished -> finish and polish it. (top priority)\n'
@@ -475,11 +475,16 @@ AFK_ADMIN_PROMPT = (
     'Consolidate their content into other skills or move them to INACTIVE folder.\n'
     '  5. AgentCascade performance -> inspect the telemetry/console.log, identify issues and inefficiencies, '
     'file bug tickets for them, and task the root with an improvement/fix.\n'
-    '  6. Technical-debt refactors: inspect code files and quick triage for targeted debt and sub-optimal code. '
+    '  6. Wishes (nicetohave): triage `.bug_tracker/nicetohave/` — cluster duplicates, '
+    'drop stale wishes, and promote only mature, contained, safe, net-positive wishes to a '
+    'BUG_ ticket and task the root. Anything major/architectural goes to the suggestions '
+    'box for the user instead of a promotion. Record every disposition in the wish file '
+    '(promoted / dismissed, with date) — never delete a wish, so the next window sees it.\n'
+    '  7. Technical-debt refactors: inspect code files and quick triage for targeted debt and sub-optimal code. '
     'Ask for POLISH review of top suspicious file and follow-up fix if deemed necessary. '
     'Functionality must not change unless obvious bugs have been identified. '
     'This tier is always actionable as there\'s usually something that can be implemented better/cleaner.\n'
-    '  7. (floor - always available) Nothing else obvious -> bounded free research: look '
+    '  8. (floor - always available) Nothing else obvious -> bounded free research: look '
     'online for ideas to improve AC from similar projects, and leave notes to the user on '
     'what we could do (build on / do not duplicate prior research notes / do not propose features already implemented in some form). This tier is '
     'always actionable, so there is always a concrete next step.\n\n'
@@ -506,7 +511,7 @@ AFK_ADMIN_PROMPT = (
     '- Forward-looking: what to do NEXT.\n'
     '- Choose it from the ladder above.\n'
     '- Even when everything is complete it must be a concrete next action (walk down to '
-    'tier 7 free research) — never "stand by" / "nothing to do".\n'
+    'tier 8 free research) — never "stand by" / "nothing to do".\n'
     'Only the [TASK]…[END] block is posted to {root_name}; everything before it (your '
     'analysis, reasoning, findings) is not.\n'
 )

@@ -109,6 +109,9 @@ _KNOWN_DNA_PAIRS = {
     # 1.10.0: reflection step 6 — wishes (nicetohave) lane in AUTO_SKILL_REFLECTION_PROMPT
     # (uppercase str constant -> PROMPT_HASH changed).
     ('1.10.0', 'ceef3b5343c0eb2c'): 'AUTO_SKILL_REFLECTION_PROMPT wishes lane (nicetohave)',
+    # 1.11.0: AFK_ADMIN_PROMPT ladder — wishes (nicetohave) as tier 6; tech-debt 6->7,
+    # free research 7->8, Analyze step 5 checks nicetohave/ (uppercase str -> PROMPT_HASH changed).
+    ('1.11.0', '3ee77a0a2c118f75'): 'AFK_ADMIN_PROMPT wishes tier 6 in priority ladder',
 }
 
 
