@@ -177,6 +177,7 @@ def _minimal_state(instance_name: Optional[str] = None,
         'settings_revision': _runtime_state.settings_revision,
         'endpoints_revision': _runtime_state.endpoints_revision,
         'pool_settings': pool_settings if pool_settings is not None else {},
+        'agent_classes': [],
     }
 
 
@@ -1261,12 +1262,49 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
             or effort.strip().lower() not in settings.EFFORT_LEVELS
         )
 
+    def _known_agent_classes() -> list:
+        """Registered agent-class template names (verbatim, case-preserved).
+
+        ``pool.list_agents()`` is the single source of truth for valid classes; the
+        soul-file lookup and the template registry both key on these exact strings, so
+        callers must never lower-case them. Returns ``[]`` when the pool exposes no
+        listing (broken pool double / listing fault) — that FAILS CLOSED, so an explicit
+        agent_class is rejected rather than silently accepted.
+        """
+        try:
+            return sorted(agent_pool.list_agents())
+        except Exception:
+            logger.exception('[JOBS] list_agents failed; agent_class validation fails closed')
+            return []
+
+    def _bad_agent_class(agent_class) -> bool:
+        """Shared validation for job-def and schedule ``agent_class`` values.
+
+        ``None`` (omitted) is NOT invalid — it means "fall back to the backend
+        default". Any other present value must be a non-empty string naming a
+        registered class, matched case-sensitively (``'Orchestrator'`` is rejected
+        when only ``'orchestrator'`` exists).
+        """
+        if agent_class is None:
+            return False
+        if not isinstance(agent_class, str) or not agent_class.strip():
+            return True
+        return agent_class.strip() not in _known_agent_classes()
+
+    def _agent_class_msg() -> str:
+        """Human-readable 400 message naming the accepted classes."""
+        known = _known_agent_classes()
+        options = 'one of ' + '|'.join(known) if known else '(none registered — none accepted)'
+        return f"'agent_class' must be a registered agent class {options} or be omitted"
+
     @router.post('/api/jobs')
     async def api_upsert_job(data: dict):
         """Register or replace a job definition. Body is the job_def dict (``job_id`` required)."""
         fail = _guard()
         if fail is not None:
             return fail
+        if _bad_agent_class((data or {}).get('agent_class')):
+            return JSONResponse(status_code=400, content={'message': _agent_class_msg()})
         from agent_cascade.job_registry import _ensure_job_registry
         try:
             stored = await asyncio.to_thread(
@@ -1379,6 +1417,9 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
         ``once`` requires a NEW future ``run_at`` — posting the whole record back.
         ``schedule.effort`` is optional; when present it must name a valid level
         (same guard as ``api_trigger_job``) and is stored lower-cased.
+        ``schedule.agent_class`` is optional; when present it must name a registered
+        agent class (case-sensitive, matched against ``pool.list_agents()``) and is
+        stored verbatim — omitting it falls back to the backend quick-job default.
 
         ``next_fire_at`` is computed by ``normalize_new_schedule`` so a freshly
         created schedule is visible to the tick loop. Status codes: 400 missing /
@@ -1403,6 +1444,14 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
                 'message': f"'effort' must be one of {'|'.join(settings.EFFORT_LEVELS)}"})
         if effort is not None:
             schedule['effort'] = effort.strip().lower()
+        # agent_class mirrors effort but is NEVER lower-cased: the soul-file lookup and
+        # the template registry key on the exact name. Omitted/None is valid (falls back
+        # to the backend default); any present value must name a registered class.
+        agent_class = schedule.get('agent_class')
+        if _bad_agent_class(agent_class):
+            return JSONResponse(status_code=400, content={'message': _agent_class_msg()})
+        if agent_class is not None:
+            schedule['agent_class'] = agent_class.strip()
         # Registry check mirrors trigger_solo_quick: unknown/disabled job -> 404.
         from agent_cascade.job_registry import _ensure_job_registry
         try:

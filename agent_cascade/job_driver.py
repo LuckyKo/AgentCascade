@@ -596,6 +596,7 @@ def run_job(
     ui_cfg=None,
     effort=None,
     *,
+    agent_class=None,
     on_start=None,
     on_complete=None,
     send_queue=None,
@@ -720,8 +721,12 @@ def run_job(
         # An empty (or absent) system prompt loads the assigned agent class's soul
         # file at mint (BUG_0497), so a job runs as that class's full agent rather
         # than being pinned to a bespoke prompt or a generic default.
+        # Resolve the class to mint: per-trigger/schedule override > job_def's own
+        # agent_class (persisted by _normalize_job_def) > global settings default > literal.
+        # Case preserved; empty values fall through (see quickjob_solo.run_solo_job).
         job_agent_class = (
-            job_def.get('agent_class')
+            agent_class
+            or job_def.get('agent_class')
             or getattr(settings, 'QUICK_JOB_AGENT_CLASS', 'generalist')
             or 'generalist'
         ).strip() or 'generalist'
@@ -925,11 +930,13 @@ class _JobWorker:
         self._thread.start()
 
     def push(self, job_id: str, payload, ui_cfg, effort=None, on_complete=None,
-             *, on_start=None, send_queue=None, loop=None, solo=False) -> int:
+             *, on_start=None, send_queue=None, loop=None, solo=False, agent_class=None) -> int:
         """Queue a trigger. Raises :class:`JobStackFull` if the stack is at capacity.
 
         ``effort`` is an optional per-trigger notch override carried to the runner;
-        ``None`` means "use the job definition's own effort". ``on_complete`` is an
+        ``None`` means "use the job definition's own effort". ``agent_class`` is an
+        optional per-trigger soul override (same semantics: ``None`` -> the job def's
+        own / the global default). ``on_complete`` is an
         optional callback forwarded to the runner and invoked there on the worker
         thread after the job settles; ``None`` for REST/Telegram triggers that have no
         UI to notify. ``solo`` selects the parent-less solo quick-job runner
@@ -941,7 +948,7 @@ class _JobWorker:
         with self._cv:
             if len(self._stack) >= self._depth:
                 raise JobStackFull(f'job stack full (depth {self._depth})')
-            self._stack.append((job_id, payload, ui_cfg, effort, on_complete, on_start, send_queue, loop, solo))
+            self._stack.append((job_id, payload, ui_cfg, effort, on_complete, on_start, send_queue, loop, solo, agent_class))
             self._cv.notify()
             return len(self._stack)
 
@@ -953,7 +960,7 @@ class _JobWorker:
                 if self._stop:
                     return  # clean shutdown: drop any pending queue
                 (job_id, payload, ui_cfg, effort, on_complete, on_start,
-                 send_queue, loop, solo) = self._stack.pop()  # LIFO: most-recent first
+                 send_queue, loop, solo, agent_class) = self._stack.pop()  # LIFO: most-recent first
             job_def = _ensure_job_registry(self._pool).get(job_id)
             if job_def is None or not job_def.get('enabled', True):
                 logger.debug('[JOB] queued job %r vanished/disabled; skipped', job_id)
@@ -964,13 +971,13 @@ class _JobWorker:
                     run_solo_job(
                         self._pool, job_def, payload, ui_cfg,
                         effort=effort, on_start=on_start, on_complete=on_complete,
-                        send_queue=send_queue, loop=loop,
+                        send_queue=send_queue, loop=loop, agent_class=agent_class,
                     )
                 else:
                     run_job(
                         self._pool, job_def, payload, ui_cfg,
                         effort=effort, on_start=on_start, on_complete=on_complete,
-                        send_queue=send_queue, loop=loop,
+                        send_queue=send_queue, loop=loop, agent_class=agent_class,
                     )
             except Exception:
                 logger.exception('[JOB] worker run failed for %r (solo=%s)', job_id, solo)

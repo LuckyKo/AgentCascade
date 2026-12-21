@@ -707,6 +707,10 @@ let _schedFetchInFlight = false;
 let _schedListCache = {};
 // Enabled job ids from GET /api/jobs for the editor selector.
 let _schedJobIds = [];
+// Registered agent classes (verbatim, case-preserved) from GET /api/state.agents for the
+// per-schedule soul <select>. Empty on a fetch failure — the control still works with the
+// "(default)" sentinel plus any value carried by the row being edited.
+let _schedAgentClasses = [];
 // While non-null the editor is REPLACING this existing schedule: {jobId, schedule} with a
 // private copy of the stored schedule object, so fields the form does not render
 // (skip_on_overlap, engine history last_fire_at/last_status, ...) round-trip verbatim.
@@ -5369,6 +5373,7 @@ function _schedBuildScheduleBody(jobId, base, fields) {
   // "(none)" effort and an empty payload both mean "use the job default" → omit the key
   // entirely rather than send an empty value the backend would reject.
   if (schedule.effort == null || schedule.effort === '') delete schedule.effort;
+  if (schedule.agent_class == null || schedule.agent_class === '') delete schedule.agent_class;
   if (schedule.payload == null || schedule.payload === '') delete schedule.payload;
   return { job_id: jobId, schedule: schedule };
 }
@@ -5420,6 +5425,19 @@ function _schedValidateAndBuild(jobId, base, values) {
     fields.effort = values.effort;
   } else {
     fields.effort = '';
+  }
+
+  // Same always-present treatment as effort/payload: "(default)" must clear a stored
+  // class. A value carried unchanged from the edit base is accepted even when the live
+  // class list failed to load (deleted-soul / fetch-failure round trip); only a NEW
+  // selection the live list does not confirm is rejected.
+  if (values.agent_class) {
+    const baseAgent = (base && base.agent_class) || '';
+    if (values.agent_class !== baseAgent && _schedAgentClasses.indexOf(values.agent_class) === -1)
+      return { error: 'Unknown agent class: ' + values.agent_class };
+    fields.agent_class = values.agent_class;
+  } else {
+    fields.agent_class = '';
   }
 
   const payloadRaw = String(values.payload || '').trim();
@@ -5535,6 +5553,7 @@ function _schedReadFormValues() {
     run_at: val('sched-runat', 'value') || '',
     cron: val('sched-cron', 'value') || '',
     effort: val('sched-effort', 'value') || '',
+    agent_class: val('sched-agent', 'value') || '',
     payload: val('sched-payload', 'value') || '',
   };
 }
@@ -5571,6 +5590,40 @@ function _schedPopulateJobSelect() {
   }
 }
 
+// Create-mode preselection: orchestrator when the live list has it, else the first listed
+// class, else '' (the "(default)" sentinel). Never invents a name the server would reject.
+function _schedDefaultAgentClass() {
+  if (_schedAgentClasses.indexOf('orchestrator') !== -1) return 'orchestrator';
+  return _schedAgentClasses.length ? _schedAgentClasses[0] : '';
+}
+
+// Populate the agent_class <select>: "(default)" sentinel, then each registered class
+// verbatim. Mirrors _schedPopulateJobSelect — while editing, the row's stored class is
+// re-added even if the live list no longer has it (deleted soul), so a full-replacement
+// save round-trips the value instead of silently dropping it to the sentinel.
+function _schedPopulateAgentSelect() {
+  const sel = document.getElementById('sched-agent');
+  if (!sel) return;
+  const keep = _schedEditing ? (_schedEditing.schedule.agent_class || '') : '';
+  const names = _schedAgentClasses.slice();
+  if (keep && names.indexOf(keep) === -1) names.unshift(keep);
+
+  sel.innerHTML = '';
+  const defOpt = document.createElement('option');
+  defOpt.value = '';
+  defOpt.textContent = '(default)';
+  sel.appendChild(defOpt);
+  for (const name of names) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+  // While editing, restore the stored value (the sentinel when none); on create use the
+  // smart default so a new schedule mints a concrete soul rather than the backend default.
+  sel.value = _schedEditing ? keep : _schedDefaultAgentClass();
+}
+
 // Load the editor from the editing base (replace mode) or create-mode defaults.
 function _schedFillForm() {
   const base = _schedEditing ? _schedEditing.schedule : {};
@@ -5593,6 +5646,7 @@ function _schedFillForm() {
   set('sched-payload', 'value', base.payload == null ? '' : JSON.stringify(base.payload, null, 2));
   _schedApplyTypeVisibility();
   _schedPopulateJobSelect();
+  _schedPopulateAgentSelect();
 }
 
 // Edit an existing row: snapshot the fetched schedule as the full-replacement base.
@@ -5777,6 +5831,20 @@ async function refreshScheduledJobsPanel() {
       _schedJobIds = [];
       _schedSetStatus('⚠ Job list unavailable — existing rows still work', 'info');
     }
+
+    try {
+      const res = await fetch('/api/state');
+      if (res.ok) {
+        const st = (await res.json()) || {};
+        // agent_classes = verbatim registry keys (strings), NOT st.agents (metadata dicts
+        // whose .name is the display name). Must match the case-sensitive validator exactly.
+        _schedAgentClasses = Array.isArray(st.agent_classes) ? st.agent_classes : [];
+      }
+      // On failure keep the previous class list (may already be populated from an
+      // earlier open) rather than blanking a working editor's options.
+    } catch (e) {
+      console.warn('[sched] /api/state (agent list) fetch failed:', e);
+    }
   } finally {
     _schedFetchInFlight = false;
     _schedSetControlsEnabled(true);
@@ -5784,6 +5852,7 @@ async function refreshScheduledJobsPanel() {
 
   renderScheduledJobsList();
   _schedPopulateJobSelect();
+  _schedPopulateAgentSelect();
 }
 
 // One "label: value" cell inside a schedule row.
@@ -6030,6 +6099,20 @@ function initScheduledJobsTab() {
   }
   effortWrap.appendChild(effortSelect);
   editor.appendChild(effortWrap);
+
+  // agent_class — which soul the fired schedule runs as. Options are populated at runtime
+  // from GET /api/state.agents by _schedPopulateAgentSelect(); only the "(default)" sentinel
+  // is static here so the control exists before the class list resolves.
+  const agentWrap = _schedFieldWrap('agent_class', 'sched-agent');
+  const agentSelect = document.createElement('select');
+  agentSelect.id = 'sched-agent';
+  agentSelect.className = 'sched-input';
+  const agentDefaultOpt = document.createElement('option');
+  agentDefaultOpt.value = '';
+  agentDefaultOpt.textContent = '(default)';
+  agentSelect.appendChild(agentDefaultOpt);
+  agentWrap.appendChild(agentSelect);
+  editor.appendChild(agentWrap);
 
   // payload — optional JSON object handed to the job.
   const payloadWrap = _schedFieldWrap('payload (optional JSON)', 'sched-payload');

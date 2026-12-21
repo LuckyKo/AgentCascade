@@ -119,6 +119,7 @@ def run_solo_job(
     ui_cfg=None,
     effort=None,
     *,
+    agent_class=None,
     on_start=None,
     on_complete=None,
     send_queue=None,
@@ -131,6 +132,9 @@ def run_solo_job(
     ``effort_level_override`` on the solo instance, never by mutating the global
     ``effort_level`` dial — concurrent non-halted streams keep their notch. The
     guaranteed-resume of the halted set runs in ``finally`` on every exit path.
+    ``agent_class`` is a per-trigger/schedule override for the soul minted at the
+    solo instance; when absent the job definition's own ``agent_class`` (else
+    ``settings.QUICK_JOB_AGENT_CLASS``) is used.
     """
     from agent_cascade.api_integration import create_main_agent_instance
 
@@ -140,8 +144,13 @@ def run_solo_job(
     watchdog = None
     result = {'status': STATUS_ERROR, 'job_id': job_id}
     try:
+        # Resolve the class to mint: a per-trigger/schedule override wins, then the
+        # job definition's own agent_class (now persisted by _normalize_job_def), then
+        # the global settings default, then the final literal. Empty values fall through
+        # (so an omitted schedule/job field never mints a blank class). Case preserved.
         job_agent_class = (
-            job_def.get('agent_class')
+            agent_class
+            or job_def.get('agent_class')
             or getattr(settings, 'QUICK_JOB_AGENT_CLASS', 'generalist')
             or 'generalist'
         ).strip() or 'generalist'
@@ -337,6 +346,7 @@ def trigger_solo_quick(
     ui_cfg=None,
     effort=None,
     *,
+    agent_class=None,
     on_complete=None,
     on_start=None,
     send_queue=None,
@@ -358,4 +368,5 @@ def trigger_solo_quick(
     return _ensure_job_worker(pool).push(
         job_id, payload, ui_cfg, effort, on_complete,
         on_start=on_start, send_queue=send_queue, loop=loop, solo=True,
+        agent_class=agent_class,
     )

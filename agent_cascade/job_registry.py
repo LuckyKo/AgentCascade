@@ -215,6 +215,11 @@ def _normalize_job_def(job_def: dict) -> Optional[dict]:
     stored record has one shape. ``max_turns`` is coerced to a positive int, or None
     when absent/invalid/non-positive (None defers the turn budget to the active effort
     notch); ``effort`` to a notch in ``settings.EFFORT_LEVELS`` (unknown -> default notch).
+    ``agent_class`` is carried through verbatim (whitespace-stripped, never lower-cased — the
+    class name is a case-sensitive lookup key for the soul file and the template registry).
+    Absent/empty stores as ``''``, which the run paths treat as "no per-job override" and fall
+    through to ``settings.QUICK_JOB_AGENT_CLASS``. The REST layer validates it against
+    ``pool.list_agents()`` before it ever reaches here.
     """
     if not isinstance(job_def, dict):
         return None
@@ -235,6 +240,7 @@ def _normalize_job_def(job_def: dict) -> Optional[dict]:
         'prompt_template': str(job_def.get('prompt_template', '{payload}')),
         'max_turns': max_turns if (max_turns is not None and max_turns > 0) else None,
         'effort': effort,
+        'agent_class': str(job_def.get('agent_class') or '').strip(),
         'delivery_mode': str(job_def.get('delivery_mode', DEFAULT_JOB_DELIVERY_MODE)),
         'enabled': bool(job_def.get('enabled', True)),
     }

@@ -33,6 +33,26 @@ const SCHEDULED_JOBS_TAB_NAME = 'scheduled-jobs';
 const SCHEDULE_TYPES = ['interval', 'once', 'cron'];
 const EFFORT_LABELS = { low: 'Low', medium: 'Med', high: 'High', ultra: 'Ultra' };
 const EFFORT_LEVELS_UI = Object.keys(EFFORT_LABELS); // settings.EFFORT_LEVELS; no synthetic 'auto'
+// Mirror of _schedAgentClasses: registered class names (verbatim, case-preserved). Tests
+// reassign this per case to simulate the list loaded from GET /api/state.agents.
+let AGENT_CLASSES_UI = ['generalist', 'orchestrator', 'coder', 'researcher'];
+/** Faithful mirror of _schedDefaultAgentClass() — create-mode preselection. */
+function defaultAgentClass() {
+  if (AGENT_CLASSES_UI.indexOf('orchestrator') !== -1) return 'orchestrator';
+  return AGENT_CLASSES_UI.length ? AGENT_CLASSES_UI[0] : '';
+}
+
+/**
+ * Faithful mirror of the option list built by _schedPopulateAgentSelect(): the "(default)"
+ * sentinel value '' first, then one option per class string verbatim, plus the edited row's
+ * stored class re-added (at the front) when the live list no longer contains it.
+ * Returns the option VALUES — a string array, never objects.
+ */
+function buildAgentOptionValues(editingKeep) {
+  const names = AGENT_CLASSES_UI.slice();
+  if (editingKeep && names.indexOf(editingKeep) === -1) names.unshift(editingKeep);
+  return [''].concat(names);
+}
 
 /**
  * Faithful mirror of _schedBuildScheduleBody() — the full-replacement builder.
@@ -44,6 +64,7 @@ function buildScheduleBody(jobId, base, fields) {
     if (t !== schedule.type) typeFields[t].forEach((k) => { delete schedule[k]; });
   }
   if (schedule.effort == null || schedule.effort === '') delete schedule.effort;
+  if (schedule.agent_class == null || schedule.agent_class === '') delete schedule.agent_class;
   if (schedule.payload == null || schedule.payload === '') delete schedule.payload;
   return { job_id: jobId, schedule: schedule };
 }
@@ -80,6 +101,15 @@ function validateAndBuild(jobId, base, values) {
     fields.effort = values.effort;
   } else {
     fields.effort = '';
+  }
+
+  if (values.agent_class) {
+    const baseAgent = (base && base.agent_class) || '';
+    if (values.agent_class !== baseAgent && AGENT_CLASSES_UI.indexOf(values.agent_class) === -1)
+      return { error: 'Unknown agent class: ' + values.agent_class };
+    fields.agent_class = values.agent_class;
+  } else {
+    fields.agent_class = '';
   }
 
   const payloadRaw = String(values.payload || '').trim();
@@ -422,6 +452,68 @@ const keys = (o) => Object.keys(o).sort().join(',');
     run_at: '', cron: '', effort: withEffort.effort, payload: fillPayloadValue(withEffort),
   });
   check('stored effort survives prefill → save', re.schedule.effort === 'high');
+}
+
+// ── 7b. agent_class (soul selector): default, validation, edit round-trip ──────
+{
+  const V = (o) => Object.assign({ type: 'interval', interval_seconds: 60, enabled: true, effort: '', payload: '' }, o);
+  const prev = AGENT_CLASSES_UI;
+
+  AGENT_CLASSES_UI = ['generalist', 'orchestrator', 'coder'];
+  check('create default is orchestrator when listed', defaultAgentClass() === 'orchestrator');
+  AGENT_CLASSES_UI = ['generalist', 'coder'];
+  check('create default falls to first class when orchestrator absent', defaultAgentClass() === 'generalist');
+  AGENT_CLASSES_UI = [];
+  check('create default is empty sentinel when no classes listed', defaultAgentClass() === '');
+
+  AGENT_CLASSES_UI = ['generalist', 'orchestrator', 'coder'];
+  let r = validateAndBuild('j1', null, V({ agent_class: 'coder' }));
+  check('valid agent_class stored verbatim', r.schedule && r.schedule.agent_class === 'coder');
+  r = validateAndBuild('j1', null, V({ agent_class: 'ghost' }));
+  check('unknown agent_class rejected', !!r.error && /Unknown agent class/.test(r.error));
+  r = validateAndBuild('j1', null, V({ agent_class: 'Coder' }));
+  check('agent_class is case-sensitive', !!r.error && /Unknown agent class/.test(r.error));
+  r = validateAndBuild('j1', null, V({ agent_class: '' }));
+  check('empty agent_class omitted from body', r.schedule && !('agent_class' in r.schedule));
+
+  // On edit the control is prefilled from base, so read-back re-supplies the stored value
+  // (mirrors the existing effort prefill→save case); the builder then preserves it.
+  r = validateAndBuild('j1', { type: 'interval', interval_seconds: 5, agent_class: 'coder' }, V({ interval_seconds: 10, agent_class: 'coder' }));
+  check('edit round-trip preserves stored agent_class', r.schedule.agent_class === 'coder');
+  r = validateAndBuild('j1', { type: 'interval', interval_seconds: 5, agent_class: 'coder' }, V({ agent_class: '' }));
+  check('choosing (default) on edit deletes the stored agent_class', !('agent_class' in r.schedule));
+
+  AGENT_CLASSES_UI = [];
+  r = validateAndBuild('j1', { type: 'interval', interval_seconds: 5, agent_class: 'coder' }, V({ agent_class: 'coder' }));
+  check('deleted-soul class preserved when live list failed to load', !!r.schedule && r.schedule.agent_class === 'coder');
+
+  // Contract: options are plain STRINGS sourced from st.agent_classes (verbatim registry
+  // keys), NOT st.agents metadata dicts — a mixed-case fixture proves keys are not the
+  // display names and are never rendered as "[object Object]".
+  AGENT_CLASSES_UI = ['Admin', 'orchestrator'];
+  const opts = buildAgentOptionValues('');
+  check('selector options are plain strings, sentinel first', opts.length === 3 && opts[0] === '' && opts[1] === 'Admin' && opts[2] === 'orchestrator');
+  check('every selector option is a string (never [object Object])', opts.every((o) => typeof o === 'string'));
+  check('default preselects orchestrator from mixed-case list', defaultAgentClass() === 'orchestrator');
+  const optsKeep = buildAgentOptionValues('gone');
+  check('edited row class re-added when absent from live list', optsKeep[1] === 'gone');
+
+  AGENT_CLASSES_UI = prev;
+
+  // Drift pins: the real app.js must actually render + wire the control.
+  const _fs = require('fs'), _p = require('path');
+  const _src = (() => { try { return _fs.readFileSync(_p.join(__dirname, 'app.js'), 'utf8'); } catch (e) { return ''; } })();
+  check("app.js creates the #sched-agent select", _src.includes("agentSelect.id = 'sched-agent'"));
+  check('app.js defines _schedPopulateAgentSelect()', _src.includes('function _schedPopulateAgentSelect()'));
+  check('app.js defines _schedDefaultAgentClass()', _src.includes('function _schedDefaultAgentClass()'));
+  check('builder deletes empty agent_class', _src.includes("if (schedule.agent_class == null || schedule.agent_class === '') delete schedule.agent_class;"));
+  check("validator emits fields.agent_class = '' on empty", _src.includes("fields.agent_class = '';"));
+  check('refresh fetches /api/state for the agent list', _src.includes("await fetch('/api/state')"));
+  check('reads verbatim st.agent_classes strings (not st.agents dicts)',
+    _src.includes('Array.isArray(st.agent_classes) ? st.agent_classes : []'));
+  check("does NOT populate the class list from st.agents (display metadata)",
+    !/_schedAgentClasses\s*=\s*Array\.isArray\(st\.agents\)/.test(_src));
+  check('read form includes agent_class', _src.includes("agent_class: val('sched-agent', 'value') || ''"));
 }
 
 // ── 8. Wiring / drift guard (pins the real app.js + index.html) ─────────────────

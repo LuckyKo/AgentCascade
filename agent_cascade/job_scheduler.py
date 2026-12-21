@@ -530,6 +530,7 @@ class JobScheduler:
             trigger_solo_quick(
                 self._pool, jid, sch.get('payload') or {},
                 effort=sch.get('effort'), on_complete=_done,
+                agent_class=sch.get('agent_class'),
             )
         except JobNotFound as exc:
             # Terminal: the job vanished/disabled — disable THIS schedule so it

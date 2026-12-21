@@ -236,8 +236,10 @@ def capture(monkeypatch):
     holder = {'raise': None}
 
     def fake_trigger(pool, job_id, payload, ui_cfg=None, effort=None, *,
-                     on_complete=None, on_start=None, send_queue=None, loop=None):
+                     agent_class=None, on_complete=None, on_start=None,
+                     send_queue=None, loop=None):
         calls.append({'job_id': job_id, 'payload': payload, 'effort': effort,
+                      'agent_class': agent_class,
                       'on_complete': on_complete,
                       'send_queue': send_queue, 'loop': loop})
         if holder['raise'] is not None:
@@ -268,6 +270,25 @@ def test_tick_respects_disabled(pool, capture, store):
                          'next_fire_at': 0.0, 'enabled': False})
     js.JobScheduler(pool, tick=0.01)._tick_once(now=1000.0)
     assert calls == []
+
+
+def test_fire_forwards_agent_class(pool, capture, store):
+    """_fire must thread the schedule's agent_class verbatim to trigger_solo_quick.
+
+    Non-vacuous: a stored case-preserved name reaches the trigger. The control arm
+    (no agent_class on the schedule) forwards None so the downstream fallback chain,
+    not an empty string, governs the class.
+    """
+    calls, _ = capture
+    store.upsert('with', {'type': 'interval', 'interval_seconds': 3600,
+                          'next_fire_at': 0.0, 'agent_class': 'Orchestrator'})
+    store.upsert('plain', {'type': 'interval', 'interval_seconds': 3600,
+                           'next_fire_at': 0.0})
+    js.JobScheduler(pool, tick=0.01)._tick_once(now=1000.0)
+    by_job = {c['job_id']: c for c in calls}
+    assert set(by_job) == {'with', 'plain'}
+    assert by_job['with']['agent_class'] == 'Orchestrator'   # verbatim, case preserved
+    assert by_job['plain']['agent_class'] is None            # absent -> None sentinel
 
 
 # ---------------------------------------------------------------------------

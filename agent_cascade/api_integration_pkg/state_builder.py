@@ -580,6 +580,7 @@ def build_state_from_pool(
         'paused': pool.is_paused(),  # Pause state for frontend "Paused" indicator
         # Extra fields for frontend display
         'agents': agents_list,
+        'agent_classes': _safe_list_agent_classes(pool),
         'current_model': current_model,
         'telemetry': telemetry_data,
         'default_workspace': default_workspace,
@@ -1587,6 +1588,24 @@ def _get_approvals(pool: AgentPool) -> list:
         except Exception as e:
             logger.debug(f"Failed to get pending approvals (non-critical): {e}")
     return []
+
+
+def _safe_list_agent_classes(pool: AgentPool) -> list:
+    """Verbatim agent-class registry keys (sorted) for UI selectors that must match the
+    case-sensitive soul lookup exactly.
+
+    Distinct from the ``agents`` list: that one carries display metadata whose ``name`` is
+    the soul-frontmatter display name, NOT a lookup key. This mirrors the REST job/schedule
+    validator (api_server._known_agent_classes), which validates against
+    ``pool.list_agents()``, so dropdown contents and server-side validation agree on the
+    same verbatim strings. Returns ``[]`` for a pool without ``list_agents`` or on error
+    (fail-closed: the UI falls back to the ``(default)`` sentinel rather than offering
+    unmatchable values).
+    """
+    try:
+        return sorted(pool.list_agents()) if pool else []
+    except Exception:  # noqa: BLE001 — cosmetic field, never break the whole state frame
+        return []
 
 
 def _build_agents_list(pool: AgentPool) -> list:

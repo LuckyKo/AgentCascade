@@ -483,6 +483,90 @@ def test_rest_schedule_upsert_invalid_effort_returns_400(monkeypatch, tmp_path):
     assert 'quick' not in store.all()
 
 
+def _pool_with_agents(monkeypatch, reg, agents):
+    """Registry-backed pool that also exposes list_agents (the validator's source of truth)."""
+    monkeypatch.setattr('agent_cascade.job_registry._ensure_job_registry', lambda pool: reg)
+    return SimpleNamespace(list_agents=lambda: list(agents))
+
+
+def test_rest_schedule_upsert_stores_agent_class_verbatim(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_agents(monkeypatch, reg, ['generalist', 'orchestrator', 'coder'])
+    store = _schedule_store(monkeypatch, tmp_path)
+    client = _make_app(pool)
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick',
+                          'schedule': {'type': 'cron', 'cron': '0 9 * * 1', 'agent_class': 'coder'}})
+    assert r.status_code == 200, r.text
+    assert store.all()['quick']['agent_class'] == 'coder'   # preserved, not lower-cased
+
+
+def test_rest_schedule_upsert_agent_class_is_case_sensitive(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_agents(monkeypatch, reg, ['generalist', 'orchestrator'])
+    store = _schedule_store(monkeypatch, tmp_path)
+    client = _make_app(pool)
+    # 'Orchestrator' differs only by case from the registered 'orchestrator' -> reject.
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick',
+                          'schedule': {'type': 'cron', 'cron': '0 9 * * 1', 'agent_class': 'Orchestrator'}})
+    assert r.status_code == 400, r.text
+    assert 'agent_class' in r.json()['message']
+    assert 'quick' not in store.all()
+
+
+def test_rest_schedule_upsert_rejects_unknown_agent_class(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_agents(monkeypatch, reg, ['generalist', 'orchestrator'])
+    store = _schedule_store(monkeypatch, tmp_path)
+    client = _make_app(pool)
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick',
+                          'schedule': {'type': 'cron', 'cron': '0 9 * * 1', 'agent_class': 'ghost'}})
+    assert r.status_code == 400, r.text
+    assert 'agent_class' in r.json()['message']   # the message must name the rejected field
+    assert 'quick' not in store.all()
+
+
+def test_rest_schedule_rejects_empty_string_agent_class(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_agents(monkeypatch, reg, ['generalist', 'orchestrator'])
+    client = _make_app(pool)
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick',
+                          'schedule': {'type': 'cron', 'cron': '0 9 * * 1', 'agent_class': ''}})
+    assert r.status_code == 400, r.text   # present-but-empty is invalid; omit is the sentinel
+
+
+def test_rest_schedule_fails_closed_when_no_agents_registered(monkeypatch, tmp_path):
+    """An empty/failing agent registry must reject a named class rather than silently accept."""
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_agents(monkeypatch, reg, [])   # empty list_agents
+    client = _make_app(pool)
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick',
+                          'schedule': {'type': 'cron', 'cron': '0 9 * * 1', 'agent_class': 'coder'}})
+    assert r.status_code == 400, r.text   # no silent accept against an empty registry
+
+
+def test_rest_job_upsert_rejects_bad_agent_class(monkeypatch, tmp_path):
+    reg = JobRegistry(tmp_path / 'jobs.json')
+    pool = _pool_with_agents(monkeypatch, reg, ['generalist', 'orchestrator'])
+    client = _make_app(pool)
+    r = client.post('/api/jobs', json={'job_id': 'npc', 'system_prompt': 'x', 'agent_class': 'ghost'})
+    assert r.status_code == 400, r.text
+    assert reg.get('npc') is None   # rejected before persisting
+
+
+def test_rest_job_upsert_stores_valid_agent_class(monkeypatch, tmp_path):
+    reg = JobRegistry(tmp_path / 'jobs.json')
+    pool = _pool_with_agents(monkeypatch, reg, ['generalist', 'orchestrator'])
+    client = _make_app(pool)
+    r = client.post('/api/jobs', json={'job_id': 'npc', 'system_prompt': 'x', 'agent_class': 'orchestrator'})
+    assert r.status_code == 200, r.text
+    assert r.json()['job']['agent_class'] == 'orchestrator'   # normalized carries the field
+
+
 def test_rest_schedule_upsert_invalid_schedule_not_stored(monkeypatch, tmp_path):
     reg = _registry(tmp_path, ('quick',))
     pool = _pool_with_registry(monkeypatch, reg)
