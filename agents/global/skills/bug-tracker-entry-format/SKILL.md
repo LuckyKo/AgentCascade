@@ -2,7 +2,7 @@
 name: bug-tracker-entry-format
 description: "Consistent format + lifecycle for .bug_tracker/BUG_XXXX.md entries (one file per ticket, /fixed/ subfolder on resolution) and which tracker a ticket belongs to."
 source: auto-generated
-version: 1.2.2
+version: 1.2.3
 triggers:
   - "log a bug"
   - "file a bug"
@@ -10,6 +10,8 @@ triggers:
   - "BUG_XXXX"
   - "record this bug"
   - ".bug_tracker"
+  - "file a ticket"
+  - "close the ticket"
 generated_by: coder
 generated_from_task: "Closing a fixed-but-left-open BUG_0042 entry and reconciling a duplicate same-number file during an AFK bug-tracker pass"
 ---

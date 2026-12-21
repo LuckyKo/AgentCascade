@@ -18,6 +18,7 @@ Discover and load specialized skills when a task needs domain expertise.
 
 ## When to act
 
+- **Start of task** → once you established an attack plan use `scan_skills` with query related to the planned process immediately.
 - **Task mentions any technology/framework/library/tool** → `scan_skills` with query='that technology' immediately.
 - **Brief says "add a command `/X`" or "add feature X"** → before ANY design, grep the literal `/X` token (and the operation name / handler) across the WHOLE tree — every dispatch path, not just the component the brief names — and `scan_skills` for "parallel mechanism / shadowing / reuse existing / deliberately unified". The costliest planning failure is designing a duplicate of something that already ships on a different route (e.g. a turn-loop handler vs a WS command registry) or was deliberately unified/removed; the brief's "add X" framing hides that X already exists.
 - **Delegating to sub-agents** → include `load_skill=[...]` in `call_agent`.

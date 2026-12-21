@@ -7,7 +7,7 @@ triggers:
   - "project memory frontmatter"
   - "before delivering final result"
   - "memory line numbers stale"
-version: 1.1.2
+version: 1.1.3
 ---
 
 # Project Memory Writing Guide
@@ -18,7 +18,7 @@ Project memories are atomic facts, stored as markdown files in `.agent_lessons/`
 
 Each project has its own vault:
 - **Workspace (global):** `AgentWorkspace/.agent_lessons/` — cross-project or general findings
-- **Project vaults:** `<project-repo>/.agent_lessons/` — findings specific to that project (e.g. `Strata/.agent_lessons/`, `llama.cpp/.agent_lessons/`)
+- **Project vaults:** `<project-repo>/.agent_lessons/` — findings specific to one project (e.g. `Strata/.agent_lessons/`, `llama.cpp/.agent_lessons/`)
 
 **Rule of thumb:** if the finding is only true for one project, put it in that project's vault. If it's cross-project (e.g. a framework pattern), put it in the workspace vault. When in doubt, workspace.
 
@@ -74,11 +74,13 @@ Before writing a new memory, search the relevant `.agent_lessons/` vault(s) to a
 ## Updating existing memories
 
 - **Adding new info:** edit the file and append your finding with context. Add your JSONL log filename to `contributors:` if you made a substantial update.
+- **Placement of an addendum matters — read to EOF before anchoring.** A `read_file` call with `start_line` is *not* the file end, and a truncated read shows only the head of a list. Pick your anchor from the file's actual tail: insert the addendum after the last body line (usually immediately **before** the trailing `Related:` backlink line), never after the last bullet you happened to see. Anchoring mid-list silently splits the bullet list that owns it, and the returned diff still looks plausible. Read the diff hunk the tool returns and confirm your block is at the file's tail; if it is not, fix by `delete_and_insert` (delete the misplaced block, then re-anchor on the final line) rather than by another append.
 - **Contradictory info:** add a note explaining the conflict; update `confidence:` if needed.
 - **Superseded by a newer memory:** set `status: superseded` + `superseded_by: [[new-memory]]` on the old file; add `supersedes: [[old-memory]]` on the new file. The old file stays on disk (greppable) but is de-indexed from hints.
 - **Fact no longer holds (no single replacement):** set `confidence: deprecated` with an explanation. The file stays active.
 - **Stale code reference:** if the cited symbol/path no longer exists in the live tree, set `status: archived` and write the grep command + date in the body.
 - **Don't delete old memories** — add clarifying context or de-index them.
+- **Vault files may be untracked.** `.bug_tracker/` is gitignored in AgentCascade, and many `.agent_lessons/` files are untracked too (some are committed) — so a vault edit may or may not appear in `git status`. Check `git status` rather than assuming either way; absence is not proof of a lost edit.
 
 ## Content guidelines
 
@@ -98,3 +100,4 @@ Root-cause analysis completed, architecture decision made, or non-obvious behavi
 - Link a memory to the report file it feeds, so the full analysis is reachable from the atomic fact and vice versa.
 - `status:` and `confidence:` are orthogonal: a memory can be `status: active` + `confidence: deprecated` (the fact was true but is now outdated, still hinted so agents know) or `status: superseded` + `confidence: verified` (the fact was solid, but a better memory replaced it, de-indexed).
 - **Vault frontmatter is NOT strict-YAML on purpose.** `related:`/`superseded_by:`/`supersedes:` use Obsidian `[[...]]` backlinks, and the schema's inline `#` comments are also not strict-YAML; both fail `yaml.safe_load` but the AC memory indexer parses them correctly. If a self-check `yaml.safe_load` on a memory file raises a parse error pointing at a `[[...]]` or `#`-comment line, that is the **existing** vault syntax, not a defect you introduced — do NOT quote/escape it to "fix" it, which breaks the indexer's link extraction. Compare against an unmodified backup to confirm the offending line pre-exists your edit, and validate only the lines YOU added (e.g. a new `contributors:` block) for well-formedness.
+- **The vault already contains the fact more often than you think.** Grep the vault for the operation you are about to document *before* doing that operation (e.g. `grep "git stash" .agent_lessons/` before running any stash) — several near-miss disasters are already written down, in the wrong folder for the moment you needed them.
