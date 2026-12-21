@@ -73,10 +73,11 @@ def test_safe_commands():
         'git show',
         'git show HEAD',
         'git show HEAD~1',
-        'git branch',
+        # BUG_0669: bare `git branch` and `git tag` are the DEFAULT create action and
+        # `git branch -v` is not in branch's read-only token set, so all three now
+        # prompt (deny-by-default) — removed from the safe list and re-added under the
+        # BUG_0669 unsafe block. Same accepted demotion as `remote -v` (BUG_0668).
         'git branch -a',
-        'git branch -v',
-        'git tag',
         'git tag -l',
         'git rev-parse HEAD',
         'git rev-parse --show-toplevel',
@@ -107,10 +108,27 @@ def test_safe_commands():
         'git config --list --show-origin',
         'git -C /workspace worktree list',
         'git -C /workspace config --get user.email',
+        # BUG_0669 positive controls: branch/tag/reflog stay auto-approved ONLY on
+        # their explicit read-only token (see
+        # _SAFE_GIT_SUBCOMMAND_READONLY_SUBACTIONS). The space-separated
+        # `--format '<fmt>'` form works; the =joined `--format='...'` form is
+        # deliberately NOT here — the read-only peek matches the literal first
+        # token, so it misses `--format` and fails closed (see the unsafe block).
+        'git branch --list',
+        'git branch -l',
+        'git branch --all',
+        'git branch --contains abc123',
+        "git branch --format '%(refname)'",
+        'git tag --list',
+        'git tag -n',
+        'git tag -v v1.0',
+        'git reflog show',
+        'git reflog show HEAD',
+        'git -C /workspace branch --list',
+        'git -C /workspace reflog show',
         'git shortlog',
         'git blame file.py',
         'git blame -L 1,10 file.py',
-        'git reflog',
         'git version',
         "git log --format='%h %s' -5",
 
@@ -502,6 +520,39 @@ def test_unsafe_commands():
         # -C-prefixed variants of the same positional writes (global-flag handling).
         'git -C /workspace config --local core.editor vim',
         'git -C /workspace worktree lock mywt',
+
+        # ── Allow-listed verbs that mutate via sub-action / positional args (BUG_0669) ──
+        # Deny-by-default rationale lives in shell.py `_SAFE_GIT_SUBCOMMAND_READONLY_SUBACTIONS`;
+        # the flag-later residual is tracked as BUG_0670. Every form below must prompt.
+        # branch/tag: positional create + the bare verb (same default) prompt, as do the
+        #   leading -d/-D/-m/-M/-f/-a/-s forms and `=joined` flag forms that hide --format.
+        # symbolic-ref / hash-object: dropped from the allow-list entirely — ambiguous
+        #   (query vs. write), so ALL forms prompt, incl. the read-only-looking ones.
+        # reflog: only `show` is read-only; expire/delete/drop/write and the BARE verb
+        #   (peek sees None, like bare stash/worktree) all fail closed.
+        'git branch',            # bare verb == create default action (deny-by-default)
+        'git branch -v',         # verbose not in the read-only token set (remote -v precedent)
+        'git branch probe-br',
+        'git branch -d probe-br',
+        'git branch -m old new',
+        "git branch --format='%(refname)'",  # =joined: literal-token peek misses --format, fails closed
+        'git tag',               # bare verb == create default action (deny-by-default)
+        'git tag probe-tag',
+        'git tag -d probe-tag',
+        'git tag -a probe-tag -m msg',
+        'git symbolic-ref HEAD refs/heads/other',
+        'git symbolic-ref refs/heads/x',
+        'git hash-object -w /tmp/x',
+        'git hash-object /tmp/x',
+        'git reflog expire --expire=now --all',
+        'git reflog delete HEAD@{1}',
+        'git reflog drop HEAD@{1}',
+        'git reflog write HEAD abc123 def456 forged',
+        'git reflog',  # bare verb demoted to manual review (deny-by-default)
+        'git reflog unlink',  # not a real git subaction; still fails closed (peek misses show)
+        # -C-prefixed variants (global-flag handling still resolves the verb).
+        'git -C /workspace branch probe-br',
+        'git -C /workspace reflog expire --all',
 
         # ── find with case variations ──
         "find . -name '*.tmp' -EXEC rm {} \\;",

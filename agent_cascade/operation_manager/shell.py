@@ -160,6 +160,12 @@ class ShellMixin:
     # they have no read-only-only value a reviewer cannot approve manually
     # (BUG_0667). 'stash' remains listed but is gated to its read-only
     # sub-actions (list/show); the default mutating form is never auto-approved.
+    # BUG_0669 demoted 'symbolic-ref' (repoints HEAD to an arbitrary ref) and
+    # 'hash-object' (with -w writes a loose object into the object DB) off this
+    # list entirely: both are ambiguous (read-only query vs. ref/object write)
+    # with no read-only-only form worth auto-approving, so every invocation now
+    # prompts — the same demote-only rationale as the BUG_0667 prune/notes
+    # removals above.
     _SAFE_GIT_SUBCOMMANDS: set = {
         'diff',
         'status',
@@ -178,11 +184,9 @@ class ShellMixin:
         'shortlog',
         'blame',
         'name-rev',
-        'hash-object',
         'cat-file',
         'for-each-ref',
         'var',
-        'symbolic-ref',
         'version',
         'rev-list',
         'reflog',
@@ -245,6 +249,23 @@ class ShellMixin:
         #   token is treated as a WRITE (e.g. `config --local core.hooksPath …`)
         #   and prompts, since the default action writes the config file.
         'config': {'--get', '--get-all', '--get-regexp', '--list', '-l'},
+        # BUG_0669: branch/tag/reflog — allow-listed verbs whose mutating effect
+        # lives in the sub-action or positional argument, never args[0], so the
+        # _DANGEROUS_GIT_ARGS deny-list alone never caught the create/wipe forms.
+        # Same deny-by-default shape as stash/worktree/remote/config: auto-approve
+        # ONLY when the token right after the verb is in the read-only set; a bare
+        # verb, mutating sub-action, positional create, or flag-first form that
+        # hides the verb all prompt (fail-closed). Residual — a read-only first
+        # token followed by a mutating flag further along (e.g. `git branch
+        # --format '%(refname)' -D x`) — needs an all-args deny scan; descoped here
+        # and tracked as BUG_0670.
+        # branch: listing/selection flags only.
+        'branch': {'--list', '-l', '--all', '-a', '--contains', '--format'},
+        # tag: list/annotation-view/verify flags only.
+        'tag': {'-l', '--list', '-n', '-v'},
+        # reflog: only the read-only `show` sub-action; bare verb demotes like
+        #   stash/worktree (fail-closed, no bare-verb exception).
+        'reflog': {'show'},
     }
 
     # BUG_0667 defense-in-depth: anchored imperative-refusal phrases. A caller's
