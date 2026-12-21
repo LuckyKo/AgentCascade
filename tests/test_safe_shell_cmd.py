@@ -78,7 +78,6 @@ def test_safe_commands():
         'git branch -v',
         'git tag',
         'git tag -l',
-        'git remote -v',
         'git rev-parse HEAD',
         'git rev-parse --show-toplevel',
         'git config --list',
@@ -93,6 +92,21 @@ def test_safe_commands():
         # the safe sub-action set cannot silently swallow them.
         'git stash list | grep foo',
         'git worktree list',
+        # BUG_0668 positive controls: guarded verbs (worktree/remote/config) stay
+        # auto-approved ONLY on their explicit read-only token (see
+        # _SAFE_GIT_SUBCOMMAND_READONLY_SUBACTIONS). `git config --list` is already
+        # listed above; the `-C <path>` forms confirm global-flag handling resolves
+        # the subcommand (and its read-only token) past the consumed value token.
+        'git worktree list --porcelain',
+        'git remote show origin',
+        'git remote get-url origin',
+        'git config --get user.email',
+        'git config --get-all user.email',
+        'git config --get-regexp ^user\\.',
+        'git config -l',
+        'git config --list --show-origin',
+        'git -C /workspace worktree list',
+        'git -C /workspace config --get user.email',
         'git shortlog',
         'git blame file.py',
         'git blame -L 1,10 file.py',
@@ -456,6 +470,38 @@ def test_unsafe_commands():
         'git worktree add ../new-worktree feature',
         'git worktree remove ../new-worktree',
         'git worktree checkout ../new-worktree',
+
+        # ── Allow-listed verbs that mutate via sub-action / positional args (BUG_0668) ──
+        # Same failure mode as the BUG_0667 stash gap above: the verb is allow-listed
+        # but its mutating effect lives in the sub-action or positional argument, not
+        # args[0]. Now gated to read-only tokens only, so every form below must prompt.
+        # worktree: only `list` is read-only (add/remove/checkout already covered).
+        'git worktree lock mywt',
+        'git worktree unlock mywt',
+        'git worktree move dir_a dir_b',
+        'git worktree repair',
+        'git worktree',
+        # remote: `remove` is the un-blocked ALIAS of the already-blocked `rm`; the
+        #   bare verb, update/prune, and the flag-first `-v` (which hides the verb
+        #   from the next-token peek) all prompt — `rm`/add/rename/set-url are above.
+        'git remote remove origin',
+        'git remote update',
+        'git remote prune origin',
+        'git remote',
+        'git remote -v',
+        # config: a positional `<key>` or a bare scope flag without a `--get` token is
+        #   a WRITE (the default action writes .git/config). core.hooksPath / fsmonitor
+        #   are the highest-impact legs — they can install attacker-chosen hook code
+        #   that runs on the next git operation. `--set`/`--add`/`--unset` are above.
+        'git config --local core.editor vim',
+        'git config --local core.hooksPath /tmp/x',
+        'git config user.email attacker@evil.com',
+        'git config --global user.email attacker@evil.com',
+        'git config --edit',
+        'git config --local',
+        # -C-prefixed variants of the same positional writes (global-flag handling).
+        'git -C /workspace config --local core.editor vim',
+        'git -C /workspace worktree lock mywt',
 
         # ── find with case variations ──
         "find . -name '*.tmp' -EXEC rm {} \\;",

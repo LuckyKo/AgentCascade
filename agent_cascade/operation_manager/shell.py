@@ -222,6 +222,29 @@ class ShellMixin:
     # sees `--help` (not in the read-only set) and is rejected.
     _SAFE_GIT_SUBCOMMAND_READONLY_SUBACTIONS: dict[str, set[str]] = {
         'stash': {'list', 'show'},
+        # BUG_0668: worktree/remote/config — the three allow-listed verbs in this
+        # ticket's scope whose DEFAULT action mutates the working tree / .git config.
+        # Same deny-by-default pattern as stash —
+        # auto-approve only on an explicit read-only token; anything else (bare
+        # verb, mutating sub-action, or a flag-first form that hides the verb)
+        # prompts. This closes the args[0]-only deny-list gaps that admitted
+        # `worktree lock/move/repair` (no deny token), the `remote remove` alias
+        # of `rm`, and the positional write `git config --local <k> <v>`.
+        # worktree: only `list` (e.g. `list --porcelain`); add/remove/move/lock/
+        #   unlock/prune/repair and the bare verb prompt.
+        'worktree': {'list'},
+        # remote: read-only sub-actions only (`show`, `get-url`). Bare
+        #   `git remote` and the mutating set (add/remove/rm/rename/
+        #   set-url/set-branches/set-head/update/prune) prompt. The
+        #   `-v`/`--verbose` flag forms are not in this set and fail the
+        #   next-token peek, so they prompt too — an acceptable demotion
+        #   (deny-by-default never grants on a miss).
+        'remote': {'show', 'get-url'},
+        # config: only explicit read-only query flags. A positional `<key>` or a
+        #   bare scope flag (`--local`/`--global`/`--file`) without a `--get`
+        #   token is treated as a WRITE (e.g. `config --local core.hooksPath …`)
+        #   and prompts, since the default action writes the config file.
+        'config': {'--get', '--get-all', '--get-regexp', '--list', '-l'},
     }
 
     # BUG_0667 defense-in-depth: anchored imperative-refusal phrases. A caller's
