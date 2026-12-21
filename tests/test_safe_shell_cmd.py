@@ -554,6 +554,16 @@ def test_unsafe_commands():
         'git -C /workspace branch probe-br',
         'git -C /workspace reflog expire --all',
 
+        # ── BUG_0670: read-only first token + LATER mutating flag (all-argv deny scan) ──
+        # The BUG_0669 read-only peek only inspects the token right after the verb,
+        # and the deny scan then only checked args[0]; so a legitimate read-only
+        # listing flag first (--format/--all/-a) followed by a mutating -D/-m/-M
+        # further along was auto-approved and really deletes/renames the branch.
+        # Fixed by scanning the whole argv for a dangerous arg (demotion-only).
+        "git branch --format '%(refname)' -D feat",
+        'git branch --all -m old new',
+        'git branch -a -M feat x',
+
         # ── find with case variations ──
         "find . -name '*.tmp' -EXEC rm {} \\;",
         "find . -name '*.py' -OK cat {} \\;",

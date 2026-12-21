@@ -1408,8 +1408,14 @@ class ShellMixin:
         # Collect remaining arguments after the subcommand
         args = [w.lower() for w in words[idx + 1:]]
 
-        # Validate subcommand-specific arguments
-        if args and args[0] in ShellMixin._DANGEROUS_GIT_ARGS.get(subcommand, set()):
+        # Validate subcommand-specific arguments. BUG_0670: scan the WHOLE argv,
+        # not just args[0] — a read-only first token followed by a mutating flag
+        # further along (e.g. `git branch --format '%(refname)' -D feat`) defeated
+        # the old args[0]-only gate and was auto-approved. This is demotion-only:
+        # `any(a in dangerous ...)` is a strict superset of the old
+        # `args[0] in dangerous` test, so it can never grant approval.
+        dangerous = ShellMixin._DANGEROUS_GIT_ARGS.get(subcommand, set())
+        if any(a in dangerous for a in args):
             return False
 
         # Validate pipe stages are safe (any primary-safe command is also a valid stage)
