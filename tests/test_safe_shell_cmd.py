@@ -138,6 +138,9 @@ def test_safe_commands():
         'git reflog show HEAD',
         'git -C /workspace branch --list',
         'git -C /workspace reflog show',
+        # BUG_0671 positive control: `--parse` is the only auto-approved form; the
+        # mutating/positional forms prompt (see the BUG_0671 unsafe block below).
+        'git interpret-trailers --parse file.txt',
         'git shortlog',
         'git blame file.py',
         'git blame -L 1,10 file.py',
@@ -638,6 +641,15 @@ def test_unsafe_commands():
         'git branch --list -t',
         'git branch --list --track',
         'git branch --list --edit-description',
+
+        # ── BUG_0671: --in-place rewrites <file> to trailers-only. `--parse` is an
+        # orthogonal flag, so the read-only peek alone left `--parse --in-place <file>`
+        # auto-approved while it really rewrote the file (both layers now close it). ──
+        'git interpret-trailers --in-place file.txt',
+        'git interpret-trailers --parse --in-place file.txt',  # regression: read-only token + mutating flag
+        'git interpret-trailers --parse --in-p file.txt',  # abbreviation: git resolves --in-p to --in-place
+        'git interpret-trailers file.txt',  # read-only in practice, but fails the peek (fail-closed)
+        'git interpret-trailers',           # bare verb demoted to manual review (deny-by-default)
 
         # ── find with case variations ──
         "find . -name '*.tmp' -EXEC rm {} \\;",

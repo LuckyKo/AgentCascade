@@ -225,6 +225,9 @@ class ShellMixin:
         'remote': {'set-url', 'add', 'rm', 'rename', 'set-branches', 'set-head'},
         'config': {'--set', '--add', '--unset', '--unset-all', '-e', '--list-all'},
         'worktree': {'add', 'remove', 'checkout', 'prune'},
+        # BUG_0671: subsumed by the `--in-p` prefix rule at :1446 (strict superset of
+        #   this exact match, same verb gate); kept so `_format_help` lists it as blocked.
+        'interpret-trailers': {'--in-place'},
     }
 
     # Git subcommands whose DEFAULT action mutates the working tree / refs, so
@@ -276,6 +279,11 @@ class ShellMixin:
         # reflog: only the read-only `show` sub-action; bare verb demotes like
         #   stash/worktree (fail-closed, no bare-verb exception).
         'reflog': {'show'},
+        # BUG_0671: interpret-trailers — auto-approve ONLY on read-only `--parse`.
+        #   `--parse` is an orthogonal FLAG, not a mutually-exclusive sub-action like
+        #   the verbs above, so `--parse --in-place <file>` passes the peek yet really
+        #   replaces <file> with parsed trailers only (rc=0, verified git 2.54).
+        'interpret-trailers': {'--parse'},
     }
 
     # BUG_0667 defense-in-depth: anchored imperative-refusal phrases. A caller's
@@ -1426,6 +1434,16 @@ class ShellMixin:
         # `args[0] in dangerous` test, so it can never grant approval.
         dangerous = ShellMixin._DANGEROUS_GIT_ARGS.get(subcommand, set())
         if any(a in dangerous for a in args):
+            return False
+
+        # BUG_0671 build-review: git's parse-options accepts unambiguous long-option
+        # prefixes, so `--in-p`/`--in-pl`/`--in-pla` all resolve to `--in-place` (rc=0,
+        # <file> rewritten to trailers-only) and slip past the exact match above.
+        # Prefix-match the mutating flag for this verb ONLY (`--in-place` is the sole
+        # interpret-trailers option starting with `--in-p`; `--i` is ambiguous → git
+        # rc=129). Demotion-only — a strict superset of the exact test.
+        if subcommand == 'interpret-trailers' and any(
+                a.startswith('--in-p') for a in args):
             return False
 
         # BUG_0672: demote any `git branch` form carrying a leftover bare
