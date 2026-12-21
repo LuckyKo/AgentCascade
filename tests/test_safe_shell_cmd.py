@@ -87,6 +87,12 @@ def test_safe_commands():
         'git ls-files',
         'git ls-tree HEAD',
         'git stash list',
+        'git stash show',
+        'git stash show --stat stash@{0}',
+        # Plan §11 keep-alikes: near-miss forms that must stay safe, so a future edit to
+        # the safe sub-action set cannot silently swallow them.
+        'git stash list | grep foo',
+        'git worktree list',
         'git shortlog',
         'git blame file.py',
         'git blame -L 1,10 file.py',
@@ -395,6 +401,36 @@ def test_unsafe_commands():
         'git stash pop',
         'git stash apply stash@{1}',
         'git stash clear',
+
+        # ── Mutating stash forms (BUG_0667: the gap that let this ship) ──
+        # The DEFAULT action (bare `git stash` == `git stash push`) deletes worktree
+        # content. Only `git stash list`/`show` are read-only; every mutating form must
+        # be rejected — including -C-prefixed, flag-first, and create/store/save.
+        'git stash',
+        'git stash push',
+        'git stash save "wip"',
+        'git stash -u',
+        'git stash --keep-index -u',
+        'git stash create',
+        'git stash store',
+        'git stash push -m "x" --keep-index',
+        'git -C /workspace stash',
+        'git -C /workspace stash --keep-index -u',
+        'git stash --help drop',
+        'git stash --no-pager list',  # conservative false-reject: flag-first peek misses list
+        'GIT stash',
+
+        # ── Mutating-by-default git verbs removed from the allow-list (BUG_0667) ──
+        'git prune',
+        'git pack-refs',
+        'git replace HEAD~1 HEAD',
+        'git notes add -m x',
+        'git notes remove',
+        'git rerere',
+        'git.exe stash',  # no .exe bypass; locked as a regression
+
+        # Full ticket repro shape (each mutating segment makes the chain unsafe).
+        'git stash --keep-index -u && echo done && git stash list',
 
         # ── Dangerous branch operations ──
         'git branch -d feature',

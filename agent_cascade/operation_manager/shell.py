@@ -154,7 +154,12 @@ class ShellMixin:
     """Shell execution methods. Expects self to have __init__-set attributes."""
 
     # ------------------------------------------------------------------
-    # Safe git sub-commands (all are read-only by nature)
+    # Safe git sub-commands (read-only, or read-only-only once guarded by
+    # _SAFE_GIT_SUBCOMMAND_READONLY_SUBACTIONS below). Mutating-by-default
+    # verbs (prune/pack-refs/replace/rerere/notes) are deliberately absent —
+    # they have no read-only-only value a reviewer cannot approve manually
+    # (BUG_0667). 'stash' remains listed but is gated to its read-only
+    # sub-actions (list/show); the default mutating form is never auto-approved.
     _SAFE_GIT_SUBCOMMANDS: set = {
         'diff',
         'status',
@@ -184,11 +189,6 @@ class ShellMixin:
         'worktree',
         'count-objects',
         'interpret-trailers',
-        'notes',
-        'pack-refs',
-        'prune',
-        'replace',
-        'rerere',
         'verify-commit',
         'verify-tag',
         'verify-pack',
@@ -212,6 +212,38 @@ class ShellMixin:
         'config': {'--set', '--add', '--unset', '--unset-all', '-e', '--list-all'},
         'worktree': {'add', 'remove', 'checkout', 'prune'},
     }
+
+    # Git subcommands whose DEFAULT action mutates the working tree / refs, so
+    # they are auto-approved ONLY when followed by an explicitly read-only
+    # sub-action (BUG_0667). `git stash` == `git stash push` deletes worktree
+    # content; only `git stash list` / `git stash show` are read-only. A bare
+    # verb or any other/flag-first token is demoted to manual review. This also
+    # closes the first-arg-only weakness for these verbs: `git stash --help drop`
+    # sees `--help` (not in the read-only set) and is rejected.
+    _SAFE_GIT_SUBCOMMAND_READONLY_SUBACTIONS: dict[str, set[str]] = {
+        'stash': {'list', 'show'},
+    }
+
+    # BUG_0667 defense-in-depth: anchored imperative-refusal phrases. A caller's
+    # justification that explicitly refuses the action it accompanies (e.g.
+    # "No — cancel; do not stash. Just use git diff HEAD instead.") is a signal
+    # the command should NOT auto-approve, even when the command string itself is
+    # structurally read-only.
+    _REFUSAL_RE: 're.Pattern[str]' = re.compile(
+        r'\bdo\s+not\b'
+        r"|don'?t\b"
+        r'|\bshould\s+not\b'
+        r'|\bnever\b'
+        r'|\bcancel\b'
+        r'|\babort\b'
+        r'|\bwithout\s+(?:running|executing|stashing|doing)\b'
+        r'|\binstead\s+(?:of|use|using)\b'
+        r'|\brather\s+than\b'
+        # Leading "No —" / "No -" refusal: require whitespace on both sides of the
+        # dash so harmless hyphenated words like "no-op" do not trigger a demotion.
+        r'|\bno\s+[—–-]\s*\S',
+        re.IGNORECASE,
+    )
 
     # Safe pipe/filter commands for pipelines (e.g. git diff | grep 'changed')
     _SAFE_PIPE_COMMANDS: set = {
@@ -848,6 +880,11 @@ class ShellMixin:
             '',
             "Git subcommands — run as 'git <subcommand> ...':",
             f"  {_join(ShellMixin._SAFE_GIT_SUBCOMMANDS)}",
+            '  (verbs that mutate by default auto-approve ONLY with an explicit '
+            'read-only sub-action: '
+            + '; '.join(f"git {k} {'/'.join(sorted(v))}"
+                        for k, v in sorted(ShellMixin._SAFE_GIT_SUBCOMMAND_READONLY_SUBACTIONS.items()))
+            + ' — anything else (including the bare verb) prompts)',
             '',
             'Allowed git flags before the subcommand:',
             f"  {_join(ShellMixin._GIT_FLAGS)}",
@@ -1313,6 +1350,17 @@ class ShellMixin:
         if subcommand not in ShellMixin._SAFE_GIT_SUBCOMMANDS:
             return False
 
+        # BUG_0667: some allow-listed verbs mutate by default (e.g. bare
+        # `git stash` == `git stash push`). Require an explicit read-only
+        # sub-action; a bare verb or any other first token is demoted to
+        # manual review. This also closes the first-arg-only weakness for
+        # these verbs (flag-first forms like `git stash --help drop` fail).
+        readonly_subactions = ShellMixin._SAFE_GIT_SUBCOMMAND_READONLY_SUBACTIONS.get(subcommand)
+        if readonly_subactions is not None:
+            next_token = words[idx + 1].lower() if idx + 1 < len(words) else None
+            if next_token not in readonly_subactions:
+                return False
+
         # Collect remaining arguments after the subcommand
         args = [w.lower() for w in words[idx + 1:]]
 
@@ -1322,6 +1370,27 @@ class ShellMixin:
 
         # Validate pipe stages are safe (any primary-safe command is also a valid stage)
         return ShellMixin._validate_pipeline_stages(pipeline, ShellMixin._PIPE_STAGE_COMMANDS)
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _justification_negates_action(justification: str) -> bool:
+        """Return True when a caller's justification explicitly refuses the action.
+
+        BUG_0667 defense-in-depth: the auto-approve classifier is a pure command-
+        string check and discards the justification, so a structurally-safe command
+        whose justification says not to run it ("No — cancel; do not stash") was
+        silently auto-approved. This lets the approval gates fail closed on an
+        explicit refusal.
+
+        DEMOTION-ONLY: callers may only use the result to set ``is_safe = False``;
+        it must never be used to grant approval. A false positive therefore costs
+        at most one extra human prompt (or a restricted-agent reject) and can never
+        weaken a guard. The regex is anchored to imperative refusals; a bare "not"
+        is intentionally not matched to keep false positives low.
+        """
+        if not justification:
+            return False
+        return ShellMixin._REFUSAL_RE.search(justification) is not None
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -1781,6 +1850,15 @@ class ShellMixin:
             command, cwd, agent_name, resolved_cwd=resolved_cwd,
             precomputed=(structural_ok, redirect_targets))
 
+        # BUG_0667 (defense-in-depth, demotion-only): if the caller's justification
+        # explicitly refuses the action, demote auto-approval to manual review. Placed
+        # BEFORE the restricted-agent gate below so system-invoked agents (which have
+        # no human to prompt) fail closed via their own `not is_safe` reject rather
+        # than reaching request_user_approval (documented deadlock for system agents).
+        justification_refuses = ShellMixin._justification_negates_action(justification)
+        if justification_refuses:
+            is_safe = False
+
         # ── Restricted (system-invoked) agents: hard-reject non-read-only commands.
         #    No user approval prompt — there is no human in the loop for system agents. ──
         if self._agent_is_restricted(agent_name):
@@ -1820,6 +1898,14 @@ class ShellMixin:
                 f"⚠️ **SECURITY WARNING**: This is a host shell command. It can potentially bypass folder restrictions!\n\n"
                 f"**CWD**: {resolved_cwd}\n"
                 f"**Execute Shell Command**:\n```bash\n{command}\n```\n**Justification**: {justification}")
+
+            # BUG_0667 (Fix 3'): when the ONLY reason this structurally-safe command
+            # prompted is a refusal-shaped justification, say so — otherwise the caller
+            # sees a `git status`-style command suddenly asking for approval with no
+            # explanation and cannot tell it was the negation heuristic that demoted it.
+            if justification_refuses:
+                description += ('\n\n⛔ Denied auto-approval: your justification appears to '
+                                'refuse this action — confirm manually.')
 
             # §4.2: when the prompt is caused by a redirect, tell the user WHY — the
             # plain description gives no way to tell why a `git diff` needed approval.

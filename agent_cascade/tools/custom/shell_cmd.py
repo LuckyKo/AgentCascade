@@ -982,6 +982,15 @@ class ShellCmd(BaseTool):
         else:
             is_safe, _new_file_targets = strict, []
 
+        # BUG_0667 (defense-in-depth, demotion-only): mirror the sync path. A
+        # refusal-shaped justification demotes auto-approval to manual review. Set
+        # BEFORE the `if not is_safe:` block below so a restricted (system-invoked)
+        # agent — which has no human in the loop — fails closed via its own reject
+        # (RESTRICTED_OUTSIDE_MSG) rather than calling request_user_approval.
+        justification_refuses = ShellMixin._justification_negates_action(justification)
+        if justification_refuses:
+            is_safe = False
+
         # BUG_0425: dry-run returns the command-echo preview via the AUTHORITATIVE execution
         # site (operation_manager.execute_shell_command, which echoes + resolves cwd + redirect
         # targets, then returns BEFORE its own gate/spawn). Placed after the restricted-agent
@@ -1012,6 +1021,11 @@ class ShellCmd(BaseTool):
                            f"**CWD**: {resolved_cwd}\n"
                            f"**Execute Shell Command**:\n```bash\n{command}\n```\n"
                            f"**Justification**: {justification}")
+            # BUG_0667 (Fix 3'): surface that a refusal-shaped justification — not the
+            # command itself — is what pulled this read-only command out of auto-approval.
+            if justification_refuses:
+                description += ('\n\n⛔ Denied auto-approval: your justification appears to '
+                                'refuse this action — confirm manually.')
 
             approved, reason = self.agent_pool.operation_manager.request_user_approval(
                 agent_name=agent_name,
