@@ -5740,9 +5740,9 @@ async function deleteScheduledJob(jobId) {
   refreshScheduledJobsPanel();
 }
 
-// Pull both sources under the shared guard: stored schedules (the only full-replacement
-// base, there is no GET-by-id) and the enabled-job list for the selector. A /api/jobs
-// failure (501 when ENABLE_STACK_SWAP is off) degrades the selector only — existing rows
+// Pull both sources: stored schedules (the only full-replacement base, there is no
+// GET-by-id) and the enabled-job list for the selector. Both are pool-only endpoints
+// (swap-independent). A /api/jobs failure degrades the selector only — existing rows
 // still render, edit, toggle and delete.
 async function refreshScheduledJobsPanel() {
   if (_schedFetchInFlight) return;

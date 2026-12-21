@@ -1211,18 +1211,19 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
     Mirrors :func:`build_stacks_router`: an ``APIRouter`` closing over only its
     ``agent_pool`` parameter, with FastAPI bits lazily imported and the job logic
     living in :mod:`agent_cascade.job_driver` / :mod:`agent_cascade.job_registry` so
-    the REST, WS and Telegram surfaces never drift. The park-path routes (upsert /
-    list) are gated on ``settings.ENABLE_STACK_SWAP`` — a job parks and restores the
-    live stack, so that feature is meaningless (and unsafe) with swap off, hence 501
-    Not Implemented. ``POST /api/jobs/trigger`` and the schedule CRUD family below are
-    **swap-independent**: the built-in ``quick`` job runs on the parent-less SOLO
-    driver (no swap) and schedules are inert persisted records a timer thread acts on,
-    so those routes check only for a live pool (precedent: ``api_trigger_job`` already
-    skips the uniform ``_guard()``).
+    the REST, WS and Telegram surfaces never drift. The park-path upsert route is gated
+    on ``settings.ENABLE_STACK_SWAP`` — a job parks and restores the live stack, so that
+    feature is meaningless (and unsafe) with swap off, hence 501 Not Implemented.
+    ``GET /api/jobs`` (a read-only list; no park/swap side effect), ``POST /api/jobs/trigger``, and the
+    schedule CRUD family below are **swap-independent**: listing reads nothing a swap
+    would disturb, the built-in ``quick`` job runs on the parent-less SOLO driver (no
+    swap), and schedules are inert persisted records a timer thread acts on, so those
+    routes gate only on a live pool via ``_pool_guard()`` (precedent:
+    ``api_trigger_job`` already skips the uniform ``_guard()``).
 
     Routes:
-      POST /api/jobs           register/update a job definition (upsert)
-      GET  /api/jobs           list all job definitions
+      POST /api/jobs           register/update a job definition (upsert) [swap-gated]
+      GET  /api/jobs           list all job definitions (read-only) [pool-only]
       POST /api/jobs/trigger   { "job_id": str, "payload": any, "effort"?: str } -> queue a run
                                202 stacked / 404 unknown-or-disabled / 503 stack full
       GET    /api/jobs/schedule            list all schedules (pool-only)
@@ -1242,6 +1243,13 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
         """Not-implemented when swap is off; 500 when no pool; None when both pass."""
         if not settings.ENABLE_STACK_SWAP:
             return _off()
+        if agent_pool is None:
+            return JSONResponse(status_code=500, content={'message': NO_AGENT_POOL_MSG})
+        return None
+
+    def _pool_guard() -> 'JSONResponse | None':
+        """500 when no pool; None otherwise (swap-independent routes: read-only job
+        list / schedule CRUD — they never park or swap the live stack)."""
         if agent_pool is None:
             return JSONResponse(status_code=500, content={'message': NO_AGENT_POOL_MSG})
         return None
@@ -1272,8 +1280,8 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
 
     @router.get('/api/jobs')
     async def api_list_jobs():
-        """List all registered job definitions."""
-        fail = _guard()
+        """List all registered job definitions (read-only, pool-only)."""
+        fail = _pool_guard()
         if fail is not None:
             return fail
         from agent_cascade.job_registry import _ensure_job_registry
@@ -1346,13 +1354,7 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
     # the scheduler's runtime presence in sync with the store: writing an enabled
     # schedule starts the tick loop (no boot flag needed), and removing or
     # disabling the last enabled one stops it. That sync is best-effort and never
-    # fails the write.
-
-    def _pool_guard() -> 'JSONResponse | None':
-        """500 when no pool; None otherwise (schedule routes are swap-independent)."""
-        if agent_pool is None:
-            return JSONResponse(status_code=500, content={'message': NO_AGENT_POOL_MSG})
-        return None
+    # fails the write.  (``_pool_guard`` is defined above, next to ``_guard``.)
 
     @router.get('/api/jobs/schedule')
     async def api_list_schedules():

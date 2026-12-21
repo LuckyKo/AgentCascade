@@ -411,14 +411,21 @@ def test_rest_trigger_rejects_bad_effort(monkeypatch, tmp_path):
 
 
 def test_rest_jobs_gated_off_returns_501(monkeypatch, tmp_path):
-    """With swap disabled the park-path /api/jobs surfaces are 501 (unsafe without swap).
+    """With swap disabled the park-path /api/jobs surfaces stay 501 (unsafe without swap),
+    but the read-only GET list is pool-only and still succeeds.
 
-    Note: the built-in 'quick' job runs on the parent-less SOLO driver and is accepted
-    regardless of ENABLE_STACK_SWAP, so the swap-gate is asserted with a park-path job id.
+    GET /api/jobs only lists job definitions — it parks and swaps nothing — so, like the
+    schedule CRUD family, it gates only on a live pool and works with swap off (this is
+    the panel's job_id dropdown). The park-path POST upsert, and triggering a non-built-in
+    job, still answer 501 without swap.
     """
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
-    client = _make_app(SimpleNamespace())
-    assert client.get('/api/jobs').status_code == 501
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    client = _make_app(pool)
+    r = client.get('/api/jobs')
+    assert r.status_code == 200, r.text
+    assert 'quick' in r.json(), r.text
     assert client.post('/api/jobs', json={'job_id': 'x'}).status_code == 501
     assert client.post('/api/jobs/trigger', json={'job_id': 'parked'}).status_code == 501
 
