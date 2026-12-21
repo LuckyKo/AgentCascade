@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-__version__ = '0.69.16'
+__version__ = '0.69.17'
 
 
 def get_version() -> str:

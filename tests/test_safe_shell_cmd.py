@@ -119,6 +119,9 @@ def test_safe_commands():
         'git branch --all',
         'git branch --contains abc123',
         "git branch --format '%(refname)'",
+        # BUG_0672 control: flag-after-flag where --format consumes its value —
+        # still pure listing, no trailing positional → stays auto-approved.
+        "git branch --list --format '%(refname)'",
         'git tag --list',
         'git tag -n',
         'git tag -v v1.0',
@@ -563,6 +566,26 @@ def test_unsafe_commands():
         "git branch --format '%(refname)' -D feat",
         'git branch --all -m old new',
         'git branch -a -M feat x',
+
+        # ── BUG_0672: read-only first token + trailing branch-name POSITIONAL ──
+        # BUG_0670's read-only-first-token shape survives on the POSITIONAL leg:
+        # `git branch --format '%(refname)' newfeat` really creates the ref, and the
+        # trailing name is refused/filtered for the other listing flags — but all such
+        # forms are demoted uniformly (deny-by-default), since neither the read-only
+        # peek nor the token deny scan can reject a free-form positional name.
+        # Full rationale lives in shell.py `_check_git_command` (`_branch_value_flags`).
+        "git branch --format '%(refname)' newfeat",
+        'git branch --list newfeat',
+        'git branch --all newfeat',
+        'git branch --contains abc123 newfeat',
+        # `--format=<value>` form: the `=`-joined flag must NOT be mistaken for a
+        # value-consuming flag that swallows the trailing positional — the `=` is
+        # part of the token, so `newfeat` stays a real positional → must prompt.
+        'git branch --format=%(refname) newfeat',
+        # Value-consuming flag before the positional: `--sort <value>` consumes
+        # `committerdate`, so the `i += 2` skip must leave `newfeat` unswallowed →
+        # still a trailing positional → must prompt.
+        'git branch --list --sort committerdate newfeat',
 
         # ── find with case variations ──
         "find . -name '*.tmp' -EXEC rm {} \\;",

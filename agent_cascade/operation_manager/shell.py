@@ -1418,6 +1418,35 @@ class ShellMixin:
         if any(a in dangerous for a in args):
             return False
 
+        # BUG_0672: demote any `git branch` form carrying a leftover bare
+        # positional after its read-only listing flag(s). The direct hole is
+        # `--format <name>`: `git branch --format '%(refname)' newfeat` really
+        # creates refs/heads/newfeat (rc=0). For the other listing flags the
+        # trailing name is either refused by git (`--all <name>` exits 128) or a
+        # pattern filter (`--list <name>`, rc=0 clean), but all are demoted
+        # uniformly as deny-by-default — a false positive costs at most one extra
+        # prompt, and neither the read-only peek (first token only) nor the token
+        # deny scan above can reject a free-form positional name. Walk from the
+        # validated read-only token (guaranteed a flag, so it never trips the
+        # positional branch itself): a value-consuming flag (--format/--contains/
+        # --sort/--color/--track) swallows the following token as its own value,
+        # unless joined with '=' or the flag is last; any remaining token not
+        # starting with '-' is the bare positional → demote. Pure-listing forms
+        # (no trailing positional) keep passing. Demotion-only.
+        # Scoped to branch: tag/reflog positional forms are already denied by the
+        # read-only peek, so widening beyond branch is redundant risk/out of scope.
+        _branch_value_flags = {'--format', '--contains', '--sort', '--color', '--track'}
+        if subcommand == 'branch':
+            i = 0
+            while i < len(args):
+                token = args[i]
+                if token in _branch_value_flags and i + 1 < len(args):
+                    i += 2  # flag consumes the next token as its value
+                    continue
+                if not token.startswith('-'):
+                    return False  # leftover bare positional → branch create
+                i += 1
+
         # Validate pipe stages are safe (any primary-safe command is also a valid stage)
         return ShellMixin._validate_pipeline_stages(pipeline, ShellMixin._PIPE_STAGE_COMMANDS)
 
