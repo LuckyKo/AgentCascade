@@ -56,7 +56,7 @@ def _drive(monkeypatch, ppid_map, *, expect_root_exited=False,
     """Run the real ``_kill_process_tree`` with only subprocess mocked.
 
     Returns the list of taskkill argv lists in call order. CIM queries answer
-    from ``ppid_map``; ``ProcessId IN`` liveness checks pop ``alive_responses``.
+    from ``ppid_map``; ``ExpandProperty ProcessId`` liveness checks pop ``alive_responses``.
     """
     monkeypatch.setattr(tracker_mod, 'ON_WINDOWS', True)
     monkeypatch.setattr(tracker_mod.time, 'sleep', lambda s: None)
@@ -74,7 +74,7 @@ def _drive(monkeypatch, ppid_map, *, expect_root_exited=False,
             if use_empty_map:
                 return MagicMock(returncode=0, stdout='', stderr='')
             return MagicMock(returncode=0, stdout=_cim_csv(ppid_map), stderr='')
-        if 'ProcessId IN' in joined:
+        if 'ExpandProperty ProcessId' in joined:
             stdout = alive_queue.pop(0) if alive_queue else ''
             return MagicMock(returncode=0, stdout=stdout, stderr='')
         return MagicMock(returncode=0, stdout='', stderr='')

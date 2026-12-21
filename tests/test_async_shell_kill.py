@@ -583,8 +583,8 @@ class TestKillSiblingProcesses:
                 # Second call: taskkill (succeeds)
                 elif 'taskkill' in cmd_str:
                     return MagicMock(returncode=0, stdout='', stderr='')
-                # Third call: PowerShell to check survivors (uses -Filter "ProcessId IN")
-                elif 'ProcessId IN' in cmd_str:
+                # Third call: PowerShell to check survivors (batched OR -Filter)
+                elif 'ExpandProperty ProcessId' in cmd_str:
                     return MagicMock(
                         returncode=0,
                         stdout='2000\n3000\n',  # These two survived
@@ -650,10 +650,10 @@ class TestKillSiblingProcesses:
                 elif 'taskkill' in cmd_str:
                     taskkill_calls.append(cmd)
                     return MagicMock(returncode=0, stdout='', stderr='')
-                # Survivor check (PowerShell -Filter "ProcessId IN"). The FIRST check
+                # Survivor check (PowerShell batched OR -Filter). The FIRST check
                 # reports 2000/3000 alive (triggers the second pass); the RE-CHECK after
                 # the second pass reports them dead.
-                elif 'ProcessId IN' in cmd_str:
+                elif 'ExpandProperty ProcessId' in cmd_str:
                     survivor_check_count[0] += 1
                     if survivor_check_count[0] == 1:
                         return MagicMock(returncode=0, stdout='2000\n3000\n', stderr='')
@@ -715,7 +715,7 @@ class TestKillSiblingProcesses:
                     taskkill_calls.append(cmd)
                     return MagicMock(returncode=0, stdout='', stderr='')
                 # Both survivor checks report 2000 still alive (survives both passes).
-                elif 'ProcessId IN' in cmd_str:
+                elif 'ExpandProperty ProcessId' in cmd_str:
                     return MagicMock(returncode=0, stdout='2000\n', stderr='')
                 return MagicMock(returncode=0, stdout='', stderr='')
 
@@ -778,7 +778,7 @@ class TestKillSiblingProcesses:
                     return MagicMock(returncode=0, stdout='', stderr='')
                 # Survivor check: first reports the MAIN PID 1000 still alive (triggers
                 # second pass); re-check after second pass reports it dead.
-                elif 'ProcessId IN' in cmd_str:
+                elif 'ExpandProperty ProcessId' in cmd_str:
                     survivor_check_count[0] += 1
                     if survivor_check_count[0] == 1:
                         return MagicMock(returncode=0, stdout='1000\n', stderr='')
@@ -1012,7 +1012,7 @@ class TestKillProcessTreeTaskkillFailure:
                         stderr='Access is denied.\n'
                     )
                 # Third call: PowerShell to check survivors
-                elif 'ProcessId IN' in cmd_str:
+                elif 'ExpandProperty ProcessId' in cmd_str:
                     return MagicMock(returncode=0, stdout='2000\n', stderr='')
                 return MagicMock(returncode=0, stdout='', stderr='')
 

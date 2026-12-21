@@ -1415,7 +1415,7 @@ class AsyncShellTracker:
         """Check which of the given PIDs are still alive on Windows.
 
         Uses a single PowerShell call to query all PIDs at once via Get-CimInstance
-        with a Where-Object filter, avoiding one subprocess per PID.
+        with one batched ``-Filter``, avoiding one subprocess per PID.
 
         Args:
             pids: List of PIDs to check.
@@ -1428,9 +1428,9 @@ class AsyncShellTracker:
 
         alive = []
         try:
-            # Build comma-separated list for PowerShell filter
-            pid_list = ','.join(str(p) for p in pids)
-            ps_cmd = (f'Get-CimInstance Win32_Process -Filter "ProcessId IN ({pid_list})" | '
+            # WQL has no literal IN (...) value list (BUG_0665): OR-join the equalities.
+            filter_expr = ' OR '.join(f'ProcessId={p}' for p in pids)
+            ps_cmd = (f'Get-CimInstance Win32_Process -Filter "{filter_expr}" | '
                       'Select-Object -ExpandProperty ProcessId')
             result = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd],
                                     capture_output=True,
@@ -1537,17 +1537,20 @@ class AsyncShellTracker:
         """``{pid: (creation_time, name)}`` for exactly those PIDs that are alive right now.
 
         Windows-only (returns ``{}`` when off-Windows or ``pids`` is empty). A single
-        ``Get-CimInstance ... -Filter "ProcessId IN (...)"`` query, mirroring
+        ``Get-CimInstance`` query with one batched ``-Filter``, mirroring
         ``_check_windows_pids_alive`` but also projecting ``CreationDate`` and ``Name``.
         PIDs absent from the returned map have exited. Comparing each PID's creation time
         against the value captured at spawn is what lets ``_kill_process_tree`` reject a
-        recycled PID before killing it.
+        recycled PID before killing it. The ``CreationDate`` here is the PowerShell-rendered
+        culture string (e.g. ``12/10/2026 4:14:00 AM``), never raw CIM ``YYYYMMDDHHMMSS.mmm+ZZZ``
+        — it stays an opaque string and must NOT be fed to ``parse_wmic_creation_date``.
         """
         if not ON_WINDOWS or not pids:
             return {}
         try:
-            pid_list = ','.join(str(p) for p in pids)
-            ps_cmd = (f'Get-CimInstance Win32_Process -Filter "ProcessId IN ({pid_list})" | '
+            # WQL has no literal IN (...) value list (BUG_0665): OR-join the equalities.
+            filter_expr = ' OR '.join(f'ProcessId={p}' for p in pids)
+            ps_cmd = (f'Get-CimInstance Win32_Process -Filter "{filter_expr}" | '
                       'Select-Object ProcessId, CreationDate, Name | ConvertTo-Csv -NoTypeInformation')
             result = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd],
                                     capture_output=True, text=True, timeout=10)
