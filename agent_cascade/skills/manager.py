@@ -298,7 +298,6 @@ def rating_sort_key(name: str, avg: Optional[float]) -> tuple:
 
 
 def _build_auto_skill_reflection_prompt(loaded_skill_names: Optional[List[str]],
-                                        skill_creator_body: str,
                                         skill_manager=None) -> str:
     """Render the auto-skill reflection prompt (dna.py template) for injection.
 
@@ -306,17 +305,15 @@ def _build_auto_skill_reflection_prompt(loaded_skill_names: Optional[List[str]],
     Each line shows ONLY the skill name ("- name") — ratings are deliberately omitted so
     the model rates each skill on its actual performance this run rather than anchoring on
     a pre-existing average (see user directive to avoid rating bias in the reflection prompt).
-    The full skill-creator body is embedded verbatim (same as the previous inline prompt).
+    The skill-creation guide is NOT inlined (BUG_0677): the template carries only a
+    load-on-demand pointer, so the sole remaining placeholder is ``{loaded_skills}``.
+    .replace() (not str.format()) is kept so a loaded-skill name containing braces stays safe.
     """
     if loaded_skill_names:
         loaded_list = '\n'.join(f'- {name}' for name in loaded_skill_names)
     else:
         loaded_list = '(none)'
-    # Two-pass replacement instead of str.format(): the embedded skill-creator body
-    # is arbitrary SKILL.md text and may contain literal braces (code blocks, JSON
-    # examples), which would raise KeyError/ValueError inside format().
-    return AUTO_SKILL_REFLECTION_PROMPT.replace('{loaded_skills}',
-                                                loaded_list).replace('{skill_creator_body}', skill_creator_body)
+    return AUTO_SKILL_REFLECTION_PROMPT.replace('{loaded_skills}', loaded_list)
 
 
 class SkillManager:
@@ -3664,9 +3661,13 @@ class SkillManager:
         if turns_effectuated <= min_turns:
             return None
 
+        # BUG_0677: load_full_instructions is now a PURE loadability gate — the body is no
+        # longer embedded in the reflection prompt (the template carries a load-on-demand
+        # pointer instead), but if skill-creator cannot be loaded the agent would have no
+        # guide to follow when it reaches step 3, so we still require it to resolve.
         creator = self.load_full_instructions('skill-creator', count_load=False)
         if not creator:
             return None
 
         logger.debug('[AUTO-SKILL] Qualification passed: turns=%d (min=%d)', turns_effectuated, min_turns)
-        return _build_auto_skill_reflection_prompt(loaded_skill_names, creator, self)
+        return _build_auto_skill_reflection_prompt(loaded_skill_names, self)

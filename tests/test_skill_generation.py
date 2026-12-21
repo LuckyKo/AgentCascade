@@ -2420,7 +2420,8 @@ class TestNewSkillInitialRating:
 
 
 class TestReflectionPrompt:
-    """The injected auto-skill prompt contains the loaded-skills list + skill-creator body."""
+    """The injected auto-skill prompt contains the loaded-skills list + a skill-creator
+    load-on-demand pointer (BUG_0677: the body is no longer embedded)."""
 
     def _make_inst(self, fresh_manager):
         inst = MagicMock()
@@ -2455,8 +2456,10 @@ class TestReflectionPrompt:
         assert isinstance(prompt, str) and prompt
         assert '- docker-best-practices' in prompt
         assert '- code-review' in prompt
-        # skill-creator body embedded
-        assert 'UNIQUE_CREATOR_BODY_MARKER' in prompt
+        # BUG_0677: the skill-creator body is deferred to a load-on-demand pointer — the
+        # stub body must NOT be inlined, and the pointer must name skill-creator.
+        assert 'UNIQUE_CREATOR_BODY_MARKER' not in prompt
+        assert 'skill-creator' in prompt
 
     def test_prompt_shows_none_when_no_skills(self, fresh_manager):
         inst = self._make_inst(fresh_manager)

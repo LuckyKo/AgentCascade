@@ -112,6 +112,10 @@ _KNOWN_DNA_PAIRS = {
     # 1.11.0: AFK_ADMIN_PROMPT ladder — wishes (nicetohave) as tier 6; tech-debt 6->7,
     # free research 7->8, Analyze step 5 checks nicetohave/ (uppercase str -> PROMPT_HASH changed).
     ('1.11.0', '3ee77a0a2c118f75'): 'AFK_ADMIN_PROMPT wishes tier 6 in priority ladder',
+    # 1.12.0: BUG_0677 — AUTO_SKILL_REFLECTION_PROMPT: defer the skill-creator body to a
+    # load-on-demand pointer (drop {skill_creator_body} inlining) + explicit meta-skill skip
+    # line in step 1 (uppercase str constant -> PROMPT_HASH changed).
+    ('1.12.0', '5477e95366449dbb'): 'AUTO_SKILL_REFLECTION_PROMPT defer skill-creator body + meta-skill skip (BUG_0677)',
 }
 
 

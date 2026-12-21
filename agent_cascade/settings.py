@@ -1884,10 +1884,16 @@ SKILLS_DISABLED: List[str] = [s.strip().lower() for s in _SKILLS_DISABLED_RAW.sp
                              ] if _SKILLS_DISABLED_RAW else []
 
 # ── Auto-skill generation settings ──
-AUTO_SKILL_ENABLED: bool = False  # Toggle auto-skill generation on/off
+# NOTE (BUG_0677): this module constant is NOT the operative default. The auto-skill gate
+# reads pool.settings.auto_skill_enabled (engine/auto_skill.py), whose effective value is
+# ENABLED by default — config/pool_settings.json ships "auto_skill_enabled": true and the
+# config handler defaults ui_cfg.get('auto_skill_enabled', True). This constant is only a
+# last-resort getattr() fallback in that gate, so reflection runs ON in practice; the value
+# is deliberately left False (not flipped) — see BUG_0677 item 4.
+AUTO_SKILL_ENABLED: bool = False  # Low-precedence getattr fallback; pool setting (true) wins — see note
 AUTO_SKILL_EXTRA_TURNS: int = int(
     os.getenv('AGENT_CASCADE_AUTO_SKILL_EXTRA_TURNS',
-              25))  # Fresh turn budget granted at in-loop trigger time (added on top of the exhausted budget)
+              12))  # BUG_0677: 25 -> 12 (observed reflection use ~5-15 turns; still a ceiling, env override intact). NOTE: this is the fallback/dataclass-default for PoolSettings.auto_skill_extra_turns (agent_instance.py:1270); config/pool_settings.json overrides it at runtime (auto_skill_extra_turns: 20), so lowering this constant alone does not move the live ceiling.
 AUTO_SKILL_MIN_TURNS: int = int(os.getenv('AGENT_CASCADE_AUTO_SKILL_MIN_TURNS',
                                           20))  # Fire reflection when turns effectuated > N (strictly greater)
 # Activity-clock wall-clock fallback rate:

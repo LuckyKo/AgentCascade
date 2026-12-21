@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.11.0'
+DNA_VERSION: str = '1.12.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -520,8 +520,8 @@ AFK_ADMIN_PROMPT = (
 # Injected at the start of the auto-skill extended turns. {loaded_skills} is a rendered list of the
 # skills loaded for this run — one bare line per skill ("- name"), with ratings deliberately
 # omitted so the model rates this run's actual performance instead of anchoring on a pre-existing
-# average — or "(none)"; {skill_creator_body} is the full skill-creator SKILL.md body (embedded by
-# the caller).
+# average — or "(none)". The skill-creation guide is NOT embedded here (BUG_0677): the message
+# carries only a load-on-demand pointer, and the qualifier still verifies skill-creator is loadable.
 AUTO_SKILL_REFLECTION_PROMPT = (
     '## Skill Reflection\n\n'
     'You just finished a task. Before wrapping up, do the following.\n\n'
@@ -530,6 +530,7 @@ AUTO_SKILL_REFLECTION_PROMPT = (
     'For EACH non-meta skill above, call `propose_skill` with `name` and an `outcome` '
     '(`helped`, `redundant`, `stale`, or `harmful`) — or an explicit numeric `rating` (0-10, '
     '0.5 steps) — do NOT include skill_content.\n'
+    '`skill-self-augmentation` is the meta protocol skill itself: skip it — never rate it.\n'
     'Use this anchored rubric honestly on what happened, not on how good the prose reads:\n'
     '- `helped` (8.0; use 9.0 if it prevented a concrete mistake): materially guided execution\n'
     '- `redundant` (4.0): loaded, but barely needed / already obvious / did not affect the work\n'
@@ -546,6 +547,9 @@ AUTO_SKILL_REFLECTION_PROMPT = (
     '### 3. Propose new skills (only if warranted)\n'
     'If you discover a non-obvious, particularly useful and reusable pattern or procedure that the loaded skills did not cover, propose '
     'a new skill by calling `propose_skill`.\n'
+    'The skill-creation guide is NOT embedded here to keep this message small. If (and only if) you '
+    'decide to propose a new skill, load it first: call `load_skill` with `skill-creator`, or '
+    '`scan_skills` with `preview="skill-creator"`, then follow it.\n'
     '### 4. Distill lessons from failures and corrections\n'
     'For each non-obvious failure, error, or correction in this run, write a concise one-paragraph '
     'lesson: (a) what went wrong, (b) root cause, (c) what to do differently next time. '
@@ -559,8 +563,7 @@ AUTO_SKILL_REFLECTION_PROMPT = (
     'append to an existing wish instead of duplicating). One paragraph: what you '
     'wished for, what you built instead, and the context. No repro or fix plan '
     'needed — this is a wish, not a bug ticket; use BUG_ tickets only for things '
-    'that are actually broken.\n\n'
-    '### Skill creation guide\n\n{skill_creator_body}\n')
+    'that are actually broken.\n')
 
 # ── Auto-effort difficulty classifier (per-dispatch effort notch) ──────────────
 # Bounded single-call classification of a delegated task's difficulty, feeding the
