@@ -560,9 +560,29 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         """
         return any(inst.state in ACTIVE_STATES for inst in self.instances.values())
 
+    def _candidate_eval_interval(self, fallback: float) -> float:
+        """Live interval for the candidate-eval safety timer: the llm_cfg override when present
+        and a valid (>0) number, else the compiled default. Re-read each tick so changing
+        candidate_eval_interval_seconds in the UI applies without restarting the pool."""
+        try:
+            cfg = getattr(self, 'llm_cfg', None)
+            if isinstance(cfg, dict):
+                val = cfg.get('candidate_eval_interval_seconds')
+                if val is not None:
+                    val = float(val)
+                    if val > 0:
+                        return val
+        except (TypeError, ValueError):
+            pass
+        return fallback
+
     def _candidate_eval_loop(self, interval: float):
-        """Periodically re-run the skill candidate decision gate (safety net)."""
-        while not self._candidate_eval_stop.wait(interval):
+        """Periodically re-run the skill candidate decision gate (safety net).
+
+        The wait interval is re-read from live llm_cfg each tick (via _candidate_eval_interval), so
+        candidate_eval_interval_seconds applies without a pool restart; the passed-in ``interval``
+        — the module constant captured at thread-spawn time — is the fallback."""
+        while not self._candidate_eval_stop.wait(self._candidate_eval_interval(interval)):
             try:
                 # Skip the tick when no agent is active — a full re-scan is pointless
                 # while everything is idle/terminated (see has_active_agent()).

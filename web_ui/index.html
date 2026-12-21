@@ -989,7 +989,10 @@
                           <input autocomplete="off" type="number" id="setting-skill-max-cap" min="1" max="1000" step="1" value="200" />
                         </label>
                         <div id="skill-threshold-status" style="font-size:11px;color:var(--text-muted);margin-top:6px;"></div>
-                        <!-- Skill-scoring constants (research §5/§7/§18 + D-SAFE) — formula/gate knobs -->
+                        <!-- Skill-scoring constants (research §5/§7/§18 + D-SAFE) — formula knobs hidden
+                             from the UI by default (CSS display:none only; DOM + all backend seams stay
+                             live). The two GATE inputs below (Fair Window, Max Evictions) remain visible. -->
+                        <div style="display:none">
                         <label class="setting-field">
                           <span title="Neutral quality baseline / prior mean q0 (clamped 0–10). Keep equal to the initial rating (5.0).">Score Baseline (q0)</span>
                           <input autocomplete="off" type="number" id="setting-skill-score-q0" min="0" max="10" step="0.1" value="5.0" />
@@ -1022,6 +1025,7 @@
                           <span title="Meaningful-use bar n_min (clamped 1–20). Ratings needed before a confident USEFUL/BAD call.">Min Uses (n&#8321;ₙ)</span>
                           <input autocomplete="off" type="number" id="setting-skill-score-nmin" min="1" max="20" step="1" value="5" />
                         </label>
+                        </div>
                         <label class="setting-field">
                           <span title="PROTECTED window in user-turns (clamped 0–1000). Skills younger than this are shielded from retirement.">Fair Window (turns)</span>
                           <input autocomplete="off" type="number" id="setting-skill-fair-window-turns" min="0" max="1000" step="5" value="50" />
@@ -1029,6 +1033,29 @@
                         <label class="setting-field">
                           <span title="D-SAFE safety cap: max total evictions in one pass (clamped 0–1000). 0 disables both gates.">Max Evictions / Pass</span>
                           <input autocomplete="off" type="number" id="setting-skill-max-evictions-per-pass" min="0" max="1000" step="1" value="25" />
+                        </label>
+                        <h3 class="settings-section-title">Candidate Promotion</h3>
+                        <!-- Candidate promotion gate knobs (BUG: promotion-constants-frozen): the
+                             GATE controls (compare bar, timer, deadline, expiry) — visible, unlike
+                             the hidden skill-score formula constants above. -->
+                        <label class="setting-field">
+                          <span title="Ratings a candidate skill must accumulate before it is compared with the incumbent (clamped 1–20).">Candidate Min Ratings</span>
+                          <input autocomplete="off" type="number" id="setting-candidate-min-ratings" min="1" max="20" step="1" value="5" />
+                        </label>
+                        <label class="setting-field">
+                          <span title="Safety-net timer period in seconds re-running the candidate gate (clamped 30–3600, must stay ≥ cache TTL).">Candidate Eval Interval (s)</span>
+                          <input autocomplete="off" type="number" id="setting-candidate-eval-interval-seconds" min="30" max="3600" step="1" value="30" />
+                        </label>
+                        <label class="setting-field">
+                          <span title="Days a candidate may stay pending short of the bar before the expiry policy finalizes it (clamped 0–365). 0 disables the deadline.">Candidate Max Pending (days)</span>
+                          <input autocomplete="off" type="number" id="setting-candidate-max-pending-days" min="0" max="365" step="1" value="14" />
+                        </label>
+                        <label class="setting-field">
+                          <span title="What to do with an unrated candidate that hits the pending deadline: promote the already-serving version, or discard it.">Candidate Expiry Policy</span>
+                          <select id="setting-candidate-expiry-policy">
+                            <option value="promote">Promote (default)</option>
+                            <option value="discard">Discard</option>
+                          </select>
                         </label>
                         <div id="skill-score-preview" style="font-size:11px;color:var(--text-muted);margin-top:6px;"></div>
                       </div>

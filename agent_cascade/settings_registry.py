@@ -37,6 +37,7 @@ from agent_cascade.session_state_store import DEFAULT_SESSION_NAME
 from agent_cascade.settings import (
     AFK_MODE_DEFAULT, AGENT_IDLE_CHECK_INTERVAL, AGENT_IDLE_TIMEOUT, AGENT_MAX_AUTO_ROLLBACKS,
     AGENT_MAX_NESTING_DEPTH, AGENT_MAX_WORKERS, AGENT_SLEEPING_WAKEUP_INTERVAL,
+    CANDIDATE_EXPIRY_POLICY, CANDIDATE_GATE_SETTINGS,
     CACHE_POOL_ENABLED, CACHE_POOL_SIZE, CACHE_THRESHOLD_CHARS,
     CI_EXECUTION_TIMEOUT, CI_STALE_CONTAINER_TTL, CI_WATCHDOG_TIMEOUT, COMPRESSION_DEFAULT_FRACTION_SEED,
     COMPRESSION_FORCE_THRESHOLD, COMPRESSION_MIN_USAGE_PCT, COMPRESSION_SECURITY_CHECK_TIMEOUT,
@@ -61,7 +62,8 @@ from agent_cascade.settings import (
 _POOL_KEYS: Tuple[str, ...] = (
     'allow_parallel_agents', 'approval_timeout_seconds', 'auto_continue', 'auto_effort_enabled', 'auto_effort_estimator', 'auto_rollback_on_loop',
     'auto_skill_enabled', 'auto_skill_extra_turns', 'auto_skill_min_turns', 'auto_skill_mode',
-    'cache_pool_enabled', 'cache_pool_size', 'cache_threshold_chars', 'ci_execution_timeout',
+    'cache_pool_enabled', 'cache_pool_size', 'cache_threshold_chars',
+    'candidate_eval_interval_seconds', 'candidate_expiry_policy', 'candidate_max_pending_days', 'candidate_min_ratings', 'ci_execution_timeout',
     'ci_stale_container_ttl', 'ci_watchdog_timeout', 'cli_agent_agy_auth_volume', 'cli_agent_enabled', 'cli_agent_images', 'cli_agent_models', 'cli_agent_paths_ro', 'cli_agent_rate_limit_seconds', 'cli_agent_timeout', 'code_char_limit', 'completion_classifier_enabled',
     'compression_consolidation_threshold', 'compression_context_reserve_tokens', 'compression_count_trigger_enabled', 'compression_force_cooldown', 'compression_force_threshold', 'compression_kv_precheckpoint', 'compression_kv_precheckpoint_threshold', 'compression_marker_pile_min_tokens',
     'compression_max_attempts', 'compression_proactive_threshold', 'compression_review_max_retries', 'compression_size_trigger_enabled', 'compression_timeout',
@@ -150,6 +152,7 @@ _LLM_CFG_SOURCED: FrozenSet[str] = frozenset({
     'skill_score_q0', 'skill_score_kq', 'skill_score_nhalf', 'skill_score_ghalf',
     'skill_score_rflood', 'skill_score_tau_turns', 'skill_score_dq', 'skill_score_nmin',
     'skill_fair_window_turns', 'skill_max_evictions_per_pass', 'skill_always_protected',
+    'candidate_eval_interval_seconds', 'candidate_expiry_policy', 'candidate_max_pending_days', 'candidate_min_ratings',
 })
 
 # Keys whose value is sourced from live runtime state / operation manager (not a
@@ -251,6 +254,10 @@ _SEED_DEFAULTS: Dict[str, Any] = {
     'skill_active_max_cap': 200,
     'skill_always_protected': format_skill_always_protected(SKILL_ALWAYS_PROTECTED_DEFAULT),
     **{key: spec['default'] for key, spec in SKILL_SCORE_SETTINGS.items()},
+    # Candidate-promotion gate keys: numeric defaults from the shared clamp table (env-derived),
+    # candidate_expiry_policy seeded from the env-derived constant so an env opt-in survives.
+    **{key: spec['default'] for key, spec in CANDIDATE_GATE_SETTINGS.items()},
+    'candidate_expiry_policy': CANDIDATE_EXPIRY_POLICY,
     # LLM-config keys: the real values come from config/env; these are the type
     # defaults used for validation and for an empty default_llm_cfg.
     'model': '',
@@ -574,7 +581,7 @@ def spec(key: str) -> SettingSpec:
 
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
-_POOL_SETTINGS_KEY_COUNT: int = 142
+_POOL_SETTINGS_KEY_COUNT: int = 146
 _EXTRA_PERSIST_KEY_COUNT: int = 6
 
 

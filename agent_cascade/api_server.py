@@ -56,6 +56,8 @@ from agent_cascade.prompts.dna import COMPRESSION_MARKER  # noqa: F401 (re-expor
 from agent_cascade.session_state_store import DEFAULT_SESSION_NAME
 from agent_cascade.settings import (DEFAULT_WILD_READ_TRUNCATION_CHARS, DEFAULT_WORKSPACE,
                                     SKILL_ALWAYS_PROTECTED_DEFAULT, SKILL_SCORE_SETTINGS,
+                                    CANDIDATE_GATE_SETTINGS, CANDIDATE_EXPIRY_POLICY,
+                                    normalize_candidate_expiry_policy,
                                     clamp_skill_setting, format_skill_always_protected,
                                     normalize_afk_mode)
 from agent_cascade.utils.atomic_json import _json_safe, atomic_write_json
@@ -4472,6 +4474,10 @@ if __name__ == '__main__':
         # Always-protected (unremovable) meta-skill set — STRING setting; seeded via
         # format_skill_always_protected() so the canonical sorted order is enforced everywhere.
         'skill_always_protected': format_skill_always_protected(SKILL_ALWAYS_PROTECTED_DEFAULT),
+        # Candidate-promotion gate keys read from llm_cfg; numeric defaults from the shared
+        # clamp table (env-derived), candidate_expiry_policy seeded from the env-derived constant.
+        **{key: spec['default'] for key, spec in CANDIDATE_GATE_SETTINGS.items()},
+        'candidate_expiry_policy': normalize_candidate_expiry_policy(CANDIDATE_EXPIRY_POLICY),
     }
 
     # Resolve idle timeout settings: CLI > env var > default (matches settings.py AGENT_IDLE_TIMEOUT)

@@ -260,6 +260,12 @@ POOL_SETTINGS_TO_BROADCAST: tuple[str, ...] = (
     'skill_max_evictions_per_pass',
     # Always-protected (unremovable) meta-skill set — STRING setting, propagated to the frontend.
     'skill_always_protected',
+    # Candidate-promotion gate — min ratings, eval timer period, pending-days deadline, and the
+    # unrated-on-expiry policy. Propagated so the frontend settings response carries current values.
+    'candidate_min_ratings',
+    'candidate_eval_interval_seconds',
+    'candidate_max_pending_days',
+    'candidate_expiry_policy',
 )
 
 # Default value for max_images_for_llm when not explicitly configured.
@@ -312,6 +318,15 @@ NON_LLM_KEYS: tuple[str, ...] = (
     'disabled_tools',
     'seed',
     'read_file_limit',
+
+    # Candidate-promotion gate (skill-UI-knobs) — operational candidate eval/promotion settings,
+    # NOT model parameters; added per orchestrator decision so they are excluded from LLM API
+    # payloads. (The skill_score_* analog being absent from NON_LLM_KEYS is a deliberate SEPARATE
+    # follow-up — do not "fix" that here.)
+    'candidate_min_ratings',
+    'candidate_eval_interval_seconds',
+    'candidate_max_pending_days',
+    'candidate_expiry_policy',
 
     # Endpoint-identifying keys (exclude to let agents use their own API Router config)
     'model',

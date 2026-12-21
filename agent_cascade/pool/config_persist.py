@@ -443,6 +443,27 @@ class ConfigPersistMixin:
                 if val is not None:
                     self.llm_cfg['skill_always_protected'] = format_skill_always_protected(val)
 
+                # ── Candidate-promotion gate keys — restore into llm_cfg ──
+                # WRITE/READ SYMMETRY: save is derived from LLM_CFG_PERSIST_KEYS, but this load
+                # path is hand-enumerated, so a new key must be restored EXPLICITLY here or it is
+                # written on Save and silently dropped at boot (PoolSettings.from_dict filters
+                # unknowns — no crash, green CI). Numeric knobs re-clamp via the shared table;
+                # unparseable values are SKIPPED (key left unset) exactly like the skill_score loop
+                # above — clamp_candidate_setting() would swallow the error and change behavior.
+                from agent_cascade.settings import CANDIDATE_GATE_SETTINGS, clamp_candidate_setting
+                for _key in CANDIDATE_GATE_SETTINGS:
+                    val = data.pop(_key, None)
+                    if val is not None:
+                        try:
+                            self.llm_cfg[_key] = clamp_candidate_setting(_key, CANDIDATE_GATE_SETTINGS[_key]['type'](val))
+                        except (ValueError, TypeError):
+                            pass
+                # candidate_expiry_policy is a STRING enum: normalize to {promote, discard}.
+                from agent_cascade.settings import normalize_candidate_expiry_policy
+                val = data.pop('candidate_expiry_policy', None)
+                if val is not None:
+                    self.llm_cfg['candidate_expiry_policy'] = normalize_candidate_expiry_policy(val)
+
                 # ── Task-aware skill cache — restore both switches into llm_cfg ──
                 # Booleans: a MISSING key leaves llm_cfg unset so the manager falls back to the
                 # compiled SKILL_CACHE_* default (now ON); an explicit false persists the off state.

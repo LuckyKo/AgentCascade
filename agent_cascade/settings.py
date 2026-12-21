@@ -2082,6 +2082,8 @@ def clamp_skill_setting(key: str, value):
         val = cast(spec['default'])
     return min(max(spec['lo'], val), spec['hi'])
 
+
+
 AUTO_SKILL_PROMOTION_THRESHOLD: float = 0.3  # Self-match score threshold for auto-promotion
 # Applies to NEW skills only: a newly-registered skill is moved straight from the pending
 # staging dir into agents/global/skills/. Upgrade proposals (name == existing production skill)
@@ -2100,6 +2102,59 @@ CANDIDATE_MAX_PENDING_DAYS: float = float(os.getenv(
 # Candidates with >=1 rating that trail the incumbent (avg_cand < avg_prod) are always discarded on expiry.
 CANDIDATE_EXPIRY_POLICY: str = os.getenv(
     'AGENT_CASCADE_CANDIDATE_EXPIRY_POLICY', 'promote').strip().lower()
+
+# ── Single source of truth for the candidate-promotion gate clamp ranges ─
+# Mirrors the SKILL_SCORE_SETTINGS shape but governs the promotion GATE, not the scoring
+# formula. Defaults are env-derived (so an env opt-in survives seeding, exactly like the
+# skill_score_* family). candidate_expiry_policy is a STRING enum and therefore lives OUTSIDE
+# this numeric table (normalized by normalize_candidate_expiry_policy below), mirroring how
+# skill_always_protected is kept out of the numeric SKILL_SCORE_SETTINGS table.
+CANDIDATE_GATE_SETTINGS = {
+    # Ratings a candidate must accumulate before the gate compares it with the incumbent.
+    # Floor 1: 0 would let an unrated candidate hit the compare gate on its first tick.
+    'candidate_min_ratings':           {'default': CANDIDATE_MIN_RATINGS, 'lo': 1,    'hi': 20,    'type': int},
+    # Safety-net timer period. Convergence relies on this interval MATCHING SKILL_CACHE_TTL_SECONDS
+    # (both default 30s): manager.py:3497-3499 warns "do not lower the TTL below the interval" — the
+    # design point is EQUALITY, not a one-sided interval >= TTL. The 30.0 floor guards the interval
+    # from drifting below that convergence value; it is a hardcoded literal and does NOT track an
+    # env-overridden SKILL_CACHE_TTL_SECONDS (AGENT_CASCADE_SKILL_CACHE_TTL), so raising the TTL via
+    # env while leaving this floor at 30.0 breaks the equality — keep the two env vars aligned.
+    'candidate_eval_interval_seconds': {'default': CANDIDATE_EVAL_INTERVAL_SECONDS, 'lo': 30.0, 'hi': 3600.0, 'type': float},
+    # A candidate short of the bar after this many days is resolved by expiry policy.
+    # 0 is a valid, documented "disable the deadline" value; ceiling one year.
+    'candidate_max_pending_days':      {'default': CANDIDATE_MAX_PENDING_DAYS, 'lo': 0.0, 'hi': 365.0, 'type': float},
+}
+
+# Candidate expiry policy is a STRING enum — deliberately NOT in the numeric clamp table.
+CANDIDATE_EXPIRY_POLICIES: frozenset = frozenset({'promote', 'discard'})
+
+
+def clamp_candidate_setting(key: str, value):
+    """Clamp one candidate-gate setting to its [lo, hi] range (single source of truth).
+
+    Same contract as clamp_skill_setting: typed cast, return the default on an
+    unparseable/None input, KeyError if key is not in the table. Used by config handlers
+    and the config_persist restore path so a candidate gate value is clamped byte-identically
+    everywhere."""
+    spec = CANDIDATE_GATE_SETTINGS[key]
+    cast = spec['type']
+    try:
+        val = cast(value)
+    except (TypeError, ValueError):
+        val = cast(spec['default'])
+    return min(max(spec['lo'], val), spec['hi'])
+
+
+def normalize_candidate_expiry_policy(value) -> str:
+    """Normalize a candidate-expiry policy to 'promote' or 'discard'.
+
+    Anything not in {'promote', 'discard'} (including None / blank) falls back to the literal
+    'promote' code default, so a typo in a hand-built payload never silently changes behavior.
+    The UI uses a <select> with exactly these two options; this is the defense-in-depth for
+    config files and API bodies."""
+    if isinstance(value, str) and value.strip().lower() in CANDIDATE_EXPIRY_POLICIES:
+        return value.strip().lower()
+    return 'promote'
 AUTO_SKILL_MAX_SIZE_KB: int = 16  # Maximum SKILL.md file size in KB (16384 bytes = 2^14, a clean power-of-two boundary)
 MIN_SKILL_BODY_LENGTH: int = 100  # Minimum body char count for skill validation
 MIN_DESCRIPTION_LENGTH: int = 20  # Minimum description length for skill validation

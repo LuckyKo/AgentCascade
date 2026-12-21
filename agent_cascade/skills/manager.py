@@ -2491,6 +2491,21 @@ class SkillManager:
                 return default
         return default
 
+    def _cand_setting(self, key: str, default):
+        """Candidate-gate setting: live llm_cfg override, else the compiled default.
+
+        Mirrors _cache_num's pool-safe shape (returns the value as-is so floats and the
+        candidate_expiry_policy STRING are honored uncast; the handler/restore path already
+        clamps/normalizes what lands in llm_cfg). The ``default`` argument MUST be passed the
+        module constant itself (e.g. CANDIDATE_EXPIRY_POLICY), not a literal: it is evaluated
+        at CALL time, so a pool-less unit test that monkeypatches the module global still
+        overrides it, while a pool-backed run takes the live llm_cfg override (no restart)."""
+        pool = getattr(self, 'pool', None)
+        cfg = getattr(pool, 'llm_cfg', None) if pool is not None else None
+        if isinstance(cfg, dict) and cfg.get(key) is not None:
+            return cfg[key]
+        return default
+
     def _cache_target(self) -> int:
         """Desired active-pool size, clamped to the existing [MIN_CAP, MAX_CAP] hard bounds."""
         return max(SKILL_ACTIVE_MIN_CAP,
@@ -3543,9 +3558,14 @@ class SkillManager:
                 # what agents load — it only stops the candidate dir from hanging forever
                 # (BUG_0118). A setting of 0 disables the deadline.
                 age_days = self._candidate_age_days(cand_file)
-                expired = bool(CANDIDATE_MAX_PENDING_DAYS and age_days is not None
-                               and age_days >= CANDIDATE_MAX_PENDING_DAYS)
-                if cand_n < CANDIDATE_MIN_RATINGS and not expired:
+                # Live re-read of the gate constants (fall back to the module constant at CALL time,
+                # so pool-less unit tests that monkeypatch it still win): a UI change applies without
+                # a pool restart.
+                min_r = self._cand_setting('candidate_min_ratings', CANDIDATE_MIN_RATINGS)
+                max_pending_days = self._cand_setting('candidate_max_pending_days', CANDIDATE_MAX_PENDING_DAYS)
+                expired = bool(max_pending_days and age_days is not None
+                               and age_days >= max_pending_days)
+                if cand_n < min_r and not expired:
                     # logger.debug("[SKILLS] Candidate '%s' pending decision (%d/%d ratings)", name, cand_n,
                     #             CANDIDATE_MIN_RATINGS)
                     continue
@@ -3567,7 +3587,8 @@ class SkillManager:
                                     're-activate to allow promotion', name)
                         continue
                     parsed = parse_skill_file(cand_file)
-                    if cand_n < CANDIDATE_MIN_RATINGS:
+                    expiry_policy = self._cand_setting('candidate_expiry_policy', CANDIDATE_EXPIRY_POLICY)
+                    if cand_n < min_r:
                         losing = (cand_n > 0 and prod_n > 0 and avg_cand is not None
                                   and avg_cand < avg_prod)
                         if losing:
@@ -3576,15 +3597,15 @@ class SkillManager:
                                         'incumbent v%s (avg %s×%d vs %s×%d) — discarded',
                                         name, candidate_version, age_days or 0.0, prod_version,
                                         avg_cand, cand_n, avg_prod, prod_n)
-                        elif cand_n == 0 and CANDIDATE_EXPIRY_POLICY == 'discard':
+                        elif cand_n == 0 and expiry_policy == 'discard':
                             self._discard_candidate(name, prod_version, aged_out=True)
                             logger.info("[SKILLS] Candidate '%s' v%s aged out after %.1f days with 0/%d "
                                         'ratings — discarded (CANDIDATE_EXPIRY_POLICY=discard)',
-                                        name, candidate_version, age_days or 0.0, CANDIDATE_MIN_RATINGS)
+                                        name, candidate_version, age_days or 0.0, min_r)
                         else:
                             logger.info("[SKILLS] Candidate '%s' v%s aged out after %.1f days with %d/%d "
                                         'ratings — promoting the version that was already serving',
-                                        name, candidate_version, age_days or 0.0, cand_n, CANDIDATE_MIN_RATINGS)
+                                        name, candidate_version, age_days or 0.0, cand_n, min_r)
                             self._promote_candidate(name, cand_file, parsed, prod_version, aged_out=True)
                     elif avg_cand is None or avg_cand >= avg_prod:
                         self._promote_candidate(name, cand_file, parsed, prod_version)

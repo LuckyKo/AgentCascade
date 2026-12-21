@@ -16,6 +16,8 @@ from agent_cascade.constants import MAX_IMAGES_FOR_LLM_DEFAULT
 from agent_cascade.settings import (CI_MIN_EXECUTION_TIMEOUT, CI_MIN_STALE_CONTAINER_TTL, CI_MIN_WATCHDOG_TIMEOUT,
                                     CLI_AGENT_MIN_CHILDREN, CLI_AGENT_MIN_TIMEOUT,
                                     SKILL_ALWAYS_PROTECTED_DEFAULT, SKILL_SCORE_SETTINGS, clamp_skill_setting,
+                                    CANDIDATE_GATE_SETTINGS, clamp_candidate_setting,
+                                    normalize_candidate_expiry_policy,
                                     format_skill_always_protected)
 from agent_cascade.settings_registry import (
     EXPORT_IMPORT_ALLOWLIST, EXTRA_PERSIST_KEYS, LLM_CFG_KEYS, LLM_CFG_PERSIST_KEYS, POOL_SETTINGS_KEYS,
@@ -957,6 +959,34 @@ def _make_skill_score_handler(key: str):
 
 for _skill_score_key in SKILL_SCORE_SETTINGS:
     register_config_handler(_skill_score_key)(_make_skill_score_handler(_skill_score_key))
+
+
+# ── Candidate-promotion gate handlers ──────────────────────────────────────
+# The 3 numeric knobs are generated from settings.CANDIDATE_GATE_SETTINGS via
+# clamp_candidate_setting(), byte-identical to the api_server seed and the
+# config_persist restore path. candidate_expiry_policy is a STRING enum handled separately
+# (not numeric), modeled on skill_always_protected.
+def _make_candidate_handler(key: str):
+    """Build the config handler for one numeric candidate-gate setting from the clamp table."""
+    def _handler(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+        if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
+            agent_pool.llm_cfg[key] = clamp_candidate_setting(key, ui_cfg.get(key))
+    _handler.__name__ = f'_handle_{key}'
+    return _handler
+
+
+for _candidate_key in CANDIDATE_GATE_SETTINGS:
+    register_config_handler(_candidate_key)(_make_candidate_handler(_candidate_key))
+
+
+@register_config_handler('candidate_expiry_policy')
+def _handle_candidate_expiry_policy(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Policy for unrated candidates on expiry: 'promote' | 'discard'. STRING enum, not
+    numeric — normalized via normalize_candidate_expiry_policy() so any value outside
+    {promote, discard} falls back to the safe 'promote' default."""
+    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
+        agent_pool.llm_cfg['candidate_expiry_policy'] = normalize_candidate_expiry_policy(
+            ui_cfg.get('candidate_expiry_policy'))
 
 
 def _set_llm_cfg_int(ui_cfg: dict, agent_pool: Optional[Any], key: str, default: int) -> None:

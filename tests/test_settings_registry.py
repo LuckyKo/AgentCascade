@@ -194,7 +194,7 @@ _GOLDEN_CORE = {
     'default_load_skill_mode': 'AUTO',
     'auto_skill_enabled': False,
     'auto_skill_min_turns': 20,
-    'auto_skill_extra_turns': 25,
+    'auto_skill_extra_turns': 12,  # BUG_0677 lowered the code default 25 -> 12; golden tracks the settings default.
     'auto_skill_mode': 'basic',
     'skill_selector_mode': 'keyword',
     'telegram_bridge_enabled': False,
@@ -234,6 +234,13 @@ _GOLDEN_CORE = {
     'memory_hint_skill_suggestions': True,
     'memory_hint_skill_threshold': 0.0,
     'memory_hint_threshold': 0.0,
+    # Candidate-promotion gate (skill-UI-knobs) — env-derived like the skill_score_* family, so the
+    # defaults are pinned as plain literals (the golden test is subset-checked; these are emitted
+    # by the registry-driven snapshot and must match settings.py CANDIDATE_* defaults exactly).
+    'candidate_min_ratings': 5,
+    'candidate_eval_interval_seconds': 30.0,
+    'candidate_max_pending_days': 14.0,
+    'candidate_expiry_policy': 'promote',
     'skill_active_max_cap': 200,
     'skill_active_min_cap': 20,
     'skill_active_target_k': 1.0,
@@ -294,8 +301,8 @@ def test_stack_swap_keys_registry_coverage():
         _POOL_SETTINGS_KEY_COUNT,
     )
 
-    # Counts are pinned: pool is now 142 (log_index_prune_dead_files + log_index_max_db_mb for BUG_0470, + 2 skill-relevance keys for BUG_0469, + 2 context-warning band-dedup keys for BUG_0605, + self_compression_enabled for BUG_0631, + compression_kv_precheckpoint + compression_kv_precheckpoint_threshold), extra persist is 6 (auto_load_skills for BUG_0572).
-    assert _POOL_SETTINGS_KEY_COUNT == 142, 'pool key count must stay 142'
+    # Counts are pinned: pool is now 146 (log_index_prune_dead_files + log_index_max_db_mb for BUG_0470, + 2 skill-relevance keys for BUG_0469, + 2 context-warning band-dedup keys for BUG_0605, + self_compression_enabled for BUG_0631, + compression_kv_precheckpoint + compression_kv_precheckpoint_threshold, + 4 candidate-promotion gate keys for skill-UI-knobs), extra persist is 6 (auto_load_skills for BUG_0572).
+    assert _POOL_SETTINGS_KEY_COUNT == 146, 'pool key count must stay 146'
     assert _EXTRA_PERSIST_KEY_COUNT == 6, 'extra-persist key count must be 6 (auto_load_skills added for BUG_0572)'
 
     for key in ('enable_stack_swap', 'stack_restore_on_boot'):

@@ -265,6 +265,10 @@ const POOL_SETTINGS_MAP = [
   { id: '#setting-skill-score-nmin', prop: 'value', key: 'skill_score_nmin' },
   { id: '#setting-skill-fair-window-turns', prop: 'value', key: 'skill_fair_window_turns' },
   { id: '#setting-skill-max-evictions-per-pass', prop: 'value', key: 'skill_max_evictions_per_pass' },
+  { id: '#setting-candidate-min-ratings', prop: 'value', key: 'candidate_min_ratings' },
+  { id: '#setting-candidate-eval-interval-seconds', prop: 'value', key: 'candidate_eval_interval_seconds' },
+  { id: '#setting-candidate-max-pending-days', prop: 'value', key: 'candidate_max_pending_days' },
+  { id: '#setting-candidate-expiry-policy', prop: 'value', key: 'candidate_expiry_policy' },
   // Approval timeout settings
   { id: '#settingApprovalTimeoutEnabled', prop: 'checked', key: 'enable_approval_timeout' },
   { id: '#settingApprovalTimeoutSeconds', prop: 'value', key: 'approval_timeout_seconds' },
@@ -1780,6 +1784,10 @@ function saveSettings(sendToServer) {
   if ($('#setting-skill-score-nmin')) s['skill_score_nmin'] = $('#setting-skill-score-nmin').value;
   if ($('#setting-skill-fair-window-turns')) s['skill_fair_window_turns'] = $('#setting-skill-fair-window-turns').value;
   if ($('#setting-skill-max-evictions-per-pass')) s['skill_max_evictions_per_pass'] = $('#setting-skill-max-evictions-per-pass').value;
+  if ($('#setting-candidate-min-ratings')) s['candidate_min_ratings'] = $('#setting-candidate-min-ratings').value;
+  if ($('#setting-candidate-eval-interval-seconds')) s['candidate_eval_interval_seconds'] = $('#setting-candidate-eval-interval-seconds').value;
+  if ($('#setting-candidate-max-pending-days')) s['candidate_max_pending_days'] = $('#setting-candidate-max-pending-days').value;
+  if ($('#setting-candidate-expiry-policy')) s['candidate_expiry_policy'] = $('#setting-candidate-expiry-policy').value;
   // `vision_enabled` is server-backed (getGenerateCfg + POOL_SETTINGS_MAP) — no local write.
   // AFK is server-backed now — the server state (pool_settings afk_enabled/afk_message) is the
   // single source of truth; localStorage no longer holds afk-enabled/afk-message.
@@ -8107,6 +8115,10 @@ function getGenerateCfg() {
   if ($('#setting-skill-score-nmin')) { const _v = parseInt($('#setting-skill-score-nmin').value); cfg.skill_score_nmin = Number.isNaN(_v) ? 5 : Math.min(20, Math.max(1, _v)); }
   if ($('#setting-skill-fair-window-turns')) { const _v = parseInt($('#setting-skill-fair-window-turns').value); cfg.skill_fair_window_turns = Number.isNaN(_v) ? 50 : Math.min(1000, Math.max(0, _v)); }
   if ($('#setting-skill-max-evictions-per-pass')) { const _v = parseInt($('#setting-skill-max-evictions-per-pass').value); cfg.skill_max_evictions_per_pass = Number.isNaN(_v) ? 25 : Math.min(1000, Math.max(0, _v)); }
+  if ($('#setting-candidate-min-ratings')) { const _v = parseInt($('#setting-candidate-min-ratings').value); cfg.candidate_min_ratings = Number.isNaN(_v) ? 5 : Math.min(20, Math.max(1, _v)); }
+  if ($('#setting-candidate-eval-interval-seconds')) { const _v = parseFloat($('#setting-candidate-eval-interval-seconds').value); cfg.candidate_eval_interval_seconds = Number.isNaN(_v) ? 30 : Math.min(3600, Math.max(30, _v)); }
+  if ($('#setting-candidate-max-pending-days')) { const _v = parseFloat($('#setting-candidate-max-pending-days').value); cfg.candidate_max_pending_days = Number.isNaN(_v) ? 14 : Math.min(365, Math.max(0, _v)); }
+  if ($('#setting-candidate-expiry-policy')) { const _v = $('#setting-candidate-expiry-policy').value; cfg.candidate_expiry_policy = (_v === 'discard') ? 'discard' : 'promote'; }
 
   // Compression threshold settings (PoolSettings fields) — clamped to match saveSettings() validation
   if ($('#setting-compression-warning-threshold')) cfg.compression_warning_threshold = Math.min(99, Math.max(50, parseFloat($('#setting-compression-warning-threshold').value) || 90));
