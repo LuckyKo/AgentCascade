@@ -411,13 +411,13 @@ def test_rest_trigger_rejects_bad_effort(monkeypatch, tmp_path):
 
 
 def test_rest_jobs_gated_off_returns_501(monkeypatch, tmp_path):
-    """With swap disabled the park-path /api/jobs surfaces stay 501 (unsafe without swap),
-    but the read-only GET list is pool-only and still succeeds.
+    """Swap-independent job registry writes succeed with swap off; only park-path firing 501s.
 
-    GET /api/jobs only lists job definitions — it parks and swaps nothing — so, like the
-    schedule CRUD family, it gates only on a live pool and works with swap off (this is
-    the panel's job_id dropdown). The park-path POST upsert, and triggering a non-built-in
-    job, still answer 501 without swap.
+    Defining a job swaps nothing — a job definition is just a registry record — so
+    POST /api/jobs (upsert) and GET /api/jobs (a read-only list) gate only on a live
+    pool and work with ENABLE_STACK_SWAP off (the panel names new jobs through this
+    route, then attaches a schedule). Only *firing* a non-built-in park-path job swaps
+    the live stack, so POST /api/jobs/trigger still answers 501 without swap.
     """
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', False)
     reg = _registry(tmp_path, ('quick',))
@@ -426,7 +426,10 @@ def test_rest_jobs_gated_off_returns_501(monkeypatch, tmp_path):
     r = client.get('/api/jobs')
     assert r.status_code == 200, r.text
     assert 'quick' in r.json(), r.text
-    assert client.post('/api/jobs', json={'job_id': 'x'}).status_code == 501
+    # Upsert is pool-only: a new job stores and reads back with swap off.
+    assert client.post('/api/jobs', json={'job_id': 'x'}).status_code == 200
+    assert 'x' in client.get('/api/jobs').json()
+    # Firing a park-path job is still swap-gated.
     assert client.post('/api/jobs/trigger', json={'job_id': 'parked'}).status_code == 501
 
 

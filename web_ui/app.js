@@ -5352,8 +5352,9 @@ async function onMcpToggleChange(checkbox, enabled) {
 // It PERSISTS schedules only: saving an enabled one makes the server run the scheduler
 // (no ENABLE_JOB_SCHEDULER needed), and removing or disabling the last enabled one stops
 // it; the flag only force-starts it when no schedules exist. Nothing here edits that flag.
-// It talks to exactly three routes: GET /api/jobs,
-// GET/POST /api/jobs/schedule, DELETE /api/jobs/schedule/{id}.
+// It talks to exactly these routes: GET /api/jobs, POST /api/jobs (ensure-create for a
+// free-text id absent from the enabled list), GET/POST /api/jobs/schedule, DELETE
+// /api/jobs/schedule/{id}.
 //
 // POST /api/jobs/schedule is a FULL REPLACEMENT — there is no merge and no GET-by-id.
 // Every write therefore resends a copy of the fetched row spread with the edited fields,
@@ -5394,7 +5395,7 @@ function _schedBuildToggleBody(jobId, base, enabled) {
  * @returns {{error:string}|{job_id:string, schedule:object}}
  */
 function _schedValidateAndBuild(jobId, base, values) {
-  if (!jobId) return { error: 'Select a job first' };
+  if (!jobId) return { error: 'Enter a job_id first' };
   const type = values.type;
   if (SCHEDULE_TYPES.indexOf(type) === -1) return { error: 'Unknown schedule type: ' + type };
 
@@ -5558,36 +5559,28 @@ function _schedReadFormValues() {
   };
 }
 
-// Populate the job_id <select> from GET /api/jobs, enabled jobs only — POST /schedule
-// 404s on a disabled job, so offering one would only produce errors. While editing, the
-// edited id is re-added and the select disabled: job_id is the record key and immutable.
+// Fill the job_id <datalist> suggestions from GET /api/jobs, enabled jobs only — POST
+// /schedule 404s on a disabled job, so offering one would only produce errors. The input is
+// free-text, so a user-typed id absent from the list is allowed (saveScheduledJob creates it
+// first). While editing, job_id is the immutable record key: show it and lock the input readonly.
 function _schedPopulateJobSelect() {
-  const sel = document.getElementById('sched-job-select');
-  if (!sel) return;
+  const input = document.getElementById('sched-job-select');
+  if (!input) return;
+  const list = document.getElementById('sched-job-datalist');
   const keep = _schedEditing ? _schedEditing.jobId : null;
   const ids = _schedJobIds.slice();
   if (keep && ids.indexOf(keep) === -1) ids.unshift(keep);
 
-  sel.innerHTML = '';
-  if (!ids.length) {
-    const opt = document.createElement('option');
-    opt.value = '';
-    opt.textContent = '(no enabled jobs)';
-    sel.appendChild(opt);
+  if (list) {
+    list.innerHTML = '';
+    for (const jid of ids) {
+      const opt = document.createElement('option');
+      opt.value = jid;
+      list.appendChild(opt);
+    }
   }
-  for (const jid of ids) {
-    const opt = document.createElement('option');
-    opt.value = jid;
-    opt.textContent = jid;
-    sel.appendChild(opt);
-  }
-  if (keep) {
-    sel.value = keep;
-    sel.disabled = true;
-  } else {
-    sel.disabled = false;
-    sel.value = '';
-  }
+  input.value = keep || '';
+  input.readOnly = !!keep;
 }
 
 // Create-mode preselection: orchestrator when the live list has it, else the first listed
@@ -5676,8 +5669,8 @@ async function saveScheduledJob() {
   if (_schedFetchInFlight) return;
 
   const editing = _schedEditing;
-  const sel = document.getElementById('sched-job-select');
-  const jobId = editing ? editing.jobId : ((sel && sel.value) || '');
+  const input = document.getElementById('sched-job-select');
+  const jobId = editing ? editing.jobId : ((input && input.value) || '').trim();
   const base = editing ? editing.schedule : null;
   const built = _schedValidateAndBuild(jobId, base, _schedReadFormValues());
   if (built.error) {
@@ -5689,6 +5682,31 @@ async function saveScheduledJob() {
   _schedSetControlsEnabled(false);
   let ok = false;
   try {
+    // job_id is free-text now: POST /schedule 404s on an unknown/disabled job, so a brand-new
+    // name must exist as an enabled job first. Ensure it (minimal def — _normalize_job_def fills
+    // prompt_template '{payload}', effort/agent_class defaults) before writing the schedule; if
+    // that write fails, surface its message and abort without touching any schedule. A known
+    // enabled id, or an edit (id already exists), skips the write — no redundant job POST.
+    // Edge: a typed id that matches a pre-existing DISABLED job is not in the enabled-only
+    // _schedJobIds, so it takes this path and the full-replacement upsert re-enables it and
+    // resets its other fields to defaults. Intentional — there is no disabled-job writer in the
+    // UI, so the only way to name such an id is to want a fresh enabled job of that name.
+    if (!editing && _schedJobIds.indexOf(jobId) === -1) {
+      const jobRes = await fetch('/api/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job_id: jobId, enabled: true }),
+      });
+      let jobData = {};
+      try { jobData = await jobRes.json(); } catch (e) { /* non-JSON error body */ }
+      if (!jobRes.ok) {
+        // Backend is authoritative (bad agent_class / upsert fault) — surface and stop.
+        _schedSetStatus('✕ ' + (jobData.message || jobData.error
+          || ('Could not create job (' + jobRes.status + ')')), 'error');
+        return;  // finally still clears the guard and re-enables controls
+      }
+    }
+
     const res = await fetch('/api/jobs/schedule', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -6015,12 +6033,19 @@ function initScheduledJobsTab() {
   editor.className = 'sched-editor';
   editor.id = 'sched-editor';
 
-  // job_id — locked while editing an existing schedule (it is the record key).
+  // job_id — free-text: name any job (existing or brand-new). A <datalist> suggests the
+  // registered ids; an id not in the list is created on save. Readonly while editing, since
+  // job_id is the record key and immutable.
   const jobIdWrap = _schedFieldWrap('job_id', 'sched-job-select');
-  const jobSelect = document.createElement('select');
-  jobSelect.id = 'sched-job-select';
-  jobSelect.className = 'sched-input';
-  jobIdWrap.appendChild(jobSelect);
+  const jobInput = document.createElement('input');
+  jobInput.type = 'text';
+  jobInput.id = 'sched-job-select';   // id unchanged so read/save paths keep working
+  jobInput.className = 'sched-input';
+  jobInput.setAttribute('list', 'sched-job-datalist');
+  jobIdWrap.appendChild(jobInput);
+  const jobDatalist = document.createElement('datalist');
+  jobDatalist.id = 'sched-job-datalist';
+  jobIdWrap.appendChild(jobDatalist);
   editor.appendChild(jobIdWrap);
 
   // enabled — defaults to true on create.

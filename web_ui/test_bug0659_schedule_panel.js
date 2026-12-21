@@ -76,7 +76,7 @@ function buildToggleBody(jobId, base, enabled) {
 
 /** Faithful mirror of _schedValidateAndBuild() — presence/format checks only. */
 function validateAndBuild(jobId, base, values) {
-  if (!jobId) return { error: 'Select a job first' };
+  if (!jobId) return { error: 'Enter a job_id first' };
   const type = values.type;
   if (SCHEDULE_TYPES.indexOf(type) === -1) return { error: 'Unknown schedule type: ' + type };
 
@@ -124,6 +124,32 @@ function validateAndBuild(jobId, base, values) {
   }
 
   return buildScheduleBody(jobId, base, fields);
+}
+
+/**
+ * Faithful mirror of saveScheduledJob()'s two-step job-ensure branch: a free-text job_id not
+ * in the enabled id list must be created (POST /api/jobs) BEFORE the schedule POST, and a failed
+ * create must abort without posting the schedule. `fetchImpl` is a SYNCHRONOUS stub so the call
+ * order and abort behavior are asserted deterministically in the synchronous test script (this
+ * CommonJS file reports/exits at EOF; async microtasks would race past it). The async version in
+ * app.js differs only by `await`, which does not change branch order. Mirrors:
+ *   `if (!editing && _schedJobIds.indexOf(jobId) === -1) { ... if (!jobRes.ok) return; }`.
+ * Returns { calls:[{url,ok}], saved, aborted }.
+ */
+function saveTwoStep({ editing, jobId, knownIds, fetchImpl }) {
+  const calls = [];
+  try {
+    if (!editing && knownIds.indexOf(jobId) === -1) {
+      const jobRes = fetchImpl('/api/jobs', { body: JSON.stringify({ job_id: jobId, enabled: true }) });
+      calls.push({ url: '/api/jobs', ok: jobRes.ok });
+      if (!jobRes.ok) return { calls, saved: false, aborted: true };
+    }
+    const res = fetchImpl('/api/jobs/schedule', {});
+    calls.push({ url: '/api/jobs/schedule', ok: res.ok });
+    return { calls, saved: res.ok, aborted: false };
+  } catch (e) {
+    return { calls, saved: false, aborted: false, error: e.message };
+  }
 }
 
 // Faithful mirrors of the display formatters.
@@ -516,6 +542,53 @@ const keys = (o) => Object.keys(o).sort().join(',');
   check('read form includes agent_class', _src.includes("agent_class: val('sched-agent', 'value') || ''"));
 }
 
+// ── 7c. free-text job_id: two-step ensure-before-schedule save ────────────────
+// job_id is now free-text (input + <datalist>), so a brand-new name must be created via
+// POST /api/jobs before POST /api/jobs/schedule (the schedule route 404s on an unknown job).
+// A known enabled id skips the redundant create; a failed create must abort (no schedule POST).
+{
+  const known = ['quick', 'orchestrator'];
+  // Unknown id → create first, then schedule (create precedes schedule in the call order).
+  const mk = (jobOk, schedOk) => ({
+    '/api/jobs': { ok: jobOk }, '/api/jobs/schedule': { ok: schedOk },
+  });
+  let callsMade = 0;
+  const route = (table) => (url) => { callsMade++; return table[url]; };
+
+  // Case A: unknown id, both succeed → /api/jobs BEFORE /api/jobs/schedule.
+  callsMade = 0;
+  const a = saveTwoStep({ editing: false, jobId: 'nightly', knownIds: known, fetchImpl: route(mk(true, true)) });
+  check('unknown job_id triggers a job-ensure POST',
+    a.calls.some((c) => c.url === '/api/jobs'));
+  check('job-ensure POST precedes the schedule POST',
+    a.calls[0].url === '/api/jobs' && a.calls[1].url === '/api/jobs/schedule');
+  check('both steps ok → saved', a.saved === true && a.aborted === false);
+
+  // Case B: known id → no create, straight to schedule.
+  callsMade = 0;
+  const b = saveTwoStep({ editing: false, jobId: 'quick', knownIds: known, fetchImpl: route(mk(true, true)) });
+  check('known enabled job_id skips the redundant job-ensure POST',
+    b.calls.length === 1 && b.calls[0].url === '/api/jobs/schedule');
+  check('known id saves without a job POST', b.saved === true);
+
+  // Case C: create fails → abort, schedule NEVER posted.
+  const c = saveTwoStep({ editing: false, jobId: 'badname', knownIds: known, fetchImpl: route(mk(false, true)) });
+  check('failed job-ensure aborts before the schedule POST',
+    c.aborted === true && c.saved === false && !c.calls.some((x) => x.url === '/api/jobs/schedule'));
+  check('abort path made exactly one call (the failed create)', c.calls.length === 1);
+
+  // Case D: editing (id already exists) → never creates, even for an id absent from the list.
+  const d = saveTwoStep({ editing: true, jobId: 'legacy', knownIds: known, fetchImpl: route(mk(true, true)) });
+  check('edit mode never POSTs /api/jobs (id is the existing record key)',
+    !d.calls.some((x) => x.url === '/api/jobs') && d.calls[0].url === '/api/jobs/schedule');
+
+  // Counterfactual probe: re-introducing the removed "always create" would fire both POSTs for
+  // the known id (Case B) — confirm the predicate is what suppresses it, not a stub accident.
+  const always = saveTwoStep({ editing: false, jobId: 'quick', knownIds: [], fetchImpl: route(mk(true, true)) });
+  check('an id absent from the known list DOES trigger the ensure (predicate sensitivity)',
+    always.calls[0].url === '/api/jobs');
+}
+
 // ── 8. Wiring / drift guard (pins the real app.js + index.html) ─────────────────
 {
   const fs = require('fs');
@@ -645,14 +718,45 @@ const keys = (o) => Object.keys(o).sort().join(',');
   check('delete shows the backend message on 404/500',
     del.includes("const msg = data.message || data.error || ('Delete failed (' + res.status + ')');"));
 
-  // 8k. Job selector: populated from GET /api/jobs, disabled jobs filtered out, and a
-  //     501/failure degrades to an inline message instead of throwing.
+  // 8k. Job-id list source (feeds the <datalist> suggestions): populated from GET /api/jobs,
+  //     disabled jobs filtered out, and a 501/failure degrades to an inline message instead of
+  //     throwing. (The id control itself is now free-text — see 8k-bis.)
   const rBody = bodyOf('refreshScheduledJobsPanel');
-  check('job selector source is GET /api/jobs', rBody.includes("await fetch('/api/jobs')"));
-  check('selector filters out disabled jobs (POST would 404 on them)',
+  check('job-id list source is GET /api/jobs', rBody.includes("await fetch('/api/jobs')"));
+  check('job-id list filters out disabled jobs (POST /schedule would 404 on them)',
     rBody.includes("_schedJobIds = Object.keys(jobs).filter((jid) => jobs[jid] && jobs[jid].enabled !== false);"));
-  check('/api/jobs failure leaves the selector empty without throwing',
+  check('/api/jobs failure leaves the job-id list empty without throwing',
     /_schedJobIds = \[\];/.test(rBody) && /catch \(e\)/.test(rBody));
+
+  // 8k-bis. job_id is free-text (input + <datalist>), not a <select>. These pin the markup,
+  //        the repurposed populate, edit-mode readonly, and the two-step ensure ordering.
+  check("job_id control is a free-text <input id='sched-job-select'> (not a select)",
+    src.includes("jobInput.type = 'text'")
+      && src.includes("jobInput.id = 'sched-job-select'")
+      && !/const jobSelect = document\.createElement\('select'\)/.test(src));
+  check('the input is linked to <datalist id=sched-job-datalist> for suggestions',
+    src.includes("jobInput.setAttribute('list', 'sched-job-datalist')")
+      && src.includes("document.createElement('datalist')")
+      && src.includes("jobDatalist.id = 'sched-job-datalist'"));
+  const pBody = bodyOf('_schedPopulateJobSelect');
+  check('_schedPopulateJobSelect() fills the datalist (no longer a select)',
+    pBody.includes("document.getElementById('sched-job-datalist')")
+      && pBody.includes("list.innerHTML = ''")
+      && !pBody.includes('opt.textContent')          // options carry only a value for a datalist
+      && !pBody.includes('(no enabled jobs)'));      // free-text needs no "(none)" sentinel
+  check('_schedPopulateJobSelect() locks the id readonly while editing (immutable key)',
+    pBody.includes('input.value = keep || \'\'' ) && pBody.includes('input.readOnly = !!keep'));
+  const ensureAt = sv.indexOf("fetch('/api/jobs',");
+  const schedAt = sv.indexOf("fetch('/api/jobs/schedule',");
+  const abortAt = sv.indexOf('if (!jobRes.ok)');
+  check('save creates an unknown job via POST /api/jobs before the schedule POST',
+    ensureAt > 0 && schedAt > ensureAt);
+  check('ensure is gated to create mode + an id absent from the enabled list',
+    sv.includes("if (!editing && _schedJobIds.indexOf(jobId) === -1)"));
+  check('ensure POST carries the minimal {job_id, enabled: true} def',
+    sv.includes('body: JSON.stringify({ job_id: jobId, enabled: true }),'));
+  check('a failed ensure aborts (returns) BEFORE any schedule POST',
+    abortAt > 0 && abortAt < schedAt && sv.slice(abortAt, schedAt).includes('return;'));
 
   // 8l. Scope invariant: the panel may only touch the three documented routes. It must
   //     never gain a scheduler-start control (ENABLE_JOB_SCHEDULER is boot-only).
