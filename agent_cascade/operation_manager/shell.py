@@ -210,7 +210,7 @@ class ShellMixin:
     # Dangerous arguments per git subcommand
     _DANGEROUS_GIT_ARGS: dict[str, set[str]] = {
         'stash': {'drop', 'pop', 'apply', 'clear'},
-        'branch': {'-d', '-D', '-m', '-M', '-r', '--delete', '--move', '--set-upstream-to'},
+        'branch': {'-d', '-D', '-m', '-M', '--delete', '--move', '--set-upstream-to', '--unset-upstream'},
         'tag': {'-d', '-D', '--delete', '-f', '-F', '-a', '-s'},
         'remote': {'set-url', 'add', 'rm', 'rename', 'set-branches', 'set-head'},
         'config': {'--set', '--add', '--unset', '--unset-all', '-e', '--list-all'},

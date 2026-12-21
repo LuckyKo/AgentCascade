@@ -122,6 +122,15 @@ def test_safe_commands():
         # BUG_0672 control: flag-after-flag where --format consumes its value —
         # still pure listing, no trailing positional → stays auto-approved.
         "git branch --list --format '%(refname)'",
+        # BUG_0673: `git branch -r`/`--remotes` is a READ-ONLY remote-listing flag,
+        # misfiled in _DANGEROUS_GIT_ARGS['branch']. Once BUG_0670 widened the deny
+        # scan to all argv, any listing carrying `-r` further along false-demoted.
+        # Removing '-r' restores them (fingerprint-verified read-only). The bare
+        # `git branch -r` is NOT here — it fails the BUG_0669 read-only peek and
+        # stays in the unsafe battery (see below).
+        'git branch -a -r',
+        'git branch --list -r',
+        'git branch --all -r',
         'git tag --list',
         'git tag -n',
         'git tag -v v1.0',
@@ -586,6 +595,23 @@ def test_unsafe_commands():
         # `committerdate`, so the `i += 2` skip must leave `newfeat` unswallowed →
         # still a trailing positional → must prompt.
         'git branch --list --sort committerdate newfeat',
+
+        # ── BUG_0674: read-only first token + mutating --unset-upstream later ──
+        # `--unset-upstream` is a mutating branch action (rewrites the upstream-
+        # tracking entry in .git/config) but was absent from
+        # _DANGEROUS_GIT_ARGS['branch'], so behind a legitimate read-only listing
+        # flag it auto-approved and really removed the tracking config (fingerprint-
+        # verified MUTATES rc=0). Adding it to the deny set lets the all-argv scan
+        # (BUG_0670) catch it at any position. The bare form was already demoted by
+        # the BUG_0669 read-only peek; kept here as a regression lock.
+        'git branch --all --unset-upstream',
+        'git branch --list --unset-upstream',
+        'git branch --unset-upstream',
+        # BUG_0673 regression lock: `-r` was just removed from the branch deny set
+        # (it is read-only), so `git branch -a -r` etc. now auto-approve — but the
+        # BARE `git branch -r` must still prompt because `-r` is not in the BUG_0669
+        # read-only peek set, so the peek demotes it before the deny scan runs.
+        'git branch -r',
 
         # ── find with case variations ──
         "find . -name '*.tmp' -EXEC rm {} \\;",
