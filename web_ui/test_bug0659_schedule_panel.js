@@ -117,7 +117,7 @@ function validateAndBuild(jobId, base, values) {
     try {
       fields.payload = JSON.parse(payloadRaw);
     } catch (e) {
-      return { error: 'Invalid payload JSON: ' + e.message };
+      fields.payload = payloadRaw;
     }
   } else {
     fields.payload = '';
@@ -160,11 +160,13 @@ function fmtEpoch(v) {
   return Number.isFinite(ms) ? new Date(ms).toLocaleString() : '—';
 }
 /**
- * Faithful mirror of the _schedFillForm payload gate. Any non-null payload must round-trip:
- * the textarea holds JSON text, so a scalar like 'hello' becomes '"hello"' and parses back.
+ * Faithful mirror of the _schedFillForm payload gate. Strings round-trip RAW (the save path
+ * now accepts plain text, so stringifying would store the quoted form); non-string non-null
+ * payloads are pretty-printed as JSON and re-parse to themselves; null/absent → ''.
  */
 function fillPayloadValue(base) {
-  return base.payload == null ? '' : JSON.stringify(base.payload, null, 2);
+  return base.payload == null ? ''
+    : (typeof base.payload === 'string' ? base.payload : JSON.stringify(base.payload, null, 2));
 }
 function fmtNextFire(sch) {
   if (!sch || !('next_fire_at' in sch) || sch.next_fire_at === undefined) return '—';
@@ -480,6 +482,51 @@ const keys = (o) => Object.keys(o).sort().join(',');
   check('stored effort survives prefill → save', re.schedule.effort === 'high');
 }
 
+// ── 7b2. payload plain-text acceptance (box previously rejected non-JSON) ───────────
+// The backend renders a string payload verbatim via the default {payload} template, so a
+// plain message like `say moo` is a legitimate payload — the UI must not require JSON.
+{
+  const V = (payload) => ({
+    type: 'interval', enabled: true, interval_seconds: '60',
+    run_at: '', cron: '', effort: '', payload,
+  });
+
+  // Plain text that is not valid JSON is stored as the raw trimmed string (no error).
+  const plain = validateAndBuild('quick', null, V('say moo'));
+  check('plain text payload has no error', !plain.error);
+  check('plain text stored as raw string', plain.schedule.payload === 'say moo');
+  check('plain text payload is a string, not an object', typeof plain.schedule.payload === 'string');
+
+  // Surrounding whitespace is trimmed; internal text is preserved verbatim.
+  const padded = validateAndBuild('quick', null, V('  say  moo  '));
+  check('plain text trimmed at edges only', padded.schedule.payload === 'say  moo');
+
+  // A valid JSON object still parses to an object (unchanged behavior).
+  const obj = validateAndBuild('quick', null, V('{"message":"ping"}'));
+  check('JSON object still parses to an object',
+    typeof obj.schedule.payload === 'object' && obj.schedule.payload.message === 'ping');
+
+  // A quoted JSON scalar parses to a string; a bare JSON scalar parses to a number.
+  const quoted = validateAndBuild('quick', null, V('"42"'));
+  check('quoted JSON scalar parses to string', quoted.schedule.payload === '42');
+  const bare = validateAndBuild('quick', null, V('42'));
+  check('bare JSON scalar parses to number', bare.schedule.payload === 42);
+
+  // Whitespace-only box → the empty-delete sentinel omits the key entirely (unchanged).
+  const empty = validateAndBuild('quick', null, V('   '));
+  check('whitespace-only payload omitted by sentinel', !('payload' in empty.schedule));
+
+  // Edit round-trip: a stored string payload prefills RAW (no quotes) and re-validates to
+  // the exact same string (fillPayloadValue mirrors the production prefill gate).
+  const stored = { type: 'interval', interval_seconds: 60, enabled: true, payload: 'say moo' };
+  check('string payload prefills raw (not JSON.stringify)', fillPayloadValue(stored) === 'say moo');
+  const rt = validateAndBuild('nightly', stored, {
+    type: 'interval', enabled: true, interval_seconds: '7200',
+    run_at: '', cron: '', effort: '', payload: fillPayloadValue(stored),
+  });
+  check('string payload edit round-trips identically', !rt.error && rt.schedule.payload === 'say moo');
+}
+
 // ── 7b. agent_class (soul selector): default, validation, edit round-trip ──────
 {
   const V = (o) => Object.assign({ type: 'interval', interval_seconds: 60, enabled: true, effort: '', payload: '' }, o);
@@ -665,9 +712,13 @@ const keys = (o) => Object.keys(o).sort().join(',');
   check('_schedEpochToLocalInput() tolerates an ISO-string run_at (backend accepts both)',
     fBody.includes('const ms = Number.isFinite(num) ? num * 1000 : Date.parse(v);'));
   // The round trip lives across two functions: the prefill gate decides what the box shows,
-  // and an empty box means DELETE. Pin the gate so a future "objects only" tweak fails here.
-  check("_schedFillForm round-trips any non-null payload (no silent scalar wipe)",
-    src.includes("set('sched-payload', 'value', base.payload == null ? '' : JSON.stringify(base.payload, null, 2));"));
+  // and an empty box means DELETE. Pin the gate inside _schedFillForm's own body so a future
+  // "objects only" or "always JSON.stringify" tweak (which would quote plain-text payloads) fails.
+  const fillFormBody = bodyOf('_schedFillForm');
+  check('_schedFillForm() exists', fillFormBody.length > 0);
+  check("_schedFillForm shows string payloads raw, JSON.stringify's the rest (no quoted wipe)",
+    fillFormBody.includes("base.payload == null ? ''")
+    && fillFormBody.includes("typeof base.payload === 'string' ? base.payload : JSON.stringify(base.payload, null, 2)"));
   check('_schedFmtEpoch resolves epoch numbers OR ISO strings',
     bodyOf('_schedFmtEpoch').includes('const ms = Number.isFinite(num) ? num * 1000 : Date.parse(v);'));
   check('validator enforces interval_seconds > 0',

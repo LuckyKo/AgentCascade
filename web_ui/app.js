@@ -5443,10 +5443,14 @@ function _schedValidateAndBuild(jobId, base, values) {
 
   const payloadRaw = String(values.payload || '').trim();
   if (payloadRaw) {
+    // Payload is deliberately permissive: parse as JSON when possible (object/array/scalar),
+    // otherwise fall back to the raw trimmed text as a plain-string payload. The backend
+    // renders a string payload verbatim (template.format(payload=payload)), so plain text
+    // like `say moo` is a first-class payload — not a validation error.
     try {
       fields.payload = JSON.parse(payloadRaw);
     } catch (e) {
-      return { error: 'Invalid payload JSON: ' + e.message };
+      fields.payload = payloadRaw;
     }
   } else {
     fields.payload = '';
@@ -5632,11 +5636,16 @@ function _schedFillForm() {
   set('sched-runat', 'value', _schedEpochToLocalInput(base.run_at));
   set('sched-cron', 'value', base.cron || '');
   set('sched-effort', 'value', base.effort || '');
-  // Round-trip ANY non-null payload: the box accepts arbitrary JSON and scalar payloads are
-  // legitimate (the backend renders a non-dict payload directly as the prompt). An
-  // object-only gate blanks the box for scalars, and the save path's empty-delete rule
-  // (_schedValidateAndBuild → _schedBuildScheduleBody) would then silently delete them.
-  set('sched-payload', 'value', base.payload == null ? '' : JSON.stringify(base.payload, null, 2));
+  // Round-trip ANY non-null payload. Strings are shown RAW (JSON.stringify would wrap them in
+  // quotes the user never typed, and the plain-text save path would then store the quoted form);
+  // objects/arrays/numbers/booleans are pretty-printed as JSON so they re-parse to themselves on
+  // save. null/absent → '' (empty box means delete via the empty-delete sentinel).
+  // Known, accepted non-round-trip: a stored payload that is a string whose TEXT is itself
+  // valid JSON (e.g. "42", "true", "null") prefills raw and re-parses to the non-string scalar
+  // on save — a pathological create ("42" quoted → string '42') that is cosmetic downstream
+  // (`{payload}` renders 42/'42'/'null' identically, and a 'null' payload is treated as empty).
+  set('sched-payload', 'value', base.payload == null ? ''
+    : (typeof base.payload === 'string' ? base.payload : JSON.stringify(base.payload, null, 2)));
   _schedApplyTypeVisibility();
   _schedPopulateJobSelect();
   _schedPopulateAgentSelect();
@@ -6139,13 +6148,13 @@ function initScheduledJobsTab() {
   agentWrap.appendChild(agentSelect);
   editor.appendChild(agentWrap);
 
-  // payload — optional JSON object handed to the job.
-  const payloadWrap = _schedFieldWrap('payload (optional JSON)', 'sched-payload');
+  // payload — optional, plain text or JSON, handed to the job.
+  const payloadWrap = _schedFieldWrap('payload (plain text or JSON)', 'sched-payload');
   payloadWrap.className = 'sched-field sched-field-wide';
   const payloadInput = document.createElement('textarea');
   payloadInput.id = 'sched-payload';
   payloadInput.rows = 4;
-  payloadInput.setAttribute('placeholder', '{"message": "..."}');
+  payloadInput.setAttribute('placeholder', 'say moo  — or JSON: {"message": "…"}');
   payloadWrap.appendChild(payloadInput);
   editor.appendChild(payloadWrap);
 
