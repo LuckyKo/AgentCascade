@@ -533,3 +533,88 @@ def test_normalize_new_schedule_bad_interval_returns_none():
 
 def test_normalize_new_schedule_past_once_returns_none():
     assert js.normalize_new_schedule({'type': 'once', 'run_at': time.time() - 3600}, now=time.time()) is None
+
+
+# ---------------------------------------------------------------------------
+# should_start_scheduler — boot predicate (flag force-start OR jobs imply it)
+# ---------------------------------------------------------------------------
+
+
+def test_should_start_flag_on_no_jobs_starts(pool):
+    """Force-flag with an empty store still starts (flag = force-start-with-zero-jobs)."""
+    assert pool._job_schedule_store.all() == {}
+    assert js.should_start_scheduler(pool, True) is True
+
+
+def test_should_start_flag_off_enabled_job_starts(pool):
+    """With the flag off, a saved enabled schedule still implies a running scheduler."""
+    pool._job_schedule_store.upsert('a', {'type': 'interval', 'interval_seconds': 3600,
+                                          'next_fire_at': time.time() + 3600})
+    assert js.should_start_scheduler(pool, False) is True
+
+
+def test_should_start_flag_off_disabled_only_does_not(pool):
+    """A single explicitly-disabled schedule does not imply a scheduler."""
+    pool._job_schedule_store.upsert('a', {'type': 'interval', 'interval_seconds': 3600,
+                                          'enabled': False, 'next_fire_at': time.time() + 3600})
+    assert js.should_start_scheduler(pool, False) is False
+
+
+def test_should_start_empty_store_flag_off_does_not(pool):
+    """Nothing saved and the flag off: inert, no scheduler."""
+    assert js.should_start_scheduler(pool, False) is False
+
+
+def test_should_start_mixed_store_starts_for_the_enabled_one(pool):
+    """One enabled among disabled ones is enough to imply a running scheduler."""
+    store = pool._job_schedule_store
+    store.upsert('off', {'type': 'once', 'run_at': time.time() - 10, 'enabled': False})
+    store.upsert('on', {'type': 'interval', 'interval_seconds': 60,
+                        'next_fire_at': time.time() + 60})
+    assert js.should_start_scheduler(pool, False) is True
+
+
+def test_has_enabled_schedules_treats_blank_dict_as_off(pool):
+    """An empty schedule dict mirrors _tick_once's `not sch` skip and never counts."""
+    pool._job_schedule_store.upsert('blank', {})
+    assert js._has_enabled_schedules(pool) is False
+    assert js.should_start_scheduler(pool, False) is False
+
+
+# ---------------------------------------------------------------------------
+# start()/stop() lifecycle — a stopped scheduler must re-arm
+# ---------------------------------------------------------------------------
+
+def test_start_rearms_after_stop_and_resumes_ticking(pool):
+    """stop() then start() must resume ticking (a dead Thread cannot restart).
+
+    Drives the REAL daemon thread with ``_tick_once`` stubbed to a counter, so no
+    schedule or SOLO run is exercised. This guards the re-arm fix: with the old
+    ``start()`` (``if self._started: return``) the second ``start()`` would no-op
+    against the dead thread and ``ticks`` would never climb past its post-stop
+    value.
+    """
+    ticks = []
+    sched = js.JobScheduler(pool, tick=0.02)
+    sched._tick_once = lambda: ticks.append(time.monotonic())
+
+    def _wait_for(n, deadline=3.0):
+        end = time.monotonic() + deadline
+        while time.monotonic() < end and len(ticks) < n:
+            time.sleep(0.01)
+        return len(ticks)
+
+    try:
+        sched.start()
+        assert _wait_for(2) >= 2, 'first start never ticked'
+        sched.stop()
+        assert not sched._thread.is_alive(), 'thread still alive after stop()'
+        after_stop = len(ticks)
+        time.sleep(0.08)                      # ~4 tick periods: a zombie would land
+        assert len(ticks) == after_stop, 'kept ticking after stop()'
+
+        sched.start()                         # the re-arm path
+        assert _wait_for(after_stop + 2), 'start() after stop() did not resume ticking'
+        assert sched._thread.is_alive(), 're-armed scheduler did not come back alive'
+    finally:
+        sched.stop()

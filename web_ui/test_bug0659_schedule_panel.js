@@ -582,9 +582,11 @@ const keys = (o) => Object.keys(o).sort().join(',');
   check('no settings or state access to ENABLE_JOB_SCHEDULER',
     !/settings\.ENABLE_JOB_SCHEDULER|state\.ENABLE_JOB_SCHEDULER/.test(src));
 
-  // 8m. The static banner is present and says the panel never starts the scheduler.
-  check('banner states the ENABLE_JOB_SCHEDULER opt-in and never-starts guarantee',
-    /banner\.innerHTML = 'Schedules are stored here[\s\S]*?This panel never starts the scheduler\.'/.test(src));
+  // 8m. The static banner reflects the jobs-imply-scheduler contract: saving an enabled
+  // schedule runs the scheduler, the last enabled one going stops it, and the panel itself
+  // exposes no start/stop control.
+  check('banner states the jobs-imply-scheduler contract and no-start/stop-control guarantee',
+    /banner\.innerHTML = 'Schedules are stored here[\s\S]*?Saving an enabled schedule keeps the scheduler running[\s\S]*?This panel has no start\/stop control of its own\./.test(src));
 
   // 8n. Renderers must not interpolate raw values that can be undefined (M2 regression).
   const renderBody = bodyOf('renderScheduledJobsList');

@@ -695,8 +695,9 @@ let _mcpStatusCache = [];
 
 // ─── Scheduled Jobs Tab State ───────────────────────────────────────────
 // Static UI tab — job schedule CRUD via /api/jobs/schedule. Persisting schedules is all
-// it does; the scheduler engine applies them only when the server was started with
-// ENABLE_JOB_SCHEDULER=true, and this panel never starts, stops, or edits that flag.
+// it does: saving an enabled schedule makes the server run the scheduler (no boot flag
+// needed), and removing or disabling the last enabled one stops it. ENABLE_JOB_SCHEDULER
+// only force-starts the scheduler when no schedules exist; this panel never edits that flag.
 const SCHEDULED_JOBS_TAB_NAME = 'scheduled-jobs';
 // Single clobber guard shared by list refresh, save, delete and enable/disable so no
 // action can fire while a fetch is in flight (mirrors _mcpConfigFetchInFlight).
@@ -5344,9 +5345,10 @@ async function onMcpToggleChange(checkbox, enabled) {
 
 // ── Scheduled Jobs Tab (job schedule CRUD via /api/jobs/schedule) ─────────────
 // Static tab mirroring the MCP Config tab, opened on demand from the settings modal.
-// It PERSISTS schedules only: the scheduler engine applies them when the server was
-// started with ENABLE_JOB_SCHEDULER=true (default off), and nothing here starts, stops
-// or edits that flag. It talks to exactly three routes: GET /api/jobs,
+// It PERSISTS schedules only: saving an enabled one makes the server run the scheduler
+// (no ENABLE_JOB_SCHEDULER needed), and removing or disabling the last enabled one stops
+// it; the flag only force-starts it when no schedules exist. Nothing here edits that flag.
+// It talks to exactly three routes: GET /api/jobs,
 // GET/POST /api/jobs/schedule, DELETE /api/jobs/schedule/{id}.
 //
 // POST /api/jobs/schedule is a FULL REPLACEMENT — there is no merge and no GET-by-id.
@@ -5908,12 +5910,14 @@ function initScheduledJobsTab() {
   panel.className = 'main-tab-panel sched-panel';
   panel.id = 'panelSub-' + SCHEDULED_JOBS_TAB_NAME;
 
-  // Static banner: this panel persists schedules; the engine is opt-in at server boot and
-  // is never started from here.
+  // Static banner: saving an enabled schedule makes the server run the scheduler;
+  // removing or disabling the last enabled one stops it. The panel has no control of its own.
   const banner = document.createElement('div');
   banner.className = 'sched-banner';
-  banner.innerHTML = 'Schedules are stored here. The scheduler engine applies them only when the server was '
-    + 'started with <code>ENABLE_JOB_SCHEDULER=true</code> (default off). This panel never starts the scheduler.';
+  banner.innerHTML = 'Schedules are stored here. Saving an enabled schedule keeps the scheduler running '
+    + 'on its own; removing or disabling the last enabled one stops it. '
+    + '<code>ENABLE_JOB_SCHEDULER=true</code> only force-starts it when no schedules exist. '
+    + 'This panel has no start/stop control of its own.';
   panel.appendChild(banner);
 
   // Stored-schedules header row with the manual Refresh control.

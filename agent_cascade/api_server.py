@@ -1339,11 +1339,14 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
         return JSONResponse(status_code=202, content={'status': 'queued', 'job_id': job_id, 'stack_depth': depth})
 
     # -- Schedule CRUD (BUG_0659) — swap-independent, pool-only ---------------
-    # These routes edit persisted schedule records only; the timer thread (when
-    # ENABLE_JOB_SCHEDULER is on) is the sole firing path. Editing a schedule parks
-    # or swaps nothing, so — following api_trigger_job above, which skips the uniform
-    # _guard() — they gate on a live pool and nothing else. They never touch
-    # ENABLE_STACK_SWAP / ENABLE_JOB_SCHEDULER and never start the scheduler.
+    # These routes edit persisted schedule records; the tick loop is the sole
+    # firing path. Editing a schedule parks or swaps nothing, so — following
+    # api_trigger_job above, which skips the uniform _guard() — they gate on a
+    # live pool and nothing else, and never touch ENABLE_STACK_SWAP. They DO keep
+    # the scheduler's runtime presence in sync with the store: writing an enabled
+    # schedule starts the tick loop (no boot flag needed), and removing or
+    # disabling the last enabled one stops it. That sync is best-effort and never
+    # fails the write.
 
     def _pool_guard() -> 'JSONResponse | None':
         """500 when no pool; None otherwise (schedule routes are swap-independent)."""
@@ -1427,6 +1430,11 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
             return JSONResponse(status_code=500, content={'message': f'schedule upsert failed: {e}'})
         if stored is None:
             return JSONResponse(status_code=400, content={'message': "'job_id' (str) required"})
+        # Jobs imply the scheduler: an enabled record (or one that leaves another
+        # enabled behind) starts the tick loop, and disabling the last enabled one
+        # stops it. Best-effort and never fails the write (see helper docstring).
+        from agent_cascade.job_scheduler import apply_scheduler_runtime_state
+        apply_scheduler_runtime_state(agent_pool)
         return {'status': 'ok', 'job_id': job_id, 'schedule': stored}
 
     @router.delete('/api/jobs/schedule/{job_id}')
@@ -1447,6 +1455,10 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
             return JSONResponse(status_code=500, content={'message': f'schedule delete failed: {e}'})
         if not existed:
             return JSONResponse(status_code=404, content={'message': f'no schedule for {job_id}'})
+        # Removing the last enabled schedule stops the tick loop; other enabled
+        # schedules keep it running. Best-effort, never fails the delete.
+        from agent_cascade.job_scheduler import apply_scheduler_runtime_state
+        apply_scheduler_runtime_state(agent_pool)
         return {'status': 'removed', 'job_id': job_id, 'existed': True}
 
     return router
@@ -2693,23 +2705,28 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     logger.warning('Server starting without main agent instance — first user message may fail')
 
     # ── Scheduled quick jobs (BUG_0377) ──────────────────────────────────────
-    # Opt-in time-trigger layer over SOLO quick jobs. Placed AFTER the full
-    # boot-restore / fresh-session if-chain (NOT inside either branch) so it runs on
-    # EVERY boot. Gated on ENABLE_JOB_SCHEDULER (default False) — inert until opted
-    # in. reconcile first normalises overdue interval/cron next_fire_at (no
-    # back-fill of missed fires), then the daemon tick thread is started. atexit
-    # inside _ensure_job_scheduler requests a clean shutdown; the explicit join in
-    # stop() runs there too.
-    if agent_pool and getattr(settings, 'ENABLE_JOB_SCHEDULER', False):
-        try:
-            from agent_cascade.job_scheduler import (
-                _ensure_job_scheduler, reconcile_scheduler_boot)
+    # Time-trigger layer over SOLO quick jobs. Placed AFTER the full boot-restore /
+    # fresh-session if-chain (NOT inside either branch) so it runs on EVERY boot.
+    # Started when ENABLE_JOB_SCHEDULER is on OR the schedule store already holds an
+    # enabled schedule (a saved job implies a running scheduler; the flag then only
+    # forces a start with zero schedules — it cannot veto existing enabled jobs,
+    # being a plain bool with no "explicitly off" state). Inert only when the flag
+    # is off AND no enabled schedule exists. reconcile first normalises overdue
+    # interval/cron next_fire_at (no back-fill of missed fires), then the daemon
+    # tick thread is started. atexit inside _ensure_job_scheduler requests a clean
+    # shutdown; the explicit join in stop() runs there too.
+    try:
+        from agent_cascade.job_scheduler import (
+            reconcile_scheduler_boot, should_start_scheduler,
+            _ensure_job_scheduler)
+        if agent_pool and should_start_scheduler(
+                agent_pool, getattr(settings, 'ENABLE_JOB_SCHEDULER', False)):
             reconcile_scheduler_boot(agent_pool)
             _ensure_job_scheduler(agent_pool).start()
             logger.info('[SCHED] job scheduler started')
-        except Exception as _sched_exc:
-            # A scheduler failure must never block server startup — log and continue.
-            logger.exception('[SCHED] failed to start job scheduler (non-fatal): %s', _sched_exc)
+    except Exception as _sched_exc:
+        # A scheduler failure (import included) must never block server startup.
+        logger.exception('[SCHED] failed to start job scheduler (non-fatal): %s', _sched_exc)
 
     # ── E2E Encryption State ─────────────────────────────────────────────
     server_private_key = x25519.X25519PrivateKey.generate()

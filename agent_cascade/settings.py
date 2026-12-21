@@ -1329,10 +1329,13 @@ QUICK_JOB_AGENT_CLASS: str = (
 QUICK_JOB_WATCHDOG_SECONDS: float = _env_float('AGENT_CASCADE_QUICK_JOB_WATCHDOG_SECONDS', 900.0)
 
 # ── Scheduled quick jobs (BUG_0377) ────────────────────────────────────────
-# OPT-IN (default OFF). When enabled, the scheduler daemon thread ticks and fires
-# cron/interval/once schedules from ``<log_dir>/job_schedules.json`` via
-# ``trigger_solo_quick``. When OFF the scheduler thread is never created — ``jobs.json``,
-# ``/quick`` and the worker are byte-identical to pre-BUG_0377 (same posture as
+# Master switch for the time-trigger layer. When true the scheduler daemon
+# thread always ticks, even with zero schedules. When false (default) it still
+# starts if the schedule store contains an enabled schedule — a saved job
+# implies a running scheduler — so false only means "no force-start when there
+# is no enabled work", not a hard veto over saved jobs (a plain bool has no
+# distinct "explicitly off" state). Firing edits schedules in
+# ``<log_dir>/job_schedules.json`` via ``trigger_solo_quick`` (same posture as
 # ENABLE_STACK_SWAP). See agent_cascade.job_scheduler.
 ENABLE_JOB_SCHEDULER: bool = os.getenv(
     'AGENT_CASCADE_ENABLE_JOB_SCHEDULER', 'false'

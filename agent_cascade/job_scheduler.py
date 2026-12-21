@@ -16,8 +16,10 @@ Design boundaries (see plans/BUG_0377_scheduled_jobs_PLAN.md §2.6):
 - Schedules persist in ``<log_dir>/job_schedules.json`` (Option B), separate
   from the high-churn quick-job ledger, so ``jobs.json`` is byte-identical and
   the ``/quick`` path is inert with respect to this feature.
-- Everything is gated behind ``settings.ENABLE_JOB_SCHEDULER`` (default False),
-  so the scheduler thread does not even exist unless the user opts in.
+- The tick loop runs when ``settings.ENABLE_JOB_SCHEDULER`` is on OR the
+  schedule store contains an enabled schedule (a saved job implies a running
+  scheduler). With the flag off and no enabled schedule it is never created.
+  The flag therefore only forces a start when there is no enabled work.
 
 The one hazard the scheduler introduces over a plain reader is its own
 **thread-holding lazy-singleton attach** (``_ensure_job_scheduler``): it owns a
@@ -405,6 +407,16 @@ def _inflight_ceiling() -> float:
     return float(getattr(settings, 'JOB_SCHEDULER_INFLIGHT_CEILING_SECONDS', 900.0))
 
 
+def _is_enabled(sch) -> bool:
+    """Whether a schedule dict counts as enabled — shared by tick/reconcile/gating.
+
+    An absent ``enabled`` key defaults to True (matching ``normalize_new_schedule``);
+    only an explicit falsy ``enabled`` turns a schedule off, and a blank/None dict
+    is never enabled.
+    """
+    return bool(sch) and bool(sch.get('enabled', True))
+
+
 class JobScheduler:
     """A daemon tick loop that fires due schedules via ``trigger_solo_quick``.
 
@@ -425,12 +437,23 @@ class JobScheduler:
         self._started = False
 
     def start(self) -> None:
-        """Start the tick loop. Idempotent — repeated calls are no-ops."""
+        """Start or re-arm the tick loop; idempotent while running.
+
+        A scheduler that was stopped is re-armed here, not silently skipped:
+        a terminated ``Thread`` cannot be restarted, so a non-live start clears
+        any pending stop request and builds a fresh daemon thread. Calling
+        ``start()`` on a loop that is already ticking is a no-op.
+        """
         with self._lock:
-            if self._started:
-                return
+            if self._started and self._thread.is_alive():
+                return                      # already ticking — nothing to do
+            self._stop.clear()              # drop any stop request from a prior stop()
+            self._thread = threading.Thread(  # a dead Thread cannot be .start()ed
+                target=self._loop, name='JobScheduler', daemon=True)
             self._started = True
-        self._thread.start()
+            self._thread.start()  # inside the lock: a constructed-but-unstarted
+            # Thread is not is_alive(), so releasing first would let a second
+            # start() build a duplicate loop thread.
 
     def stop(self, timeout: float = 2.0) -> None:
         """Request shutdown and join the tick thread. Idempotent and join-safe."""
@@ -458,7 +481,7 @@ class JobScheduler:
         if now is None:
             now = time.time()
         for jid, sch in _ensure_schedule_store(self._pool).all().items():
-            if not sch or not sch.get('enabled', True):
+            if not _is_enabled(sch):
                 continue
             nfa = sch.get('next_fire_at')
             if nfa is None or now < nfa:
@@ -581,16 +604,14 @@ def reconcile_scheduler_boot(pool) -> Dict[str, int]:
     all_schedules = store.all()
     recomputed = 0
     for jid, sch in all_schedules.items():
-        if not sch:
-            continue
+        if not _is_enabled(sch):
+            continue                     # blank or disabled: never revive
         stype = sch.get('type')
         if stype not in ('interval', 'cron'):
             continue                     # 'once' and anything odd: leave alone
         nfa = sch.get('next_fire_at')
         if nfa is not None and nfa > now:
             continue                     # already scheduled in the future
-        if not sch.get('enabled', True):
-            continue                     # disabled: don't revive
         nxt = parse_next_fire(sch, now=now)
         store.mark_fire(jid, fired_at=sch.get('last_fire_at'),
                         next_fire_at=nxt, status=sch.get('last_status'))
@@ -598,3 +619,53 @@ def reconcile_scheduler_boot(pool) -> Dict[str, int]:
     logger.info('[SCHED] boot reconcile: %d schedule(s) loaded, %d recomputed',
                 len(all_schedules), recomputed)
     return {'loaded': len(all_schedules), 'recomputed': recomputed}
+
+
+def _has_enabled_schedules(pool) -> bool:
+    """True when the schedule store holds at least one enabled schedule.
+
+    "Enabled" is the shared :func:`_is_enabled` (also used by
+    :meth:`JobScheduler._tick_once` and :func:`reconcile_scheduler_boot`):
+    a truthy schedule dict whose ``enabled`` field is absent-or-truthy (an
+    explicit ``False`` is the only off state). Reads the shared store, so it
+    reflects the latest write.
+    """
+    for sch in _ensure_schedule_store(pool).all().values():
+        if _is_enabled(sch):
+            return True
+    return False
+
+
+def should_start_scheduler(pool, flag: bool) -> bool:
+    """Boot predicate: whether the scheduler tick loop should run at startup.
+
+    Start iff the feature is force-enabled by ``flag``
+    (``settings.ENABLE_JOB_SCHEDULER``) OR the store already contains an enabled
+    schedule. A saved enabled schedule implies a running scheduler regardless of
+    the flag. Because that env var is a plain bool defaulting to ``False``, it
+    has no state distinct from "unset", so it cannot veto an existing enabled
+    schedule — it only forces a start when the store holds no enabled work. With
+    no enabled schedules and the flag off, nothing starts.
+    """
+    return bool(flag) or _has_enabled_schedules(pool)
+
+
+def apply_scheduler_runtime_state(pool) -> None:
+    """Best-effort sync of the tick loop with the schedule store after a mutation.
+
+    Used by the schedule CRUD handlers so a stored enabled schedule implies a
+    running scheduler even when the (boot-time only) feature flag was off. Start
+    when any enabled schedule exists; otherwise stop an already attached
+    scheduler, never constructing one just to stop it. Best-effort by contract: a
+    scheduler error is logged, not raised, so it can never turn a successful
+    schedule write into a failed API response.
+    """
+    try:
+        if _has_enabled_schedules(pool):
+            _ensure_job_scheduler(pool).start()
+        else:
+            existing = getattr(pool, '_job_scheduler', None)
+            if existing is not None:
+                existing.stop()
+    except Exception:
+        logger.exception('[SCHED] scheduler sync after schedule change failed (non-fatal)')

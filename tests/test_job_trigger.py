@@ -15,6 +15,7 @@ Run: pytest tests/test_job_trigger.py -v
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -536,18 +537,80 @@ def test_rest_schedule_delete_existing_and_absent(monkeypatch, tmp_path):
     assert r.status_code == 404, r.text
 
 
-def test_rest_schedule_crud_does_not_start_scheduler(monkeypatch, tmp_path):
-    """CRUD must not attach/start the scheduler (ENABLE_JOB_SCHEDULER default-off preserved)."""
+def _sched_double(monkeypatch):
+    """Patch ``_ensure_job_scheduler`` to a MagicMock stand-in (no real tick thread).
+
+    The REST upsert path calls ``_ensure_job_scheduler(pool).start()``; the delete
+    path may call ``pool._job_scheduler.stop()``. Seeding the SAME mock onto the
+    pool backs both, so start/stop order is observable. The pool stays a real
+    SimpleNamespace, so ``getattr(pool, '_job_scheduler', None)`` is genuinely
+    None when not seeded — the negative controls are meaningful.
+    """
+    sched = MagicMock()
+    monkeypatch.setattr(job_scheduler, '_ensure_job_scheduler', lambda pool, *a, **k: sched)
+    return sched
+
+
+def test_rest_schedule_upsert_enabled_starts_scheduler(monkeypatch, tmp_path):
+    """Writing an enabled schedule starts the scheduler (a saved job implies one)."""
     reg = _registry(tmp_path, ('quick',))
     pool = _pool_with_registry(monkeypatch, reg)   # SimpleNamespace, no scheduler attrs
     _schedule_store(monkeypatch, tmp_path)
+    sched = _sched_double(monkeypatch)
     client = _make_app(pool)
-    started = []
-    monkeypatch.setattr(job_scheduler, '_ensure_job_scheduler',
-                        lambda pool, *a, **k: started.append(pool))
-    client.post('/api/jobs/schedule',
-                json={'job_id': 'quick', 'schedule': {'type': 'cron', 'cron': '0 9 * * 1'}})
-    client.get('/api/jobs/schedule')
-    client.delete('/api/jobs/schedule/quick')
-    assert '_job_scheduler' not in vars(pool)     # never attached
-    assert started == []                          # scheduler startup never invoked
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick', 'schedule': {'type': 'cron', 'cron': '0 9 * * 1'}})
+    assert r.status_code == 200, r.text
+    assert r.json()['schedule'].get('enabled', True) is True
+    assert sched.start.call_count == 1
+    assert sched.stop.call_count == 0
+
+
+def test_rest_schedule_upsert_disabled_does_not_start_scheduler(monkeypatch, tmp_path):
+    """Disabling a schedule on an otherwise-empty store must not start or attach it."""
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    _schedule_store(monkeypatch, tmp_path)
+    sched = _sched_double(monkeypatch)
+    client = _make_app(pool)
+    r = client.post('/api/jobs/schedule',
+                    json={'job_id': 'quick',
+                          'schedule': {'type': 'cron', 'cron': '0 9 * * 1', 'enabled': False}})
+    assert r.status_code == 200, r.text
+    assert r.json()['schedule'].get('enabled') is False
+    assert sched.start.call_count == 0
+    assert '_job_scheduler' not in vars(pool)     # no real scheduler attached
+
+
+def test_rest_schedule_delete_last_enabled_stops_scheduler(monkeypatch, tmp_path):
+    """Removing the last enabled schedule stops an already-running scheduler."""
+    reg = _registry(tmp_path, ('quick',))
+    pool = _pool_with_registry(monkeypatch, reg)
+    store = _schedule_store(monkeypatch, tmp_path)
+    sched = _sched_double(monkeypatch)
+    pool._job_scheduler = sched                    # simulate scheduler already running
+    store.upsert('quick', {'type': 'interval', 'interval_seconds': 3600,
+                           'next_fire_at': time.time() + 3600})
+    client = _make_app(pool)
+    r = client.delete('/api/jobs/schedule/quick')
+    assert r.status_code == 200, r.text
+    assert sched.stop.call_count == 1
+    assert sched.start.call_count == 0
+
+
+def test_rest_schedule_delete_keeps_others_enabled_running(monkeypatch, tmp_path):
+    """Deleting one of two enabled schedules must not stop the running scheduler."""
+    reg = _registry(tmp_path, ('quick', 'other'))
+    pool = _pool_with_registry(monkeypatch, reg)
+    store = _schedule_store(monkeypatch, tmp_path)
+    sched = _sched_double(monkeypatch)
+    pool._job_scheduler = sched
+    store.upsert('quick', {'type': 'interval', 'interval_seconds': 3600,
+                           'next_fire_at': time.time() + 3600})
+    store.upsert('other', {'type': 'interval', 'interval_seconds': 600,
+                           'next_fire_at': time.time() + 600})
+    client = _make_app(pool)
+    r = client.delete('/api/jobs/schedule/quick')
+    assert r.status_code == 200, r.text
+    assert sched.stop.call_count == 0              # another enabled schedule remains
+    assert sched.start.call_count == 1             # idempotent start, never a stop
