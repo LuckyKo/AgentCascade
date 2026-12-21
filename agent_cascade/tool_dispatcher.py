@@ -20,9 +20,10 @@ if TYPE_CHECKING:
     from agent_cascade.agent_instance import AgentInstance
 
 from agent_cascade.agent_instance import ACTIVE_STATES, is_quick_job_instance
+from agent_cascade.api_router_pkg.normalization import normalize_api_base
 from agent_cascade.exceptions import AgentTerminatedError, ToolArgumentValidationError
 from agent_cascade.log import logger
-from agent_cascade.slot_yield_utils import yield_caller_slot
+from agent_cascade.slot_yield_utils import resolve_effective_slot_info, yield_caller_slot
 from agent_cascade import crash_forensics
 
 # Tail-inclusive DMS shield margin for call_cli_agent: the enforced wall-clock is the CLI timeout
@@ -108,29 +109,50 @@ class ToolDispatcher:
 
     # ── Slot Key Computation ─────────────────────────────────────────────────
 
-    def _compute_slot_key(self, agent_class: str) -> str:
-        """Compute the slot key for an agent class.
+    def _compute_slot_key(self, agent_class: str, instance_name: Optional[str] = None) -> Optional[str]:
+        """Compute the scheduler pool key for an agent class (cursor-aware).
 
-        Compute the effective concurrency for an agent class.
-        Same logic as EndpointScheduler.acquire().
+        Uses the same cursor-aware effective slot resolution as slot acquisition
+        (``get_effective_slot_info`` with a chain-head fallback) and keeps the
+        normalized scheduler key space: ``'_shared_sequential_slot_'`` for conc=0,
+        otherwise ``normalize_api_base(api_base)``. When a resolved dict carries
+        ``needs_slot`` but no usable ``slot_key``, the key is reconstructed from
+        ``is_sequential``/``concurrency_limit``/``api_base``; when no resolver produces a
+        usable dict (minimal routers, or malformed slot-info), the legacy accessors are
+        consulted as the final fallback.
 
         Args:
-            agent_class: The agent class name
+            agent_class: The agent class name.
+            instance_name: Optional instance name whose endpoint cursor rotates the chain.
 
         Returns:
-            Slot key string: '_shared_sequential_slot_' for sequential agents,
-            otherwise the api_base/model_server value.
+            Slot key string (or None when the effective endpoint needs no slot).
         """
         router = self.pool.api_router
         if not router:
             return 'unknown'
 
+        slot_info = resolve_effective_slot_info(router, agent_class, instance_name=instance_name)
+        if slot_info is not None:
+            if not slot_info.get('needs_slot'):
+                return None
+            slot_key = slot_info.get('slot_key')
+            if slot_key:
+                return slot_key
+            if slot_info.get('is_sequential') or slot_info.get('concurrency_limit') == 0:
+                return '_shared_sequential_slot_'
+            concurrency = slot_info.get('concurrency_limit')
+            api_base = slot_info.get('api_base') or ''
+            if isinstance(concurrency, int) and concurrency > 0 and api_base:
+                return normalize_api_base(api_base)
+
+        # Minimal-router fallback (legacy accessors only).
         concurrency = router.get_effective_concurrency(agent_class)
         llm_cfg = router.get_llm_config(agent_class)
         api_base = llm_cfg.get('api_base') or llm_cfg.get('model_server', 'unknown')
 
         is_sequential = (concurrency == 0)
-        return '_shared_sequential_slot_' if is_sequential else api_base
+        return '_shared_sequential_slot_' if is_sequential else normalize_api_base(api_base)
 
     # ── Holder-DMS Bound Resolution (t292) ────────────────────────────────────
 
@@ -768,15 +790,18 @@ class ToolDispatcher:
         #    - SYNC: A releases, B acquires that slot, runs to completion
         #
         # NOTE: There is no "inherit caller's slot" rule — every agent meters against its own
-        # resolved endpoint pool (single FIFO slot system). A child with no own endpoints resolves
-        # to its own (default) pool via get_agent_slot_info, and the collision check below handles
-        # same-pool→SYNC correctly.
+        # cursor-aware effective endpoint pool (single FIFO slot system). A child with no own
+        # endpoints resolves to its own (default) pool via get_effective_slot_info, and the
+        # collision check below aligns with the normalized key space actual acquisition uses.
 
         caller_slot_holder = caller_inst
         router = self.pool.api_router
 
-        # Get child's slot info (resolved against the child's own endpoint pool)
-        child_slot_info = router.get_agent_slot_info(agent_class) if router else None
+        # Get child's slot info (resolved against the child's cursor-aware effective pool)
+        child_slot_info = (
+            resolve_effective_slot_info(router, agent_class, instance_name=instance_name)
+            if router else None
+        )
 
         # Case 1: Child needs no slot (conc=-1) → always ASYNC, caller_holds_slot forced False
         if not child_slot_info or not child_slot_info.get('needs_slot'):
@@ -797,13 +822,32 @@ class ToolDispatcher:
                 # Case 3: Caller holds no slot → ASYNC is safe (handled by else branch below)
 
                 if caller_holds_slot:
-                    # Case 4/5: Caller holds a slot. Check for pool collision.
-                    caller_slot_key = self._compute_slot_key(caller_slot_holder.agent_class)
+                    # Case 4/5: Caller holds a slot. Check for pool collision in the
+                    # same normalized slot-key space acquisition uses.
+                    caller_slot_key = getattr(caller_slot_holder, '_slot_key', None)
+                    if not caller_slot_key:
+                        caller_slot_key = self._compute_slot_key(
+                            caller_slot_holder.agent_class,
+                            instance_name=getattr(caller_slot_holder, 'instance_name', None),
+                        )
 
-                    child_slot_key = child_slot_info['slot_key']
+                    child_slot_key = child_slot_info.get('slot_key')
+                    if child_slot_key is None:
+                        child_slot_key = self._compute_slot_key(
+                            agent_class, instance_name=instance_name
+                        )
+
+                    caller_norm = (
+                        normalize_api_base(caller_slot_key)
+                        if isinstance(caller_slot_key, str) else caller_slot_key
+                    )
+                    child_norm = (
+                        normalize_api_base(child_slot_key)
+                        if isinstance(child_slot_key, str) else child_slot_key
+                    )
 
                     # Case 5: Same slot pool → collision → SYNC
-                    if caller_slot_key == child_slot_key:
+                    if caller_norm == child_norm:
                         caller_holds_slot = True  # Keep sync path (collision detected)
                     else:
                         # Case 4: Different slot pools → no collision → ASYNC is safe

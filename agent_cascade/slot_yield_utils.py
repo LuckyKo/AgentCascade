@@ -19,6 +19,99 @@ from typing import Any, Callable, Optional
 logger = _AppLoggerProxy()
 
 
+def resolve_effective_slot_info(
+    router: Any,
+    agent_class: str,
+    instance_name: Optional[str] = None,
+) -> Optional[dict]:
+    """Return cursor-aware slot info, falling back to the chain-head resolver.
+
+    Prefers ``router.get_effective_slot_info(agent_class, instance_name=...)`` when it
+    returns a real slot-info dict (one carrying ``needs_slot``). Minimal test doubles or
+    older routers that only expose ``get_agent_slot_info`` (or whose cursor-aware stub
+    lacks the slot-info shape) fall back to the chain-head lookup. Returns ``None`` when
+    neither yields a dict. Never raises.
+    """
+    if router is None:
+        return None
+    if hasattr(router, 'get_effective_slot_info'):
+        try:
+            info = router.get_effective_slot_info(agent_class, instance_name=instance_name)
+        except Exception as e:
+            logger.debug(f"[SLOT] get_effective_slot_info failed for '{agent_class}': {e}")
+            info = None
+        if isinstance(info, dict) and 'needs_slot' in info:
+            return info
+    if hasattr(router, 'get_agent_slot_info'):
+        try:
+            info = router.get_agent_slot_info(agent_class)
+        except Exception as e:
+            logger.debug(f"[SLOT] get_agent_slot_info failed for '{agent_class}': {e}")
+            return None
+        if isinstance(info, dict):
+            return info
+    return None
+
+
+def _find_holder_across_scheduler(router: Any, caller_name: str):
+    """Look up a holder in the scheduler's authoritative pools.
+
+    Returns ``(pool, holder, authoritative)``. ``authoritative`` is True only when a
+    real ``find_slot_holder`` scan ran (holder found or definitively absent); minimal
+    test doubles without that method return ``authoritative=False`` so callers can use
+    a resolved-pool fallback.
+    """
+    scheduler = getattr(router, 'scheduler', None)
+    finder = getattr(scheduler, 'find_slot_holder', None) if scheduler is not None else None
+    if not callable(finder):
+        return None, None, False
+    try:
+        found = finder(caller_name)
+    except Exception as e:
+        logger.debug(f"[SLOT] Scheduler holder scan failed for '{caller_name}': {e}")
+        return None, None, False
+    if found is None:
+        return None, None, True
+    if isinstance(found, tuple) and len(found) == 3:
+        _slot_key, pool, holder = found
+        if holder is not None and getattr(holder, 'instance_name', None) == caller_name:
+            return pool, holder, True
+    return None, None, False
+
+
+def _resolve_leaked_holder(agent_pool: Any, caller_inst: Any, caller_name: str):
+    """Find a leaked pool holder for ``caller_name`` (pool-authoritative first).
+
+    Returns ``(pool, holder)`` or ``(None, None)``. A real scheduler scan is
+    authoritative across every pool, so a cursor-rotated caller is found without
+    relying on endpoint resolution. Minimal test doubles fall back to the
+    caller's cursor-aware effective slot info.
+    """
+    router = getattr(agent_pool, 'api_router', None)
+    if router is None:
+        return None, None
+    pool, holder, authoritative = _find_holder_across_scheduler(router, caller_name)
+    if holder is not None:
+        return pool, holder
+    if authoritative:
+        return None, None
+    agent_class = getattr(caller_inst, 'agent_class', None)
+    if not agent_class:
+        return None, None
+    slot_info = resolve_effective_slot_info(router, agent_class, instance_name=caller_name)
+    if not slot_info or not slot_info.get('needs_slot'):
+        return None, None
+    scheduler = getattr(router, 'scheduler', None)
+    if scheduler is None or not hasattr(scheduler, '_get_or_create_pool'):
+        return None, None
+    sched_pool = scheduler._get_or_create_pool(
+        slot_info.get('api_base'), slot_info.get('concurrency_limit')
+    )
+    if sched_pool is None:
+        return None, None
+    return sched_pool, sched_pool._running.get(caller_name)
+
+
 def _invoke_save(save_fn, caller_inst, release_reason, log_prefix, caller_name):
     """Run the injected save callback once; never raises. Returns its raw result."""
     if save_fn is None:
@@ -37,19 +130,24 @@ def describe_pool_holders(agent_pool: Any, caller_name: str) -> str:
     Mirrors SecurityAdvisorHandler._describe_pool_holders (security_handler.py).
     """
     try:
-        router = agent_pool.api_router
+        router = getattr(agent_pool, 'api_router', None)
         if not router or not caller_name:
             return 'n/a (no router)'
         inst = agent_pool.get_instance(caller_name)
-        agent_class = inst.agent_class if inst else None
+        agent_class = getattr(inst, 'agent_class', None) if inst else None
         if not agent_class:
             return 'n/a (caller instance gone)'
-        slot_info = router.get_agent_slot_info(agent_class)
+        slot_info = resolve_effective_slot_info(router, agent_class, instance_name=caller_name)
         if not slot_info or not slot_info.get('needs_slot'):
             return 'none (unlimited endpoint — no slot needed)'
-        sched_pool = router.scheduler._get_or_create_pool(
-            slot_info['api_base'], slot_info['concurrency_limit']
+        scheduler = getattr(router, 'scheduler', None)
+        if scheduler is None:
+            return 'n/a (no scheduler)'
+        sched_pool = scheduler._get_or_create_pool(
+            slot_info.get('api_base'), slot_info.get('concurrency_limit')
         )
+        if sched_pool is None:
+            return 'none (no scheduler pool)'
         holders = [
             f"{h.instance_name} ({h.agent_name})"
             for h in sched_pool._running.values()
@@ -128,32 +226,32 @@ def yield_caller_slot(
 
     # Callback is None. Check whether the pool STILL shows the caller as a
     # holder — if so the permit leaked (callback cleared without releasing).
+    # Pool-authoritative scan first: the caller's cursor may point at a rotated
+    # endpoint whose pool differs from the chain head, so endpoint resolution alone
+    # could inspect the wrong pool and miss the leaked holder.
+    _leaked_pool = None
     _leaked_holder = None
     try:
-        router = agent_pool.api_router
-        slot_info = router.get_agent_slot_info(caller_inst.agent_class)
-        if slot_info and slot_info.get('needs_slot'):
-            sched_pool = router.scheduler._get_or_create_pool(
-                slot_info['api_base'], slot_info['concurrency_limit']
-            )
-            _leaked_holder = sched_pool._running.get(caller_name)
+        _leaked_pool, _leaked_holder = _resolve_leaked_holder(
+            agent_pool, caller_inst, caller_name
+        )
     except Exception as e:
         logger.debug(
             f"[{log_prefix}] Failed to inspect pool for '{caller_name}': {e}"
         )
 
     if _leaked_holder is not None:
-        # Path 2 — force-release the leaked permit directly from the pool.
+        # Path 2 — force-release the leaked permit directly from its owning pool.
         logger.warning(
             f"[{log_prefix}] LEAKED PERMIT DETECTED for '{caller_name}' "
             f"— force-releasing"
         )
         try:
-            sched_pool.release(_leaked_holder)
+            _leaked_pool.release(_leaked_holder)
             # release() is silent on stale/no-op (returns None), so verify
             # the holder actually left the pool before flagging a yield —
             # otherwise we'd wrongly reacquire and leave the pool inconsistent.
-            if _leaked_holder.instance_name not in sched_pool._running:
+            if _leaked_holder.instance_name not in _leaked_pool._running:
                 return True
             else:
                 logger.error(

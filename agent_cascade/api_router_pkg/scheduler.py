@@ -6,12 +6,12 @@ Re-exports the timeout constants it reads as module globals so tests can patch t
 
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from agent_cascade.api_router_pkg.normalization import normalize_api_base
 from agent_cascade.settings import ENDPOINT_SLOT_ACQUIRE_TIMEOUT
 from agent_cascade import settings
-from agent_cascade.slot_queue import QUEUE_WAIT_TIMEOUT, SlotPool
+from agent_cascade.slot_queue import QUEUE_WAIT_TIMEOUT, SlotHolder, SlotPool
 
 
 class _AppLoggerProxy:
@@ -370,6 +370,30 @@ class EndpointScheduler:
                     result[key] = copy.deepcopy(holders)
 
         return result
+
+    def find_slot_holder(self, instance_name: str) -> Optional[Tuple[str, SlotPool, SlotHolder]]:
+        """Authoritatively locate an instance's holder across all pools.
+
+        Scans every ``SlotPool._running`` map (keyed by ``instance_name``) instead of
+        resolving the endpoint through the router — the safe lookup for leak recovery
+        and diagnostics when the caller's cursor may be rotated to a fallback endpoint.
+        Snapshots the pool map under ``self._lock``, then reads each pool under its own
+        ``_cond`` (never holds both while touching instance state).
+
+        Returns:
+            ``(slot_key, pool, holder)`` for the owning pool, or ``None`` if the
+            instance currently holds no slot in any pool.
+        """
+        if not instance_name:
+            return None
+        with self._lock:
+            pools = list(self._pools.items())
+        for slot_key, pool in pools:
+            with pool._cond:
+                holder = pool._running.get(instance_name)
+            if holder is not None:
+                return slot_key, pool, holder
+        return None
 
     def get_slot_waiters(self, slot_key: str = None) -> Dict[str, List[tuple]]:
         """Get information about which instances are WAITING (queued) for slots.

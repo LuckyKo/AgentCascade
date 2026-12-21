@@ -327,8 +327,17 @@ class TestSamePoolCollisionSync:
 class TestEffectiveConcurrencyDecision:
     """Verify the decision logic queries and respects the child's effective concurrency."""
 
-    def test_queries_child_effective_concurrency(self, router_with_endpoints):
-        """get_effective_concurrency is called for the child agent class during dispatch."""
+    def test_queries_child_effective_slot_info(self, router_with_endpoints):
+        """The decision logic queries the child class through the cursor-aware effective-slot resolver.
+
+        The sync/async decision resolves the CHILD's endpoint via
+        ``router.get_effective_slot_info`` (cursor-aware) and only falls back to
+        ``get_agent_slot_info`` for minimal routers. The old HEAD path reached
+        ``get_effective_concurrency`` indirectly through that chain-head accessor; the
+        rework bypasses it. This probe pins the load-bearing call that actually drives
+        the sync/async outcome: the child class must reach the cursor-aware resolver
+        (with its instance_name, proving cursor-awareness rather than chain-head).
+        """
         caller = make_mock_instance(
             instance_name='caller1',
             agent_class='coder',
@@ -341,15 +350,15 @@ class TestEffectiveConcurrencyDecision:
         pool = make_mock_pool(router_with_endpoints, [caller])
         dispatcher, _ = create_dispatcher(pool)
 
-        original_get_eff = router_with_endpoints.get_effective_concurrency
-        calls_to_child_class = []
+        original_get_eff = router_with_endpoints.get_effective_slot_info
+        child_queries = []
 
-        def tracking_get_eff(agent_type):
-            result = original_get_eff(agent_type)
-            calls_to_child_class.append(agent_type)
+        def tracking_get_eff(agent_type, instance_name=None):
+            result = original_get_eff(agent_type, instance_name=instance_name)
+            child_queries.append((agent_type, instance_name))
             return result
 
-        with patch.object(router_with_endpoints, 'get_effective_concurrency', side_effect=tracking_get_eff):
+        with patch.object(router_with_endpoints, 'get_effective_slot_info', side_effect=tracking_get_eff):
             dispatcher.handle_call_agent(
                 args={
                     'instance_name': 'child1',
@@ -360,8 +369,12 @@ class TestEffectiveConcurrencyDecision:
                 instance=caller,
             )
 
-        assert 'reviewer' in calls_to_child_class or 'Reviewer' in calls_to_child_class, \
-            f"Expected get_effective_concurrency for child class 'reviewer'. Calls: {calls_to_child_class}"
+        queried_classes = [name for name, _ in child_queries]
+        assert 'reviewer' in queried_classes, \
+            f"Expected cursor-aware slot query for child class 'reviewer'. Queries: {child_queries}"
+        # Cursor-aware, not chain-head: the child's instance_name must be forwarded.
+        assert any(name == 'reviewer' and inst == 'child1' for name, inst in child_queries), \
+            f"Expected child instance_name forwarded to the cursor-aware resolver. Queries: {child_queries}"
 
     def test_guard_only_triggers_for_concurrency_zero(self, router_with_endpoints):
         """Sequential Endpoint Guard only forces sync for conc=0, not conc=1 or higher."""
