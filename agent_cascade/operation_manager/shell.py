@@ -210,7 +210,17 @@ class ShellMixin:
     # Dangerous arguments per git subcommand
     _DANGEROUS_GIT_ARGS: dict[str, set[str]] = {
         'stash': {'drop', 'pop', 'apply', 'clear'},
-        'branch': {'-d', '-D', '-m', '-M', '--delete', '--move', '--set-upstream-to', '--unset-upstream'},
+        # BUG_0675: add the remaining value-less mutating branch verb tokens
+        # (`--create-reflog`, `-c`/`--copy`, `-C`, `-f`/`--force`, `-t`/`--track`,
+        # `--edit-description`). Absent tokens auto-approved behind a read-only
+        # listing flag: the BUG_0669 peek (first token) and BUG_0672 positional
+        # walk (bare positional only) both skip flag tokens, so only the
+        # all-argv deny scan can reject them (BUG_0670). `--set-upstream-to`
+        # stays as-is: its short `-u` takes a value, so it is out of value-less
+        # scope (the `=`-joined residual is tracked in the BUG_0672 review).
+        'branch': {'-c', '-C', '-d', '-D', '-f', '-m', '-M', '-t',
+                   '--copy', '--create-reflog', '--delete', '--edit-description',
+                   '--force', '--move', '--set-upstream-to', '--track', '--unset-upstream'},
         'tag': {'-d', '-D', '--delete', '-f', '-F', '-a', '-s'},
         'remote': {'set-url', 'add', 'rm', 'rename', 'set-branches', 'set-head'},
         'config': {'--set', '--add', '--unset', '--unset-all', '-e', '--list-all'},
@@ -1429,13 +1439,13 @@ class ShellMixin:
         # deny scan above can reject a free-form positional name. Walk from the
         # validated read-only token (guaranteed a flag, so it never trips the
         # positional branch itself): a value-consuming flag (--format/--contains/
-        # --sort/--color/--track) swallows the following token as its own value,
+        # --sort/--color) swallows the following token as its own value,
         # unless joined with '=' or the flag is last; any remaining token not
         # starting with '-' is the bare positional → demote. Pure-listing forms
         # (no trailing positional) keep passing. Demotion-only.
         # Scoped to branch: tag/reflog positional forms are already denied by the
         # read-only peek, so widening beyond branch is redundant risk/out of scope.
-        _branch_value_flags = {'--format', '--contains', '--sort', '--color', '--track'}
+        _branch_value_flags = {'--format', '--contains', '--sort', '--color'}
         if subcommand == 'branch':
             i = 0
             while i < len(args):

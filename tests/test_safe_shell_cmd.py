@@ -613,6 +613,32 @@ def test_unsafe_commands():
         # read-only peek set, so the peek demotes it before the deny scan runs.
         'git branch -r',
 
+        # ── BUG_0675: read-only first token + value-less mutating verb token ──
+        # Value-less mutating branch flags (--create-reflog, -c/--copy, -C,
+        # -f/--force, -t/--track, --edit-description) were absent from
+        # _DANGEROUS_GIT_ARGS['branch']. Behind a read-only listing flag the
+        # BUG_0669 peek passes (first token is --all/--list), the BUG_0670
+        # all-argv deny scan finds no dangerous member, and the BUG_0672 walk
+        # only rejects BARE positionals — so a value-less mutating flag token
+        # was auto-approved. Adding each token lets the deny scan reject it at
+        # any position. (Fingerprint note: the no-positional `--list <flag>` forms
+        # are git no-ops (rc=0) or usage errors (rc=129) — none mutate — but the
+        # classifier cannot know that: deny-by-default on a mutating verb token,
+        # same posture as BUG_0674.)
+        'git branch --list --create-reflog',
+        'git branch --all --create-reflog',
+        'git branch --create-reflog',            # bare form: peek regression lock (already False)
+        'git branch --list -c newfeat oldfeat',  # copy — also caught by positional walk
+        'git branch --all -c newfeat oldfeat',
+        'git branch --list -c',                  # copy verb, no positional (deny-set-only catch)
+        'git branch --list --copy',
+        'git branch --list -C',                  # force-copy verb
+        'git branch --list -f',
+        'git branch --list --force',
+        'git branch --list -t',
+        'git branch --list --track',
+        'git branch --list --edit-description',
+
         # ── find with case variations ──
         "find . -name '*.tmp' -EXEC rm {} \\;",
         "find . -name '*.py' -OK cat {} \\;",
