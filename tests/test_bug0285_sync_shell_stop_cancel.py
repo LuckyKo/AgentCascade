@@ -87,7 +87,9 @@ def _record_tree_kills(monkeypatch, proc):
     """Windows tree-kill stand-in: record the PID and actually stop the fake."""
     killed = []
 
-    def _fake_tree_kill(self, pid, expect_root_exited=False):
+    def _fake_tree_kill(self, pid, expect_root_exited=False, exec_start=None):
+        # BUG_0663: production threads exec_start through _terminate_process_tree_windows;
+        # the double must accept it (unused here) or the watcher thread dies on TypeError.
         killed.append(pid)
         # Only a still-running fake needs unblocking (Stop/timeout path). On the
         # completion reap the proc already finished, so leave its returncode untouched —

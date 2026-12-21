@@ -3478,7 +3478,12 @@ class TestBuildSkillActionTable:
         assert row['hinted'] == 9
         assert row['total_loads'] == 531        # durable total is visible
         assert 'loads' not in row               # old ambiguous key removed
-        assert set(row) == {'skill', 'hinted', 'total_loads', 'action_rate', 'hint_loaded'}
+        # v0.69.0 (api_server.py:529,532) added the durable agent-selected count and the
+        # deliberate (init/advisor-excluding) action rate to every row.
+        assert set(row) == {
+            'skill', 'hinted', 'total_loads', 'agent_selected_loads',
+            'hint_loaded', 'action_rate', 'deliberate_action_rate',
+        }
 
     def test_hint_loaded_map_populates_row_and_defaults_zero(self):
         """BUG_0617: hint_loaded_map fills the session column; a skill absent from the

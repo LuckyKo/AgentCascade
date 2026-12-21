@@ -39,6 +39,9 @@ def _make_engine():
     instance._last_force_compress_time = time.monotonic() - 10.0
     instance._force_compress_count = 0
     instance._force_compress_fail_streak = 0
+    # BUG_0666: the recovery gate reads `not getattr(instance, '_summary_sub_turn', False)`.
+    # A bare MagicMock auto-creates this truthy, short-circuiting the gate — pin it False.
+    instance._summary_sub_turn = False
     engine.pool.settings.compression_force_cooldown = 2.0
     engine.pool.settings.compression_max_attempts = 100
     return engine, instance

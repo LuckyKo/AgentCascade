@@ -121,7 +121,9 @@ class FakeSkillManager:
         # Mock has no disabled skills, so the flag is a no-op; accepted to match the real signature.
         return [{'name': n, 'description': f"desc for {n}"} for n in self._names]
 
-    def load_full_instructions(self, name):
+    def load_full_instructions(self, name, refresh_load_turn=False):
+        # BUG_0648-0653: production (system_agent.py:303) calls this with
+        # refresh_load_turn=True; accept it (unused here) so the fake matches the real signature.
         # "self-augmentation" is the meta-skill core.py always attempts to inject when
         # skills are globally enabled — serve a body so the init self-aug path runs.
         if str(name).lower() == 'self-augmentation':
