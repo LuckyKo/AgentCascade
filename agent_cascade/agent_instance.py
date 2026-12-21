@@ -470,6 +470,18 @@ class AgentInstance:
     _streaming_responses: List[Message] = field(
         default_factory=list)  # Partial LLM content during streaming, updated every ~150ms
 
+    # BUG_0666: scoped flag that lets the self-compression summary sub-turn stream to the live
+    # UI bubble despite ``ephemeral=True``. Set by summarize_self_compression inside its try and
+    # cleared in its finally; read at four sites in engine/llm_call — :652/:930/:950 relax the
+    # three streaming-WRITE gates, and :1201 suppresses the pool-mutating loop-recovery
+    # compression. The pool-mutating FCR raise (:612) stays keyed on bare ephemeral.
+    # MUST be a declared field: this dataclass is slots=True, and the first
+    # ``instance._summary_sub_turn = True`` from an undeclared attribute raises AttributeError,
+    # which self_compressor's consume-loop ``except Exception`` would launder into a silent
+    # SelfCompressionFailed → legacy Compressor fallback on every compression (feature dead).
+    # Default False keeps every non-compression path byte-identical.
+    _summary_sub_turn: bool = False
+
     # ── Concurrency Slot Management (Parent Slot Acquisition Fix) ───────────
     _pool_ref: Optional['AgentPool'] = None  # Reference back to parent pool for queue cleanup on terminate()
     _slot_release: Optional[Callable[

@@ -12,7 +12,7 @@ Regression coverage for the self-compression audit:
 from __future__ import annotations
 
 import threading
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -115,7 +115,10 @@ def test_fcr_through_real_retry_path_propagates_without_pool_mutation():
     engine._handle_fallback_compression_rounds.assert_not_called()
     assert inst._cached_llm_messages == cached_before
     assert inst.conversation == conv_before
-    assert inst._streaming_responses == [Message(role=ASSISTANT, content='real partial')]
+    # BUG_0666 M2: the finally clears _streaming_responses to [] after restore (post-compaction
+    # prefix hygiene), so no partial survives the compression call. The no-pool-mutation / no-
+    # conversation-mutation assertions above are the test's real guard and are unaffected.
+    assert inst._streaming_responses == []
 
 
 def test_ephemeral_engine_call_suppresses_streaming_ui_and_restores_state():
@@ -136,7 +139,10 @@ def test_ephemeral_engine_call_suppresses_streaming_ui_and_restores_state():
     body, caption = summarize_self_compression(engine, inst, want_caption=False, max_turns=1)
     assert body == 'compact summary'
     assert caption == ''
-    assert inst._streaming_responses == [Message(role=ASSISTANT, content='real partial')]
+    # BUG_0666 M2: after the call the finally clears _streaming_responses to [] (prefix hygiene);
+    # the mock never drives a real streaming write, and neither the sub-turn partial nor the
+    # 'real partial' entry snapshot survives. Endpoint/tier/token restore assertions below hold.
+    assert inst._streaming_responses == []
     assert inst._last_endpoint_config == {'api_base': 'http://old', 'model': 'old'}
     assert inst.routed_tier == 'weak'
     assert inst._last_actual_token_count == 1234
@@ -176,3 +182,169 @@ def test_ephemeral_loop_recovery_does_not_fire_compression():
     assert any(isinstance(m, Message) and str(m.content).startswith('[SYSTEM ERROR')
                for m in msgs)
     assert instance._streaming_responses == [Message(role=ASSISTANT, content='real partial')]
+
+
+def test_summary_sub_turn_is_declared_slot_field():
+    """BUG_0666 F1: AgentInstance is @dataclass(slots=True); _summary_sub_turn must be a
+    DECLARED field, not a bare attribute. Without the declaration the first
+    `instance._summary_sub_turn = True` from summarize_self_compression raises AttributeError,
+    which the consume-loop `except Exception` launders into a silent SelfCompressionFailed →
+    legacy Compressor fallback on every compression (feature dead and invisible)."""
+    from agent_cascade.agent_instance import AgentInstance
+    inst = AgentInstance(
+        instance_name='slots-check', agent_class='Coder', conversation=[],
+        created_at=0.0, last_activity=0.0, latest_marker_index=-1)
+    assert inst._summary_sub_turn is False           # default present via the field
+    inst._summary_sub_turn = True                     # slotted write must not raise
+    assert inst._summary_sub_turn is True
+
+
+def _stream_gate_twin(flag_set):
+    """Drive the real _execute_llm_call_with_retry with ephemeral=True and the sub-turn flag
+    set/unset. Returns (instance, _update_streaming_responses spy). The two twins below are
+    identical except for the flag, isolating it as the sole differentiator."""
+    inst = _Instance(_view())
+    engine = _make_real_engine(inst)
+    engine._execute_llm_call = lambda *a, **k: iter([
+        [Message(role=ASSISTANT, content=f'body{COMPRESSION_END_MARKER}')]])
+    spy = MagicMock()
+    engine._update_streaming_responses = spy
+    engine._is_terminal_stop = lambda _: False
+    inst._summary_sub_turn = flag_set
+    out = list(engine._execute_llm_call_with_retry(
+        inst, list(inst._cached_llm_messages), engine.pool.get_template('Coder'), [],
+        ephemeral=True))
+    assert out
+    return inst, spy
+
+
+def test_streaming_write_gate_writes_when_sub_turn_flag_set():
+    """BUG_0666 F8 (streams twin): ephemeral=True + _summary_sub_turn=True lets the relaxed
+    streaming-WRITE gate fire — this is the whole point of the sub-turn flag."""
+    _, spy = _stream_gate_twin(flag_set=True)
+    assert spy.called, 'flag set must let the ephemeral summary sub-turn write streaming responses'
+
+
+def test_streaming_write_gate_silent_when_sub_turn_flag_unset():
+    """BUG_0666 F8 (silence twin): ephemeral=True + flag UNSET still writes nothing. Pins the
+    BUG_0661 suppression against the exact regression — the flag (not ephemeral) is the sole
+    difference vs the streams twin above (identical driver)."""
+    inst, spy = _stream_gate_twin(flag_set=False)
+    spy.assert_not_called()
+    assert inst._streaming_responses == [Message(role=ASSISTANT, content='real partial')]
+
+
+def test_subturn_flag_suppresses_loop_recovery_compression():
+    """BUG_0666 M1 (sub-turn twin): ephemeral=False + _summary_sub_turn=True +
+    inner_loop_exhausted → the :1197 gate short-circuits on the flag term BEFORE the
+    side-effecting _fire_loop_recovery_compression (no pool mutation).
+
+    This pins the flag's INDEPENDENT guard. test_ephemeral_loop_recovery_does_not_fire_compression
+    covers the bare-ephemeral path; citing that alone (which never consults the flag) would be
+    false assurance (F7/F8). Mutation proof: delete the `not getattr(instance, '_summary_sub_turn',
+    False)` term at llm_call.py:1197 → this twin goes red (fire would be called)."""
+    engine, instance = make_stream_engine(MagicMock())
+    instance._summary_sub_turn = True
+    state = _LLMCallState(retry_count=5)
+    error = CharacterRunDetected(
+        'inner_loop_exhausted: retry budget spent', detection_reason='char run')
+    fire = MagicMock(return_value=True)
+    engine._fire_loop_recovery_compression = fire
+    engine._is_terminal_stop = lambda _: False
+    engine._record_telemetry_event = lambda *a, **k: None
+    list(engine._handle_llm_retry_failure(
+        instance, instance.instance_name, error, state,
+        max_attempts=5, retry_policy=MagicMock(), deadline=float('inf'),
+        llm_messages=[], ephemeral=False))
+    fire.assert_not_called()
+
+
+class _LockProbe:
+    """Real-RLock-backed context manager that records its nesting depth, so a test can assert
+    a call happened while the lock was RELEASED (broadcast outside the lock — BUG_0666 L1)."""
+
+    def __init__(self):
+        self._real = threading.RLock()
+        self.depth = 0
+
+    def __enter__(self):
+        self._real.acquire()
+        self.depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        self.depth -= 1
+        self._real.release()
+        return False
+
+
+def test_subturn_none_tick_forwards_streaming_broadcast():
+    """BUG_0666: a None tick from the summary sub-turn drives the shared broadcaster. The
+    partial is snapshotted UNDER _compression_lock and broadcast OUTSIDE it (L1), with
+    is_streaming_tick=True and yield_time= passed through (L6 probe reads compression frames),
+    pool=engine.pool (no pool param, F9), and turn_output equal to the under-lock snapshot (L3)."""
+    inst = _Instance(_view())
+    engine = _make_real_engine(inst)
+    inst._compression_lock = _LockProbe()  # real RLock underneath: same-thread re-acquire is safe
+    snapshot = [Message(role=ASSISTANT, content='streaming partial')]
+    inst._streaming_responses = list(snapshot)
+
+    calls = []
+
+    def _fake_broadcast(*args, **kwargs):
+        calls.append({'lock_depth': inst._compression_lock.depth, 'kwargs': kwargs})
+        return (0.0, len(kwargs['turn_output']))
+
+    def _injection_gen(_engine_inst, _msgs, **kw):
+        # Simulate the engine yielding a UI tick (partial already written under the lock by the
+        # relaxed gate), then a valid end-marked summary.
+        yield None
+        yield Message(role=ASSISTANT, content=f'compact summary{COMPRESSION_END_MARKER}')
+
+    engine._call_llm_with_injection = _injection_gen
+    with patch('agent_cascade.compression.self_compressor.broadcast_stream_update', _fake_broadcast):
+        body, caption = summarize_self_compression(engine, inst, want_caption=False, max_turns=1)
+
+    assert body == 'compact summary'
+    assert len(calls) == 1, 'exactly one None tick → exactly one broadcast'
+    rec = calls[0]
+    assert rec['lock_depth'] == 0, 'broadcast must occur with _compression_lock released (L1)'
+    kw = rec['kwargs']
+    assert kw['is_streaming_tick'] is True, 'caller passes is_streaming_tick, NOT is_partial (F3)'
+    assert kw.get('yield_time') is not None, 'L6 no-lag probe needs yield_time passed'
+    assert kw['pool'] is engine.pool, 'forwarder uses engine.pool (summarize has no pool param, F9)'
+    assert kw['instance_name'] == inst.instance_name
+    assert kw['turn_output'] == snapshot, 'turn_output equals the snapshot read under the lock (L3)'
+
+
+def test_subturn_none_tick_throttle_is_per_call_fresh_locals():
+    """BUG_0666 F2: the forwarder's throttle locals are fresh per call (no persistent
+    per-instance throttle state is consulted). Driven with two sequential None ticks in ONE
+    call: tick 1 starts at last_send=0.0, tick 2 carries the helper's return value through
+    (proving locals thread within a call but originate fresh — last_send=0.0 only on the
+    first tick)."""
+    inst = _Instance(_view())
+    engine = _make_real_engine(inst)
+    inst._compression_lock = _LockProbe()
+    inst._streaming_responses = [Message(role=ASSISTANT, content='partial')]
+
+    seen_last_send = []
+
+    def _fake_broadcast(*args, **kwargs):
+        seen_last_send.append(kwargs['last_send'])
+        # return an inflated last_send so the NEXT tick sees it carried through (per-call chain),
+        # proving locals thread through the call but start at 0.0 for a fresh call.
+        return (42.0, len(kwargs['turn_output']))
+
+    def _injection_gen(_engine_inst, _msgs, **kw):
+        yield None
+        yield None
+        yield Message(role=ASSISTANT, content=f'compact summary{COMPRESSION_END_MARKER}')
+
+    engine._call_llm_with_injection = _injection_gen
+    with patch('agent_cascade.compression.self_compressor.broadcast_stream_update', _fake_broadcast):
+        summarize_self_compression(engine, inst, want_caption=False, max_turns=1)
+
+    # first tick: fresh last_send=0.0; second tick: carries the helper's 42.0 from tick 1.
+    assert seen_last_send[0] == 0.0, 'fresh per-call locals: first tick last_send must be 0.0'
+    assert seen_last_send[1] == 42.0, 'second tick carries the previous broadcast return (per-call chain)'

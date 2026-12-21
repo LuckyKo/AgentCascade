@@ -268,7 +268,11 @@ def test_instance_state_restore_and_fallback_conversion():
     assert inst3._allocated_max_input_tokens is None
     assert inst3._last_endpoint_config == {'api_base': 'http://old', 'model': 'old'}
     assert inst3.routed_tier == 'weak'
-    assert inst3._streaming_responses == [Message(role=ASSISTANT, content='real partial')]
+    # BUG_0666 M2: the sub-turn's `_streaming_responses` write ('stale summary') is discarded,
+    # and the finally also clears the list to [] after the snapshot restore (post-compaction
+    # prefix hygiene), so no sub-turn partial — nor the pre-existing 'real partial' entry
+    # snapshot — survives the compression call.
+    assert inst3._streaming_responses == []
 
     # (b) FallbackCompressionRequired from the primitive must be converted to SelfCompressionFailed,
     #     not escape (re-compressing the very pool we are summarizing would be self-referential).

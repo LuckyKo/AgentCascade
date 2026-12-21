@@ -95,6 +95,20 @@ def test_preflight_raises_for_terminated_instance():
     assert '[BUG]' in str(exc_info.value)
 
 
+def test_preflight_raises_for_running_instance():
+    """BUG_0666 guard-integrity: _run_preflight's IDLE->RUNNING entry guard still rejects a
+    RUNNING instance. Self-compression runs nested inside a RUNNING turn, so the compression
+    path must not be able to weaken the L1 re-entry guard. Mutation proof: drop the
+    `state == IDLE` check (treat any state as OK) -> this raises no more and goes red."""
+    inst = _make_instance('Main')
+    inst.state = AgentState.RUNNING   # non-IDLE entry state must be rejected
+    engine = _make_engine()
+
+    with pytest.raises(RuntimeError) as exc_info:
+        engine._run_preflight(inst)
+    assert 'state RUNNING' in str(exc_info.value), str(exc_info.value)
+
+
 # ══════════════════════════════════════════════
 # 2. After re-arm: state/flag/set reset and preflight succeeds
 # ══════════════════════════════════════════════

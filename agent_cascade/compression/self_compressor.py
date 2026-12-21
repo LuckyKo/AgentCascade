@@ -23,12 +23,13 @@ toggle-OFF path. The marker build + pool push (compression/core.py step 9/10) th
 The primitive is *not* inert: it overwrites token-cache fields
 (``_last_actual_token_count`` / ``_allocated_max_input_tokens``), may resolve and record a
 different endpoint (``_last_endpoint_config``), may sticky-escalate routing (``routed_tier``),
-and normally streams into ``instance._streaming_responses``. The helper therefore drives it in
-ephemeral mode (``ephemeral=True``), which suppresses streaming-UI writes, prevents the pool-
-mutating fallback/loop-recovery compression machinery from running, and re-raises
-``FallbackCompressionRequired``. The helper also snapshots and restores all of those instance
-fields in a finally, so the fallback path starts from exactly the state a toggle-OFF run would
-see.
+ephemeral mode (``ephemeral=True``), which suppresses the pool-mutating fallback/loop-recovery
+compression machinery, prevents re-embedding history, and re-raises
+``FallbackCompressionRequired``. Streaming-UI writes are normally suppressed by ephemeral mode,
+but are re-enabled for this module's summary sub-turn via the scoped ``_summary_sub_turn`` flag
+(BUG_0666) so the live bubble advances instead of freezing. The helper also snapshots and
+restores all of those instance fields in a finally, so the fallback path starts from exactly
+the state a toggle-OFF run would see.
 
 On any failure the helper raises :class:`SelfCompressionFailed` so ``compression/core.py`` falls
 through to the **unchanged** ``invoke_compression_agent`` path (byte-for-byte fallback). Failure
@@ -37,9 +38,14 @@ the N-turn budget, or a ``FallbackCompressionRequired`` escaping the primitive (
 otherwise trigger real compression of the pool being summarized).
 """
 import copy
+import time
 from contextlib import nullcontext
 from typing import Any, List, Tuple
 
+# BUG_0666: shared stream-broadcast helper — same module-top import style as
+# agent_invoker.py:17 (safe here because this module is only ever imported lazily
+# from compression/core.py, by which time engine.core is fully loaded).
+from agent_cascade.api_integration import broadcast_stream_update
 from agent_cascade.compression.agent_invoker import _SUMMARY_PREFIXES, _parse_compression_output
 from agent_cascade.compression.helpers import get_message_role
 from agent_cascade.exceptions import FallbackCompressionRequired
@@ -137,12 +143,45 @@ def summarize_self_compression(
         instruction = build_self_summarize_instruction(want_caption, compress_pct)
         ephemeral = list(cached_view) + [instruction]
         last_error = ''
+        # BUG_0666: enable streaming for the summary sub-turn. llm_call reads this flag at four
+        # sites: :652/:930/:950 relax the three streaming-WRITE gates; :1201 suppresses the
+        # pool-mutating loop-recovery compression. The pool-mutating FCR raise (:612) stays
+        # keyed on bare ephemeral. Cleared in the finally so it can never leak into the next
+        # real turn.
+        instance._summary_sub_turn = True
+        # Fresh per-call throttle state + tick counter. No persistent per-instance throttle
+        # exists, and none is needed: while this runs the parent consumer is same-thread and
+        # blocked in next(), so exactly one broadcaster runs per instance.
+        last_send = 0.0
+        last_len = 0
+        tick_num = 0
         for attempt in range(1, max(1, int(max_turns)) + 1):
             turn_assistant = []
             try:
                 for msg in engine._call_llm_with_injection(
                         instance, ephemeral, ephemeral=True):
-                    if msg is not None and get_message_role(msg) == ASSISTANT:
+                    if msg is None:
+                        # Engine yielded a UI-update tick — the relaxed streaming-write gate has
+                        # already written the partial under _compression_lock. Mirror the
+                        # run_agent_unified consumer pattern: snapshot the engine's own partial
+                        # UNDER the lock, broadcast OUTSIDE the lock, threading the yield
+                        # timestamp through so the L6 no-lag probe measures compression frames.
+                        now = time.monotonic()
+                        with instance._compression_lock:
+                            partial = list(instance._streaming_responses)
+                        last_send, last_len = broadcast_stream_update(
+                            pool=engine.pool,
+                            instance_name=instance.instance_name,
+                            turn_output=partial,
+                            is_streaming_tick=True,
+                            tick_num=tick_num,
+                            now_sec=now,
+                            last_send=last_send,
+                            last_resp_len=last_len,
+                            yield_time=now,
+                        )
+                        tick_num += 1
+                    elif get_message_role(msg) == ASSISTANT:
                         turn_assistant.append(msg)
             except FallbackCompressionRequired as fcr:
                 raise SelfCompressionFailed(f'FallbackCompressionRequired escaped: {fcr}') from fcr
@@ -159,6 +198,9 @@ def summarize_self_compression(
             return parsed
         raise SelfCompressionFailed(f'no valid same-agent summary in {max(1, int(max_turns))} turns (last: {last_error})')
     finally:
+        # BUG_0666 (R4): always clear the sub-turn flag, and do it BEFORE the state restore,
+        # so it can never leak into the next real turn even if the restore below raises.
+        instance._summary_sub_turn = False
         _lock = getattr(instance, '_compression_lock', None)
         with (_lock if _lock is not None else nullcontext()):
             for _name, _value in _snapshot.items():
@@ -170,3 +212,9 @@ def summarize_self_compression(
                             pass
                 else:
                     setattr(instance, _name, _value)
+            # BUG_0666 (M2): prefix hygiene. History just shrank (the caller pushes the
+            # compacted [summary]+[tail]); clear any sub-turn partial — including the restored
+            # snapshot value — so the parent's UI bubble rebuilds clean. The restore alone
+            # already discards fresh sub-turn partials; this additionally clears a non-empty
+            # entry snapshot left by an earlier commit/abort.
+            instance._streaming_responses = []

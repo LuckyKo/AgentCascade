@@ -649,7 +649,7 @@ class LLMCallMixin:
         or the accumulated messages. The owner's outer try/finally (cursor reset)
         is unchanged.
         """
-        if state.last_output is not None and not ephemeral:
+        if state.last_output is not None and (not ephemeral or getattr(instance, '_summary_sub_turn', False)):
             with instance._compression_lock:
                 self._update_streaming_responses(instance, state.last_output)
 
@@ -927,7 +927,7 @@ class LLMCallMixin:
                              or (_chunks_since_last_update >= STREAM_UPDATE_MAX_CHUNKS) or
                              (_chars_since_last_update >= STREAM_UPDATE_MAX_CHARS))
             if should_update:
-                if not ephemeral:
+                if not ephemeral or getattr(instance, '_summary_sub_turn', False):
                     with instance._compression_lock:
                         self._update_streaming_responses(instance, state.last_output)
                 last_streaming_update_time = current_time
@@ -947,7 +947,7 @@ class LLMCallMixin:
 
         if state.last_output is not None:
             # Ensure any remaining in-flight tokens from the final burst are synced
-            if _chunks_since_last_update > 0 and not ephemeral:
+            if _chunks_since_last_update > 0 and (not ephemeral or getattr(instance, '_summary_sub_turn', False)):
                 with instance._compression_lock:
                     self._update_streaming_responses(instance, state.last_output)
             # Token counts captured at streaming layer via _on_usage callback.
@@ -1194,7 +1194,12 @@ class LLMCallMixin:
             # _LOOP_RECOVERY_MAX_RESUMES). The aborted attempt's telemetry 'end' already
             # fired in _abort_llm_stream and the next attempt records a fresh 'start', so
             # no 'end' is recorded on this resumed path.
-            if (not ephemeral and isinstance(e, CharacterRunDetected)
+            # BUG_0666: the sub-turn's flag term sits adjacent to `not ephemeral` so it
+            # short-circuits BEFORE the side-effecting `_fire_loop_recovery_compression`
+            # term (that call would itself run forced compression on the summarized
+            # instance — exactly the pool mutation we must never reach).
+            if (not ephemeral and not getattr(instance, '_summary_sub_turn', False)
+                    and isinstance(e, CharacterRunDetected)
                     and 'inner_loop_exhausted' in error_msg
                     and state.loop_recovery_count < _LOOP_RECOVERY_MAX_RESUMES
                     and self._fire_loop_recovery_compression(instance, inst_name)):
