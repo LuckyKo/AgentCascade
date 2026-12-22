@@ -1234,6 +1234,28 @@ class TestSystemInfoEndpointHealth:
         # prefer the committed (served) endpoint over the chain head (model-a) — pin it here.
         assert 'Current endpoint: model-b @' in out
 
+        # Same failover event is pushed onto the canonical system-notification queue
+        # (_tool_warnings), explicitly naming the failed and currently active endpoints.
+        assert len(inst._tool_warnings) == 1
+        warning = inst._tool_warnings[0]
+        assert warning.startswith(router_mod.ENDPOINT_FAILOVER_WARNING_PREFIX)
+        assert f"{router_mod.ENDPOINT_FAILOVER_FAILED_LABEL} model-a@http://a-api" in warning
+        assert f"{router_mod.ENDPOINT_FAILOVER_ACTIVE_LABEL} model-b@http://b-api" in warning
+        assert 'server error' in warning
+        assert f"(failovers this run: {inst._endpoint_failover_count})" in warning
+        assert router_mod.ENDPOINT_FAILOVER_HEALTH_HINT in warning
+        # Timestamp is the same value stored on the instance / rendered by system_info.
+        assert f" @ {inst._last_endpoint_failover.rsplit(' @ ', 1)[-1]}" in warning
+
+        from agent_cascade.compression.handler import (_SYSTEM_NOTE_CLOSE, _SYSTEM_NOTE_OPEN,
+                                                       CompressionHandler)
+        handler = CompressionHandler.__new__(CompressionHandler)
+        drained = handler._drain_tool_warnings(inst, 'tool output')
+        assert drained.startswith('tool output')
+        assert _SYSTEM_NOTE_OPEN in drained and _SYSTEM_NOTE_CLOSE in drained
+        assert warning in drained
+        assert inst._tool_warnings == []
+
     def test_endpoint_health_happy_path_zero_and_committed(self, router):
         """(b) Chain-head success (cfg_idx==0) -> no failover; the section reports 0 and shows
         the committed (served) endpoint."""
@@ -1259,6 +1281,7 @@ class TestSystemInfoEndpointHealth:
             result = router.call_with_fallback('coder', call_fn, agent_instance_name='w1')
         assert result == 'ok'
         assert inst._endpoint_failover_count == 0  # head succeeded -> no failover recorded
+        assert inst._tool_warnings == []  # happy path queues no notification
 
         tool = SystemInfo(
             agent_pool=_FakePool(api_router=router, instances={'w1': inst}),
@@ -1267,6 +1290,92 @@ class TestSystemInfoEndpointHealth:
         assert 'Failovers this run: 0' in out
         # Committed marker holds (normalized_base, model); model is rendered first.
         assert 'Current endpoint: model-a @' in out
+
+    def test_endpoint_failover_warning_queued_outside_router_lock(self, router, monkeypatch):
+        """The enqueue call must run after self._lock is released (lock-order guard): the
+        canonical helper acquires inst._compression_lock, so nesting under router._lock
+        would add a dangerous lock edge."""
+        from unittest.mock import patch
+        from tests.conftest import _add_endpoint
+        from agent_cascade.llm.base import ModelServiceError
+        import agent_cascade.api_router_pkg.router as router_mod
+        import agent_cascade.operation_manager.path_security as path_security_mod
+
+        _add_endpoint(router, 'a', 'http://a-api', model='model-a', max_retries=0)
+        _add_endpoint(router, 'b', 'http://b-api', model='model-b', max_retries=0)
+        router.set_agent_priorities('coder', ['ep_a', 'ep_b'])
+
+        inst = self._real_inst('inst-lock')
+
+        class _PoolStub:
+            def get_instance(self, name):
+                return inst if name == 'inst-lock' else None
+
+        router._pool = _PoolStub()
+        calls = []
+
+        def _spy(pool, instance_name, warning_text):
+            lock_was_free = router._lock.acquire(blocking=False)
+            if lock_was_free:
+                router._lock.release()
+            calls.append((instance_name, warning_text, lock_was_free))
+            return True
+
+        monkeypatch.setattr(path_security_mod, '_queue_tool_warning', _spy)
+
+        def call_fn(cfg, *a, **k):
+            if cfg['api_base'] == 'http://a-api':
+                raise ModelServiceError(code='500', message='server error')
+            return 'ok'
+
+        with patch.object(router_mod, 'SANITY_PROBE_ENABLED', False):
+            result = router.call_with_fallback('coder', call_fn, agent_instance_name='inst-lock')
+        assert result == 'ok'
+        assert len(calls) == 1
+        name, warning, lock_was_free = calls[0]
+        assert name == 'inst-lock'
+        assert lock_was_free, 'failover warning must be queued after router._lock is released'
+        assert warning.startswith(router_mod.ENDPOINT_FAILOVER_WARNING_PREFIX)
+        assert f"{router_mod.ENDPOINT_FAILOVER_FAILED_LABEL} model-a@http://a-api" in warning
+        assert f"{router_mod.ENDPOINT_FAILOVER_ACTIVE_LABEL} model-b@http://b-api" in warning
+
+    def test_endpoint_failover_warning_failure_does_not_break_call(self, router, monkeypatch):
+        """A queue/helper failure must be fail-soft: the succeeded call still returns its
+        result and the failover bookkeeping fields are still recorded."""
+        from unittest.mock import patch
+        from tests.conftest import _add_endpoint
+        from agent_cascade.llm.base import ModelServiceError
+        import agent_cascade.api_router_pkg.router as router_mod
+        import agent_cascade.operation_manager.path_security as path_security_mod
+
+        _add_endpoint(router, 'a', 'http://a-api', model='model-a', max_retries=0)
+        _add_endpoint(router, 'b', 'http://b-api', model='model-b', max_retries=0)
+        router.set_agent_priorities('coder', ['ep_a', 'ep_b'])
+
+        inst = self._real_inst('inst-soft')
+
+        class _PoolStub:
+            def get_instance(self, name):
+                return inst if name == 'inst-soft' else None
+
+        router._pool = _PoolStub()
+
+        def _boom(*a, **k):
+            raise RuntimeError('queue exploded')
+
+        monkeypatch.setattr(path_security_mod, '_queue_tool_warning', _boom)
+
+        def call_fn(cfg, *a, **k):
+            if cfg['api_base'] == 'http://a-api':
+                raise ModelServiceError(code='500', message='server error')
+            return 'ok'
+
+        with patch.object(router_mod, 'SANITY_PROBE_ENABLED', False):
+            result = router.call_with_fallback('coder', call_fn, agent_instance_name='inst-soft')
+        assert result == 'ok'
+        assert inst._endpoint_failover_count == 1
+        assert 'model-a@http://a-api -> model-b@http://b-api' in inst._last_endpoint_failover
+        assert inst._tool_warnings == []
 
     def test_endpoint_health_never_raises_when_state_missing(self):
         """(c) No pool, and a router whose chain lookup raises with an instance lacking the new

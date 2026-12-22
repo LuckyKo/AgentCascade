@@ -212,7 +212,7 @@ Phase 5: _post_turn_checks()     Check final answer / pending parallel children,
 
 Multi-endpoint failover and concurrency layer (`agent_cascade/api_router_pkg/`, re-exported via facade `api_router.py`).
 
-- **Multi-endpoint failover:** Routes calls across configured API keys/bases per agent class priority list and retries failures on fallback endpoints.
+- **Multi-endpoint failover:** Routes calls across configured API keys/bases per agent class priority list and retries failures on fallback endpoints. A successful off-head fallback also enqueues one concise `[ENDPOINT FALLBACK]` notice naming the failed and active endpoints onto the canonical per-instance `_tool_warnings` system-notification queue via `_queue_tool_warning` (same path/drains as memory hints); `system_info`'s `--- Endpoint Health ---` section remains the on-demand health view.
 - **Concurrency scheduler (`scheduler.py`):** Per-endpoint slot limits (`-1` unlimited, `0` sequential shared slot to avoid cache thrashing, `N > 0` parallel slots) with dead-man's-switch activity windows. Slot resolution is cursor-aware (`get_effective_slot_info`) with normalized pool keys; `EndpointScheduler.find_slot_holder()` scans every pool authoritatively so leaked-permit recovery and holder diagnostics find the owning pool even when an instance's endpoint cursor has rotated.
 - **Fleet rate limiter (opt-in, `fleet_limiter.py`):** Coordinates parallel agents sharing an `api_base` with a reservation-based RPM token bucket, optional aggregate TPM pre-throttle, and shared reactive HTTP 429 cooldown honouring `Retry-After`.
 - **Instance-scoped persistence:** Endpoints, `agent_priorities`, and `default_llm_cfg` persist to `config/api_endpoints.json` (or `api_endpoints_<id>.json` with instance ID). Pytest runs under a `test_<pid>` instance ID and is hard-blocked from touching the live single-instance config.
@@ -387,10 +387,10 @@ Out-of-band notices ride per-instance in-memory queues on `AgentInstance` and ar
 | Queue | Output block | Purpose |
 |-------|--------------|---------|
 | `_cache_notifications` | Leading `[CACHE INFO]` | Endpoint/model cache notices |
-| `_tool_warnings` | Trailing `[SYSTEM NOTIFICATIONS]` | Truncation hints, path security, low-RAM advice, MCP unloads, memory/skill hints, context-limit warnings |
+| `_tool_warnings` | Trailing `<system-notification>` block | Truncation hints, path security, low-RAM advice, MCP unloads, memory/skill hints, context-limit warnings, endpoint-failover notices |
 | `_pending_notifications` | After notifications | Compression outcomes |
 
-Assembly ensures notifications are never lost to tool-body truncation and are persisted in the conversation/JSONL/UI. Delivery is best-effort (dropped if no tool call follows). Stale context-limit warnings are purged after compression drops usage back below threshold.
+Assembly ensures notifications are never lost to tool-body truncation and are persisted in the conversation/JSONL/UI. Undrained entries stay queued for the next drain (tool result or session-load first user message); the opt-in end-of-run flush (`AGENT_CASCADE_MEMORY_HINT_SURFACE_ON_TEXT_TURN=1`) additionally persists them as a SYSTEM-role note when no tool call follows. Stale context-limit warnings are purged after compression drops usage back below threshold.
 
 ### 5.9 Media Auto-Captioning (Omni-Multimodal)
 

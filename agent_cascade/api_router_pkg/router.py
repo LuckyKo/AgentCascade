@@ -111,6 +111,13 @@ _ERRNO_MSG_RE = re.compile(r'\[Errno (\d+)\]')
 # tests/test_use_last_endpoint.py which mirror the literal.
 USE_LAST_ENDPOINT = '__use_last_endpoint__'
 
+# Endpoint-failover notice pushed onto the canonical _tool_warnings system-notification
+# queue (same queue/drain as memory hints) when a successful call lands off the chain head.
+ENDPOINT_FAILOVER_WARNING_PREFIX = '[ENDPOINT FALLBACK]'
+ENDPOINT_FAILOVER_FAILED_LABEL = 'failed:'
+ENDPOINT_FAILOVER_ACTIVE_LABEL = 'active:'
+ENDPOINT_FAILOVER_HEALTH_HINT = 'check system_info for Endpoint Health.'
+
 
 def _iter_probe_error_chain(exc: BaseException):
     """Yield ``exc`` and every nested exception reachable via args / .reason / __cause__ / __context__.
@@ -2766,6 +2773,7 @@ class APIRouter:
                         # When we succeed on a DIFFERENT endpoint than previously committed, the
                         # old connection is no longer in use — the new key simply replaces it.
                         if _inst_name:
+                            _fo_warning = None
                             with self._lock:
                                 self._instance_committed_endpoint[_inst_name] = _det_key
                                 # Also update the GLOBAL last-active marker so any unassigned
@@ -2794,9 +2802,12 @@ class APIRouter:
                                 # successful call landed off the chain head (cfg_idx != 0) — i.e. the
                                 # call actually fell back from its assigned/intended endpoint. Written
                                 # to GIL-atomic simple fields on the AgentInstance (see agent_instance.py);
-                                # system_info's "Endpoint Health" block surfaces them. Guarded so it
-                                # never runs on the happy head path, and wrapped so a bookkeeping bug
-                                # can never break a call whose result is already going to return.
+                                # system_info's "Endpoint Health" block surfaces them. A notice is also
+                                # queued onto the canonical _tool_warnings queue after self._lock is
+                                # released (see below) so the agent sees the transition without polling.
+                                # Guarded so it never runs on the happy head path, and wrapped so a
+                                # bookkeeping bug can never break a call whose result is already going
+                                # to return.
                                 if cfg_idx != 0 and self._pool is not None:
                                     try:
                                         _fo_inst = self._pool.get_instance(_inst_name)
@@ -2809,13 +2820,32 @@ class APIRouter:
                                             _fo_reason = (all_errors[-1][:200]
                                                           if all_errors else 'no error recorded')
                                             _fo_ts = time.strftime('%Y-%m-%d %H:%M', time.localtime())
-                                            _fo_inst._endpoint_failover_count = (
+                                            _fo_count = (
                                                 getattr(_fo_inst, '_endpoint_failover_count', 0) + 1)
-                                            _fo_inst._last_endpoint_failover = (
+                                            _fo_transition = (
                                                 f"{_from_ep} -> {_to_ep} : {_fo_reason} @ {_fo_ts}")
+                                            _fo_inst._endpoint_failover_count = _fo_count
+                                            _fo_inst._last_endpoint_failover = _fo_transition
+                                            _fo_warning = (
+                                                f"{ENDPOINT_FAILOVER_WARNING_PREFIX} "
+                                                f"{ENDPOINT_FAILOVER_FAILED_LABEL} {_from_ep} -> "
+                                                f"{ENDPOINT_FAILOVER_ACTIVE_LABEL} {_to_ep} : "
+                                                f"{_fo_reason} @ {_fo_ts} "
+                                                f"(failovers this run: {_fo_count}); "
+                                                f"{ENDPOINT_FAILOVER_HEALTH_HINT}")
                                     except Exception as _fo_exc:  # noqa: BLE001 — never fail a succeeded call
                                         logger.debug(
                                             f"[APIRouter] failover record skipped for '{_inst_name}': {_fo_exc}")
+                            # Queue AFTER releasing self._lock: _queue_tool_warning acquires
+                            # inst._compression_lock, so nesting it under the router lock would
+                            # add a router._lock -> _compression_lock edge (deadlock risk).
+                            if _fo_warning:
+                                try:
+                                    from agent_cascade.operation_manager.path_security import _queue_tool_warning
+                                    _queue_tool_warning(self._pool, _inst_name, _fo_warning)
+                                except Exception as _fo_exc:  # noqa: BLE001 — never fail a succeeded call
+                                    logger.debug(
+                                        f"[APIRouter] failover notification skipped for '{_inst_name}': {_fo_exc}")
 
                         # Sticky slot: no per-call release on success (generator or not) —
                         # the permit lives on the instance and is released only at lifecycle
