@@ -1664,6 +1664,70 @@ class MemoryHintManager:
             metrics = {}
         return metrics
 
+    def _filter_unresolvable_skill_names(self, names: List[str], sm) -> List[str]:
+        """BUG_0678: keep only skill candidates that have a live-registry row.
+
+        The keyword matcher index is rebuilt from ``get_all_metadata`` but
+        ``SkillManager._rebuild_index`` SWALLOWS rebuild exceptions and keeps the
+        previous index, while ``discover()`` clears the registry first. A failed
+        rebuild therefore leaves a stale index over a fresh registry: a name that was
+        dropped from the registry (dir archived/removed between scans) but survived in
+        the old index is matched, is not in ``_disabled_names``, and renders as a
+        loadable ``"Suggested skill:"`` the agent cannot actually load. This filter is
+        the cheap containment: a candidate survives iff its lowercase form is in the
+        lowercased ``sm.get_skill_names()`` set. It is a defensive invariant guard, not
+        a fix for an observed defect (all four ticket-reported names were shown to be
+        registered or a paraphrase — see .bug_tracker/BUG_0678).
+
+        **Keyed on the registry, never on lesson-file existence.** The reverted
+        BUG_0636 fix keyed a skill-emission guard on ``.agent_lessons`` file presence
+        and wrongly demoted six live loadable skills; ``.agent_lessons`` memory is a
+        different corpus entirely (it feeds ``_match_memories`` under a different
+        header). See [[memory-hint-suggested-skill-may-be-lesson-file]].
+
+        **Fail-open on ALL three shapes** — a missing ``get_skill_names`` attribute, a
+        raise, or an EMPTY/uncallable result → keep every candidate and log at DEBUG.
+        An empty registry is indistinguishable from "discovery not complete yet", so it
+        must be read as *unknown*, not *nothing exists*: otherwise every MagicMock-backed
+        test (whose ``get_skill_names`` auto-creates a value that ITERATES EMPTY) and any
+        not-yet-discovered manager would have all skill hints blanked. ``_skill_block``
+        stays a pure formatter — membership is decided here, once, at selection time.
+        Never calls ``load_full_instructions`` / ``_resolve_skill_names`` (disk I/O + a
+        re-enable side effect, forbidden in this background worker).
+        """
+        if not names:
+            return list(names)
+        getter = getattr(sm, 'get_skill_names', None)
+        if getter is None:                              # fail-open: attribute missing
+            logger.debug('[MEMORY_HINT] registry guard: skill_manager has no '
+                         'get_skill_names → keeping all %d candidate(s) (reason=missing_attr)',
+                         len(names))
+            return list(names)
+        try:
+            registry = getter()
+        except Exception as e:                          # fail-open: get_skill_names raised
+            logger.debug('[MEMORY_HINT] registry guard: get_skill_names() raised (%s) '
+                         '→ keeping all %d candidate(s) (reason=raises)', e, len(names))
+            return list(names)
+        try:
+            registry_lower = {str(n).lower() for n in registry}
+        except Exception as e:                          # fail-open: result not iterable
+            logger.debug('[MEMORY_HINT] registry guard: could not read registry names '
+                         '(%s) → keeping all %d candidate(s) (reason=uniterable)',
+                         e, len(names))
+            return list(names)
+        if not registry_lower:                          # fail-open: empty/unknown registry
+            logger.debug('[MEMORY_HINT] registry guard: get_skill_names() empty '
+                         '→ keeping all %d candidate(s) (reason=empty_registry)', len(names))
+            return list(names)
+        kept = [n for n in names if str(n).lower() in registry_lower]
+        dropped = [n for n in names if str(n).lower() not in registry_lower]
+        if dropped:
+            logger.debug('[MEMORY_HINT] registry guard: dropped %d unresolvable '
+                         'candidate(s) with no live-registry row (reason=unregistered): %s',
+                         len(dropped), dropped)
+        return kept
+
     def _match_skills_for_hint(self, job: dict, settings: dict, inst) -> List[str]:
         """Skill sub-pipeline: an INDEPENDENT gate over ``SkillManager.match_skills``.
 
@@ -1749,6 +1813,24 @@ class MemoryHintManager:
         # floor tracks the corpus's own score distribution regardless of gate outcome.
         self._update_skill_floor(top1, n_in_vocab)
 
+        # ── Meta-phase suppression (BUG_0678) ────────────────────────────────
+        # Auto-skill reflection is injected IN-LOOP (engine/auto_skill.py), so its
+        # turns reach the same hint submit hook. Their prose is skill-name-dense and
+        # describes PRIOR work, so the keyword corpus returns vocabulary-adjacent but
+        # actionless matches — noise that the skill-protocol treats as mandatory to
+        # act on, costing verify turns. Suppress skill suggestions for the reflection
+        # tail, keyed on `_auto_skill_proposed` (set at reflection injection under the
+        # compression lock; reset on instance reuse/recall → cannot leak across runs).
+        # Placed AFTER the EWMA feed above so the adaptive floor still sees the turn
+        # (the feed-on-every-matched-job contract); SKILLS ONLY — the memory path is untouched.
+        # The early return leaves _last_skill_match_scores empty and skill_names == [],
+        # so _process_job credits nothing: no cooldown bump, no counts bump, no ledger
+        # bump, no telemetry skill count, no auto-load (selection-time drop, plan §3.2).
+        if getattr(inst, '_auto_skill_proposed', False):
+            logger.debug('[MEMORY_HINT] %s: skill suggestions suppressed '
+                         '(reason=meta_phase) — reflection/ratings tail', name)
+            return []
+
         if top1 < floor:
             logger.debug('[MEMORY_HINT] %s: skill gate top1=%.4f floor=%.4f tokens=%d '
                          'in_vocab=%d → skip(floor)', name, top1, floor, n_tokens, n_in_vocab)
@@ -1757,6 +1839,23 @@ class MemoryHintManager:
         strong = [(n, s) for n, s in matches if s >= floor]
         if not strong:
             return []
+
+        # BUG_0678: drop candidates with no backing live-registry row. The matcher
+        # index can lag a changed registry when SkillManager._rebuild_index silently
+        # fails (it keeps the previous index), so a name present in the index but
+        # removed from the registry (skill dir archived between scans) would render as
+        # a loadable "Suggested skill:" the agent cannot load. Placed HERE — before the
+        # cooldown dedup and the noise gate's `len(to_hint)` count — so a phantom cannot
+        # inflate that count and suppress a legitimate hint for a candidate that was never
+        # going to be shown (same principle that puts the content gate last). Fail-open
+        # on missing/raises/empty; see _filter_unresolvable_skill_names for the reason
+        # this keys on the registry rather than lesson-file existence.
+        _kept = self._filter_unresolvable_skill_names([n for n, _s in strong], sm)
+        if len(_kept) < len(strong):
+            _kept_set = set(_kept)
+            strong = [(n, s) for n, s in strong if n in _kept_set]
+            if not strong:
+                return []
 
         now = time.monotonic()
         # BUG_0233: skill entries have their own repeat floor. The memory cooldown is a
