@@ -838,8 +838,8 @@ body {
 /* ─── Scheduled Jobs Panel (job schedule CRUD) ───────────────────────────── */
 /* Reuses .mcp-toggle for the enabled switch and .btn / .btn:disabled for actions. */
 .sched-panel {
-  padding: 12px;
-  gap: 8px;
+  padding: 16px;
+  gap: 12px;
   overflow-y: auto;
 }
 
@@ -850,8 +850,8 @@ body {
   color: var(--text-muted);
   background: var(--bg-tertiary);
   border: 1px solid var(--bg-elevated);
-  border-radius: 4px;
-  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
   flex-shrink: 0;
 }
 .sched-banner code {
@@ -867,9 +867,9 @@ body {
   flex-shrink: 0;
 }
 .sched-list-title {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   text-transform: uppercase;
   letter-spacing: 0.5px;
 }
@@ -877,7 +877,7 @@ body {
 .sched-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
   flex-shrink: 0;
 }
 
@@ -887,10 +887,14 @@ body {
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 6px 8px;
-  border-radius: 4px;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--bg-elevated);
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background 0.15s;
+}
+.sched-row:hover {
+  background: var(--bg-hover);
 }
 .sched-row-off {
   opacity: 0.55;
@@ -928,11 +932,12 @@ body {
   margin-left: auto;
 }
 .sched-row-actions .btn {
-  font-size: 11px;
-  padding: 3px 8px;
+  /* .btn defaults (7px 14px, 13px) - no row shrink. */
 }
 
 .sched-empty {
+  padding: 24px 8px;
+  text-align: center;
   font-size: 12px;
   color: var(--text-muted);
   font-style: italic;
@@ -942,10 +947,10 @@ body {
 .sched-editor {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px;
+  gap: 8px;
+  padding: 12px;
   border: 1px solid var(--bg-elevated);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   background: var(--bg-tertiary);
   flex-shrink: 0;
 }
@@ -960,8 +965,8 @@ body {
   gap: 3px;
 }
 .sched-field-label {
-  font-size: 12px;
-  color: var(--text-muted);
+  font-size: 13px;
+  color: var(--text-secondary);
   min-width: 130px;
 }
 .sched-field-wide .sched-field-label {
@@ -973,22 +978,28 @@ body {
 .sched-input {
   flex: 1;
   min-width: 0;
-  padding: 4px 6px;
-  border-radius: 4px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--bg-elevated);
-  background: var(--bg-primary);
+  background: var(--bg-tertiary);
   color: var(--text-primary);
   font-size: 12px;
+  outline: none;
+  transition: border-color 0.2s;
+}
+.sched-input:focus {
+  border-color: var(--accent);
 }
 #sched-payload {
   font-family: monospace;
   resize: vertical;
+  min-height: 72px;
 }
 
 .sched-actions-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-shrink: 0;
 }
 .sched-status {
