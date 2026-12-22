@@ -28,8 +28,10 @@ def _make_pool_stub(states):
     stub = SimpleNamespace(
         instances={name: SimpleNamespace(state=state) for name, state in states.items()},
         skill_manager=SimpleNamespace(evaluate_candidates=lambda: None),
+        llm_cfg={},
     )
     stub.has_active_agent = AgentPool.has_active_agent.__get__(stub)
+    stub._candidate_eval_interval = AgentPool._candidate_eval_interval.__get__(stub)
     stub._candidate_eval_loop = AgentPool._candidate_eval_loop.__get__(stub)
     return stub
 

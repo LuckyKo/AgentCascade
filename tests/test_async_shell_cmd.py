@@ -1309,6 +1309,14 @@ class TestRealExecution:
                         all_output = list(task.stdout_lines) + (list(task.stderr_lines) if hasattr(task, 'stderr_lines') else [])
                     if completed:
                         break
+                else:
+                    # Task already reaped from _tasks on cleanup; read the
+                    # bounded completed-run store (BUG_0061/0422).
+                    record = tracker._get_completed_run('test_agent', tool_id)
+                    if record is not None:
+                        rc = record['return_code']
+                        all_output = (record.get('output') or '').splitlines()
+                        break
                 assert time.time() < deadline, 'Task did not complete within 60s'
                 time.sleep(0.1)
 
@@ -1340,12 +1348,18 @@ class TestRealExecution:
             # fall back to the bounded completed-run store if it vanishes (BUG_0061/0422).
             deadline = time.time() + 30.0
             task = None
+            record = None
             while time.time() < deadline:
                 task = tracker._get_task('test_agent', tool_id)
                 if task is not None:
                     with task._lock:
                         if task.completed:
                             break
+                else:
+                    task = None
+                    record = tracker._get_completed_run('test_agent', tool_id)
+                    if record is not None:
+                        break
                 time.sleep(0.1)
 
             if task is not None:
@@ -1353,7 +1367,8 @@ class TestRealExecution:
                     assert task.completed is True
                     assert task.return_code == 0, f"Expected exit code 0, got {task.return_code}"
             else:
-                record = tracker._get_completed_run('test_agent', tool_id)
+                if record is None:
+                    record = tracker._get_completed_run('test_agent', tool_id)
                 assert record is not None, 'task reaped but no completed-run record'
                 assert record['return_code'] == 0, f"Expected exit code 0, got {record['return_code']}"
 

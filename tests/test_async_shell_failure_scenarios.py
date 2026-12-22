@@ -237,8 +237,15 @@ class TestTimeoutBehavior:
             task = tracker._get_task('test_agent', tool_id)
             assert task is not None and not task.completed
 
-            # Wait for timeout to trigger kill
-            time.sleep(3.0)
+            # Wait for timeout to trigger kill. The kill path runs Windows
+            # process-tree queries and settle delays, so poll rather than assuming
+            # a fixed 3s is enough on a slow/loaded host.
+            deadline = time.time() + 30.0
+            while time.time() < deadline:
+                with task._lock:
+                    if task.completed:
+                        break
+                time.sleep(0.1)
 
             # Task should now be completed (by timeout kill).
             # Note: timeout sets completed=True but NOT killed=True — only kill_task sets killed.
@@ -389,6 +396,7 @@ class TestStderrCapture:
             # Wait for completion (poll: task may vanish from _tasks on cleanup)
             deadline = time.time() + 30.0
             all_output = []
+            rc = None
             while True:
                 task = tracker._get_task('test_agent', tool_id)
                 if task is not None:
@@ -398,6 +406,12 @@ class TestStderrCapture:
                         all_output = list(
                             task.stdout_lines) + (list(task.stderr_lines) if hasattr(task, 'stderr_lines') else [])
                     if completed:
+                        break
+                else:
+                    record = tracker._get_completed_run('test_agent', tool_id)
+                    if record is not None:
+                        rc = record['return_code']
+                        all_output = (record.get('output') or '').splitlines()
                         break
                 assert time.time() < deadline, 'Task did not complete within 30s'
                 time.sleep(0.1)
@@ -432,6 +446,11 @@ class TestStderrCapture:
                         completed = task.completed
                         rc = task.return_code
                     if completed:
+                        break
+                else:
+                    record = tracker._get_completed_run('test_agent', tool_id)
+                    if record is not None:
+                        rc = record['return_code']
                         break
                 assert time.time() < deadline, 'Task did not complete within 30s'
                 time.sleep(0.1)

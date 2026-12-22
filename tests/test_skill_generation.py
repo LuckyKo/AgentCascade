@@ -1227,30 +1227,17 @@ class TestRollbackTailSync:
           - Part B: an empty-conversation no-op returns 0 for a logged reason.
           - Part C: a pop_count<=0 / at-floor no-op returns 0 for a logged reason.
 
-        Uses a direct log-capture handler on agent_cascade.log.logger. A fresh
-        agent_cascade_logger carries NOTSET level, so under pytest its effective
-        level follows the (usually WARNING) root and logger.info() would be
-        filtered before reaching any handler — hence we lower its level for the
-        capture window and restore it in finally.
+        Captures every app-logger name (base and per-instance child) via the
+        shared helper. A prior init_logging() elsewhere in the worker can leave
+        agent_cascade.log.logger rebound to the per-instance child, while modules
+        using a direct ``from agent_cascade.log import logger`` emit on the base
+        parent; capturing both names keeps this test order-independent.
         """
-        import logging
-
         from agent_cascade.agent_pool import AgentPool
         from agent_cascade.llm.schema import ASSISTANT, USER, Message
-        from agent_cascade.log import logger as ac_logger
+        from tests.slot_test_helpers import capture_slotpool_logs, restore_slotpool_logs
 
-        class _Capture(logging.Handler):
-            def __init__(self):
-                super().__init__(level=logging.DEBUG)
-                self.records = []
-
-            def emit(self, record):
-                self.records.append(record)
-
-        cap = _Capture()
-        _orig_level = ac_logger.level
-        ac_logger.addHandler(cap)
-        ac_logger.setLevel(logging.DEBUG)
+        records, cap, targets = capture_slotpool_logs()
         try:
             # ---------- Part A: real rollback trims JSONL by N + clears caches ----------
             conv = self._build_conv(4)  # SYSTEM + 4 USER/ASSISTANT pairs = 9 messages
@@ -1304,27 +1291,26 @@ class TestRollbackTailSync:
                 '_cached_llm_messages not cleared after a real rollback'
 
             # ---------- Part B: empty-conversation no-op -> 0, reason logged ----------
-            cap.records.clear()  # isolate the reason assertion to this call
+            records.clear()  # isolate the reason assertion to this call
             inst.conversation = []
             removed = pool._rollback_instance('test-sync', pop_count=3)
             assert removed == 0, f"Empty-conversation no-op should return 0, got {removed}"
             assert any(
                 'no-op' in r.getMessage() and 'empty' in r.getMessage()
-                for r in cap.records
+                for r in records
             ), 'empty-conversation no-op reason was not logged'
 
             # ---------- Part C: pop_count<=0 / at-floor no-op -> 0, reason logged ----------
-            cap.records.clear()  # isolate the reason assertion to this call
+            records.clear()  # isolate the reason assertion to this call
             inst.conversation = self._build_conv(4)  # non-empty, but nothing to remove
             removed = pool._rollback_instance('test-sync', pop_count=0)
             assert removed == 0, f"pop_count<=0 no-op should return 0, got {removed}"
             assert any(
                 'no-op' in r.getMessage() and 'nothing to remove' in r.getMessage()
-                for r in cap.records
+                for r in records
             ), 'nothing-to-remove no-op reason was not logged'
         finally:
-            ac_logger.removeHandler(cap)
-            ac_logger.setLevel(_orig_level)
+            restore_slotpool_logs(cap, targets)
 
     def test_rollback_tail_sync_after_compression(self, tmp_path):
         """Rollback after compression: tail counts match between pool and JSONL.
