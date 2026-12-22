@@ -9,6 +9,13 @@ from __future__ import annotations
 from agent_cascade.log import _AppLoggerProxy
 from pathlib import Path
 
+from .coverage import (
+    INDEX_FULLY_MAX_EXTRA_PASSES,
+    INDEX_FULLY_MAX_WALL_S,
+    coverage_facts,
+    drain_index_to_completion,
+    format_last_indexed,
+)
 from .indexer import (
     DEFAULT_DB_NAME,
     LogIndexer,
@@ -74,10 +81,15 @@ __all__ = [
     'DEFAULT_DB_NAME',
     'FTS5_UNAVAILABLE_MSG',
     'INDEX_DISABLED_MSG',
+    'INDEX_FULLY_MAX_EXTRA_PASSES',
+    'INDEX_FULLY_MAX_WALL_S',
     'LogIndexer',
     'SearchError',
     'SearchHit',
     'asdict',
+    'coverage_facts',
+    'drain_index_to_completion',
+    'format_last_indexed',
     'index_path_for',
     'is_fts5_available',
     'list_instances',

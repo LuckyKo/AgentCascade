@@ -953,7 +953,11 @@ TOOL_METADATA = {
             'role':
                 'Restrict log hits to a role (user/assistant/tool).',
             'limit':
-                'Max search hits (1-200, default 20).'
+                'Max search hits (1-200, default 20).',
+            'index_fully':
+                'When true, drain the unindexed remainder (bounded extra incremental '
+                'passes) for THIS search only before querying, so the result reflects a '
+                'more complete index. Default false (single incremental pass).'
         }
     },
     'image_gen': {

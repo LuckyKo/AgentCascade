@@ -66,6 +66,26 @@ def _partial_index_note(corpus: str, done: int, total: int) -> str:
             'Re-run next turn for full coverage.')
 
 
+def _coverage_line(idx_result) -> str:
+    """Cumulative-coverage line for the search header (BUG_0679), or '' when empty.
+
+    Complements ``_partial_index_note`` (which describes THIS pass's budget
+    truncation — files *reached* now): this reports what the index carries in
+    total (files *indexed* vs corpus, cumulative) and when it was last touched, so
+    a zero-hit on a partial index is distinguishable from a complete one. Returns
+    ``''`` when every corpus total is 0 — an empty corpus has no coverage worth
+    stating, and dropping the line keeps the empty-result messages byte-for-byte.
+    """
+    from agent_cascade.log_index import coverage_facts
+    facts = coverage_facts(idx_result)
+    if facts is None:
+        return ''
+    parts = [f"{label}: indexed {facts[label]['indexed']}/{facts[label]['total']} "
+             f"files ({facts[label]['pct']}%)"
+             for label in ('log', 'knowledge') if label in facts]
+    return f"[coverage] {'; '.join(parts)}; last indexed {facts['last_indexed']}"
+
+
 @register_tool('read_logs', allow_overwrite=True)
 class ReadLogs(BaseTool):
     """Read agent log files with middle-point truncation, optionally filter-matched."""
@@ -127,6 +147,11 @@ class ReadLogs(BaseTool):
                 'minimum': 1,
                 'default': 20,
                 'description': TOOL_METADATA['read_logs']['parameters']['limit']
+            },
+            'index_fully': {
+                'type': 'boolean',
+                'default': False,
+                'description': TOOL_METADATA['read_logs']['parameters']['index_fully']
             }
         },
         required=[],
@@ -501,6 +526,7 @@ class ReadLogs(BaseTool):
         from agent_cascade.log_index import (
             INDEX_DISABLED_MSG,
             SearchError,
+            drain_index_to_completion,
             index_path_for,
             list_instances,
             resolve_skill_root,
@@ -519,8 +545,9 @@ class ReadLogs(BaseTool):
             # Skip the (potentially large) knowledge scan when only logs are requested.
             include_knowledge = source != 'log'
             settings = getattr(self.agent_pool, 'settings', None)
-            idx_result = update_index(
-                log_dir,
+            # Shared by the initial pass and any index_fully drain passes so both
+            # scan exactly the same corpora with the same retention config.
+            update_kwargs = dict(
                 vault_roots=resolve_vault_roots(self.agent_pool),
                 skill_root=resolve_skill_root(self.agent_pool),
                 include_knowledge=include_knowledge,
@@ -529,6 +556,13 @@ class ReadLogs(BaseTool):
                 prune_dead_files=getattr(settings, 'log_index_prune_dead_files', True),
                 max_db_mb=getattr(settings, 'log_index_max_db_mb', 0),
             )
+            idx_result = update_index(log_dir, **update_kwargs)
+            # Opt-in (BUG_0679): drain the unindexed remainder for THIS query only,
+            # bounded extra incremental passes (never a full rebuild), before the
+            # query runs. Default OFF → no extra passes, unchanged behaviour.
+            if bool(params.get('index_fully', False)):
+                idx_result = drain_index_to_completion(
+                    idx_result, log_dir, update_fn=update_index, **update_kwargs)
             db_path = index_path_for(log_dir)
             # Mirror search._clamp_limit's [1, 200] bound so the "capped" note below
             # reflects the limit that actually produced these hits.
@@ -581,11 +615,18 @@ class ReadLogs(BaseTool):
                 'Knowledge', idx_result.get('knowledge_files_done', 0),
                 idx_result.get('knowledge_files_total', 0)))
 
+        # Cumulative coverage / staleness (BUG_0679). Rendered once, appended AFTER
+        # the notes in both branches so the pinned first line is never mutated; ''
+        # when the corpus is empty (line dropped entirely).
+        coverage = _coverage_line(idx_result)
+
         if not hits:
             lines = [f"No matches for '{search}' across {_sources_phrase(source)}."]
             if instance_hint:
                 lines.append(instance_hint)
             lines.extend(notes)
+            if coverage:
+                lines.append(coverage)
             return '\n'.join(lines)
 
         lines = []
@@ -603,6 +644,8 @@ class ReadLogs(BaseTool):
         if instance_hint:
             lines.append(instance_hint)
         lines.extend(notes)
+        if coverage:
+            lines.append(coverage)
         return '\n'.join(lines)
 
     def call(self, params: str, **kwargs) -> str:

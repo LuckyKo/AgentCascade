@@ -179,6 +179,11 @@ class TestIncremental:
         _write_log(f, [json.dumps(METADATA), _entry('user', 'one'), _entry('user', 'two')])
         update_index(log_dir, sync=True)
         counts = update_index(log_dir, sync=True)
+        # last_build_ts is a wall-clock float stamped on every committed pass
+        # (BUG_0679), so it can't be pinned by equality — assert it exists and is
+        # positive, then compare the rest of the (now 3-key-wider) shape exactly.
+        last_build_ts = counts.pop('last_build_ts')
+        assert isinstance(last_build_ts, float) and last_build_ts > 0
         assert counts == {'indexed': 0, 'skipped': 0, 'rescanned': 0, 'errors': 0,
                           'log_partial': False,
                           'log_files_total': 1, 'log_files_done': 1,
@@ -186,7 +191,8 @@ class TestIncremental:
                           'knowledge_partial': False,
                           'knowledge_files_total': 0, 'knowledge_files_done': 0,
                           'pruned_log_files': 0, 'pruned_knowledge_files': 0,
-                          'evicted_log_rows': 0}
+                          'evicted_log_rows': 0,
+                          'log_indexed_files': 1, 'knowledge_indexed_files': 0}
         assert _row_count(index_path_for(log_dir)) == 2
 
     def test_append_indexes_only_the_new_line(self, log_dir):

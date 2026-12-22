@@ -31,6 +31,7 @@ from agent_cascade.log import _AppLoggerProxy
 import os
 import sqlite3
 import threading
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -109,6 +110,12 @@ CREATE TABLE IF NOT EXISTS log_index_state(
 
 #: State key for the monotonic log_entries rowid allocator.
 _NEXT_ROWID_KEY = 'next_rowid'
+
+#: State key holding the epoch seconds of the most recent COMMITTED index pass.
+#: Written inside the append transaction (see ``update``) so it is atomic with the
+#: rows it describes; a budget-truncated (partial) pass still commits, so it still
+#: refreshes the stamp. Rendered as "last indexed" (never "last built").
+_LAST_BUILD_TS_KEY = 'last_build_ts'
 
 #: Bounded process-wide cache of resolved log pointers per session manifest,
 #: keyed by (manifest path, mtime_ns, size, inode, log_dir). Avoids re-reading
@@ -300,6 +307,11 @@ def update_index(log_dir: Path, *, full: bool = False,
         ``log_files_total`` / ``log_files_done`` and ``knowledge_files_total`` /
         ``knowledge_files_done`` report how many files that corpus found and how
         many were reached this pass, so a partial build can show progress.
+        ``log_indexed_files`` / ``knowledge_indexed_files`` report how many files
+        the index actually carries now (cumulative, from the per-file meta tables)
+        against those ``*_files_total`` corpus counts, and ``last_build_ts`` is the
+        epoch seconds of the most recent committed pass ("last indexed"), for the
+        search header's coverage / staleness line.
         ``pruned_log_files`` / ``pruned_knowledge_files`` / ``evicted_log_rows``
         report the best-effort retention pass (BUG_0470); a prune failure is
         swallowed so the append/search are unaffected and these stay 0.
@@ -371,11 +383,14 @@ class LogIndexer:
             return {'indexed': 0, 'skipped': 0, 'rescanned': 0, 'errors': 0,
                     'log_partial': False,
                     'log_files_total': 0, 'log_files_done': 0,
+                    'log_indexed_files': 0,
                     'knowledge_indexed': 0, 'knowledge_skipped': 0,
                     'knowledge_partial': False,
                     'knowledge_files_total': 0, 'knowledge_files_done': 0,
+                    'knowledge_indexed_files': 0,
                     'pruned_log_files': 0, 'pruned_knowledge_files': 0,
-                    'evicted_log_rows': 0}
+                    'evicted_log_rows': 0,
+                    'last_build_ts': None}
 
         con = self._connect()
         try:
@@ -399,6 +414,18 @@ class LogIndexer:
                         knowledge_counts = {'indexed': 0, 'skipped': 0, 'partial': False,
                                             'files_total': 0, 'files_done': 0}
                         live_knowledge_paths = None
+                    # Staleness stamp (BUG_0679): the epoch of THIS committed pass.
+                    # Written inside the same transaction as the rows, so a reader
+                    # never sees rows older than the stamp or vice versa. A budget-
+                    # truncated (partial) pass commits what it reached, so it too
+                    # refreshes the stamp — "last indexed" means "last time we
+                    # touched the index", not "index is complete" (that is the
+                    # *_partial flag's job). Same upsert idiom as _allocate_log_rowids.
+                    last_build_ts = time.time()
+                    con.execute(
+                        'INSERT INTO log_index_state (key, value) VALUES (?, ?) '
+                        'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                        (_LAST_BUILD_TS_KEY, str(last_build_ts)))
                     con.commit()
                 except Exception:
                     # Derived index: dropping the whole (uncommitted) pass loses
@@ -441,6 +468,26 @@ class LogIndexer:
                     # raises on real DB corruption/lock (Path.exists OSError and the
                     # WAL checkpoint are individually guarded), so this never spams.
                     logger.warning('[LOG_INDEX] prune skipped this pass: %s', e)
+
+                # Cumulative coverage (BUG_0679): number of files actually carried
+                # by the index right now, for the search header's "indexed X/Y".
+                # Read the per-file meta tables, NOT the FTS5 table: a
+                # COUNT(DISTINCT file_path) over the UNINDEXED column is a full
+                # table scan (measured ~3 s on a 2.7 GB DB), while these meta rows
+                # are one-per-file and track the live corpus (_prune_stale deletes
+                # a file's meta row when its source is gone). Done after the
+                # retention pass so pruned dead files are already excluded. Computed
+                # once, here, with the connection still open, and returned so no
+                # surface re-queries.
+                log_indexed_files = con.execute(
+                    'SELECT COUNT(*) FROM log_index_meta').fetchone()[0]
+                if include_knowledge:
+                    knowledge_indexed_files = con.execute(
+                        'SELECT COUNT(*) FROM knowledge_meta').fetchone()[0]
+                else:
+                    # Knowledge scan skipped this pass → report 0 rather than stale
+                    # rows from a prior knowledge-bearing pass.
+                    knowledge_indexed_files = 0
         finally:
             con.close()
 
@@ -460,6 +507,14 @@ class LogIndexer:
             'pruned_log_files': pstats['pruned_log_files'],
             'pruned_knowledge_files': pstats['pruned_knowledge_files'],
             'evicted_log_rows': pstats['evicted_log_rows'],
+            # Coverage/staleness (BUG_0679). *_indexed_files = files the index
+            # actually carries now (meta-table counts, cumulative); *_files_total
+            # (above) is the corpus denominator. last_build_ts = epoch seconds of
+            # the most recent committed pass (None only on the FTS5-unavailable
+            # path), rendered as "last indexed".
+            'log_indexed_files': log_indexed_files,
+            'knowledge_indexed_files': knowledge_indexed_files,
+            'last_build_ts': last_build_ts,
         }
 
     # ── Retention (BUG_0470) ──────────────────────────────────────────────────

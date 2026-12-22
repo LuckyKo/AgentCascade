@@ -2504,7 +2504,7 @@ class TestToolMetadataSingleSourceOfTruth:
                 f"{tool_name}: live schema has param '{pname}' with no TOOL_METADATA entry "
                 f"(class defines text dna.py does not own — add it to TOOL_METADATA)")
 
-    # The 8 tools migrated to source their schema TEXT from TOOL_METADATA (t300). Each is guarded
+    # The 9 tools migrated to source their schema TEXT from TOOL_METADATA (t300). Each is guarded
     # individually so re-hardcoding text in ANY of them fails loudly, not just the representative.
     _MIGRATED_TOOLS = [
         ('image_gen', 'agent_cascade.tools.image_gen', 'ImageGen'),
@@ -2515,6 +2515,7 @@ class TestToolMetadataSingleSourceOfTruth:
         ('load_skill', 'agent_cascade.tools.custom.load_skill', 'LoadSkill'),
         ('forget_last', 'agent_cascade.tools.custom.forget_last_tool', 'ForgetLast'),
         ('propose_skill', 'agent_cascade.tools.custom.propose_skill', 'ProposeSkill'),
+        ('read_logs', 'agent_cascade.tools.custom.read_logs', 'ReadLogs'),
     ]
 
     @pytest.mark.parametrize('tool_name, module_path, class_name', _MIGRATED_TOOLS)

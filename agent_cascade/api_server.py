@@ -3980,21 +3980,28 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
     @app.get('/api/logs/search')
     async def api_logs_search(q: str, source: str = None, instance: str = None,
-                              role: str = None, limit: int = 20):
+                              role: str = None, limit: int = 20,
+                              index_fully: bool = False):
         """FTS5 full-text search across session logs + memory/skill knowledge.
 
         Gated on ``PoolSettings.enable_log_index`` (409 when off) and on the
         interpreter's FTS5 support (503 when the module is missing). Builds the
         index incrementally, then runs the query in a worker thread (blocking
         SQLite). An index-build or query failure surfaces as 400.
+
+        ``index_fully`` (default False) mirrors the ``read_logs`` tool param: when
+        true, drains the unindexed remainder (bounded incremental passes) for this
+        query before searching. The response carries an additive ``coverage`` object
+        (indexed/total/pct per corpus + ``last_indexed``) or null.
         """
         import sqlite3
 
         from agent_cascade.instance_id import get_session_log_dir
         from agent_cascade.log_index import (
             FTS5_UNAVAILABLE_MSG, INDEX_DISABLED_MSG, SearchError, asdict,
-            index_path_for, is_fts5_available, resolve_skill_root,
-            resolve_vault_roots, search_all, update_index,
+            coverage_facts, drain_index_to_completion, index_path_for,
+            is_fts5_available, resolve_skill_root, resolve_vault_roots,
+            search_all, update_index,
         )
 
         if not getattr(getattr(agent_pool, 'settings', None), 'enable_log_index', False):
@@ -4008,8 +4015,9 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             # Skip the (potentially large) knowledge scan when only logs are
             # requested — mirrors the read_logs tool path.
             settings = getattr(agent_pool, 'settings', None)
-            update_index(
-                log_dir,
+            # Shared by the initial pass and any index_fully drain passes so both
+            # scan exactly the same corpora with the same retention config.
+            update_kwargs = dict(
                 vault_roots=resolve_vault_roots(agent_pool),
                 skill_root=resolve_skill_root(agent_pool),
                 include_knowledge=(source != 'log'),
@@ -4018,16 +4026,23 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 prune_dead_files=getattr(settings, 'log_index_prune_dead_files', True),
                 max_db_mb=getattr(settings, 'log_index_max_db_mb', 0),
             )
-            return [asdict(h) for h in search_all(
+            idx_result = update_index(log_dir, **update_kwargs)
+            # Opt-in (BUG_0679): drain the unindexed remainder for this query only,
+            # bounded incremental passes (never a full rebuild), before the search.
+            if index_fully:
+                idx_result = drain_index_to_completion(
+                    idx_result, log_dir, update_fn=update_index, **update_kwargs)
+            hits = [asdict(h) for h in search_all(
                 index_path_for(log_dir), q, source=source, instance=instance,
                 role=role, limit=limit)]
+            return hits, coverage_facts(idx_result)
 
         try:
-            hits = await asyncio.to_thread(_run)
+            hits, coverage = await asyncio.to_thread(_run)
         except (SearchError, OSError, sqlite3.DatabaseError) as e:
             return JSONResponse(status_code=400, content={'message': f'search failed: {e}'})
 
-        return {'query': q, 'count': len(hits), 'hits': hits}
+        return {'query': q, 'count': len(hits), 'hits': hits, 'coverage': coverage}
 
     # ── File/session-IO routes (see build_files_router) ────────────────────
     app.include_router(build_files_router(agent_pool))
