@@ -2,6 +2,7 @@ FROM python:3.12.12-slim
 
 RUN apt-get update && apt-get install -y \
     fontconfig \
+    git \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace

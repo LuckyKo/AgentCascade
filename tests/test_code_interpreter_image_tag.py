@@ -150,5 +150,23 @@ class TestBuildDockerImage(unittest.TestCase):
         self.assertEqual(cmd[idx - 1], '-t')
 
 
+class TestSandboxDockerfileShipsGit(unittest.TestCase):
+    """BUG_0681: git must ship in the sandbox image so diff/status/log can be
+    regenerated inside the sandbox against the /extra_rw_N mount."""
+
+    def test_real_dockerfile_installs_git(self):
+        dockerfile = os.path.join(
+            os.path.dirname(__file__), '..',
+            'agent_cascade', 'tools', 'resource',
+            'code_interpreter_image.dockerfile')
+        with open(dockerfile) as f:
+            text = f.read()
+        # git must be an apt package in the install block (content-derived tag
+        # then forces a rebuild for newly spawned containers). Line-based:
+        # a line that is exactly `git` (grep-level pin per the ticket).
+        packages = [line.strip().rstrip('\\').strip() for line in text.splitlines()]
+        self.assertIn('git', packages)
+
+
 if __name__ == '__main__':
     unittest.main()
