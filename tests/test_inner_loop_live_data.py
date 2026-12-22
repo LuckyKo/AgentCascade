@@ -77,7 +77,13 @@ def extract_assistant_texts(log_dir: Path, min_length: int = 200) -> list[str]:
     for fname in sorted(log_dir.iterdir()):
         if not fname.suffix == '.jsonl':
             continue
-        with open(fname, encoding='utf-8', errors='replace') as fh:
+        try:
+            fh = open(fname, encoding='utf-8', errors='replace')
+        except OSError:
+            # Live workspace logs can be rotated or retention-pruned between
+            # iterdir() and open(); skip vanished/unreadable files.
+            continue
+        with fh:
             for line in fh:
                 line = line.strip()
                 if not line:
