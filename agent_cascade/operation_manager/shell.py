@@ -272,8 +272,11 @@ class ShellMixin:
         # token followed by a mutating flag further along (e.g. `git branch
         # --format '%(refname)' -D x`) — needs an all-args deny scan; descoped here
         # and tracked as BUG_0670.
-        # branch: listing/selection flags only.
-        'branch': {'--list', '-l', '--all', '-a', '--contains', '--format'},
+        # branch: listing/selection/current-branch display flags only.
+        # --show-current prints the checked-out branch name (no mutation);
+        # it is a common one-shot query and must not prompt.
+        'branch': {'--list', '-l', '--all', '-a', '--contains', '--format',
+                   '--show-current'},
         # tag: list/annotation-view/verify flags only.
         'tag': {'-l', '--list', '-n', '-v'},
         # reflog: only the read-only `show` sub-action; bare verb demotes like

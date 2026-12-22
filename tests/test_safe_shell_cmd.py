@@ -119,6 +119,11 @@ def test_safe_commands():
         'git branch --all',
         'git branch --contains abc123',
         "git branch --format '%(refname)'",
+        # BUG_0688: `git branch --show-current` is a read-only one-shot query
+        # (prints the checked-out branch name); it must auto-approve both bare
+        # and inside a read-only chain like the git-state inspection command.
+        'git branch --show-current',
+        'git rev-parse --short HEAD && git branch --show-current && git status --short && git branch --list',
         # BUG_0672 control: flag-after-flag where --format consumes its value —
         # still pure listing, no trailing positional → stays auto-approved.
         "git branch --list --format '%(refname)'",
@@ -590,6 +595,10 @@ def test_unsafe_commands():
         'git branch --list newfeat',
         'git branch --all newfeat',
         'git branch --contains abc123 newfeat',
+        # BUG_0688 regression lock: allowing `--show-current` must not grant its
+        # trailing positional (branch create) or a mutating flag further along.
+        'git branch --show-current newfeat',
+        'git branch --show-current -D feat',
         # `--format=<value>` form: the `=`-joined flag must NOT be mistaken for a
         # value-consuming flag that swallows the trailing positional — the `=` is
         # part of the token, so `newfeat` stays a real positional → must prompt.
