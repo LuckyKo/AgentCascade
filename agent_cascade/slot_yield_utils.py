@@ -126,8 +126,10 @@ def _invoke_save(save_fn, caller_inst, release_reason, log_prefix, caller_name):
 def describe_pool_holders(agent_pool: Any, caller_name: str) -> str:
     """Short string of current holders on the caller's endpoint pool for slot diagnostics.
 
-    Low-cost and non-blocking; returns a short 'n/a'/'error' marker on any failure.
-    Mirrors SecurityAdvisorHandler._describe_pool_holders (security_handler.py).
+    Consults the scheduler's authoritative pool scan first (when the caller holds a
+    permit anywhere), falling back to the cursor-aware effective endpoint pool when it
+    holds none. Low-cost and non-blocking; returns a short 'n/a'/'error' marker on any
+    failure. Mirrors SecurityAdvisorHandler._describe_pool_holders (security_handler.py).
     """
     try:
         router = getattr(agent_pool, 'api_router', None)
@@ -137,15 +139,21 @@ def describe_pool_holders(agent_pool: Any, caller_name: str) -> str:
         agent_class = getattr(inst, 'agent_class', None) if inst else None
         if not agent_class:
             return 'n/a (caller instance gone)'
-        slot_info = resolve_effective_slot_info(router, agent_class, instance_name=caller_name)
-        if not slot_info or not slot_info.get('needs_slot'):
-            return 'none (unlimited endpoint — no slot needed)'
-        scheduler = getattr(router, 'scheduler', None)
-        if scheduler is None:
-            return 'n/a (no scheduler)'
-        sched_pool = scheduler._get_or_create_pool(
-            slot_info.get('api_base'), slot_info.get('concurrency_limit')
-        )
+        sched_pool = None
+        # Pool-authoritative first: if this caller actually holds a permit (leaked or
+        # in-flight), its owning pool is the one acquisition used, regardless of endpoint
+        # resolution. Fall back to the cursor-aware effective pool when it holds none.
+        sched_pool, _holder, _ = _find_holder_across_scheduler(router, caller_name)
+        if sched_pool is None:
+            slot_info = resolve_effective_slot_info(router, agent_class, instance_name=caller_name)
+            if not slot_info or not slot_info.get('needs_slot'):
+                return 'none (unlimited endpoint — no slot needed)'
+            scheduler = getattr(router, 'scheduler', None)
+            if scheduler is None:
+                return 'n/a (no scheduler)'
+            sched_pool = scheduler._get_or_create_pool(
+                slot_info.get('api_base'), slot_info.get('concurrency_limit')
+            )
         if sched_pool is None:
             return 'none (no scheduler pool)'
         holders = [

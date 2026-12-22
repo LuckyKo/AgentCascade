@@ -1,7 +1,7 @@
 # Agent Cascade — System Architecture
 
 **Architecture:** Unified Single-Instance Model
-**Last Updated:** 2026-12-18
+**Last Updated:** 2026-12-22
 
 > This document is the **high-level map** of Agent Cascade's architecture: what the major components are, how they fit together, and which package/file owns each concern. For exact signatures, line numbers, default constants, and env-backed knobs, check the source directly (primarily `agent_cascade/settings.py`, `agent_cascade/settings_registry.py`, and the modules listed in [§8 Repository Map](#8-repository-map)). For test/CI policy, see `docs/ci_testing.md`.
 
@@ -213,7 +213,7 @@ Phase 5: _post_turn_checks()     Check final answer / pending parallel children,
 Multi-endpoint failover and concurrency layer (`agent_cascade/api_router_pkg/`, re-exported via facade `api_router.py`).
 
 - **Multi-endpoint failover:** Routes calls across configured API keys/bases per agent class priority list and retries failures on fallback endpoints.
-- **Concurrency scheduler (`scheduler.py`):** Per-endpoint slot limits (`-1` unlimited, `0` sequential shared slot to avoid cache thrashing, `N > 0` parallel slots) with dead-man's-switch activity windows.
+- **Concurrency scheduler (`scheduler.py`):** Per-endpoint slot limits (`-1` unlimited, `0` sequential shared slot to avoid cache thrashing, `N > 0` parallel slots) with dead-man's-switch activity windows. Slot resolution is cursor-aware (`get_effective_slot_info`) with normalized pool keys; `EndpointScheduler.find_slot_holder()` scans every pool authoritatively so leaked-permit recovery and holder diagnostics find the owning pool even when an instance's endpoint cursor has rotated.
 - **Fleet rate limiter (opt-in, `fleet_limiter.py`):** Coordinates parallel agents sharing an `api_base` with a reservation-based RPM token bucket, optional aggregate TPM pre-throttle, and shared reactive HTTP 429 cooldown honouring `Retry-After`.
 - **Instance-scoped persistence:** Endpoints, `agent_priorities`, and `default_llm_cfg` persist to `config/api_endpoints.json` (or `api_endpoints_<id>.json` with instance ID). Pytest runs under a `test_<pid>` instance ID and is hard-blocked from touching the live single-instance config.
 
@@ -261,9 +261,9 @@ API Server broadcasts state / stream_update ──► WebUI renders live
 
 All `call_agent` invocations are **async-by-default**:
 
-1. Caller invokes `call_agent` → `tool_dispatcher.py` checks if the caller already holds a concurrency slot.
+1. Caller invokes `call_agent` → `tool_dispatcher.py` checks if the caller already holds a concurrency slot. Child slot info is resolved cursor-aware (`get_effective_slot_info`), and collision checks compare normalized pool keys against the caller's actual held `_slot_key`.
 2. **Async path (default):** `pool.register_async_call()` → `AsyncToolRegistry` → `ThreadPoolExecutor` runs child `ExecutionEngine.run()`. Caller continues and may enter `SLEEPING` until results arrive.
-3. **Sync fallback (deadlock prevention):** If the caller already holds a slot that a child needs, execution runs inline via `_run_child_sync()`. The caller yields its slot through the shared `yield_caller_slot()` helper (`slot_yield_utils.py`) and re-acquires it in `finally` only if a real yield occurred.
+3. **Sync fallback (deadlock prevention):** If the caller already holds a slot that a child needs, execution runs inline via `_run_child_sync()`. The caller yields its slot through the shared `yield_caller_slot()` helper (`slot_yield_utils.py`) and re-acquires it in `finally` only if a real yield occurred. Path 2 leak recovery finds and releases a leaked permit from its authoritative owning pool (`find_slot_holder`), and `describe_pool_holders()` reports that pool's holders.
 4. Completion results are delivered through `pool.message_queues` and drained by the caller as `[Parallel Agent ...]` messages.
 
 ### 4.3 State Broadcasting & Authoritative Settings

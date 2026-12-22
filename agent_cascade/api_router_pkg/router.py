@@ -944,10 +944,10 @@ class APIRouter:
 
             # ── Drop-before-acquire: release the old pool when it differs. ──
             # Capture the callback + key here; the actual drop happens BELOW, OUTSIDE this lock.
-            # _drop_held_permit is idempotent (it re-checks and nullifies under the state lock)
-            # and MUST be called without holding instance._state_lock — see its docstring for why
-            # (holding it across the pool release would invert the global self._lock →
-            # instance._state_lock order and deadlock).
+            # _drop_held_permit is idempotent (it re-checks and nullifies state under this lock)
+            # and MUST be called without holding instance._state_lock: its release callback runs
+            # outside the state lock because the pool condition may block and wake waiters, and
+            # step 3 takes self._lock INSIDE instance._state_lock (the actual nesting order).
             old_key = None
             release_cb_old = None
             if held_release is not None and held_key != desired_key:
@@ -964,10 +964,10 @@ class APIRouter:
         # (b) side-call cross-pool swap (e.g. caption on shared while holding per-base), and
         # (c) fallback-back to a slotless endpoint (desired needs no slot).
         #
-        # IMPORTANT: this runs OUTSIDE instance._state_lock. _drop_held_permit releases the pool
-        # permit (which may block on waiters) and then nullifies the captured state under the lock;
-        # holding instance._state_lock across it would invert the global self._lock →
-        # instance._state_lock order used elsewhere (e.g. pre_validate/success paths) and deadlock.
+        # IMPORTANT: this runs OUTSIDE instance._state_lock. _drop_held_permit invokes the pool
+        # release callback unlocked (it may block on the waiters' condition) and then re-takes
+        # instance._state_lock to nullify the captured state; holding the state lock across the
+        # callback would stall the pool release and its waiters.
         if release_cb_old is not None:
             self._drop_held_permit(instance, inst_name, old_key, release_cb_old, origin)
 
@@ -1117,10 +1117,12 @@ class APIRouter:
              meantime). The connection this permit gated is dead, so the next acquisition must
              re-probe rather than skip against a dead endpoint.
 
-        ``self._lock`` is taken INSIDE ``instance._state_lock`` here (consistent with the global
-        self._lock → instance._state_lock order used by pre_validate / success paths). This method
-        MUST be called WITHOUT already holding ``instance._state_lock`` — sync_sticky_slot releases
-        it before calling here for exactly that reason.
+        ``self._lock`` is taken INSIDE ``instance._state_lock`` here (step 3 marker pops); the
+        actual nesting is ``instance._state_lock → self._lock``, never the reverse. The release
+        callback itself runs OUTSIDE ``instance._state_lock`` because the pool condition may
+        block and wake waiters. This method MUST be called WITHOUT already holding
+        ``instance._state_lock`` — sync_sticky_slot releases it before calling here for that
+        reason.
 
         Nullify-after-success (LEAK #6): if the callback raises, `_slot_release`/`_slot_key` and
         the committed-endpoint marker are left in place so a later release point (dismiss /
