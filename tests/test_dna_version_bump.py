@@ -116,6 +116,12 @@ _KNOWN_DNA_PAIRS = {
     # load-on-demand pointer (drop {skill_creator_body} inlining) + explicit meta-skill skip
     # line in step 1 (uppercase str constant -> PROMPT_HASH changed).
     ('1.12.0', '5477e95366449dbb'): 'AUTO_SKILL_REFLECTION_PROMPT defer skill-creator body + meta-skill skip (BUG_0677)',
+    # 1.13.0: BUG_0680 — additive opt-in import_check flag on syntax_check (bounded
+    # python -c "import <module>" probe, default OFF) + amended top-level
+    # description. PROMPT_HASH is UNCHANGED from 1.12.0 because TOOL_METADATA is a
+    # dict, excluded from the hash (the documented "bump DNA_VERSION, hash
+    # unchanged" case — see the 1.4.0 entry).
+    ('1.13.0', '5477e95366449dbb'): 'syntax_check opt-in import_check probe (BUG_0680)',
 }
 
 

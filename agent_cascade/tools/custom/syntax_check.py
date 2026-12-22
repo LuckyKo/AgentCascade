@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Dict, Union
@@ -631,21 +632,118 @@ _CHECKER_MAP = {
     'perl': _check_c_family,
     'r': _check_c_family,
 }
+# ── Import smoke-check (opt-in, BUG_0680) ──────────────────────────────────────
+# Bounded subprocess surface: 'python -c "import <module>"' runs MODULE SCOPE, so
+# module-level definition-order bugs (forward references) that parse cleanly are
+# caught before whole-suite collection NameErrors. Only spawned on explicit
+# import_check=True; the child confines side effects (timeout, no bytecode).
+IMPORT_PROBE_TIMEOUT = 20          # seconds, matching this file's compiler/node precedents
+IMPORT_PROBE_STDERR_TAIL_LINES = 15  # non-empty traceback lines kept (head trimmed)
+IMPORT_PROBE_STDERR_TAIL_CHARS = 1200
+IMPORT_PROBE_SUFFIXES = frozenset({'.py', '.pyw'})  # .pyi stubs parse as python but are not importable
 
+
+def _derive_importable_name(abs_path: Path):
+    """Derive (dotted_module_name, cwd_anchor) for an import probe, or None.
+
+    Walks the ``__init__.py`` chain upward from the file's directory; the first
+    ancestor *without* ``__init__.py`` is the anchor — running the probe with
+    cwd=anchor puts it on sys.path (``python -c`` prepends cwd), so no PYTHONPATH
+    is needed. ``__init__.py`` resolves to its package name (the chain itself,
+    not a ``.init`` leaf); a file outside any package is its own top-level module
+    (bare stem, anchor = its directory). Non-identifier stems (``bad-name.py``)
+    return None — they have no importable module name.
+    """
+    if abs_path.suffix.lower() not in IMPORT_PROBE_SUFFIXES:
+        return None
+    parts: list = []
+    d = abs_path.parent
+    while (d / '__init__.py').exists():
+        if not d.name.isidentifier():
+            return None
+        parts.append(d.name)
+        d = d.parent
+    if abs_path.name == '__init__.py':
+        # parts is always non-empty here: the first while iteration matches
+        # abs_path itself as <dir>/__init__.py, so the package chain has ≥1 name
+        # (a non-identifier dir already returned None above).
+        return '.'.join(reversed(parts)), d
+    stem = abs_path.stem
+    if not stem.isidentifier():
+        return None
+    parts.reverse()            # chain was collected upward -> outermost-first
+    parts.append(stem)         # stem comes LAST (leaf), after pkg.sub
+    return '.'.join(parts), d
+
+
+def _run_import_probe(abs_path: Path) -> str:
+    """Opt-in import smoke-check: run ``python -c 'import <dotted>'`` in a bounded
+    subprocess (sys.executable, cwd = package-root anchor, PYTHONDONTWRITEBYTECODE=1).
+
+    Never raises: derivation failure, timeout, and interpreter-launch failure all
+    return labeled strings. The probe's own exceptions land on stderr, so only the
+    traceback tail is surfaced — the parse verdict is always preserved separately.
+    """
+    derived = _derive_importable_name(abs_path)
+    if derived is None:
+        if abs_path.suffix.lower() == '.pyi':
+            return (' — import check skipped: .pyi stub files are not runtime-importable '
+                    '(parse-only result stands)')
+        return (' — import check skipped: no importable module name could be derived '
+                'from this path')
+    dotted, anchor = derived
+    try:
+        env = os.environ.copy()
+        env['PYTHONDONTWRITEBYTECODE'] = '1'   # no __pycache__ writes from the probe
+        proc = subprocess.run(
+            [sys.executable, '-c', 'import ' + dotted],
+            cwd=str(anchor), env=env,
+            capture_output=True, text=True, errors='replace', timeout=IMPORT_PROBE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return (f' — import check timed out after {IMPORT_PROBE_TIMEOUT}s while '
+                f'importing {dotted}; parse-only result stands')
+    except OSError as e:
+        return f' — import check unavailable: could not spawn interpreter ({e})'
+    if proc.returncode == 0:
+        return f' + import OK ({dotted})'
+    tail = [ln for ln in (proc.stderr or '').splitlines() if ln.strip()]
+    if not tail:
+        return f' — parse OK but IMPORT FAILED (exit code {proc.returncode}, no stderr captured)'
+    trimmed = False
+    if len(tail) > IMPORT_PROBE_STDERR_TAIL_LINES:
+        tail = tail[-IMPORT_PROBE_STDERR_TAIL_LINES:]
+        trimmed = True
+    # Independent second bound: a <=15-line stderr can still hold one enormous
+    # line (e.g. a long repr printed during import); drop oldest kept lines to
+    # honor the char budget, and mark so the elision is disclosed.
+    while len('\n'.join(tail)) > IMPORT_PROBE_STDERR_TAIL_CHARS and len(tail) > 1:
+        tail = tail[1:]
+        trimmed = True
+    if trimmed:
+        tail.insert(0, '... (traceback trimmed) ...')
+    return f' — parse OK but IMPORT FAILED (importing {dotted}):\n' + '\n'.join(tail)
 
 @register_tool('syntax_check', allow_overwrite=True)
 class SyntaxCheck(BaseTool):
-    """Checks a file for syntax errors without executing it.
+    """Checks a file for syntax errors (parse-only by default).
 
     Auto-detects the language from the file extension and applies the
     appropriate syntax checker. Returns 'Valid' or a detailed error message.
+    The opt-in import_check flag adds a bounded 'python -c "import <module>"'
+    subprocess probe (executes module scope) for .py/.pyw files only.
     """
 
     name = 'syntax_check'
     description = TOOL_METADATA['syntax_check']['description']
     parameters = tool_params(
         properties={
-            'path': {**PATH_PROP, 'description': TOOL_METADATA['syntax_check']['parameters']['path']}
+            'path': {**PATH_PROP, 'description': TOOL_METADATA['syntax_check']['parameters']['path']},
+            'import_check': {
+                'type': 'boolean',
+                'default': False,
+                'description': TOOL_METADATA['syntax_check']['parameters']['import_check'],
+            },
         },
         required=['path'],
     )
@@ -659,6 +757,7 @@ class SyntaxCheck(BaseTool):
             params = self._verify_json_format_args(params)
             rel_path = params.get('path', '')
             force_as = params.get('force_as')          # optional override of extension detection
+            import_check = params.get('import_check')  # opt-in import smoke-check (default OFF)
         except Exception as e:
             return f"Invalid parameters: {str(e)}"
 
@@ -720,6 +819,12 @@ class SyntaxCheck(BaseTool):
                 base, advisory = result, None
             if base == 'Valid':
                 out = f"OK: {rel_path} syntax valid ({lang}, {line_count} lines)"
+                # Opt-in import smoke-check: ONLY on a clean parse, ONLY python,
+                # ONLY importable extensions (`.pyi` parses as python but is not
+                # importable — the probe labels it and runs nothing). Appends; the
+                # parse verdict above is never masked. Parse failures short-circuit.
+                if import_check and lang == 'python' and abs_path.suffix.lower() in IMPORT_PROBE_SUFFIXES | {'.pyi'}:
+                    out += _run_import_probe(abs_path)
             else:
                 out = f"ERROR: {rel_path} syntax error ({lang}) — {base}"
             if advisory:

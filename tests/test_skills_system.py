@@ -2516,6 +2516,7 @@ class TestToolMetadataSingleSourceOfTruth:
         ('forget_last', 'agent_cascade.tools.custom.forget_last_tool', 'ForgetLast'),
         ('propose_skill', 'agent_cascade.tools.custom.propose_skill', 'ProposeSkill'),
         ('read_logs', 'agent_cascade.tools.custom.read_logs', 'ReadLogs'),
+        ('syntax_check', 'agent_cascade.tools.custom.syntax_check', 'SyntaxCheck'),
     ]
 
     @pytest.mark.parametrize('tool_name, module_path, class_name', _MIGRATED_TOOLS)

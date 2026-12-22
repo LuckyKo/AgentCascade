@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.12.0'
+DNA_VERSION: str = '1.13.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -1322,12 +1322,19 @@ TOOL_METADATA = {
         }
     },
     'syntax_check': {
-        'description': ('Check a file for syntax errors without executing it. Auto-detects the language '
-                        'from the extension and applies the appropriate checker. Returns "Valid '
-                        '(<language>)" or a detailed error. C/C++ results are advisory when no compiler is '
-                        'available.'),
+        'description': ('Check a file for syntax errors. By default parse-only — no code is executed; '
+                        'the opt-in import_check flag then runs a bounded module-import probe. '
+                        'Auto-detects the language from the extension and applies the appropriate '
+                        'checker. Returns "Valid (<language>)" or a detailed error. C/C++ results are '
+                        'advisory when no compiler is available.'),
         'parameters': {
-            'path': 'Path to the file to check, absolute or relative to the workspace root.'
+            'path': 'Path to the file to check, absolute or relative to the workspace root.',
+            'import_check':
+                'Optional. After a clean parse of a .py/.pyw file, additionally run '
+                'python -c "import <module>" in a bounded subprocess — this EXECUTES module scope '
+                '(side effects run in the child), cwd = package-root anchor, '
+                'PYTHONDONTWRITEBYTECODE=1, 20 s timeout. Surfaces "import OK" or the traceback '
+                'tail appended after the parse result; never masks it. Default false (parse only).'
         }
     },
     'scan_skills': {
