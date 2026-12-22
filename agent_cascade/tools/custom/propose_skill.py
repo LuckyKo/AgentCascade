@@ -359,11 +359,12 @@ class ProposeSkill(BaseTool):
             'rating': TOOL_METADATA['propose_skill']['parameters']['rating'],
             'outcome': TOOL_METADATA['propose_skill']['parameters']['outcome'],
         },
-        # 'name' is always required. Two valid call modes (enforced by the in-tool guard in
+        # 'name' is always required. Three valid call modes (enforced by the in-tool guard in
         # call(), which is authoritative — the model-facing schema is deliberately FLAT, not an
         # anyOf):
         #   rate-only     = name + rating (no content)
         #   create/update = name + skill_content + justification
+        #   retire        = name + outcome='retire' + justification (no content, no rating)
         # BUG_0480: this schema previously carried a top-level `anyOf` (branches required-only)
         # as a sibling of `properties`. Strata's schema->grammar compiler early-returns on
         # anyOf and discards the sibling type/properties/required, degenerating the argument
@@ -383,7 +384,9 @@ class ProposeSkill(BaseTool):
         Args:
             params: JSON string with 'name' (required), 'skill_content' + 'justification'
                     (required to create/update), and optional 'rating'. Rating-only mode is
-                    'name' + 'rating' without content.
+                    'name' + 'rating' without content. Retire mode is 'name' +
+                    'outcome': 'retire' + 'justification' (no content/rating); it is
+                    user-approved, then archived via SkillManager.archive_skill.
             kwargs: Additional context (agent_instance_name for logging).
 
         Returns:
@@ -395,12 +398,20 @@ class ProposeSkill(BaseTool):
         skill_content = parsed.get('skill_content', '')
         rating_value = parsed.get('rating')
         outcome_value = parsed.get('outcome')
-        if rating_value is None and outcome_value is not None:
+        is_retire = False
+        if outcome_value is not None:
             outcome_key = str(outcome_value).strip().lower()
-            if outcome_key not in SKILL_OUTCOME_RATINGS:
-                return (f"ERROR: Invalid outcome {outcome_value!r} "
-                        f"(expected one of: {', '.join(SKILL_OUTCOME_RATINGS)})")
-            rating_value = SKILL_OUTCOME_RATINGS[outcome_key]
+            if outcome_key == 'retire':
+                # BUG_0685: 'retire' is a MODE, not a rating alias — skip the
+                # SKILL_OUTCOME_RATINGS lookup entirely (adding it there would silently record
+                # a low rating instead of retiring) and branch to the retire handler below.
+                # rating_value is deliberately left unset.
+                is_retire = True
+            elif rating_value is None:
+                if outcome_key not in SKILL_OUTCOME_RATINGS:
+                    return (f"ERROR: Invalid outcome {outcome_value!r} "
+                            f"(expected one of: {', '.join(SKILL_OUTCOME_RATINGS)}, or 'retire')")
+                rating_value = SKILL_OUTCOME_RATINGS[outcome_key]
 
         if not proposed_name:
             return "ERROR: The 'name' argument is required for propose_skill."
@@ -409,6 +420,60 @@ class ProposeSkill(BaseTool):
         skill_manager = getattr(self.agent_pool, 'skill_manager', None)
         if skill_manager is None:
             return 'ERROR: No skills system available. Skills may not have been initialized.'
+
+        # ── Retire mode: name + outcome='retire' + justification → user-approved archive ──
+        # A MODE, not a rating. Guards run BEFORE the security guard; contradictory payloads
+        # are rejected, never reinterpreted. On approval the skill is disabled (REASON_MANUAL,
+        # so it is never auto-revived) and moved to INACTIVE/ when it sits under the production
+        # root (hard retire). No rating is recorded. BUG_0685.
+        if is_retire:
+            justification = parsed.get('justification')
+            if not justification:
+                return 'ERROR: justification is required to retire a skill'
+            if skill_content:
+                return ('ERROR: retire is name + justification only — do not pass skill_content '
+                        'to retire a skill')
+            if parsed.get('rating') is not None:
+                return 'ERROR: retire has no rating — rate the skill separately if needed'
+            # Existence check mirrors the rating-only path below; runs BEFORE the approval call
+            # so a bad name never reaches the security guard.
+            existing_meta = skill_manager.get_skill_metadata(proposed_name)
+            installed_version = skill_manager.get_installed_version(proposed_name)
+            if existing_meta is None and installed_version is None:
+                return f"ERROR: Cannot retire unknown skill '{proposed_name}'. It is not in the registry."
+            agent_name = kwargs.get('agent_instance_name', 'unknown')
+            description = (f"🗑️ **Retire Skill**: {proposed_name}\n\n"
+                           f"This will move the skill to INACTIVE/ (or disable it if it is not "
+                           f"under the production root) and mark it manual_disabled — it will not "
+                           f"be served again and will never auto-revive.\n"
+                           f"Justification: {justification}")
+            approved, reason = self.agent_pool.operation_manager.request_user_approval(
+                agent_name=agent_name,
+                tool_name='propose_skill',
+                tool_args={
+                    'name': proposed_name,
+                    'outcome': 'retire',
+                    'justification': justification,
+                },
+                description=description,
+            )
+            if not approved:
+                return f"REJECTED: {reason}"
+            archive_ok, archive_msg = skill_manager.archive_skill(proposed_name)
+            tel = getattr(self.agent_pool, 'telemetry', None)
+            if archive_ok and tel is not None and hasattr(tel, 'record_skill_evolution_event'):
+                try:
+                    tel.record_skill_evolution_event(
+                        'propose_retire',
+                        skill_name=proposed_name,
+                        version=str(installed_version or (existing_meta or {}).get('version', '')),
+                        outcome='retire',
+                        instance_name=str(agent_name),
+                    )
+                except Exception:
+                    pass
+            logger.info('[PROPOSE-SKILL] Retire %s -> ok=%s (%s)', proposed_name, archive_ok, archive_msg)
+            return archive_msg
 
         # ── Rating-only mode: name + rating, no content → record and confirm ──
         # This is NOT a content modification, so it skips frontmatter validation, version bump,

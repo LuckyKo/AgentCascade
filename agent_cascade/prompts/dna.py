@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.13.0'
+DNA_VERSION: str = '1.14.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -536,6 +536,11 @@ AUTO_SKILL_REFLECTION_PROMPT = (
     '- `redundant` (4.0): loaded, but barely needed / already obvious / did not affect the work\n'
     '- `stale` (3.0): outdated, noisy, or incomplete instructions\n'
     '- `harmful` (1.0; 0-2): misleading, caused an error, or wasted turns\n'
+    'Retiring is a separate, destructive action: only a `harmful` skill that misled you or caused '
+    'an error may warrant a retire — call `propose_skill` with `outcome: "retire"` and a '
+    '`justification` (it goes through the security guard and archives the skill). Rate '
+    '`redundant`/`stale` skills only — do NOT retire them; a low rating is enough to get them '
+    'pruned.\n'
     'Do NOT skip redundant or unused loaded skills — recording them is how low-value skills are '
     'pruned and noise is reduced. Avoid generosity bias (do not default to 7-9 for passive reads).\n\n'
     '### 2. Update skills\n'
@@ -1353,31 +1358,38 @@ TOOL_METADATA = {
         }
     },
     'propose_skill': {
-        'description': ('Propose a new reusable skill, update an existing one, or rate one. `name` is '
-                        'always required. Create/update: `name` + full SKILL.md content (YAML frontmatter '
-                        '+ body); an existing name is updated (patch version auto-incremented). Rating '
-                        'only: `name` + `rating`, no content and no approval.'),
+        'description': ('Propose a new reusable skill, update an existing one, rate one, or retire one. '
+                        '`name` is always required. Create/update: `name` + full SKILL.md content (YAML '
+                        'frontmatter + body); an existing name is updated (patch version auto-incremented). '
+                        'Rating only: `name` + `rating`, no content and no approval. Retire: `name` + '
+                        '`outcome: "retire"` + `justification`, no content and no rating — archives the '
+                        'skill to INACTIVE/ (or disables it if not under the production root) via the '
+                        'security guard (destructive; harmful skills only).'),
         'parameters': {
             'name':
                 'REQUIRED. Skill name (snake_case). New name = create; existing name + content = update; '
-                'existing name + rating only = record a rating.',
+                'existing name + rating only = record a rating; existing name + outcome="retire" = archive it.',
             'skill_content':
                 'Full SKILL.md content (YAML frontmatter + body). Required to create/update; omit for '
-                'rating-only.',
+                'rating-only or retire.',
             'justification':
-                'REQUIRED whenever skill_content is provided. Why this skill is needed.',
+                'REQUIRED whenever skill_content is provided (create/update), and to retire a skill. '
+                'Why this skill is needed (create/update) or why it should be retired.',
             'rating': {
                 'type': 'number',
                 'minimum': 0,
                 'maximum': 10,
                 'description': 'Optional quality rating 0-10 for an existing skill. Use alone with `name`, '
-                               'or with content after registration/update.'
+                               'or with content after registration/update. Omit for retire.'
             },
             'outcome': {
                 'type': 'string',
-                'enum': ['helped', 'redundant', 'stale', 'harmful'],
+                'enum': ['helped', 'redundant', 'stale', 'harmful', 'retire'],
                 'description': 'Optional anchored reflection outcome mapped to a 0-10 score when `rating` '
-                               'is omitted: helped=8.0, redundant=4.0, stale=3.0, harmful=1.0.'
+                               'is omitted: helped=8.0, redundant=4.0, stale=3.0, harmful=1.0. '
+                               '"retire" is a separate destructive mode (not a rating): archive a harmful '
+                               'skill — pair with `justification`, no `skill_content` or `rating`, and it '
+                               'goes through user approval.'
             },
         }
     },

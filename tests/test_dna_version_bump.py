@@ -122,6 +122,11 @@ _KNOWN_DNA_PAIRS = {
     # dict, excluded from the hash (the documented "bump DNA_VERSION, hash
     # unchanged" case — see the 1.4.0 entry).
     ('1.13.0', '5477e95366449dbb'): 'syntax_check opt-in import_check probe (BUG_0680)',
+    # 1.14.0: BUG_0685 — AUTO_SKILL_REFLECTION_PROMPT gained retire guidance (harmful may
+    # propose outcome='retire' + justification, redundant/stale rate-only). Uppercase str
+    # constant -> PROMPT_HASH changed 5477e95366449dbb -> ae13ef8a6cfe66c2. The matching
+    # TOOL_METADATA 'retire' enum + propose_skill retire handler are hash-invisible (dict).
+    ('1.14.0', 'ae13ef8a6cfe66c2'): 'BUG_0685 propose_skill retire mode (reflection rubric guidance)',
 }
 
 

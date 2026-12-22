@@ -3037,8 +3037,6 @@ class SkillManager:
         When ``cold_days`` is None, reads ``SKILL_ARCHIVE_COLD_DAYS`` (0 = disabled/no-op).
         Returns the archived (or would-archive when ``dry_run=True``) skill directory names.
         """
-        import shutil
-
         days = SKILL_ARCHIVE_COLD_DAYS if cold_days is None else int(cold_days)
         if days <= 0:
             return []
@@ -3077,18 +3075,7 @@ class SkillManager:
             if not (never_used or spam_ignored):
                 continue
             if not dry_run:
-                dst = inactive_root / entry_dir.name
-                if dst.exists():
-                    continue
-                try:
-                    inactive_root.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(entry_dir), str(dst))
-                    with self._write_lock:
-                        drop_keys = [k for k in self._skills_registry if k.lower() == key]
-                        for k in drop_keys:
-                            del self._skills_registry[k]
-                except OSError as e:
-                    logger.warning('[SKILLS] Could not archive cold skill %s: %s', entry_dir.name, e)
+                if not self._move_to_inactive(entry_dir):
                     continue
             archived.append(entry_dir.name)
         if archived and not dry_run:
@@ -3097,6 +3084,82 @@ class SkillManager:
             self.invalidate_cache()
             logger.info('[SKILLS] Archived %d cold skill(s) (>%dd) to %s', len(archived), days, inactive_root)
         return archived
+
+    def _move_to_inactive(self, skill_dir: Path) -> bool:
+        """Move one skill directory into ``<parent>/INACTIVE/`` and drop its registry entry.
+
+        Extracted (BUG_0685) so the cold-archive sweep and the manual retire path share a
+        single move implementation. Returns ``False`` when the destination already exists
+        (idempotent no-op) or the move fails (``OSError``); ``True`` on a successful move.
+        Does NOT rebuild the index or invalidate the discovery cache — batch callers
+        (``archive_cold_skills``) and single-shot callers (``archive_skill``) each own that,
+        so a multi-skill sweep rebuilds once rather than per skill.
+        """
+        import shutil
+        inactive_root = skill_dir.parent / 'INACTIVE'
+        dst = inactive_root / skill_dir.name
+        if dst.exists():
+            return False
+        key = skill_dir.name.lower()
+        try:
+            inactive_root.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(skill_dir), str(dst))
+            with self._write_lock:
+                drop_keys = [k for k in self._skills_registry if k.lower() == key]
+                for k in drop_keys:
+                    del self._skills_registry[k]
+        except OSError as e:
+            logger.warning('[SKILLS] Could not archive skill %s: %s', skill_dir.name, e)
+            return False
+        return True
+
+    def archive_skill(self, name: str) -> Tuple[bool, str]:
+        """Retire one skill by name (BUG_0685): disable it, and hard-move it out of the
+        production corpus when it lives directly under the production root.
+
+        Ordering is deliberate:
+          1. Refuse always-protected meta-skills and skills with a pending candidate,
+             mirroring :meth:`archive_cold_skills`.
+          2. ``disable_skill`` FIRST — it validates servable/registered/has-metrics and sets
+             ``status=inactive`` + ``inactive_reason=REASON_MANUAL`` (the reason none of the
+             five never-auto-revive guards will override), so any failure aborts before a
+             file move.
+          3. Production-root skill → ``_move_to_inactive`` (hard retire: no longer resolvable
+             by discovery, cannot be revived except by a manual file move back) and rebuild +
+             invalidate. Non-production location → soft-disable only; the file stays put.
+
+        Returns ``(ok, message)``.
+        """
+        key = (name or '').strip().lower()
+        if not key:
+            return False, "skill 'name' is required"
+        if key in self._always_protected_set():
+            return False, f"skill '{name}' is always-protected and cannot be retired"
+        if key in {n.lower() for n in self.get_candidate_names()}:
+            return False, f"skill '{name}' has a pending candidate and cannot be retired"
+
+        # Soft-disable first: validates and stamps REASON_MANUAL before touching disk.
+        ok, msg = self.disable_skill(name)
+        if not ok:
+            return False, msg
+
+        # Only skills sitting directly under the production root can be hard-retired (mirrors
+        # archive_cold_skills, which only ever walks prod_root). Match case-insensitively.
+        _, prod_root = self._candidate_dirs()
+        skill_dir = None
+        if prod_root.exists():
+            for child in prod_root.iterdir():
+                if child.is_dir() and child.name.lower() == key:
+                    skill_dir = child
+                    break
+        if skill_dir is not None:
+            if not self._move_to_inactive(skill_dir):
+                return False, f"skill '{name}' could not be moved to INACTIVE/ (disabled only)"
+            with self._write_lock:
+                self._rebuild_index()
+            self.invalidate_cache()
+            return True, f"skill '{name}' retired: archived in INACTIVE/ and marked manual_disabled"
+        return True, f"skill '{name}' disabled (non-production location; not moved to INACTIVE/)"
 
     # ── Candidate flow (live-serving upgrade candidates) ────────────────────
 

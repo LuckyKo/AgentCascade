@@ -67,3 +67,131 @@ def test_skill_classify_marks_high_hint_zero_deliberate_load_as_useless():
         agent_selected_loads=0,
         hint_useless_min=SKILL_HINT_USELESS_MIN,
     ) == CLASS_PROTECTED
+
+
+# ── BUG_0685: propose_skill retire mode (coercion guards + approval-rejection) ──
+
+
+def _retire_pool(m, calls, approved=True, reason='approved'):
+    """Pool exposing skill_manager + an operation_manager that records approve/reject calls."""
+    def _approve(**kw):
+        calls.append(kw)
+        return (approved, reason)
+    return SimpleNamespace(
+        skill_manager=m,
+        instances={},
+        telemetry=None,
+        operation_manager=SimpleNamespace(request_user_approval=_approve),
+    )
+
+
+def _retire_manager_with_skill(tmp_path, monkeypatch, name='retire-me'):
+    """Bare hermetic manager with `name` registered (existence guards pass without a disk scan)."""
+    monkeypatch.setenv('AGENT_CASCADE_SKILLS_METRICS_FILE', str(tmp_path / 'skills-metrics.json'))
+    m = SkillManager()
+    m._skills_registry[name] = {
+        'name': name, 'version': '1.0.0',
+        '_parsed_data': {'frontmatter': {'name': name}, 'body': 'b' * 120},
+    }
+    return m, name
+
+
+def test_reflection_prompt_gains_retire_guidance():
+    """Plan §4 #9: guidance present AND the four rating keys keep the coupling assertion green."""
+    for key in SKILL_OUTCOME_RATINGS:
+        assert key in AUTO_SKILL_REFLECTION_PROMPT
+    assert '"retire"' in AUTO_SKILL_REFLECTION_PROMPT
+    # 'retire' is a mode, not a rating alias — it must NOT join the rating-key coupling.
+    assert 'retire' not in SKILL_OUTCOME_RATINGS
+
+
+def test_retire_requires_justification_no_approval_call(tmp_path, monkeypatch):
+    """Plan §4 #1: retire + no justification → ERROR, and the security guard is never called."""
+    m, name = _retire_manager_with_skill(tmp_path, monkeypatch)
+    calls = []
+    tool = ProposeSkill(agent_pool=_retire_pool(m, calls))
+    out = tool.call(json.dumps({'name': name, 'outcome': 'retire'}))
+    assert out.startswith('ERROR:')
+    assert 'justification' in out
+    assert calls == []
+
+
+def test_retire_rejects_content_and_rating(tmp_path, monkeypatch):
+    """Plan §4 #2: retire + skill_content → ERROR; retire + explicit rating → ERROR; no approval."""
+    m, name = _retire_manager_with_skill(tmp_path, monkeypatch)
+    calls = []
+    tool = ProposeSkill(agent_pool=_retire_pool(m, calls))
+
+    out_content = tool.call(json.dumps(
+        {'name': name, 'outcome': 'retire', 'justification': 'why', 'skill_content': 'x' * 40}))
+    assert out_content.startswith('ERROR:')
+    assert 'skill_content' in out_content
+
+    out_rating = tool.call(json.dumps(
+        {'name': name, 'outcome': 'retire', 'justification': 'why', 'rating': 5.0}))
+    assert out_rating.startswith('ERROR:')
+    assert 'rating' in out_rating
+    assert calls == []
+
+
+def test_retire_unknown_skill_no_approval_call(tmp_path, monkeypatch):
+    """Plan §4 #3: retire of an unknown skill → ERROR before the existence guard reaches approval."""
+    m, _ = _retire_manager_with_skill(tmp_path, monkeypatch)
+    calls = []
+    tool = ProposeSkill(agent_pool=_retire_pool(m, calls))
+    out = tool.call(json.dumps({'name': 'ghost-skill', 'outcome': 'retire', 'justification': 'why'}))
+    assert out.startswith('ERROR:')
+    assert 'unknown skill' in out
+    assert calls == []
+
+
+def test_retire_rejected_leaves_no_side_effects(tmp_path, monkeypatch):
+    """Plan §4 #4: approval rejected → REJECTED, skill still active (no status flip, no move)."""
+    m, name = _retire_manager_with_skill(tmp_path, monkeypatch)
+    calls = []
+    pool = _retire_pool(m, calls, approved=False, reason='not destructive enough')
+    tool = ProposeSkill(agent_pool=pool)
+    out = tool.call(json.dumps({'name': name, 'outcome': 'retire', 'justification': 'why'}))
+    assert out.startswith('REJECTED:')
+    # Guard WAS called (correct tool_name), but the skill was never archived/disabled.
+    assert calls and calls[0]['tool_name'] == 'propose_skill'
+    assert name in m._skills_registry
+    assert m.is_skill_disabled(name) is False
+
+
+def test_retire_approved_returns_archive_msg_and_records_telemetry():
+    """Review finding 2: the approved path must reach archive_skill and fire propose_retire.
+
+    Uses a stub skill_manager (existence-guard satisfied via get_skill_metadata) so this
+    exercises the tool's wiring + telemetry branch, not the disk move (covered in 0652).
+    """
+    events = []
+
+    class _Tel:
+        def record_skill_evolution_event(self, kind, **kw):
+            events.append((kind, kw))
+
+    class _Mgr:
+        def get_skill_metadata(self, name):
+            return {'version': '1.0.0'}
+
+        def get_installed_version(self, name):
+            return None
+
+        def archive_skill(self, name):
+            return (True, f"retired {name}")
+
+    pool = SimpleNamespace(
+        skill_manager=_Mgr(),
+        instances={},
+        telemetry=_Tel(),
+        operation_manager=SimpleNamespace(request_user_approval=lambda **kw: (True, 'approved')),
+    )
+    tool = ProposeSkill(agent_pool=pool)
+    out = tool.call(json.dumps({'name': 'harmful', 'outcome': 'retire', 'justification': 'misled me'}))
+    # The tool returns archive_skill's message verbatim.
+    assert out == 'retired harmful'
+    # Exactly one propose_retire event with the right fields.
+    assert len(events) == 1 and events[0][0] == 'propose_retire'
+    kw = events[0][1]
+    assert kw['skill_name'] == 'harmful' and kw['outcome'] == 'retire'
