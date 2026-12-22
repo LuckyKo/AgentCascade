@@ -2788,6 +2788,33 @@ class APIRouter:
                                 # -restore tests count `last_released_endpoint →` DEBUG per release.
                                 self._last_released_endpoint = _la_id
 
+                                # BUG_0664: endpoint-failover observability. Record ONLY when this
+                                # successful call landed off the chain head (cfg_idx != 0) — i.e. the
+                                # call actually fell back from its assigned/intended endpoint. Written
+                                # to GIL-atomic simple fields on the AgentInstance (see agent_instance.py);
+                                # system_info's "Endpoint Health" block surfaces them. Guarded so it
+                                # never runs on the happy head path, and wrapped so a bookkeeping bug
+                                # can never break a call whose result is already going to return.
+                                if cfg_idx != 0 and self._pool is not None:
+                                    try:
+                                        _fo_inst = self._pool.get_instance(_inst_name)
+                                        if _fo_inst is not None:
+                                            _from_cfg = chain[0]
+                                            _from_ep = (
+                                                f"{_from_cfg.get('model', 'unknown')}@"
+                                                f"{_from_cfg.get('api_base') or _from_cfg.get('model_server', 'unknown')}")
+                                            _to_ep = f"{endpoint_name}@{endpoint_base}"
+                                            _fo_reason = (all_errors[-1][:200]
+                                                          if all_errors else 'no error recorded')
+                                            _fo_ts = time.strftime('%Y-%m-%d %H:%M', time.localtime())
+                                            _fo_inst._endpoint_failover_count = (
+                                                getattr(_fo_inst, '_endpoint_failover_count', 0) + 1)
+                                            _fo_inst._last_endpoint_failover = (
+                                                f"{_from_ep} -> {_to_ep} : {_fo_reason} @ {_fo_ts}")
+                                    except Exception as _fo_exc:  # noqa: BLE001 — never fail a succeeded call
+                                        logger.debug(
+                                            f"[APIRouter] failover record skipped for '{_inst_name}': {_fo_exc}")
+
                         # Sticky slot: no per-call release on success (generator or not) —
                         # the permit lives on the instance and is released only at lifecycle
                         # points (sleep/exit/handoff/reuse/stop/dismiss).

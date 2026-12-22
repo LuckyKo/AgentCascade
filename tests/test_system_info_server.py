@@ -26,14 +26,21 @@ from agent_cascade.tools.custom.system_info import SystemInfo
 
 
 class _FakePool:
-    """Minimal stand-in for AgentPool exposing only what SystemInfo reads."""
+    """Minimal stand-in for AgentPool exposing only what SystemInfo reads.
 
-    def __init__(self, server_info=None):
+    instances (name -> object) drives get_instance and api_router (None default) is read
+    by _render_endpoint_health (BUG_0664); both default inert so existing callers that pass
+    only server_info are unaffected.
+    """
+
+    def __init__(self, server_info=None, api_router=None, instances=None):
         self.server_info = server_info
+        self.api_router = api_router
+        self._instances = instances or {}
         # Attributes SystemInfo may touch; keep them inert so the tool runs.
         self.instance_conversations = {}
         self.operation_manager = None
-        self.get_instance = lambda name: None
+        self.get_instance = lambda name: self._instances.get(name)
         self.get_conversation = lambda name: []
 
 
@@ -1161,3 +1168,135 @@ class TestSystemInfoClassEndpoint:
         out = self._agents_out(pool)
         assert 'Use Last Endpoint (dynamic' in out
         assert 'glm-4' in out  # the currently-resolved endpoint is still shown
+
+
+class TestSystemInfoEndpointHealth:
+    """BUG_0664: the --- Endpoint Health --- section (failover count/last + effective endpoint).
+
+    Reuses the conftest `router` fixture (isolated config dir, FAST policy, `_pool = None`
+    default) + `_add_endpoint`, and the `_FakePool`/`_FakeRouter` doubles already in this file.
+    The shared `router` fixture leaves `_pool = None`, so the end-to-end cases attach a pool stub
+    (the pool-guarded success-path write would otherwise be inert — see lesson
+    bug0664-fallback-signal-home-and-test-pool-gotcha).
+    """
+
+    @staticmethod
+    def _real_inst(name, agent_class='coder'):
+        """A real AgentInstance (not __new__ — the slotted defaults must apply so the new
+        _endpoint_failover_count/_last_endpoint_failover fields actually exist)."""
+        import time as _time
+        from agent_cascade.agent_instance import AgentInstance
+        return AgentInstance(
+            instance_name=name, agent_class=agent_class, conversation=[],
+            created_at=_time.time(), last_activity=_time.time(), latest_marker_index=0)
+
+    def test_endpoint_failover_recorded_and_surfaced(self, router):
+        """(a) ep1 fails (500) -> ep2 succeeds at cfg_idx!=0: exactly one failover is recorded
+        on the instance AND surfaced by system_info (count + last from->to)."""
+        from unittest.mock import patch
+        from tests.conftest import _add_endpoint
+        from agent_cascade.llm.base import ModelServiceError
+        import agent_cascade.api_router_pkg.router as router_mod
+
+        _add_endpoint(router, 'a', 'http://a-api', model='model-a', max_retries=0)
+        _add_endpoint(router, 'b', 'http://b-api', model='model-b', max_retries=0)
+        router.set_agent_priorities('coder', ['ep_a', 'ep_b'])
+
+        inst = self._real_inst('inst-x')
+
+        class _PoolStub:
+            def get_instance(self, name):
+                return inst if name == 'inst-x' else None
+
+        router._pool = _PoolStub()  # fixture default is None -> the write would be skipped
+
+        def call_fn(cfg, *a, **k):
+            if cfg['api_base'] == 'http://a-api':
+                raise ModelServiceError(code='500', message='server error')
+            return 'ok'
+
+        with patch.object(router_mod, 'SANITY_PROBE_ENABLED', False):
+            result = router.call_with_fallback('coder', call_fn, agent_instance_name='inst-x')
+        assert result == 'ok'
+        # Chain head (ep_a) failed, ep_b succeeded at cfg_idx 1 -> exactly one failover.
+        assert inst._endpoint_failover_count == 1
+        assert 'model-a@http://a-api -> model-b@http://b-api' in inst._last_endpoint_failover
+
+        # Surfaced by system_info via the same router + reachable instance.
+        tool = SystemInfo(
+            agent_pool=_FakePool(api_router=router, instances={'inst-x': inst}),
+            agent_name='inst-x')
+        out = tool.call('')
+        assert '--- Endpoint Health ---' in out
+        assert 'Failovers this run: 1' in out
+        assert 'model-a@http://a-api -> model-b@http://b-api' in out
+        # After ep_b succeeded, the committed marker is ep_b (model-b); the derivation order must
+        # prefer the committed (served) endpoint over the chain head (model-a) — pin it here.
+        assert 'Current endpoint: model-b @' in out
+
+    def test_endpoint_health_happy_path_zero_and_committed(self, router):
+        """(b) Chain-head success (cfg_idx==0) -> no failover; the section reports 0 and shows
+        the committed (served) endpoint."""
+        from unittest.mock import patch
+        from tests.conftest import _add_endpoint
+        import agent_cascade.api_router_pkg.router as router_mod
+
+        _add_endpoint(router, 'a', 'http://a-api', model='model-a', max_retries=0)
+        router.set_agent_priorities('coder', ['ep_a'])
+
+        inst = self._real_inst('w1')
+
+        class _PoolStub:
+            def get_instance(self, name):
+                return inst if name == 'w1' else None
+
+        router._pool = _PoolStub()
+
+        def call_fn(cfg, *a, **k):
+            return 'ok'
+
+        with patch.object(router_mod, 'SANITY_PROBE_ENABLED', False):
+            result = router.call_with_fallback('coder', call_fn, agent_instance_name='w1')
+        assert result == 'ok'
+        assert inst._endpoint_failover_count == 0  # head succeeded -> no failover recorded
+
+        tool = SystemInfo(
+            agent_pool=_FakePool(api_router=router, instances={'w1': inst}),
+            agent_name='w1')
+        out = tool.call('')
+        assert 'Failovers this run: 0' in out
+        # Committed marker holds (normalized_base, model); model is rendered first.
+        assert 'Current endpoint: model-a @' in out
+
+    def test_endpoint_health_never_raises_when_state_missing(self):
+        """(c) No pool, and a router whose chain lookup raises with an instance lacking the new
+        fields: the section still renders 0 / (unavailable) without raising."""
+        # No pool at all -> section present, zeros rendered, no crash.
+        out = SystemInfo(agent_pool=None, agent_name='orchestrator').call('')
+        assert '--- Endpoint Health ---' in out
+        assert 'Failovers this run: 0' in out
+
+        # Router.get_endpoint_chain raises + instance has no failover fields -> degrades gracefully.
+        # (_inst provides the attrs the rest of call() reads; deliberately NOT the new failover fields.)
+        inst = _inst('coder', AgentState.IDLE)
+        router = _FakeRouter({}, head=None, raise_on_chain=True)
+        pool = _FakePool(api_router=router, instances={'x': inst})
+        out = SystemInfo(agent_pool=pool, agent_name='x').call('')
+        assert '--- Endpoint Health ---' in out
+        assert 'Failovers this run: 0' in out
+        assert 'Current endpoint: (unavailable)' in out
+
+    def test_endpoint_health_falls_back_to_chain_head_when_uncommitted(self):
+        """(a-companion) With NO committed entry for the instance, the Current-endpoint line
+        falls back to the routing-chain head. _FakeRouter exposes get_endpoint_chain + endpoints
+        but deliberately has no _instance_committed_endpoint attribute, so the committed lookup
+        yields None and the chain head is rendered. Together with test (a)'s committed-wins pin
+        this fixes the committed -> chain-head derivation order from both directions."""
+        head = {'api_base': 'http://a-api', 'model': 'model-a'}
+        router = _FakeRouter({}, head=head)  # no _instance_committed_endpoint -> committed is None
+        inst = _inst('coder', AgentState.IDLE)  # carries _current_turn; no committed entry, no fields
+        pool = _FakePool(api_router=router, instances={'x': inst})
+        out = SystemInfo(agent_pool=pool, agent_name='x').call('')
+        assert '--- Endpoint Health ---' in out
+        assert 'Failovers this run: 0' in out
+        assert 'Current endpoint: model-a @ http://a-api' in out

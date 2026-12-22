@@ -333,6 +333,13 @@ class AgentInstance:
     _park_state_before: Optional[AgentState] = None  # pre-park state stamped before any IDLE transition
     _park_state: Optional[str] = None  # mirrored snapshot park_state ('idle_parked' | 'reissue'); None until restore
     _current_turn: int = field(default=0)  # Current turn number during execution (for system_info display)
+    # Endpoint failover observability (BUG_0664), surfaced by system_info's "Endpoint Health" block.
+    # GIL-atomic simple fields (same no-lock posture as the fuzzy counters below): router
+    # call_with_fallback increments the count and records the last from->to transition ONLY when a
+    # successful call landed off the chain head (cfg_idx != 0); reset_conversation() clears both at
+    # the session boundary. system_info reads them via getattr(inst, ..., default) and never raises.
+    _endpoint_failover_count: int = field(default=0)  # Calls this session that fell off the assigned chain head
+    _last_endpoint_failover: Optional[str] = field(default=None)  # "from_model@base -> to_model@base : reason @ YYYY-MM-DD HH:MM"; None until first failover
     _turn_consumed: bool = field(
         default=False
     )  # True once a run() consumes its first turn; reset at each run() start so the first consumption counts as one user turn in telemetry
@@ -978,6 +985,10 @@ class AgentInstance:
             # for the previous window no longer describes this conversation's prefix.
             self._preckpt_saved_this_window = False
             self._current_turn = 0
+            # Session boundary clears endpoint-failover observability (BUG_0664): the count is
+            # per-session and the last-transition timestamp would be stale across a reset.
+            self._endpoint_failover_count = 0
+            self._last_endpoint_failover = None
             # Session boundary clears the Tier-2 fuzzy detector state (its turn
             # stamps are relative to _current_turn, which reset above).
             self._fuzzy_warn_armed = True

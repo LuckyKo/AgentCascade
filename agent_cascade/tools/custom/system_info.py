@@ -422,6 +422,53 @@ class SystemInfo(BaseTool):
             logger.debug(f"system_info skill autoload failures render failed: {e}")
             return ''
 
+    def _render_endpoint_health(self, inst, agent_name: str) -> str:
+        """Render endpoint health: effective endpoint + failover count/last (BUG_0664).
+
+        Surfaces the per-instance endpoint-failover fields the router's ``call_with_fallback``
+        records when a successful call falls off its assigned chain head (``cfg_idx != 0``), and
+        derives the CURRENT effective endpoint from existing router state — the committed
+        (actually-served) endpoint for this instance (``_instance_committed_endpoint``), falling
+        back to the routing-chain head — so no parallel "active endpoint" field is introduced.
+        Always shown: a run of ``Failovers this run: 0`` is itself the healthy signal. Mirrors
+        ``_render_skill_autoload_failures``: the failover count is resolved first so a router or
+        endpoint-resolution problem degrades only the endpoint line, and the whole block is wrapped
+        so a failure can never blank the surrounding dump.
+        """
+        count = getattr(inst, '_endpoint_failover_count', 0) if inst is not None else 0
+        last = getattr(inst, '_last_endpoint_failover', None) if inst is not None else None
+        current = '(unavailable)'
+        try:
+            pool = getattr(self, 'agent_pool', None)
+            router = getattr(pool, 'api_router', None) if pool is not None else None
+            if router is not None:
+                lock = getattr(router, '_lock', None)
+                committed_map = getattr(router, '_instance_committed_endpoint', None)
+                committed = None
+                if committed_map is not None:
+                    if lock is not None:
+                        with lock:
+                            committed = committed_map.get(agent_name)
+                    else:
+                        committed = committed_map.get(agent_name)
+                if committed:
+                    # Committed marker stores (normalized_base, model).
+                    norm_base, model = committed
+                    current = f"{model} @ {norm_base}"
+                elif inst is not None and getattr(inst, 'agent_class', None):
+                    chain = router.get_endpoint_chain(inst.agent_class) or []
+                    if chain:
+                        head = chain[0]
+                        head_base = head.get('api_base') or head.get('model_server', '?')
+                        current = f"{head.get('model', '?')} @ {head_base}"
+        except Exception as e:  # noqa: BLE001 — endpoint resolution only; keep count/last visible
+            logger.debug(f"system_info endpoint resolution failed for {agent_name}: {e}")
+        lines = [f"  Current endpoint: {current}",
+                 f"  Failovers this run: {count}"]
+        if last:
+            lines.append(f"  Last: {last}")
+        return '\n'.join(lines)
+
     def _render_code_interp_hangs(self) -> str:
         """Render code-interpreter hang counts by reason (BUG_0289 observability).
 
@@ -1292,6 +1339,8 @@ class SystemInfo(BaseTool):
                 f"  AgentCascade Version: {get_version()}\n"
                 f"  Server Address: {ac_server_str}\n"
                 f"  Help Topics: {', '.join(self._available_help_topics())}\n"
+                f"\n--- Endpoint Health ---\n"
+                f"{self._render_endpoint_health(inst, agent_name)}\n"
                 f"\n--- MCP Servers ---\n"
                 f"{self._render_mcp_servers()}\n"
                 f"\n--- Workspace & Permissions ---\n"
