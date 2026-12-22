@@ -5,6 +5,10 @@ RUN apt-get update && apt-get install -y \
     git \
     && rm -rf /var/lib/apt/lists/*
 
+# Read-only git wrapper (BUG_0682): shadows /usr/bin/git on PATH.
+COPY git_readonly_wrapper.sh /usr/local/bin/git
+RUN chmod +x /usr/local/bin/git
+
 WORKDIR /workspace
 
 COPY code_interpreter_requirements.txt .

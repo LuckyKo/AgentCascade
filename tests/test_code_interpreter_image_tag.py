@@ -11,6 +11,8 @@ and skip cleanly on a runner without Docker.
 """
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -148,6 +150,73 @@ class TestBuildDockerImage(unittest.TestCase):
         # Build command must target the content-hashed tag
         idx = cmd.index(self.ci.docker_image_name)
         self.assertEqual(cmd[idx - 1], '-t')
+
+
+class TestSandboxGitReadOnlyWrapper(unittest.TestCase):
+    """BUG_0682: sandbox git must be read-only by construction (wrapper
+    allowlist), because code_interpreter has no approval/security guard."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.res_dir = os.path.join(os.path.dirname(__file__), '..',
+                                   'agent_cascade', 'tools', 'resource')
+        with open(os.path.join(cls.res_dir, 'git_readonly_wrapper.sh')) as f:
+            cls.wrapper = f.read()
+        with open(os.path.join(cls.res_dir, 'code_interpreter_image.dockerfile')) as f:
+            cls.dockerfile = f.read()
+
+    def _allowlisted(self):
+        # The read-only case arm: lines between `case "$subcommand" in` and `;;`.
+        arm = self.wrapper.split('case "$subcommand" in', 1)[1].split(';;', 1)[0]
+        return set(tok.rstrip(')') for tok in arm.replace('|', ' ').split())
+
+    def test_allowlist_is_exactly_the_read_only_set(self):
+        self.assertEqual(self._allowlisted(), {
+            'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files',
+            'check-ignore', 'blame', 'cat-file', 'describe', 'grep', 'shortlog'})
+
+    def test_mutating_verbs_not_allowlisted(self):
+        for verb in ('commit', 'push', 'reset', 'checkout', 'add', 'stash',
+                     'merge', 'rebase', 'branch', 'tag', 'config', 'init',
+                     'clone', 'fetch', 'pull', 'am', 'cherry-pick'):
+            self.assertNotIn(verb, self._allowlisted())
+
+    def test_wrapper_is_read_only_env(self):
+        self.assertIn('env GIT_OPTIONAL_LOCKS=0', self.wrapper)  # exec line, not comment
+        self.assertIn('REAL_GIT=/usr/bin/git', self.wrapper)
+
+    def test_dockerfile_installs_wrapper(self):
+        self.assertIn('COPY git_readonly_wrapper.sh /usr/local/bin/git',
+                      self.dockerfile)
+        self.assertIn('chmod +x /usr/local/bin/git', self.dockerfile)
+
+    def test_functional_readonly_via_sh(self):
+        """Run the wrapper (REAL_GIT retargeted to host git) against a temp
+        repo: status passes, commit is rejected, global-flag -C is honored."""
+        git = shutil.which('git')
+        if not git:
+            self.skipTest('host git not on PATH')
+        if not shutil.which('sh'):
+            self.skipTest('no POSIX sh on host (wrapper runs in Linux image)')
+        with tempfile.TemporaryDirectory() as tmp:
+            wrapper = os.path.join(tmp, 'git')
+            with open(wrapper, 'w') as f:
+                f.write(self.wrapper.replace('REAL_GIT=/usr/bin/git',
+                                             'REAL_GIT=' + git))
+            repo = os.path.join(tmp, 'repo')
+            subprocess.run([git, 'init', '-q', repo], check=True)
+            open(os.path.join(repo, 'a.txt'), 'w').write('x\n')
+            r = subprocess.run(['sh', wrapper, '-C', repo, 'status', '--porcelain'],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('?? a.txt', r.stdout)
+            r = subprocess.run(['sh', wrapper, '-C', repo, 'commit', '-m', 'x'],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn('read-only', r.stderr)
+            r = subprocess.run(['sh', wrapper, '--unknown-flag', 'status'],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
 
 
 class TestSandboxDockerfileShipsGit(unittest.TestCase):
