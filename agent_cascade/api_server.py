@@ -3961,6 +3961,10 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 from agent_cascade import snapshot
                 save_session_name(strip_birth_stamp(instance_name))
                 snapshot.register_active_stack(instance_name)
+                # Mirror WS handle_load_session (BUG_0388): register is telemetry-blind,
+                # so re-point the collector at the loaded root or this session's turns
+                # bleed into the outgoing stack's telemetry file until a restart.
+                snapshot.attach_active_stack_telemetry(agent_pool, instance_name)
         else:
             with session_lock:
                 session['generating'] = False

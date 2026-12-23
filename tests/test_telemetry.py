@@ -23,6 +23,7 @@ import pytest
 
 import agent_cascade.log as log_mod
 import agent_cascade.session_state_store as session_state_store
+import agent_cascade.snapshot as snapshot
 import agent_cascade.telemetry as telemetry_mod
 from agent_cascade import settings
 from agent_cascade.log import _AppLoggerProxy
@@ -2360,6 +2361,11 @@ class TestSessionContinuity:
         return sum(1 for l in path.read_text(encoding='utf-8').splitlines()
                    if '"session_start"' in l)
 
+    @staticmethod
+    def _pool_with(telemetry):
+        """Pool double exposing only the ``.telemetry`` attribute the re-key helper reads."""
+        return type('_Pool', (), {'telemetry': telemetry})()
+
     def test_same_file_reuse_on_resume(self, tmp_path, monkeypatch):
         self._enable_keyed(monkeypatch, 'stackA')
         d = str(tmp_path)
@@ -2514,6 +2520,86 @@ class TestSessionContinuity:
         assert c._session_stats['total_auto_continues'] == 0  # fresh B
         c.attach_session('A')  # swap back: reload A's checkpoint
         assert c._session_stats['total_auto_continues'] == 1
+        c.close()
+
+    def test_new_session_repoints_long_lived_collector(self, tmp_path, monkeypatch):
+        """BUG_0388 runtime gap (the assertion that failed before the fix): New Session
+        persists a FRESH root via the telemetry-blind ``register_active_stack``. Its
+        companion ``attach_active_stack_telemetry`` — the one call ws_handlers now makes
+        right after register — must re-key the boot-bound, process-singleton collector
+        onto the new stack with a clean slate; without it the collector keeps writing
+        this session's turns into the outgoing stack's file with accumulating totals."""
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+        # Boot-key the collector to the outgoing stack so the re-key is a real A->B move.
+        monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: 'oldstack')
+        c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
+        assert c.log_path.name == 'telemetry_oldstack.jsonl'
+        # Non-zero aggregates bound to the outgoing stack, as a live session would have.
+        c.record_auto_continue('oldstack', 'x')
+        c.record_tool_call_start('oldstack', 'shell')
+        c.record_tool_call_end('oldstack', 'shell', success=True)
+        assert c._session_stats['total_auto_continues'] == 1
+        assert c._session_stats['total_tool_calls'] == 1
+        old_file, old_handle = c.log_path, c._log_file
+        # The exact call handle_stacks_new makes immediately after register_active_stack.
+        snapshot.attach_active_stack_telemetry(self._pool_with(c), 'newstack')
+        assert old_handle.closed is True                       # prior handle closed, no fd leak
+        assert c._stack_id == 'newstack'
+        assert c.log_path.name == 'telemetry_newstack.jsonl'
+        # Re-keyed onto a fresh stack with ZEROED aggregates — no bleed from oldstack.
+        assert c._session_stats['total_auto_continues'] == 0
+        assert c._session_stats['total_tool_calls'] == 0
+        assert self._session_start_count(c.log_path) == 1
+        # The outgoing stack's keyed file is untouched by the re-key.
+        assert old_file.exists() and old_file != c.log_path
+        assert self._session_start_count(old_file) == 1
+        c.close()
+
+    def test_repoint_to_existing_stack_continues_file(self, tmp_path, monkeypatch):
+        """Control for the New-Session re-key: repoint onto a stack that ALREADY has a
+        keyed file loads/reloads that stack's aggregates, so a runtime swap back to an
+        existing stack (or an import of a previously-live one) never wipes its history.
+        Mirrors test_swap_swapback but routed through the production helper."""
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+        monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: '')
+        d = str(tmp_path)
+        c = TelemetryCollector(log_dir=d, instance_id='unit_test')
+        c.attach_session('A')
+        c.record_auto_continue('A', 'x')          # A ends with 1 auto-continue
+        c.record_session_end()                    # checkpoint A, close, release lock
+        snapshot.attach_active_stack_telemetry(self._pool_with(c), 'B')
+        assert c._session_stats['total_auto_continues'] == 0  # fresh B
+        snapshot.attach_active_stack_telemetry(self._pool_with(c), 'A')  # swap back
+        assert c.log_path.name == 'telemetry_A.jsonl'
+        assert c._session_stats['total_auto_continues'] == 1  # reloads A's checkpoint
+        c.close()
+
+    def test_repoint_is_noop_when_swap_disabled(self, tmp_path, monkeypatch):
+        """Opt-in control: the helper must NOT always-on re-key. With the swap gate off
+        it leaves the collector's key/handle untouched (the gate is honored, not bypassed)."""
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', False)
+        monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: 'oldstack')
+        c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
+        before_path, before_id, handle = c.log_path, c._stack_id, c._log_file
+        snapshot.attach_active_stack_telemetry(self._pool_with(c), 'newstack')
+        assert c.log_path == before_path
+        assert c._stack_id == before_id
+        assert c._log_file is handle
+        c.close()
+
+    def test_repoint_swallows_attach_failure(self, tmp_path, monkeypatch):
+        """Contract for the try/except mirror: a telemetry fault must never propagate
+        into the caller and strand an already-successful session switch. Removing the
+        try/except makes the RuntimeError propagate and fails this test (mutation control)."""
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+        monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: 'oldstack')
+        c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
+
+        def _boom(_sid):
+            raise RuntimeError('attach_session boom')
+        monkeypatch.setattr(c, 'attach_session', _boom)
+        snapshot.attach_active_stack_telemetry(self._pool_with(c), 'newstack')  # must not raise
+        assert c._stack_id == 'oldstack'  # failed attach changed nothing
         c.close()
 
     def test_concurrency_degrade_to_timestamp(self, tmp_path, monkeypatch):

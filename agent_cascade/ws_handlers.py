@@ -1722,6 +1722,11 @@ class WsMessageHandler:
         self.session['session_name'] = created.instance_name
         save_session_name(strip_birth_stamp(created.instance_name))
         snapshot.register_active_stack(created.instance_name)
+        # register_active_stack is telemetry-blind: the boot-keyed collector must be
+        # re-pointed at the new root itself, or this session's turns bleed into the
+        # outgoing stack's file/aggregates until restart (BUG_0388). Mirror of
+        # activate_stack's hook (that path is not used here because a fresh root is minted).
+        snapshot.attach_active_stack_telemetry(self.agent_pool, created.instance_name)
         # New-session mints a FRESH instance (not activate_stack), so it must clear the
         # swap latch itself: park_active_stack above set it, and the run-loop
         # turn-boundary gate (run_loop.py:137-143) would otherwise break on the new
@@ -3006,6 +3011,11 @@ class WsMessageHandler:
                 from agent_cascade import snapshot
                 save_session_name(strip_birth_stamp(loaded_root))
                 snapshot.register_active_stack(loaded_root)
+                # Same telemetry gap as New Session (BUG_0388): park + register made a
+                # different root foreground while the long-lived collector is still bound
+                # to the outgoing stack. Re-point it — load_session continued a prior
+                # stack's file, so the imported stack gets its own keyed telemetry.
+                snapshot.attach_active_stack_telemetry(self.agent_pool, loaded_root)
                 # Import parked the live stack above (park_active_stack, trigger='import'),
                 # which sets the swap latch. register_active_stack (unlike activate_stack)
                 # does NOT clear it, so the imported root's turn-boundary gate

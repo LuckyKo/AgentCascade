@@ -747,6 +747,12 @@ def run_job(
         else:
             job_name = created.instance_name
             snapshot.register_active_stack(job_name)
+            # BUG_0388: register is telemetry-blind, so the collector would otherwise
+            # keep recording this job's turns into main's file/aggregates (the finally's
+            # activate_stack(main_env) is an idempotent no-op because the collector never
+            # moved off main). Re-point to the job so it gets its own keyed file; the
+            # finally's activate_stack(main_env) then re-keys cleanly back to main.
+            snapshot.attach_active_stack_telemetry(pool, job_name)
             # Parking latched the turn-boundary gate; a fresh instance (not an
             # activate_stack) must clear it or its first turn breaks immediately.
             latch = getattr(pool, '_pending_swap_event', None)

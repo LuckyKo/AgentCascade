@@ -2209,6 +2209,32 @@ def register_active_stack(stack_id: str) -> None:
     _persist_active_stack(stack_id)
 
 
+def attach_active_stack_telemetry(pool, stack_id: str) -> None:
+    """Re-point the pool's process-singleton TelemetryCollector at ``stack_id``.
+
+    Companion to ``register_active_stack``, which is telemetry-blind by design. The
+    collector keys itself once at construction (``__init__``) and only ever re-keys
+    through ``attach_session`` — which production code historically called from
+    ``activate_stack`` alone. Every runtime path that mints/foregrounds a fresh stack
+    via ``register_active_stack`` WITHOUT going through ``activate_stack`` (New Session,
+    import/load-session, headless job) therefore left the running collector bound to the
+    PREVIOUS stack, bleeding the new stack's turns into the old stack's keyed file and
+    aggregates until the next restart (BUG_0388).
+
+    Mirrors the re-key hook inside ``activate_stack``; that function is deliberately
+    left untouched so boot / swap-rollback keep their single, tested hook. Idempotent,
+    and a no-op when swap is disabled, the pool has no collector, or the id is unsafe
+    (``attach_session`` validates). Never raises into the caller — a telemetry fault
+    must not strand an already-successful session switch.
+    """
+    telem = getattr(pool, 'telemetry', None)
+    if telem is not None and settings.ENABLE_STACK_SWAP and hasattr(telem, 'attach_session'):
+        try:
+            telem.attach_session(stack_id)
+        except Exception:
+            logger.exception('[STACK_SWAP] telemetry attach_session(%s) failed', stack_id)
+
+
 def load_boot_stack(pool) -> Optional[SnapshotEnvelope]:
     """Envelope to activate at boot, or None to use the legacy log loader.
 
