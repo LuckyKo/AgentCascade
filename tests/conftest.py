@@ -1347,7 +1347,7 @@ from agent_cascade.settings import SKILLS_DISABLED  # noqa: E402
 from agent_cascade.skills.manager import SkillManager  # noqa: E402
 
 
-def make_hermetic_skill_manager(tmp_path):
+def make_hermetic_skill_manager(tmp_path, with_skill_paths=False):
     """Build a SkillManager fully isolated from every production artifact.
 
     ``SkillManager.__init__`` reads the REAL ``agents/global/skills-metrics.json`` into
@@ -1362,6 +1362,27 @@ def make_hermetic_skill_manager(tmp_path):
       (this is what makes the discovery tests order-independent)
     - ``_global_activity_turns = 0`` → frozen clock at 0
 
+    ``_skill_paths`` is left as ``[]`` by default: only ``discover()`` populates it
+    (``manager.py:1688``), and wiring it unconditionally would flip
+    ``_ensure_discovered()`` from a no-op into a real ``discover()`` for every
+    existing caller. Pass ``with_skill_paths=True`` to point ``_skill_paths`` at the
+    redirected ``_production_skills_dir`` so disk-derived helpers scan the tmp tree
+    instead of an empty corpus.
+
+    Without ``with_skill_paths=True`` (or an explicit ``discover()``) these helpers
+    stay VACUOUS — they read ``_skill_paths``, not the redirected write roots, so
+    they return empty results regardless of what the test seeded, and assertions
+    against them cannot fail (BUG_0693):
+
+    - ``_servable_skill_names()`` — servable one-level names on disk
+    - the metrics-prune disk walk (``_skill_paths`` roots)
+    - ``_ensure_discovered()`` — no-op while ``_skill_paths`` is empty
+    - ``_find_servable_skill_path()`` — cold-process guard returns ``None``
+
+    (``_candidate_dirs()`` — used by ``archive_cold_skills()`` — reads
+    ``_candidates_dir`` / ``_production_skills_dir``, which ARE redirected
+    above, so archive-cold scans are NOT vacuous.)
+
     Tests that need a specific disabled name re-add it via ``disable_skill()`` / seeding.
     See [[skill-manager-hermetic-test-fixture]] and [[constructor-loads-state-before-redirect-leak]].
     """
@@ -1371,6 +1392,8 @@ def make_hermetic_skill_manager(tmp_path):
     m._pending_dir = base / 'pending-skills'
     m._candidates_dir = base / 'candidates'
     m._production_skills_dir = base / 'skills'
+    if with_skill_paths:
+        m._skill_paths = [m._production_skills_dir]
     # Reset fields __init__ populated from the REAL file (tests need a frozen/clean default):
     with m._metrics_lock:
         m._metrics = {}                       # don't leak production ratings into tests
