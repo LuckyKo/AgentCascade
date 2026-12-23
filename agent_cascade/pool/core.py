@@ -7,6 +7,7 @@ from __future__ import annotations
 import atexit
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -63,6 +64,18 @@ def _apply_background_thread_stacksize() -> None:
         threading.stack_size(BACKGROUND_THREAD_STACKSIZE)
     except Exception as e:  # noqa: BLE001 — non-critical tuning, never break init
         logger.debug(f"Failed to set background thread stack size (non-critical): {e}")
+
+
+def _rebalance_due(last_at: float, now: float, min_interval: float) -> bool:
+    """Pure cooldown decision for the run-end skill rebalance (BUG_0710).
+
+    Due when never fired (``last_at == 0.0`` sentinel) or at least
+    ``min_interval`` seconds have elapsed since the last claim.
+    Boundary is inclusive (``>=``).
+    """
+    if last_at == 0.0:
+        return True
+    return (now - last_at) >= min_interval
 
 
 class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin, ConfigPersistMixin, RollbackMixin,
@@ -396,6 +409,7 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # Back-reference so the manager can read pool-level llm_cfg (e.g. skill_always_protected)
         # without a circular import; set immediately after construction, before any rebalance pass.
         self.skill_manager.pool = self
+        self._init_skill_rebalance_cooldown()
 
         # Discover skills from ALL declared tiers (priority: system < agent < user).
         _project_root = Path(__file__).resolve().parent.parent.parent
@@ -448,6 +462,83 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         except Exception as e:  # noqa: BLE001 - never block pool init on the migration
             logger.warning(f"Skill metrics migration to schema 1.3 failed (non-critical): {e}")
 
+    def _init_skill_rebalance_cooldown(self) -> None:
+        """Init pool-level run-end rebalance cooldown state (BUG_0710).
+
+        One shared throttle for every instance: a single user turn fans out to
+        N+1 run-ends, so a per-instance flag would fire N+1 passes.
+        """
+        self._skill_rebalance_cooldown_lock = threading.Lock()
+        self._skill_rebalance_last_at = 0.0  # monotonic; 0.0 = never fired
+
+    def _skill_rebalance_min_interval(self) -> float:
+        """Cooldown window in seconds, read live from llm_cfg on every call.
+
+        ``llm_cfg['skill_rebalance_min_interval']`` overrides the env default
+        (``AGENT_CASCADE_SKILL_REBALANCE_MIN_INTERVAL``, 300.0s); clamped to
+        [0.0, 3600.0]. Live read (not cached at pool init) so a config change
+        takes effect at the next run-end without a restart.
+        """
+        default = float(getattr(settings, 'SKILL_REBALANCE_MIN_INTERVAL_SECONDS', 300.0))
+        try:
+            value = float((self.llm_cfg or {}).get('skill_rebalance_min_interval', default))
+        except (TypeError, ValueError):
+            value = default
+        return min(max(0.0, value), 3600.0)
+
+    def _skill_rebalance_kwargs(self) -> dict:
+        """Rebalance kwargs built from live llm_cfg (shared by boot + run-end)."""
+        from agent_cascade.settings import SKILL_SCORE_SETTINGS, clamp_skill_setting  # noqa: F401
+        _cfg = self.llm_cfg or {}
+        return {
+            'k': float(_cfg.get('skill_active_target_k', 1.0)),
+            'min_cap': int(_cfg.get('skill_active_min_cap', 20)),
+            'max_cap': int(_cfg.get('skill_active_max_cap', 200)),
+            'q0': clamp_skill_setting('skill_score_q0', _cfg.get('skill_score_q0')),
+            'kq': clamp_skill_setting('skill_score_kq', _cfg.get('skill_score_kq')),
+            'n_half': clamp_skill_setting('skill_score_nhalf', _cfg.get('skill_score_nhalf')),
+            'g_half': clamp_skill_setting('skill_score_ghalf', _cfg.get('skill_score_ghalf')),
+            'r_floor': clamp_skill_setting('skill_score_rflood', _cfg.get('skill_score_rflood')),
+            'tau_turns': clamp_skill_setting('skill_score_tau_turns', _cfg.get('skill_score_tau_turns')),
+            'dq': clamp_skill_setting('skill_score_dq', _cfg.get('skill_score_dq')),
+            'n_min': clamp_skill_setting('skill_score_nmin', _cfg.get('skill_score_nmin')),
+            'fair_window_turns': clamp_skill_setting('skill_fair_window_turns', _cfg.get('skill_fair_window_turns')),
+            'max_evictions_per_pass': clamp_skill_setting('skill_max_evictions_per_pass', _cfg.get('skill_max_evictions_per_pass')),
+        }
+
+    def maybe_rebalance_after_run(self, instance=None, early_exit: bool = False, now=None) -> bool:
+        """Run-end skill rebalance trigger (BUG_0710). Returns True iff a pass fired.
+
+        Synchronous, on the run thread, called from ``run()``'s finally after
+        ``_run_finalize`` (slot already released). Best-effort: the caller
+        wraps this in try/except, and ``rebalance_active_skills`` itself never
+        raises. Gates, in order: early-exit wakeups consume no cooldown; the
+        ``skill_auto_invalidate_enabled`` master switch (same as boot); then an
+        atomic cooldown claim under a dedicated lock — claimed *before* the
+        pass so concurrent run-ends fire exactly one pass. The pass runs
+        outside the lock. ``now`` is injectable for tests (default
+        ``time.monotonic()``).
+        """
+        if early_exit:
+            return False
+        if not (self.llm_cfg or {}).get('skill_auto_invalidate_enabled', True):
+            return False
+        lock = getattr(self, '_skill_rebalance_cooldown_lock', None)
+        if lock is None:  # pools built without _init_skills (tests via __new__)
+            self._init_skill_rebalance_cooldown()
+            lock = self._skill_rebalance_cooldown_lock
+        if now is None:
+            now = time.monotonic()
+        with lock:
+            if not _rebalance_due(self._skill_rebalance_last_at, now, self._skill_rebalance_min_interval()):
+                return False
+            self._skill_rebalance_last_at = now  # claim before effect
+        try:
+            self.skill_manager.rebalance_active_skills(**self._skill_rebalance_kwargs())
+        except Exception:  # noqa: BLE001 — rebalance must never break a finished run
+            logger.debug('[BUG_0710] run-end rebalance pass failed (non-critical)', exc_info=True)
+        return True
+
     def _init_skill_background_threads(self) -> None:
         """Launch skill rebalance, candidate-eval, and cache-idle-tick background threads.
 
@@ -461,35 +552,13 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # setting (default ON). Never blocks pool init.
         try:
             if (self.llm_cfg or {}).get('skill_auto_invalidate_enabled', True):
-                _k = float((self.llm_cfg or {}).get('skill_active_target_k', 1.0))
-                _min_cap = int((self.llm_cfg or {}).get('skill_active_min_cap', 20))
-                _max_cap = int((self.llm_cfg or {}).get('skill_active_max_cap', 200))
-                # Scoring constants: optional keys in llm_cfg with defaults matching
-                # manager.py; each value is re-clamped via the single source-of-truth table
-                # (settings.SKILL_SCORE_SETTINGS) so a stray out-of-range llm_cfg entry can't
-                # escape its [lo,hi] range. The llm_cfg key 'skill_score_rflood' maps to the
-                # r_floor recency factor (must stay < 1).
-                from agent_cascade.settings import SKILL_SCORE_SETTINGS, clamp_skill_setting
-                _cfg = self.llm_cfg or {}
-                _score_kwargs = {
-                    'q0': clamp_skill_setting('skill_score_q0', _cfg.get('skill_score_q0')),
-                    'kq': clamp_skill_setting('skill_score_kq', _cfg.get('skill_score_kq')),
-                    'n_half': clamp_skill_setting('skill_score_nhalf', _cfg.get('skill_score_nhalf')),
-                    'g_half': clamp_skill_setting('skill_score_ghalf', _cfg.get('skill_score_ghalf')),
-                    'r_floor': clamp_skill_setting('skill_score_rflood', _cfg.get('skill_score_rflood')),
-                    'tau_turns': clamp_skill_setting('skill_score_tau_turns', _cfg.get('skill_score_tau_turns')),
-                    'dq': clamp_skill_setting('skill_score_dq', _cfg.get('skill_score_dq')),
-                    'n_min': clamp_skill_setting('skill_score_nmin', _cfg.get('skill_score_nmin')),
-                    'fair_window_turns': clamp_skill_setting('skill_fair_window_turns', _cfg.get('skill_fair_window_turns')),
-                    # D-SAFE safety cap: bounds total evictions per pass so a bad config
-                    # cannot nuke the corpus (clamped [0,1000] in the manager as well).
-                    'max_evictions_per_pass': clamp_skill_setting('skill_max_evictions_per_pass', _cfg.get('skill_max_evictions_per_pass')),
-                }
+                # Scoring constants: optional llm_cfg keys, each re-clamped via
+                # the single source-of-truth table (settings.SKILL_SCORE_SETTINGS);
+                # shared with the run-end trigger via _skill_rebalance_kwargs().
                 self._skill_rebalance_stop = threading.Event()
                 self._skill_rebalance_thread = threading.Thread(
                     target=self.skill_manager.rebalance_active_skills,
-                    kwargs={'k': _k, 'min_cap': _min_cap, 'max_cap': _max_cap,
-                            'stop_event': self._skill_rebalance_stop, **_score_kwargs},
+                    kwargs={'stop_event': self._skill_rebalance_stop, **self._skill_rebalance_kwargs()},
                     name='skill-rebalance',
                     daemon=True,
                 )

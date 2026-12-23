@@ -306,6 +306,13 @@ class RunLoopMixin:
             yield [error_msg]
         finally:
             self._run_finalize(instance, early_exit)
+            # BUG_0710: run-end rebalance trigger (no wall-clock timer). After
+            # _run_finalize the slot is released and state transitioned; pool-level
+            # cooldown throttles fan-out. Best-effort: never raise into the finally.
+            try:
+                self.pool.maybe_rebalance_after_run(instance, early_exit=early_exit)
+            except Exception:  # noqa: BLE001
+                logger.debug('[BUG_0710] post-run rebalance trigger failed (non-critical)', exc_info=True)
 
     def _run_response_phase(self, instance: AgentInstance, messages: List[Message], llm_messages: List[Message],
                             response: List[Message], turn_output: List[Message], final_turn_tools_disabled: bool,

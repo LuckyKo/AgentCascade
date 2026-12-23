@@ -2098,6 +2098,8 @@ CANDIDATE_MIN_RATINGS: int = int(
               5))  # Ratings a candidate must accumulate before the decision gate compares it with the incumbent
 CANDIDATE_EVAL_INTERVAL_SECONDS: float = float(os.getenv(
     'AGENT_CASCADE_CANDIDATE_EVAL_INTERVAL', 30.0))  # Safety-net interval for the candidate evaluation timer
+SKILL_REBALANCE_MIN_INTERVAL_SECONDS: float = float(os.getenv(
+    'AGENT_CASCADE_SKILL_REBALANCE_MIN_INTERVAL', 300.0))  # Pool-level cooldown between run-end skill rebalance passes (BUG_0710)
 CANDIDATE_MAX_PENDING_DAYS: float = float(os.getenv(
     'AGENT_CASCADE_CANDIDATE_MAX_PENDING_DAYS', 14.0))  # A candidate still short of CANDIDATE_MIN_RATINGS after this
 # many days is resolved by expiry policy instead of hanging forever; 0 disables the deadline.
