@@ -121,3 +121,9 @@ A common AFK/triage finding: the fix is already committed, but the tracker entry
 - **A "not a defect" ticket (feature request) is not fixed, and it is NOT moved to a `deferred/` folder.** When clearing a bug list, the valid outcomes for each ticket are: fix it → `fixed/`; it's a feature ask → leave OPEN at the root, marked as a feature; it's a monitoring/watch ticket with unknown root cause → leave OPEN at the root (do NOT close). Don't force a monitoring ticket into `fixed/`, and don't invent a `deferred/` parking lot.
 - **Numbers are consumed by every subfolder, not just `fixed/`.** `wontfix/` and `deferred/` tickets take numbers too — `list_dir` the whole tracker tree before picking the next free `NNNN`, and skip any number that is currently an in-flight task ID about to become its own entry.
 - **Leftover verification reports** (`BUG_NNNN_verification.md`, `..._e2e_verification.md`) are dated *reports*, not open bugs. They clutter the root "what's open" list — but archiving them is an organizational preference, so flag it to the user rather than moving them unilaterally.
+
+## Curation disposition — 2026-12-22 (tier-4 pass)
+
+- **Disposition: KEEP** — verified ACTIVE on disk (`agents/global/skills/bug-tracker-entry-format/SKILL.md`, not `INACTIVE/`) at fresh-disk check.
+- **Current usage (skills-metrics.json, global_activity_turns 53739):** total_loads 124, agent_selected_loads 95, hints 726, last_activity_turn 53170.
+- **Rationale:** real recent deliberate usage (last_activity_turn within ~1,000 turns of 53739); domain is distinct from the other six — folding would lose unique procedure. No fold target.
