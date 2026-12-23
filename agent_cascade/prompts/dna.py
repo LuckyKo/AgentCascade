@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.16.0'
+DNA_VERSION: str = '1.17.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -265,18 +265,13 @@ compression_summary_template_and_rules = (
     '- Do not mention the summary process or that context was compacted.'
 )
 
-# Shared update-variant reconciliation rules (BUG_0706): used only when a prior summary exists.
-compression_summary_update_reconciliation = (
-    'Newer history always takes precedence over the existing summary. Preserve previous information '
-    'unless newer history clearly contradicts, supersedes, resolves, or makes it stale. If something '
-    'is no longer relevant to continuing the work, you may remove it.\n'
-    'Incorporate newer requirements, decisions, progress, and context. Reconcile Work State and '
-    'Next Move: move completed work out of Active, remove resolved blockers and answered questions, '
-    'and preserve unresolved or pending work.'
-)
-
 COMPRESSION_PROMPT = (
     'Summarize the following conversation history.\n'
+    'The conversation after this history stays in context verbatim, so concentrate on the oldest '
+    'turns here and do not restate the latest exchanges.\n'
+    'If an "EXISTING SUMMARY:" block is present, it is REFERENCE ONLY for continuity: summarize '
+    'only the text after "NEW CONVERSATION TO SUMMARIZE:", and do NOT restate, merge, reconcile, '
+    'or re-litigate the existing summary.\n'
     'Focus strictly on key decisions, important facts, established context, and the current state of tasks.\n'
     'CRITICAL RULES:\n'
     '1. Output ONLY the summary — no intro/outro remarks, no meta-commentary, no thinking process.\n'
@@ -285,20 +280,6 @@ COMPRESSION_PROMPT = (
     + compression_summary_template_and_rules +
     '\n--- START HISTORY ---\n{history_text}\n--- END HISTORY ---\n\n'
     'Present the summary below.{end_instruction}')
-
-# Update variant for re-compression over an existing summary (BUG_0706). Replaces the old
-# "existing summary is just for reference" rule: reconcile the prior summary with newer history.
-COMPRESSION_UPDATE_PROMPT = (
-    'Merge the existing summary and the newer conversation history into one consolidated summary.\n'
-    'Focus strictly on key decisions, important facts, established context, and the current state of tasks.\n'
-    + compression_summary_update_reconciliation +
-    '\nCRITICAL RULES:\n'
-    '1. Output ONLY the summary — no intro/outro remarks, no meta-commentary, no thinking process.\n'
-    '2. Remain concise but comprehensive enough that future turns can proceed without the original messages.\n'
-    '3. Retain compacted user requests in the summary.\n'
-    + compression_summary_template_and_rules +
-    '\n--- START HISTORY ---\n{history_text}\n--- END HISTORY ---\n\n'
-    'Present the updated summary below.{end_instruction}')
 
 # Self-compression (BUG_0631): a single USER instruction message appended to the retained working
 # view, which is ALREADY in the caller's KV/prefix cache. It is deliberately a DIFFERENT prompt
@@ -310,6 +291,9 @@ SELF_COMPRESS_PROMPT = (
     'Summarize the conversation already in your context.\n'
     'Summarize the earliest ~{compress_pct}% of it; the most recent messages are kept verbatim '
     'after your summary, so concentrate on the older history and do not restate the latest turns.\n'
+    'If an earlier compression summary is already present in your context, it is REFERENCE ONLY '
+    'for continuity: summarize only the history it does not already cover, and do NOT restate, '
+    'merge, reconcile, or re-litigate it.\n'
     'Focus strictly on key decisions, important facts, established context, and the current state of tasks.\n'
     'CRITICAL RULES:\n'
     '1. Output ONLY the summary — no intro/outro remarks, no meta-commentary, no thinking process.\n'
@@ -317,21 +301,6 @@ SELF_COMPRESS_PROMPT = (
     '3. Retain compacted user requests in the summary.\n'
     + compression_summary_template_and_rules +
     '\nPresent the summary below.{end_instruction}')
-
-# Update variant for self-compression over an existing summary already in context (BUG_0706).
-SELF_COMPRESS_UPDATE_PROMPT = (
-    'Merge the existing summary and the newer conversation already in your context into one '
-    'consolidated summary.\n'
-    'Summarize the earliest ~{compress_pct}% of it; the most recent messages are kept verbatim '
-    'after your summary, so concentrate on the older history and do not restate the latest turns.\n'
-    'Focus strictly on key decisions, important facts, established context, and the current state of tasks.\n'
-    + compression_summary_update_reconciliation +
-    '\nCRITICAL RULES:\n'
-    '1. Output ONLY the summary — no intro/outro remarks, no meta-commentary, no thinking process.\n'
-    '2. Remain concise but comprehensive enough that future turns can proceed without the original messages.\n'
-    '3. Retain compacted user requests in the summary.\n'
-    + compression_summary_template_and_rules +
-    '\nPresent the updated summary below.{end_instruction}')
 
 # One-shot template nudge (BUG_0706, mirrors opencode's NUDGE): appended as a USER message when
 # a valid summary reply skipped the required template headings. Retried once, then fail-open.

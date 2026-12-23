@@ -140,6 +140,13 @@ _KNOWN_DNA_PAIRS = {
     # f506f46a01ed1082. Shared consolidation template/rules fragment stays lowercase
     # (hash-invisible; embedded into the uppercase constant).
     ('1.16.0', 'f506f46a01ed1082'): 'BUG_0707 L2 consolidation structured summary template (new hash)',
+    # 1.17.0: BUG_0713 — unify the L1 compression prompts. Deleted COMPRESSION_UPDATE_PROMPT,
+    # SELF_COMPRESS_UPDATE_PROMPT, and the compression_summary_update_reconciliation fragment (the
+    # cumulative "merge into one consolidated summary" semantics were L2's job; L1 covers only the
+    # new window). COMPRESSION_PROMPT / SELF_COMPRESS_PROMPT reworded to reference-only +
+    # focus-the-oldest-turns (dropped the "INCREMENTAL" label — meta-jargon the compressor does not need).
+    # Uppercase str constants -> PROMPT_HASH changed f506f46a01ed1082 -> c4694083d8dc11e1.
+    ('1.17.0', 'c4694083d8dc11e1'): 'BUG_0713 L1 prompt unification (reference-only + focus oldest)',
 }
 
 

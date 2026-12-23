@@ -20,7 +20,7 @@ from agent_cascade.compression.forensics import compress_phase
 from agent_cascade.exceptions import AgentTerminatedError
 from agent_cascade.llm.schema import ASSISTANT, USER, Message
 from agent_cascade.prompts.dna import (COMPACTION_REVIEWER_PROMPT, COMPRESSION_END_MARKER, COMPRESSION_PROMPT,
-                                       COMPRESSION_TEMPLATE_NUDGE, COMPRESSION_UPDATE_PROMPT,
+                                       COMPRESSION_TEMPLATE_NUDGE,
                                        CONSOLIDATION_PRESERVE_ITEMS_INSTRUCTION, CONSOLIDATION_PROMPT,
                                        compression_summary_template_and_rules,
                                        consolidation_summary_template_and_rules)
@@ -870,7 +870,8 @@ def invoke_compression_agent(
     Args:
         agent_pool: The AgentPool instance (provides agent loading and state management).
         target_messages: List of messages to summarize.
-        existing_summary: Optional previous summary text to compound onto.
+        existing_summary: Optional prior summary text, prepended as reference-only context so the
+                      compressor keeps continuity without re-emitting earlier history.
         caller_name: Optional caller instance name for slot management. If not provided,
                      reads agent_pool.session_name (falls back to 'Orchestrator').
 
@@ -919,8 +920,12 @@ def invoke_compression_agent(
     from agent_cascade.prompts.dna import CAPTION_INSTRUCTION, END_MARKER_INSTRUCTION
     end_instruction = ' ' + END_MARKER_INSTRUCTION + (CAPTION_INSTRUCTION if want_caption else '')
 
-    prompt_template = COMPRESSION_UPDATE_PROMPT if existing_summary else COMPRESSION_PROMPT
-    summary_prompt = prompt_template.format(history_text=history_text, end_instruction=end_instruction)
+    # Single incremental prompt for both fresh and re-compression: existing_summary (when
+    # present) is already prepended to history_text as EXISTING SUMMARY reference context, and
+    # COMPRESSION_PROMPT instructs the model to summarize only the new window and treat it as
+    # reference only — never merge it. (BUG_0713: the cumulative COMPRESSION_UPDATE_PROMPT was
+    # removed as an L2-semantics mistake.)
+    summary_prompt = COMPRESSION_PROMPT.format(history_text=history_text, end_instruction=end_instruction)
 
     # Get the caller name for parent tracking and slot management
     if caller_name is None:

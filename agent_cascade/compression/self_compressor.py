@@ -4,8 +4,7 @@ When the pool toggle ``self_compression_enabled`` is ON and compression is reach
 engine-driven *in-loop* path (so the caller provably holds its live slot + KV/prefix cache),
 summarize the L1 window on the **same agent instance** instead of spawning a separate Compressor.
 The mechanism is deliberately thin (BUG_0641 simplification): append the single
-``SELF_COMPRESS_PROMPT`` (or ``SELF_COMPRESS_UPDATE_PROMPT`` when a prior summary exists)
-instruction to the live working view the engine already prefilled for this instance and drive a
+``SELF_COMPRESS_PROMPT`` instruction to the live working view the engine already prefilled for this instance and drive a
 non-logged ephemeral turn (plus at most one template-nudge turn when the reply skips the
 structured headings). The leading prompt tokens are byte-identical to that prefilled view, so
 only the appended instruction is a cache MISS (see [[kv-cache-two-layers-prefix-vs-blob]] Layer B:
@@ -55,8 +54,7 @@ from agent_cascade.exceptions import AgentTerminatedError, FallbackCompressionRe
 from agent_cascade.llm.schema import ASSISTANT, USER, Message
 from agent_cascade.log import _AppLoggerProxy
 from agent_cascade.prompts.dna import (CAPTION_INSTRUCTION, COMPRESSION_TEMPLATE_NUDGE,
-                                       END_MARKER_INSTRUCTION, SELF_COMPRESS_PROMPT,
-                                       SELF_COMPRESS_UPDATE_PROMPT)
+                                       END_MARKER_INSTRUCTION, SELF_COMPRESS_PROMPT)
 from agent_cascade.utils.thinking_block import strip_thinking_blocks
 from agent_cascade.utils.utils import extract_text_from_message
 
@@ -87,20 +85,20 @@ def _msg_content(msg) -> Any:
     return msg.get('content') if isinstance(msg, dict) else getattr(msg, 'content', None)
 
 
-def build_self_summarize_instruction(want_caption: bool, compress_pct: int = 70,
-                                     is_update: bool = False) -> Message:
+def build_self_summarize_instruction(want_caption: bool, compress_pct: int = 70) -> Message:
     """Build the single USER instruction message appended to the warm working view.
 
-    Uses SELF_COMPRESS_PROMPT (or SELF_COMPRESS_UPDATE_PROMPT when updating an existing summary)
-    from prompts/dna.py — a distinct prompt from COMPRESSION_PROMPT that points at the
-    conversation already in the caller's KV/prefix cache, carrying NO re-embedded history.
+    Uses SELF_COMPRESS_PROMPT from prompts/dna.py — a single INCREMENTAL prompt (distinct
+    from COMPRESSION_PROMPT) that points at the conversation already in the caller's
+    KV/prefix cache, carrying NO re-embedded history. When a prior summary marker is already
+    in context, the prompt treats it as reference-only and summarizes just the uncovered
+    window (BUG_0713: the cumulative update variant was removed).
     ``compress_pct`` tells the model to focus on summarizing the oldest ~that fraction, since the
     most recent messages are kept verbatim by the caller's push. Mirrors the Compressor's
     end-instruction construction (agent_invoker.py) verbatim so output validation is identical.
     """
     end_instruction = ' ' + END_MARKER_INSTRUCTION + (CAPTION_INSTRUCTION if want_caption else '')
-    prompt_template = SELF_COMPRESS_UPDATE_PROMPT if is_update else SELF_COMPRESS_PROMPT
-    content = prompt_template.format(end_instruction=end_instruction, compress_pct=compress_pct)
+    content = SELF_COMPRESS_PROMPT.format(end_instruction=end_instruction, compress_pct=compress_pct)
     return Message(role=USER, content=content)
 
 
@@ -132,11 +130,11 @@ def _last_assistant_summary(msgs: List[Any]) -> str:
 
 def summarize_self_compression(
     engine, instance, want_caption: bool, max_turns: int, compress_pct: int = 70,
-    existing_summary: str | None = None,
 ) -> Tuple[str, str]:
     """Produce an L1 summary on the same warm instance. The prompt is appended to the live working
-    view already in context; the turn is not logged (uses _call_llm_with_injection). When an
-    existing summary is present, uses the update prompt variant (still no re-embedded history).
+    view already in context; the turn is not logged (uses _call_llm_with_injection). The single
+    INCREMENTAL SELF_COMPRESS_PROMPT treats any prior summary marker already in context as
+    reference only and summarizes just the uncovered window (BUG_0713; no re-embedded history).
     Raises SelfCompressionFailed on any failure so core.py falls back to the Compressor."""
     if engine is None or instance is None:
         raise SelfCompressionFailed('engine/instance unavailable')
@@ -151,8 +149,7 @@ def summarize_self_compression(
             _value = copy.deepcopy(_value)
         _snapshot[_name] = _value
     try:
-        instruction = build_self_summarize_instruction(
-            want_caption, compress_pct, is_update=bool(existing_summary))
+        instruction = build_self_summarize_instruction(want_caption, compress_pct)
         ephemeral = list(cached_view) + [instruction]
         nudge_message = Message(role=USER, content=COMPRESSION_TEMPLATE_NUDGE)
         last_error = ''

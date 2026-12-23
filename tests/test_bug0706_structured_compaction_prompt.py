@@ -1,4 +1,6 @@
-"""BUG_0706: opencode-style structured compaction prompts, update variants, and one-shot nudge."""
+"""BUG_0706: opencode-style structured compaction prompt + one-shot nudge.
+BUG_0713: L1 prompts unified — one reference-only COMPRESSION_PROMPT / SELF_COMPRESS_PROMPT
+(existing summary is reference-only; no cumulative update variants)."""
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -20,10 +22,8 @@ from agent_cascade.prompts.dna import (
     COMPRESSION_END_MARKER,
     COMPRESSION_PROMPT,
     COMPRESSION_TEMPLATE_NUDGE,
-    COMPRESSION_UPDATE_PROMPT,
     END_MARKER_INSTRUCTION,
     SELF_COMPRESS_PROMPT,
-    SELF_COMPRESS_UPDATE_PROMPT,
     compression_summary_template_and_rules,
 )
 
@@ -125,20 +125,23 @@ def _run_invoker(exec_side_effect, *, existing_summary=None, capture_prompts=Non
 # ── Prompt rendering ──────────────────────────────────────────────────────────
 
 
-def test_l1_prompt_renders_shared_template_and_end_instruction():
+def test_l1_prompt_is_single_incremental_reference_only():
     end = ' END INSTRUCTION'
     fresh = COMPRESSION_PROMPT.format(history_text='HIST', end_instruction=end)
     assert compression_summary_template_and_rules in fresh
     assert '--- START HISTORY ---\nHIST\n--- END HISTORY ---' in fresh
     assert fresh.endswith('Present the summary below.' + end)
-
-    update = COMPRESSION_UPDATE_PROMPT.format(history_text='HIST', end_instruction=end)
-    assert compression_summary_template_and_rules in update
-    assert 'Newer history always takes precedence' in update
-    assert 'Reconcile Work State and Next Move' in update
-    assert 'Existing summary is just for reference' not in update
-    assert 'Existing summary is just for reference' not in COMPRESSION_PROMPT
-    assert update.endswith('Present the updated summary below.' + end)
+    # Focus-oldest + reference-only framing is the ONLY framing (BUG_0713).
+    assert 'concentrate on the oldest turns here' in fresh
+    assert 'REFERENCE ONLY' in fresh
+    assert 'do NOT restate, merge, reconcile, or re-litigate' in fresh
+    # The window/boundary sentence: history given is what to summarize; the tail stays verbatim.
+    assert 'The conversation after this history stays in context verbatim' in fresh
+    # No residual cumulative "merge / consolidated / reconcile the prior summary" wording.
+    assert 'Merge the existing summary' not in COMPRESSION_PROMPT
+    assert 'one consolidated summary' not in COMPRESSION_PROMPT
+    assert 'Newer history always takes precedence' not in COMPRESSION_PROMPT
+    assert 'Reconcile Work State and Next Move' not in COMPRESSION_PROMPT
 
 
 def test_self_compress_prompt_render_is_history_block_free():
@@ -148,31 +151,29 @@ def test_self_compress_prompt_render_is_history_block_free():
     assert '{history_text}' not in SELF_COMPRESS_PROMPT
     assert 'START HISTORY' not in SELF_COMPRESS_PROMPT
     assert fresh.endswith('Present the summary below.' + end)
+    # X% focus line (oldest-first, newest kept verbatim) survives unification (BUG_0713).
+    assert 'Summarize the earliest ~70% of it' in fresh
+    assert 'most recent messages are kept verbatim' in fresh
+    # Incremental + reference-only framing, with no cumulative merge wording.
+    assert 'REFERENCE ONLY' in fresh
+    assert 'do NOT restate, merge, reconcile, or re-litigate' in fresh
+    assert 'Merge the existing summary' not in SELF_COMPRESS_PROMPT
+    assert 'one consolidated summary' not in SELF_COMPRESS_PROMPT
+    assert 'Newer history always takes precedence' not in SELF_COMPRESS_PROMPT
 
-    update = SELF_COMPRESS_UPDATE_PROMPT.format(compress_pct=70, end_instruction=end)
-    assert compression_summary_template_and_rules in update
-    assert 'Newer history always takes precedence' in update
-    assert '{history_text}' not in SELF_COMPRESS_UPDATE_PROMPT
-    assert 'START HISTORY' not in SELF_COMPRESS_UPDATE_PROMPT
-    assert update.endswith('Present the updated summary below.' + end)
 
-
-def test_build_self_summarize_instruction_fresh_and_update():
-    fresh = build_self_summarize_instruction(want_caption=False, compress_pct=60, is_update=False)
-    assert fresh.role == USER
-    assert compression_summary_template_and_rules in fresh.content
-    assert 'Summarize the conversation already in your context.' in fresh.content
-    assert '60%' in fresh.content
-    assert f'Present the summary below. {END_MARKER_INSTRUCTION}' in fresh.content
-    assert 'START HISTORY' not in fresh.content
-
-    update = build_self_summarize_instruction(want_caption=False, compress_pct=60, is_update=True)
-    assert compression_summary_template_and_rules in update.content
-    assert ('Merge the existing summary and the newer conversation already in your context'
-            in update.content)
-    assert 'Newer history always takes precedence' in update.content
-    assert f'Present the updated summary below. {END_MARKER_INSTRUCTION}' in update.content
-    assert 'START HISTORY' not in update.content
+def test_build_self_summarize_instruction_single_incremental():
+    msg = build_self_summarize_instruction(want_caption=False, compress_pct=60)
+    assert msg.role == USER
+    assert compression_summary_template_and_rules in msg.content
+    assert 'Summarize the conversation already in your context.' in msg.content
+    assert '60%' in msg.content
+    assert f'Present the summary below. {END_MARKER_INSTRUCTION}' in msg.content
+    assert 'START HISTORY' not in msg.content
+    # Single incremental instruction — reference-only, no cumulative merge wording.
+    assert 'REFERENCE ONLY' in msg.content
+    assert 'do NOT restate, merge, reconcile, or re-litigate' in msg.content
+    assert 'Merge the existing summary' not in msg.content
 
 
 def test_template_heading_detection_is_derived_from_shared_template():
@@ -190,7 +191,7 @@ def test_template_heading_detection_is_derived_from_shared_template():
     assert not _summary_has_template_heading('## Additional Context\n- legacy heading')
 
 
-# ── L1 update prompt selection ───────────────────────────────────────────────
+# ── L1 single incremental prompt selection ───────────────────────────────────
 
 
 def test_l1_uses_fresh_prompt_without_existing_summary():
@@ -206,20 +207,24 @@ def test_l1_uses_fresh_prompt_without_existing_summary():
     assert END_MARKER_INSTRUCTION in prompts[0]
 
 
-def test_l1_uses_update_prompt_with_existing_summary():
+def test_l1_uses_single_incremental_prompt_with_existing_summary():
     prompts = []
     result, _inst, _eng = _run_invoker(
-        lambda *a, **k: ('## Objective\n- updated summary', ''),
+        lambda *a, **k: ('## Objective\n- new window summary', ''),
         existing_summary='OLD SUMMARY TEXT',
         capture_prompts=prompts,
     )
-    assert result == ('## Objective\n- updated summary', '')
+    assert result == ('## Objective\n- new window summary', '')
     assert len(prompts) == 1
-    assert prompts[0].startswith('Merge the existing summary and the newer conversation history')
+    # Same prompt as the fresh case (no cumulative "merge" variant).
+    assert prompts[0].startswith('Summarize the following conversation history.')
+    assert 'concentrate on the oldest turns here' in prompts[0]
+    assert 'REFERENCE ONLY' in prompts[0]
+    assert 'Merge the existing summary' not in prompts[0]
+    # existing_summary is still prepended as EXISTING SUMMARY reference context.
+    assert 'EXISTING SUMMARY:\nOLD SUMMARY TEXT' in prompts[0]
     assert 'NEW CONVERSATION TO SUMMARIZE:' in prompts[0]
-    assert 'OLD SUMMARY TEXT' in prompts[0]
     assert compression_summary_template_and_rules in prompts[0]
-    assert 'Newer history always takes precedence' in prompts[0]
     assert END_MARKER_INSTRUCTION in prompts[0]
 
 
@@ -370,17 +375,18 @@ def test_self_structured_reply_does_not_nudge():
     assert len(engine.calls) == 1
 
 
-def test_self_update_variant_used_when_existing_summary_present():
+def test_self_compress_instruction_is_single_incremental():
     engine = _FakeEngine([
-        [_assistant('## Objective\n- updated self summary')],
+        [_assistant('## Objective\n- new window self summary')],
     ])
     inst = _FakeInstance(_make_view())
     body, _caption = summarize_self_compression(
-        engine, inst, want_caption=False, max_turns=3,
-        existing_summary='OLD SUMMARY')
-    assert body == '## Objective\n- updated self summary'
+        engine, inst, want_caption=False, max_turns=3)
+    assert body == '## Objective\n- new window self summary'
     instruction = _msg_content(engine.calls[0][-1])
-    assert 'Merge the existing summary and the newer conversation already in your context' in instruction
-    assert 'Newer history always takes precedence' in instruction
+    assert 'Summarize the conversation already in your context.' in instruction
+    assert 'REFERENCE ONLY' in instruction
+    assert 'do NOT restate, merge, reconcile, or re-litigate' in instruction
+    assert 'Merge the existing summary' not in instruction
     assert compression_summary_template_and_rules in instruction
     assert 'START HISTORY' not in instruction

@@ -29,7 +29,7 @@ _STRAY_TEMPLATE_TAG_RE = re.compile(r'<\s*/?\s*template\b[^>]*>', re.IGNORECASE)
 # Trailing block appended to a compression marker carrying the verbatim text of the last
 # genuine supervisor task found in the discarded window (todo.md:143). Rendered AFTER
 # </context_summary> — never inside it — because every summary consumer
-# (extract_summary_from_marker, the existing_summary compounding path, the _CONTEXT_SUMMARY_RE
+# (extract_summary_from_marker, the existing_summary reference-context path, the _CONTEXT_SUMMARY_RE
 # UI cache) takes the first <context_summary>..</context_summary> pair and would otherwise
 # ingest the raw task as summary text. Raw only: no framing sentence, per the supervisor's
 # decision to keep system-flavoured prose out of the supervisor's own message.
@@ -741,7 +741,7 @@ def build_marker_message(summary_text, first_ts=None, last_ts=None, n_messages=0
         last_task: Verbatim text of the last genuine supervisor task found in the DISCARDED
             window (todo.md:143), or None. When truthy, a <last_supervisor_task> block is
             appended AFTER </context_summary> — never inside it, because every summary consumer
-            (extract_summary_from_marker, the existing_summary compounding path, the
+            (extract_summary_from_marker, the existing_summary reference-context path, the
             _CONTEXT_SUMMARY_RE UI cache) takes the first <context_summary>..</context_summary>
             pair and would otherwise ingest the raw task as summary text. Text over
             COMPRESSION_MAX_LAST_TASK_CHARS is truncated with a "[truncated]" suffix so the
