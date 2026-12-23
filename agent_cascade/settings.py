@@ -2111,6 +2111,16 @@ CANDIDATE_MAX_PENDING_DAYS: float = float(os.getenv(
 CANDIDATE_EXPIRY_POLICY: str = os.getenv(
     'AGENT_CASCADE_CANDIDATE_EXPIRY_POLICY', 'promote').strip().lower()
 
+# BUG_0711 (Option A′): when ON, the quality classification (`_classify_active`) and the
+# candidate-promotion gate count DISTINCT RATERS (the lineage-rooted rater keys stamped at
+# rating time by _record_rating) instead of the raw rating COUNT, so no single rater — e.g.
+# one orchestrator repeatedly re-reflecting on the same skill through its child fan-out —
+# can satisfy `n_min`/CANDIDATE_MIN_RATINGS on its own. Read at CALL time (never frozen at
+# import), and it degrades byte-identically to the raw-count behavior when OFF or when an
+# entry predates the stamping (no `raters` field). scoring.py is untouched: it still takes `n`.
+SKILL_DISTINCT_RATER: bool = os.getenv(
+    'AGENT_CASCADE_SKILL_DISTINCT_RATER', '0').strip().lower() in ('1', 'true', 'yes')
+
 # ── Single source of truth for the candidate-promotion gate clamp ranges ─
 # Mirrors the SKILL_SCORE_SETTINGS shape but governs the promotion GATE, not the scoring
 # formula. Defaults are env-derived (so an env opt-in survives seeding, exactly like the

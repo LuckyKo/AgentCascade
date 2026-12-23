@@ -25,6 +25,10 @@ except ImportError:
     _fcntl = None  # No-op on Windows; we accept the limitation
 
 from agent_cascade.log import logger
+# Settings MODULE reference (not a constant import): the distinct-rater flag is read at CALL
+# time so a flag flip / monkeypatch is observed immediately (BUG_0711). settings is already
+# imported below, so this adds no new import edge.
+from agent_cascade import settings as _ac_settings
 from agent_cascade.prompts.dna import AUTO_SKILL_REFLECTION_PROMPT
 from agent_cascade.settings import (AUTO_SKILL_AUTO_PROMOTE, AUTO_SKILL_MIN_TURNS, CANDIDATE_EVAL_INTERVAL_SECONDS,
                                     CANDIDATE_EXPIRY_POLICY, CANDIDATE_MAX_PENDING_DAYS, CANDIDATE_MIN_RATINGS,
@@ -65,6 +69,61 @@ _SKILL_SCORE_DEFAULTS = {
     'fair_window_turns': 50,  # PROTECTED window: turns since last chance
 }
 _SKILL_MAX_EVICTIONS_PER_PASS_DEFAULT = 25  # D-SAFE safety cap; clamp [0, 1000]
+
+# BUG_0711 (Option A′): ceiling on the distinct-rater set recorded per rating block. Ratier
+# identity is audit + the distinct-rater floor input, not a billing ledger, so bounding it
+# keeps a metrics file from growing unbounded across a skill's life while leaving n_eff far
+# above any realistic n_min (5-20) even once saturated. Dedup is by key, so this caps the
+# DISTINCT raters tracked, not the number of ratings.
+_MAX_RATERS_TRACKED = 50
+
+
+def _effective_rater_count(ratings: Dict[str, Any], *, flag_enabled: bool) -> int:
+    """Effective rating count fed to the (unchanged-pure) scoring functions.
+
+    ``flag_enabled`` (from ``settings.SKILL_DISTINCT_RATER``, read at call time) selects an
+    effective count = number of DISTINCT raters instead of the raw rating count, so one
+    rater's repeated ratings cannot satisfy ``n_min``. The flag read is passed in by the
+    caller so the flag flip is visible within a single process.
+
+    Backward-compat (byte-identical to pre-change behavior) whenever the distinct-rater path
+    is unavailable: flag OFF, a legacy entry with no ``raters`` field, or an empty list all
+    fall back to ``ratings['count']``.
+    """
+    if flag_enabled:
+        raters = ratings.get('raters')
+        if isinstance(raters, list) and raters:
+            return len(raters)
+    return int(ratings.get('count', 0) or 0)
+
+
+def _stamp_rater_meta(rating_block: Dict[str, Any], rater_key: str, source: str) -> None:
+    """Stamp distinct-rater provenance onto a rating block (aggregate OR per-version mirror).
+
+    Appends ``rater_key`` to a bounded, deduped ``raters`` list (cap ``_MAX_RATERS_TRACKED``)
+    and tallies ``source`` in a ``sources`` dict. This is the ONLY write-side site for rater
+    identity; both ``ratings`` and ``ratings_by_version[<v>]`` get it so the aggregate
+    classifier and the candidate gate can each compute a distinct-rater effective count.
+
+    No-op when ``rater_key`` is empty: legacy or unsourced writes must NOT gain a ``raters``
+    key, so they stay byte-identical to the pre-change schema and the consumer falls back to
+    the raw ``count`` (backward-compat invariant).
+    """
+    if not rater_key:
+        return
+    raters = rating_block.get('raters')
+    if not isinstance(raters, list):
+        raters = []
+    if rater_key not in raters and len(raters) < _MAX_RATERS_TRACKED:
+        raters.append(rater_key)
+    rating_block['raters'] = raters
+    if source:
+        sources = rating_block.get('sources')
+        if not isinstance(sources, dict):
+            sources = {}
+        sources[source] = int(sources.get(source, 0)) + 1
+        rating_block['sources'] = sources
+
 
 # Phase C: absolute-gate classes. The absolute gate (research §9) evicts a skill when its class is
 # one of these — regardless of cap headroom. This is the load-bearing "OR" in OR-composition and it
@@ -914,8 +973,14 @@ class SkillManager:
         for nm in active_names:
             m = metrics_snap.get(nm) or {}
             r_ = (m.get('ratings') or {}) if isinstance(m, dict) else {}
-            n = r_.get('count', 0)
-            avg = (r_['sum'] / n) if n else None
+            raw_n = r_.get('count', 0)
+            avg = (r_['sum'] / raw_n) if raw_n else None
+            # BUG_0711 (Option A′): feed an EFFECTIVE count into the pure scoring functions —
+            # distinct raters when the flag is on and rater data is present, else the raw
+            # rating count (byte-identical legacy behavior). This is the anti-inflation lever:
+            # one lineage-rooted rater (e.g. an orchestrator's whole child fan-out) can never
+            # satisfy n_min on its own. ``avg`` stays the true average over ALL ratings.
+            n = _effective_rater_count(r_, flag_enabled=_ac_settings.SKILL_DISTINCT_RATER)
             L = m.get('total_loads', 0) if isinstance(m, dict) else 0
             A = self._activity_age(m, global_turns_snap, now)
             hints_n = int((m.get('hints', 0) or 0) if isinstance(m, dict) else 0)
@@ -1538,8 +1603,17 @@ class SkillManager:
         if flush_needed:
             self._flush_metrics_to_disk()
 
-    def _record_rating(self, skill_name: str, rating: float) -> None:
+    def _record_rating(self, skill_name: str, rating: float,
+                       rater_key: str = '', source: str = '') -> None:
         """Record a quality rating for a skill (buffered, same flush path as load counts).
+
+        ``rater_key`` (BUG_0711): the lineage-rooted, server-stamped identity of the rater.
+        When non-empty it is appended (deduped, bounded) to ``ratings['raters']`` and mirrored
+        onto the per-version block, giving ``_classify_active``/the candidate gate a
+        distinct-rater effective count so one rater cannot satisfy ``n_min`` on its own. Empty
+        (the default, and every pre-BUG_0711 caller) → no ``raters`` field written, so
+        classification falls back to the raw ``count`` (byte-identical legacy behavior).
+        ``source`` tallies provenance ('explicit' today) for audit only; it feeds no gate.
 
         Per-skill entry gains a compact ``ratings`` sub-dict supporting an average:
         ``{"count": int, "sum": float, "latest": float, "last_version": str}`` — kept
@@ -1565,7 +1639,14 @@ class SkillManager:
                 vr['count'] += 1
                 vr['sum'] = round(vr['sum'] + rating, 4)
                 vr['latest'] = rating
+                # BUG_0711: mirror distinct-rater provenance so the candidate gate can use a
+                # per-version distinct-rater effective count. No-op when rater_key is empty.
+                _stamp_rater_meta(vr, rater_key, source)
                 by_version_ratings[version] = vr
+            # BUG_0711: stamp distinct-rater provenance on the aggregate block (drives
+            # _classify_active's effective count). No-op when rater_key is empty → the entry
+            # stays byte-identical to the pre-change schema (raw-count fallback preserved).
+            _stamp_rater_meta(ratings, rater_key, source)
             entry['ratings'] = ratings
             # D-ACT: a rating is a deliberate applied use — reset this skill's activity clock to
             # the current global counter (activity-age A → 0). BUG_0404 Phase 1: deliberate loads
@@ -1621,18 +1702,72 @@ class SkillManager:
                 return 0
         return 0
 
-    def record_rating(self, skill_name: str, rating: float) -> None:
+    def record_rating(self, skill_name: str, rating: float, *,
+                      rater_key: str = '', source: str = '') -> None:
         """Public wrapper: validate a 0-10 rating and persist it via ``_record_rating``.
 
         Raises ValueError for out-of-range ratings so callers can surface the error.
+
+        ``rater_key``/``source`` (BUG_0711, keyword-only so every existing positional call
+        stays byte-compatible) carry the server-stamped rater identity + provenance to the
+        writer. Callers MUST pass a server-derived value (never a model-supplied tool arg):
+        the propose_skill handlers pass the dispatcher-injected lineage-rooted session name.
+        Empty → no ``raters`` field is written and classification uses the raw count.
         """
         if not (0.0 <= float(rating) <= 10.0):
             raise ValueError(f"rating must be in [0, 10], got {rating}")
-        self._record_rating(skill_name, float(rating))
+        self._record_rating(skill_name, float(rating), rater_key=rater_key, source=source)
         # Ratings are rare, deliberate events — batch them and a short session
         # (<=4 ratings, exit before the 30s interval) silently loses data.
         # Flush immediately; load counters keep their batched behavior.
         self._flush_metrics_to_disk()
+
+    def record_reflect_skipped(self, skill_name: str, rater: str = '') -> None:
+        """BUG_0711: PURE-AUDIT marker that a reflection pass ran for ``skill_name`` but no
+        rating landed (the "best-effort → auditable" producer gap). Stamped at the end of the
+        reflection-extension budget (the run() finally).
+
+        Deliberately NEVER touches ``ratings`` / ``ratings_by_version`` and is NEVER read by
+        ``_classify_active`` or the candidate gate — so it closes the observability gap without
+        injecting a fake number into the quality axis. Best-effort: never raises into the loop.
+        """
+        try:
+            with self._metrics_lock:
+                entry = self._metrics.setdefault(skill_name, _fresh_metrics_entry())
+                audit = entry.get('reflection_audit')
+                if not isinstance(audit, list):
+                    audit = []
+                # Bounded audit trail: keep the most-recent markers so a long-lived skill's
+                # audit list cannot grow the metrics file without limit.
+                if len(audit) >= 200:
+                    audit.pop(0)
+                audit.append({'rater': str(rater or ''), 'turn': int(self._global_activity_turns or 0)})
+                entry['reflection_audit'] = audit
+                self._pending_flush_count += 1
+                flush_needed = self._maybe_flush_metrics()
+            if flush_needed:
+                self._flush_metrics_to_disk()
+        except Exception:  # noqa: BLE001 — audit marker must never break the agent loop
+            logger.debug('[SKILLS] reflect_skipped audit failed for %s', skill_name, exc_info=True)
+
+    def snapshot_rating_counts(self, names) -> Dict[str, int]:
+        """BUG_0711: read the current ``ratings['count']`` for each named skill (best-effort).
+
+        Used by the reflection-skipped audit to detect, after the reflection-extension budget,
+        which loaded skills had NO rating added. Read-only under ``_metrics_lock``; never creates
+        entries; returns ``{}`` on any error so the audit degrades to a no-op.
+        """
+        try:
+            with self._metrics_lock:
+                out: Dict[str, int] = {}
+                for nm in names or []:
+                    if not nm:
+                        continue
+                    entry = self._metrics.get(nm) or {}
+                    out[nm] = int((entry.get('ratings') or {}).get('count', 0))
+                return out
+        except Exception:  # noqa: BLE001
+            return {}
 
     # ── Discovery ────────────────────────────────────────────────────────────
 
@@ -3334,7 +3469,13 @@ class SkillManager:
             count = history.get('count', 0)
             if not count:
                 return None, 0
-            return round(history['sum'] / count, 2), count
+            avg = round(history['sum'] / count, 2)
+            # BUG_0711 (Option A′): the decision gate's rating bar (cand_n) gets the DISTINCT
+            # RATER effective count when the flag is on and per-version rater data is present,
+            # so a single rater re-rating a candidate cannot clear CANDIDATE_MIN_RATINGS alone.
+            # The AVERAGE stays over all ratings; flag OFF or no ``raters`` field → raw count
+            # (byte-identical to the pre-change return, preserving the existing count-slot pins).
+            return avg, _effective_rater_count(history, flag_enabled=_ac_settings.SKILL_DISTINCT_RATER)
 
     def _reset_candidate_rating_state(self, name: str, version: str, prod_version: str) -> None:
         """Seat a freshly-registered candidate with NO rating (no default seed, no inheritance).

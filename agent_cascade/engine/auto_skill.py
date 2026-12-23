@@ -172,6 +172,23 @@ class AutoSkillMixin:
                                                      instance_name=instance.instance_name)
                 except Exception:
                     pass
+            # BUG_0711: snapshot per-loaded-skill rating counts at the moment reflection fires.
+            # The run() finally compares these to the run's final counts to emit a pure-audit
+            # reflect_skipped marker for any loaded skill the reflection pass never rated. This is
+            # audit ONLY — it never writes a rating and never feeds classify/gate. Stored on the
+            # engine (shared mixin self) keyed by id(instance): AgentInstance is __slots__, so a
+            # per-instance attribute would raise. Best-effort.
+            try:
+                _snap_skills = list(loaded_skill_names or getattr(instance, '_loaded_skill_names', None) or [])
+                _mgr = getattr(self.pool, 'skill_manager', None)
+                _baseline = {}
+                if _snap_skills and _mgr is not None and hasattr(_mgr, 'snapshot_rating_counts'):
+                    _baseline = _mgr.snapshot_rating_counts(_snap_skills)
+                if not hasattr(self, '_b0711_rating_baseline'):
+                    self._b0711_rating_baseline = {}
+                self._b0711_rating_baseline[id(instance)] = _baseline
+            except Exception:  # noqa: BLE001 — audit scaffolding must never affect the run
+                pass
             return True
         except Exception as e:
             logger.warning('[AUTO-SKILL] In-loop trigger failed for %s: %s', getattr(instance, 'instance_name', '?'), e)

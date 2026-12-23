@@ -96,6 +96,22 @@ def _coerce_rating(value):
     return float_val, None
 
 
+def _lineage_rater_key(kwargs) -> str:
+    """Server-stamped, model-non-forgeable lineage-rooted rater key (BUG_0711).
+
+    The tool dispatcher injects BOTH ``agent_instance_name`` (the leaf instance) and
+    ``session_name`` (the ROOT instance, resolved by walking ``parent_instance`` up the lineage
+    — see ``tool_dispatcher._resolve_session_name``) as SERVER-side call kwargs; neither is a
+    model-authored tool argument, so the model cannot forge them. ``session_name`` collapses one
+    orchestrator's whole child fan-out to a single rater key, so repeated self-reflections across
+    children cannot inflate the distinct-rater count that gates ``n_min``. Falls back to the leaf
+    name when session_name is absent (defensive — still non-forgeable, only coarser granularity);
+    empty only when neither is present, which makes ``record_rating`` skip rater stamping (→ raw
+    -count fallback).
+    """
+    return str(kwargs.get('session_name') or kwargs.get('agent_instance_name') or '')
+
+
 def _source_task_text(agent_pool, instance_name) -> str:
     """Return the task text that produced this proposal, or '' when it cannot be resolved.
 
@@ -479,7 +495,10 @@ class ProposeSkill(BaseTool):
         # This is NOT a content modification, so it skips frontmatter validation, version bump,
         # and the user-approval flow. Security note: this bypasses approval by design (a rating is
         # not a content change) but means any agent can adjust a skill's recorded rating at any
-        # time; ratings are currently advisory-only and feed no gating/scoring decision.
+        # time; ratings are LIVE — they feed quality classification (_classify_active) and the
+        # candidate-gate promote/discard decision (skills/manager.py). When the distinct-rater
+        # floor (AGENT_CASCADE_SKILL_DISTINCT_RATER) is on, a single lineage-rooted rater cannot
+        # satisfy the n_min bar on its own, so this path cannot self-promote by repeated rating.
         if not skill_content and rating_value is not None:
             # Existence = registry OR an installed SKILL.md on disk (production root, dir-name keyed). Inactive
             # skills are dropped from _skills_registry by discover() but still resolve in scan_skills
@@ -491,7 +510,8 @@ class ProposeSkill(BaseTool):
             rating_float, err = _coerce_rating(rating_value)
             if err:
                 return err
-            skill_manager.record_rating(proposed_name, rating_float)
+            skill_manager.record_rating(proposed_name, rating_float,
+                                        rater_key=_lineage_rater_key(kwargs), source='explicit')
             tel = getattr(self.agent_pool, 'telemetry', None)
             if tel is not None and hasattr(tel, 'record_skill_evolution_event'):
                 try:
@@ -831,7 +851,8 @@ class ProposeSkill(BaseTool):
             # this is usually the skill's first rating.
             if content_rating is not None:
                 try:
-                    skill_manager.record_rating(proposed_name, content_rating)
+                    skill_manager.record_rating(proposed_name, content_rating,
+                                                rater_key=_lineage_rater_key(kwargs), source='explicit')
                 except ValueError as e:
                     logger.warning('[PROPOSE-SKILL] Failed to record rating for %s: %s', proposed_name, e)
             # Non-blocking advisory: the frontmatter required the lenient fallback. If we

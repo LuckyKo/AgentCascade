@@ -314,6 +314,39 @@ class RunLoopMixin:
                 self.pool.maybe_rebalance_after_run(instance, early_exit=early_exit)
             except Exception:  # noqa: BLE001
                 logger.debug('[BUG_0710] post-run rebalance trigger failed (non-critical)', exc_info=True)
+            # BUG_0711: emit pure-audit reflect_skipped markers for any loaded skill the
+            # reflection-extension budget never rated. Best-effort: never raise into the finally.
+            try:
+                self._audit_reflection_skipped(instance)
+            except Exception:  # noqa: BLE001
+                logger.debug('[BUG_0711] reflection-skipped audit failed (non-critical)', exc_info=True)
+
+    def _audit_reflection_skipped(self, instance) -> None:
+        """BUG_0711: after the reflection-extension budget ends, record a PURE-AUDIT
+        reflect_skipped marker for each loaded skill the reflection pass never rated.
+
+        The baseline snapshot is taken when the reflection extension fires (auto_skill). Here the
+        run's final rating counts are compared: a skill whose count did not increase across the
+        reflection budget was never rated by that reflection. This NEVER writes a rating and is
+        NEVER read by classify/the candidate gate — it closes the best-effort → auditable producer
+        gap only. Single-shot: the baseline is cleared FIRST (on every exit path) so a reused
+        instance never re-audits a stale snapshot.
+        """
+        # Baseline lives on the engine (shared mixin self) keyed by id(instance) — AgentInstance
+        # is __slots__. Pop first (claim-and-clear before any work) so a reused instance id can
+        # never re-audit a stale snapshot.
+        _store = getattr(self, '_b0711_rating_baseline', None)
+        baseline = _store.pop(id(instance), None) if isinstance(_store, dict) else None
+        if not baseline:
+            return
+        skill_manager = getattr(self.pool, 'skill_manager', None)
+        if skill_manager is None or not hasattr(skill_manager, 'record_reflect_skipped'):
+            return
+        current = skill_manager.snapshot_rating_counts(list(baseline))
+        rater = getattr(instance, 'instance_name', '') or ''
+        for nm, base_count in baseline.items():
+            if int(current.get(nm, 0)) == int(base_count):
+                skill_manager.record_reflect_skipped(nm, rater=rater)
 
     def _run_response_phase(self, instance: AgentInstance, messages: List[Message], llm_messages: List[Message],
                             response: List[Message], turn_output: List[Message], final_turn_tools_disabled: bool,
