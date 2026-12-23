@@ -315,16 +315,52 @@ def test_real_silent_child_reaped_before_deadline():
 @pytest.mark.parametrize('command,expected', [
     ('python -m pytest -q > out.txt 2>&1', 'out.txt'),
     ('echo hi >> log.txt', 'log.txt'),
-    ('make build 2> e.txt', 'e.txt'),
+    # BUG_0689: this used to return 'e.txt' — a `2>` (stderr-only) redirect does NOT
+    # throw stdout away, so stdout still streams and the watchdog must stay ON -> None.
+    ('make build 2> e.txt', None),
     ('cmd &> o.txt', 'o.txt'),
     ('cmd 1> f.txt', 'f.txt'),
     ('pytest -q 2>&1', None),          # fd dup only -> not a file redirect
     ('pytest -q 1>&2', None),          # fd dup only -> not a file redirect
     ('pytest -q', None),               # no redirect at all
     ('git log 2>&1 | head -5', None),  # fd dup + pipe, no file target
+    # (a) BUG_0689 — stderr-only redirects must NOT disable the stall watchdog
+    ('submodule status 2>/dev/null; echo DONE', None),
+    ('echo hi 2>/dev/null; sleep 1', None),
+    ('cmd 2>> err.log', None),
+    # (b) genuine stdout redirects -> target returned (watchdog exempt)
+    ('some_long_job > /dev/null', '/dev/null'),
+    ('some_long_job 1>/dev/null', '/dev/null'),
+    ('some_long_job &>/dev/null', '/dev/null'),
+    ('some_long_job &>>/dev/null', '/dev/null'),
+    ('> out.log', 'out.log'),
+    ('make build >> build.log', 'build.log'),
+    # (c) quote-awareness — a `>` inside quoted args is not a redirect
+    ('echo "x > /dev/null"', None),
+    ("echo 'a > b'", None),
+    ('echo "x > y" > real.log', 'real.log'),   # quoted `>` masked, real redirect counts
+    ("ls -l ; echo '>> /dev/null' ; cat f", None),
+    # (d) fd-dup combined with a stdout redirect
+    ('cmd 2>&1 > out.log', 'out.log'),
+    ('cmd 2> b 1> a', 'a'),            # stderr then stdout -> stdout target wins
 ])
 def test_detect_file_redirect(command, expected):
     assert tracker_mod._detect_file_redirect(command) == expected
+
+
+def test_ticket_repro_2_devnull_keeps_watchdog():
+    """BUG_0689 repro: the exact muse-submodule-init command only suppressed stderr on
+    one inner subcommand (`... submodule status 2>/dev/null`); the watchdog was disabled
+    because the detector grabbed the `>` from `2>`. It must now return None."""
+    command = (
+        'wsl -d Ubuntu-22.04 -- bash -lc "git -C /mnt/n/work/WD/muse submodule update '
+        '--init --recursive 2>&1 | tee /mnt/n/work/WD/AgentWorkspace/muse-submodule-init.log; '
+        "echo SUBMODULE_EXIT=${PIPESTATUS[0]}; echo '=== status ==='; "
+        'git -C /mnt/n/work/WD/muse submodule status; '
+        'git -C /mnt/n/work/WD/muse/third_party/basalt submodule status 2>/dev/null; '
+        'echo DONE"'
+    )
+    assert tracker_mod._detect_file_redirect(command) is None
 
 
 def test_launch_mints_redirect_target_from_command():

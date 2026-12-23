@@ -67,30 +67,98 @@ class _PendingSpawn:
         return None
 
 
-# ── File-redirect detection (stall-watchdog exemption) ──────────────────────
+# ── Stdout-redirect detection (stall-watchdog exemption) ─────────────────────
+# BUG_0689: the exemption keys on whether STDOUT (fd 1) is thrown away to a file —
+# only then does the captured stdout/stderr streams stay empty and the heartbeat-
+# based stall watchdog become spurious. So we classify the descriptor the redirect
+# captures:
+#   `> f` / `>> f`      default fd 1 -> stdout, counts
+#   `1> f` / `1>> f`    explicit stdout, counts
+#   `&> f` / `&>> f`    bash both-streams, counts (stdout is still captured)
+#   `2> f` / `2>> f`    stderr only -> stdout STILL streams to the tracker, NOT an
+#                       exemption (the historical false-positive that disabled the
+#                       watchdog for any command merely suppressing stderr)
+#   any other `N> f`    other fd, not stdout, does not count.
 # fd-to-fd duplicates (2>&1, 1>&2, 2>&0) target a descriptor, not a file, so they
-# are stripped before matching; anything left with `>` / `>>` targeting a plain
-# token is a file redirect. Not quote-aware: a `>` inside a quoted string
-# (e.g. `echo "a > b"`) can false-positive and exempt the run — the consequence is
-# bounded (a false exempt only downgrades a hung run's early stall-kill to the
-# hard-timeout kill, never a hang). No clear match -> None, which preserves the
-# pre-existing stall-watchdog behavior.
+# are stripped before matching. Quoted argument spans are masked first so a `>`
+# inside `echo "a > b"` / `echo 'a > b'` cannot false-positive; an unmatched quote
+# is treated conservatively as "the rest is quoted" (no redirect), which only ever
+# keeps the watchdog ON — a missed exemption costs an early stall-kill, never a
+# hang. No clear stdout redirect -> None (pre-existing stall-watchdog behavior).
 _FD_DUP_RE = re.compile(r'\d?>\s*&\s*\d')
-_FILE_REDIRECT_RE = re.compile(r'(?:&?>{1,2}|\d?>{1,2})\s*([^\s&>][^\s]*)')
+# prefix group captures any digit/& glued to the operator so the fd is classifiable:
+# None (default fd 1), '1' (stdout) or '&' (both streams) count; any other digit skips.
+_STDOUT_REDIRECT_RE = re.compile(
+    r'(?P<prefix>[0-9]+|&)?(?P<gt>>{1,2})\s*(?P<target>[^\s&>][^\s]*)'
+)
+
+
+def _mask_quoted_spans(command: str) -> str:
+    """Return ``command`` with single- and double-quoted argument spans blanked to
+    spaces (length-preserving) so redirect operators inside quotes are not matched.
+
+    Backslash escapes the next char inside double quotes (``\\"`` does not close the
+    quote); single quotes are literal. An unmatched quote makes the remainder count
+    as quoted — the conservative fail-safe that keeps the stall watchdog enabled.
+    """
+    chars = list(command)
+    n = len(command)
+    i = 0
+    while i < n:
+        ch = command[i]
+        if ch == "'":
+            chars[i] = ' '
+            j = i + 1
+            while j < n and command[j] != "'":
+                chars[j] = ' '
+                j += 1
+            if j < n:
+                chars[j] = ' '
+            i = j + 1          # unmatched single quote: j == n, remainder already masked
+        elif ch == '"':
+            chars[i] = ' '
+            j = i + 1
+            closed = False
+            while j < n:
+                c = command[j]
+                if c == '\\':          # escape: blank backslash and the escaped char
+                    chars[j] = ' '
+                    if j + 1 < n:
+                        chars[j + 1] = ' '
+                        j += 2
+                    else:
+                        j += 1
+                elif c == '"':
+                    chars[j] = ' '
+                    closed = True
+                    break
+                else:
+                    chars[j] = ' '
+                    j += 1
+            i = j + 1 if closed else n  # unmatched double quote: remainder masked
+        else:
+            i += 1
+    return ''.join(chars)
 
 
 def _detect_file_redirect(command: str) -> Optional[str]:
-    """Return the redirect target file path if ``command`` redirects output to a file.
+    """Return the redirect target file path if ``command`` throws STDOUT away to a file.
 
-    Handles ``> f``, ``>> f``, ``2> f``, ``&> f`` and ``1> f``; fd-to-fd duplicates
-    (``2>&1`` and friends) are ignored. Returns ``None`` when no clear file redirect
-    is found (missed edge cases fall back to the normal stall-watchdog behavior).
+    Counts ``> f``, ``>> f``, ``1> f``, ``1>> f`` and ``&> f``/``&>> f`` (both streams).
+    Stderr-only redirects (``2> f`` / ``2>> f``) and other-fd redirects do NOT count —
+    stdout still streams to the tracker, so the stall watchdog stays enabled. fd-to-fd
+    duplicates (``2>&1`` and friends) are ignored and ``>``, ``>&`` ... inside quoted
+    arguments are masked out. Returns ``None`` when no clear stdout-to-file redirect is
+    found (any ambiguous / missed edge case falls back to the normal stall-watchdog behavior).
     """
     if '>' not in command:
         return None
-    stripped = _FD_DUP_RE.sub(' ', command)
-    match = _FILE_REDIRECT_RE.search(stripped)
-    return match.group(1) if match else None
+    stripped = _FD_DUP_RE.sub(' ', _mask_quoted_spans(command))
+    for match in _STDOUT_REDIRECT_RE.finditer(stripped):
+        prefix = match.group('prefix')
+        if prefix is None or prefix == '1' or prefix == '&':
+            return match.group('target')
+    return None
 
 
 def _dead_shell_message(agent_name: str, tool_id: int) -> str:
@@ -920,16 +988,17 @@ class AsyncShellTracker:
         # the spawn path seeds task.last_output_at so silence is measured from start.
         stall_warn = self._stall_warn_seconds(task)
         stall_kill = self._stall_kill_seconds(task)
-        # File-redirected runs capture nothing on stdout/stderr (output goes to the
-        # file), so stdout silence is not a progress signal — exempt them from the
-        # stall kill; the hard timeout stays the only backstop. The target file's
+        # stdout-redirected runs throw fd 1 to a file, so stdout silence is no longer a
+        # progress signal — exempt them from the stall kill; the hard timeout stays the
+        # only backstop. (stderr may still stream; that is acceptable — stdout silence
+        # was the progress signal the watchdog relies on.) The target file's
         # mtime/size is deliberately NOT used as a progress signal: Python
         # block-buffers stdout when redirected, so the file updates unreliably.
         if task.redirect_target and (stall_warn > 0 or stall_kill > 0):
             logger.info(
                 f"[AsyncShell] Stall watchdog disabled for {self._TOOL_NAME} "
-                f"{agent_name} tool_id={tool_id}: output is file-redirected to "
-                f"'{task.redirect_target}' (stdout/stderr capture stays empty); "
+                f"{agent_name} tool_id={tool_id}: stdout is redirected to "
+                f"'{task.redirect_target}' (stdout capture stays empty); "
                 f"only the hard timeout ({task.timeout}s) can stop this run "
                 f"(barring a manual kill).")
             stall_warn = 0.0
