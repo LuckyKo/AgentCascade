@@ -321,12 +321,27 @@ NON_LLM_KEYS: tuple[str, ...] = (
 
     # Candidate-promotion gate (skill-UI-knobs) — operational candidate eval/promotion settings,
     # NOT model parameters; added per orchestrator decision so they are excluded from LLM API
-    # payloads. (The skill_score_* analog being absent from NON_LLM_KEYS is a deliberate SEPARATE
-    # follow-up — do not "fix" that here.)
+    # payloads. (The skill_score_* analog is handled in the skill-scoring block below.)
     'candidate_min_ratings',
     'candidate_eval_interval_seconds',
     'candidate_max_pending_days',
     'candidate_expiry_policy',
+
+    # Skill-scoring knobs (skill-UI-knobs) — operational rebalance/scoring settings, NOT model
+    # parameters; propagated to the frontend (POOL_SETTINGS_TO_BROADCAST) yet stripped from LLM API
+    # payloads. Covers the whole SKILL_SCORE_SETTINGS family incl. the non-prefixed fair-window /
+    # evictions knobs (the 'skill_score_rflood' quirk maps to r_floor but keys by this spelling).
+    # (Closes BUG_0696; supersedes the deferred-follow-up note in the candidate block above.)
+    'skill_score_q0',
+    'skill_score_kq',
+    'skill_score_nhalf',
+    'skill_score_ghalf',
+    'skill_score_rflood',
+    'skill_score_tau_turns',
+    'skill_score_dq',
+    'skill_score_nmin',
+    'skill_fair_window_turns',
+    'skill_max_evictions_per_pass',
 
     # Endpoint-identifying keys (exclude to let agents use their own API Router config)
     'model',

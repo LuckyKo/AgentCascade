@@ -192,6 +192,18 @@ class TestSixSeamWiring:
             dom_id = 'setting-' + key.replace('_', '-')
             assert f'id="{dom_id}"' in index_html, f"{key}: missing input id {dom_id} in index.html"
 
+    def test_skill_score_keys_broadcast_and_excluded_from_llm(self):
+        """All 10 SKILL_SCORE_SETTINGS keys must be broadcast to the UI
+        (POOL_SETTINGS_TO_BROADCAST) yet excluded from LLM API payloads (NON_LLM_KEYS).
+        Mirrors test_candidate_keys_broadcast_and_excluded_from_llm; closes BUG_0696. Driven off
+        the _SCORING_SETTINGS grid so the two non-prefixed knobs (skill_fair_window_turns /
+        skill_max_evictions_per_pass) and the skill_score_rflood quirk are all covered."""
+        from agent_cascade.constants import NON_LLM_KEYS, POOL_SETTINGS_TO_BROADCAST
+
+        for key in self._keys():
+            assert key in POOL_SETTINGS_TO_BROADCAST, f"{key} not broadcast to the UI"
+            assert key in NON_LLM_KEYS, f"{key} must not leak to the LLM API belt"
+
 
 class TestAlwaysProtectedWiring:
     """The ``skill_always_protected`` STRING setting (unremovable meta-skill set) is wired through
