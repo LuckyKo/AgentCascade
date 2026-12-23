@@ -65,18 +65,32 @@ class _FakeTelemetry:
 
 
 class _FakePool:
-    """Minimal pool for the Slice-3 token walk + status check."""
+    """Minimal pool for the Slice-3 token walk + status check.
 
-    def __init__(self, by_name, telemetry):
+    ``instance_loggers`` mirrors the real ``pool.instance_loggers`` shape (name -> logger with
+    ``.log_path``); default empty so ``_resolve_child_log_path`` falls back to its unexact
+    search-hint and no ``Log:`` line is appended unless a test opts in (BUG_0691).
+    """
+
+    def __init__(self, by_name, telemetry, instance_loggers=None):
         self._by_name = by_name
         self.telemetry = telemetry
         self.stopped = False
         self.terminated_instances = set()
         self._halted_instances = set()
         self._compression_halted = set()
+        self.instance_loggers = instance_loggers or {}
 
     def get_instance(self, name):
         return self._by_name.get(name)
+
+
+class _FakeLogger:
+    """Stands in for a per-instance logger: only ``log_path`` is read by
+    ``_resolve_child_log_path`` (BUG_0691)."""
+
+    def __init__(self, log_path):
+        self.log_path = log_path
 
 
 class _FakeEngine:
@@ -215,6 +229,67 @@ def test_format_result_omits_cost_when_below_display_precision():
     out = _format_result('code_worker', 'done', elapsed_s=192.3,
                          generated_tokens=42190, total_cost=0.00004)
     assert out == "[Agent 'code_worker' Completed in 3m 12s, generated: 42,190 tok]:\ndone"
+
+
+# ── BUG_0691: carry the resolved child log path on the success path ──────────
+
+
+def test_format_result_appends_log_path_after_body():
+    """log_path renders as a trailing ``Log: <path>`` line AFTER the result body."""
+    out = _format_result('code_worker', 'final answer', log_path='N:/work/logs/coder_x_2026.jsonl')
+    assert out == "[Agent 'code_worker' Completed]:\nfinal answer\nLog: N:/work/logs/coder_x_2026.jsonl"
+
+
+def test_format_result_without_log_path_has_no_log_line():
+    """Omitting log_path leaves the legacy shape byte-identical (no ``Log:`` line)."""
+    out = _format_result('code_worker', 'done')
+    assert '\nLog:' not in out
+    assert out == "[Agent 'code_worker' Completed]:\ndone"
+
+
+def test_format_result_log_path_on_stopped_and_terminated_branches():
+    """The tail appends on all three branches (Completed / Stopped / Terminated)."""
+    stopped = _format_result('w', 'body', was_stopped=True, log_path='/logs/w.jsonl')
+    terminated = _format_result('w', 'body', was_terminated=True, log_path='/logs/w.jsonl')
+    assert stopped == "[Agent 'w' Stopped]: Execution was stopped by user.\nbody\nLog: /logs/w.jsonl"
+    assert terminated == "[Agent 'w' Terminated]:\nbody\nLog: /logs/w.jsonl"
+
+
+def test_run_child_core_success_appends_resolved_log_path(monkeypatch):
+    """run_child_core resolves the child's exact log path through pool.instance_loggers and
+    surfaces it as a trailing Log: line on the success path (BUG_0691)."""
+    monkeypatch.setattr(child_runner_mod, 'extract_instance_output', lambda *a, **k: 'answer')
+
+    inst = _FakeInst('logged_worker')
+    log_path = 'N:/work/AgentWorkspace/logs/coder_logged_worker_20260101.jsonl'
+    pool = _FakePool(
+        {'logged_worker': inst},
+        _FakeTelemetry(generated={'logged_worker': 10}),
+        instance_loggers={'logged_worker': _FakeLogger(log_path)},
+    )
+    engine = _FakeEngine(inst, [{'role': 'assistant', 'content': 'answer'}])
+
+    out = run_child_core(engine, pool, 'coder', 'logged_worker', {}, 'parent', 1)
+
+    # The exact resolved path must be present and be the last line (not a search hint).
+    assert out.endswith(f'\nLog: {log_path}'), out
+    assert 'search for' not in out
+
+
+def test_run_child_core_omits_log_path_when_unresolvable(monkeypatch):
+    """When pool.instance_loggers has no entry the success result carries NO Log: line
+    (the unexact search-hint must not leak onto the success path)."""
+    monkeypatch.setattr(child_runner_mod, 'extract_instance_output', lambda *a, **k: 'answer')
+
+    inst = _FakeInst('nologic_worker')
+    pool = _FakePool({'nologic_worker': inst}, _FakeTelemetry(generated={'nologic_worker': 10}))
+    engine = _FakeEngine(inst, [{'role': 'assistant', 'content': 'answer'}])
+
+    out = run_child_core(engine, pool, 'coder', 'nologic_worker', {}, 'parent', 1)
+
+    assert '\nLog:' not in out
+    assert 'search for' not in out
+    assert out.startswith("[Agent 'nologic_worker' Completed in ")
 
 
 def test_sum_subtree_tokens_cycle_safe():

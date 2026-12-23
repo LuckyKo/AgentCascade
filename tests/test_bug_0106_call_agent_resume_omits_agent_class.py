@@ -248,3 +248,24 @@ def test_schema_does_not_require_agent_class():
     schema_required = schema['required']
     assert 'agent_class' not in schema_required, f'built schema still requires it: {schema_required!r}'
     assert 'agent_class' in schema['properties'], 'agent_class must remain an accepted property'
+
+
+# ── BUG_0691: async launch confirmation must carry the FULL resolved log path ──
+
+def test_async_launch_confirmation_carries_full_log_path():
+    """The async launch message must contain the child's full resolved log_path, not just the
+    basename — otherwise the caller still has to pattern-match logs/ to reload the child."""
+    pool = MagicMock()
+    full_path = 'N:/work/WD/AgentWorkspace/logs/coder_child_x_20260101.jsonl'
+    pool.get_logger.return_value = MagicMock(log_path=full_path)
+    dispatcher = ToolDispatcher(pool)
+
+    result = dispatcher._run_child_async(
+        caller_name='orchestrator', function_id='fid1', agent_class='coder',
+        instance_name='child_x', args={}, child_depth=1,
+    )
+
+    # Parenthetical holds the full path; a basename-only impl would render "(child_x_...jsonl)"
+    # with no directory prefix, so this assertion is the discriminator.
+    assert f"Agent 'child_x' ({full_path}) launched asynchronously" in result, result
+    assert 'search for' not in result

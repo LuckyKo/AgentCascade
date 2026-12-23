@@ -7,6 +7,7 @@ and api_integration.py (root agent recovery).
 
 import re
 import time
+from typing import Optional
 
 from agent_cascade.compression.helpers import extract_instance_output
 from agent_cascade.utils.utils import extract_text_from_message
@@ -170,6 +171,7 @@ def _format_result(
     generated_tokens: int = None,
     total_cost: float = None,
     incl_subagents: bool = False,
+    log_path: Optional[str] = None,
 ) -> str:
     """Format child agent result string with explicit prefix.
 
@@ -180,11 +182,18 @@ def _format_result(
     tool-call JSON), INCLUDING all its sub-agents when ``incl_subagents`` is true; cost is
     the summed per-instance cost (omitted when nothing in the subtree was priced). Omitting
     them keeps the legacy bare ``Completed]:`` shape for any other caller.
+
+    When ``log_path`` is supplied (the resolved exact JSONL path, per BUG_0691), a trailing
+    ``Log: <path>`` line is appended AFTER the result body on every branch (Completed /
+    Stopped / Terminated) so the parent can reload the child without a discovery call. The
+    path is resolved as an exact match upstream and callers must omit it when unresolved, so
+    no search-hint noise leaks onto the success path. Omitting ``log_path`` leaves the output
+    byte-identical to before (existing string-pinned callers keep working).
     """
     if was_stopped:
-        return f"[{prefix} '{instance_name}' Stopped]: Execution was stopped by user.\n{result}"
+        text = f"[{prefix} '{instance_name}' Stopped]: Execution was stopped by user.\n{result}"
     elif was_terminated:
-        return f"[{prefix} '{instance_name}' Terminated]:\n{result}"
+        text = f"[{prefix} '{instance_name}' Terminated]:\n{result}"
     else:
         suffix = ''
         if elapsed_s is not None and generated_tokens is not None:
@@ -197,7 +206,10 @@ def _format_result(
                 # omit it rather than show a misleading zero (repo "no $0" intent).
                 if cost_str != '$0':
                     suffix += f", cost: {cost_str}"
-        return f"[{prefix} '{instance_name}' Completed{suffix}]:\n{result}"
+        text = f"[{prefix} '{instance_name}' Completed{suffix}]:\n{result}"
+    if log_path:
+        text += f"\nLog: {log_path}"
+    return text
 
 
 def _check_status(pool, instance_name: str) -> tuple[bool, bool]:
@@ -587,6 +599,14 @@ def run_child_core(
             if _AFK_TASK_BLOCK_RE.search(snap) or not dirty:
                 last_text = snap.strip()
         return _extract_task_block(last_text)
+    # BUG_0691: carry the child's resolved JSONL path so the parent can reload it without a
+    # discovery call. Pass it ONLY when exact — an unresolvable search-hint string would add
+    # noise to the success path, so it is dropped (the failure path already handles both arms
+    # via _failure_detail). Best-effort: path resolution must never break result formatting.
+    try:
+        child_log_path, log_exact = _resolve_child_log_path(pool, instance_name)
+    except Exception:  # noqa: BLE001 - observability must not fail the run
+        child_log_path, log_exact = None, False
     return _format_result(
         instance_name=instance_name,
         result=result,
@@ -597,4 +617,5 @@ def run_child_core(
         generated_tokens=generated_tokens,
         total_cost=total_cost,
         incl_subagents=bool(getattr(inst, '_child_instances', None)),
+        log_path=child_log_path if log_exact else None,
     )
