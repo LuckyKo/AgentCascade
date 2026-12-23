@@ -440,19 +440,29 @@ def _validate_and_reconsolidate(
         return initial_summary, initial_caption
 
 
-# Max chars of an L2 summary's first line used as a fallback spine caption (single source of
-# truth for the chaptered ``_rotate_chaptered_log`` path).
+# Max chars of an L2 summary's first non-heading line used as a fallback spine caption (single
+# source of truth for the chaptered ``_rotate_chaptered_log`` path).
 _L2_CAPTION_FALLBACK_CHARS = 60
+
+# Markdown ATX heading line (e.g. ``## Segment Overview``); structured L2 summaries open with
+# section headings, which make poor spine captions (BUG_0707).
+_MD_HEADING_LINE_RE = re.compile(r'^\s{0,3}#{1,6}(?:\s|$)')
 
 
 def _l2_caption_fallback(summary: str, seq: int) -> str:
-    """Derive a short L2 spine caption from a summary's first line, else a positional label.
+    """Derive a short L2 spine caption from a summary's first non-heading line, else a label.
 
-    Used by the chaptered ``_rotate_chaptered_log`` path. ``summary`` may be empty
-    (a marker with no extractable summary).
+    Used by the chaptered ``_rotate_chaptered_log`` path. Structured L2 summaries begin with
+    Markdown section headings (e.g. ``## Segment Overview``), so heading-only/blank lines are
+    skipped before selecting the caption line. ``summary`` may be empty (a marker with no
+    extractable summary).
     """
-    return (summary.splitlines()[0][:_L2_CAPTION_FALLBACK_CHARS].strip()
-            if summary else f'L2 segment {seq}')
+    for line in (summary or '').splitlines():
+        stripped = line.strip()
+        if not stripped or _MD_HEADING_LINE_RE.match(stripped):
+            continue
+        return stripped[:_L2_CAPTION_FALLBACK_CHARS]
+    return f'L2 segment {seq}'
 
 
 def _refresh_rotated_sys_log_path(agent_pool, target_inst, log_inst, working_set) -> bool:

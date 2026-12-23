@@ -22,7 +22,8 @@ from agent_cascade.llm.schema import ASSISTANT, USER, Message
 from agent_cascade.prompts.dna import (COMPACTION_REVIEWER_PROMPT, COMPRESSION_END_MARKER, COMPRESSION_PROMPT,
                                        COMPRESSION_TEMPLATE_NUDGE, COMPRESSION_UPDATE_PROMPT,
                                        CONSOLIDATION_PRESERVE_ITEMS_INSTRUCTION, CONSOLIDATION_PROMPT,
-                                       compression_summary_template_and_rules)
+                                       compression_summary_template_and_rules,
+                                       consolidation_summary_template_and_rules)
 from agent_cascade.settings import (COMPACTION_REVIEWER_MAX_TURNS, COMPRESSION_AGENT_TIMEOUT, COMPRESSION_MAX_RETRIES,
                                     COMPRESSOR_AGENT_MAX_TURNS, COMPRESSOR_REUSE_ENABLED,
                                     COMPRESSOR_REVIEWER_WARM_NAME, COMPRESSOR_WARM_NAME)
@@ -183,19 +184,25 @@ def _parse_compression_output(raw: str) -> Tuple[str, str]:
     return summary_body, caption
 
 
-def _summary_has_template_heading(text: str) -> bool:
-    """Return True when *text* contains any heading from the shared summary template.
+def _summary_has_template_heading(text: str, template_fragment: str = compression_summary_template_and_rules) -> bool:
+    """Return True when *text* contains any heading from the given summary template fragment.
 
-    Headings are derived from the shared lowercase DNA fragment so the template and the
-    shape check stay in sync (single source of truth). Mirrors opencode's ``filled`` check:
-    any template heading counts as filled — this is a nudge trigger, not strict validation.
+    Headings are derived from the shared lowercase DNA fragments (L1 by default, L2 via
+    ``template_fragment``) so the template and the shape check stay in sync (single source of
+    truth). Mirrors opencode's ``filled`` check: any template heading counts as filled — this is
+    a nudge trigger, not strict validation.
     """
     headings = {
         line.strip()
-        for line in compression_summary_template_and_rules.splitlines()
+        for line in template_fragment.splitlines()
         if line.strip().startswith('##')
     }
     return any(line.strip() in headings for line in str(text or '').splitlines())
+
+
+def _summary_has_consolidation_template_heading(text: str) -> bool:
+    """L2 shape check: any heading from the dedicated consolidation template (BUG_0707)."""
+    return _summary_has_template_heading(text, consolidation_summary_template_and_rules)
 
 
 def _parse_compaction_verdict(raw: str) -> tuple[bool, list[str]]:
@@ -687,6 +694,41 @@ def _maybe_nudge_compressor_for_template(
     except Exception as e:
         logger.warning(
             f"[COMPRESSION] template nudge retry failed for '{comp_state_key}' "
+            f"({type(e).__name__}: {e}) — keeping freeform summary"
+        )
+        return fallback_summary, fallback_caption
+
+
+def _maybe_nudge_compressor_for_consolidation_template(
+    agent_pool: Any,
+    engine: Any,
+    comp_instance: Any,
+    comp_state_key: str,
+    caller_name: str,
+    fallback_summary: str,
+    fallback_caption: str,
+) -> Tuple[str, str]:
+    """One-shot L2 template nudge retry on the same Compressor instance (BUG_0707).
+
+    Same advisory contract as the L1 nudge, but checked against the dedicated L2 template
+    headings. Separate from the review-retry loop: this is a single formatting retry inside
+    one consolidation invocation; a failure (including a still-freeform second reply) fails
+    open to the usable freeform summary, and AgentTerminatedError propagates.
+    """
+    if agent_pool.stopped:
+        raise AgentTerminatedError(comp_state_key)
+    try:
+        _reset_terminated_compressor_for_retry(agent_pool, comp_instance, comp_state_key)
+        comp_instance.append_message(Message(role=USER, content=COMPRESSION_TEMPLATE_NUDGE))
+        return _execute_compressor_and_extract_summary(
+            agent_pool, engine, comp_instance, comp_state_key, caller_name,
+            timeout_label='Consolidation',
+        )
+    except AgentTerminatedError:
+        raise
+    except Exception as e:
+        logger.warning(
+            f"[CONSOLIDATION] template nudge retry failed for '{comp_state_key}' "
             f"({type(e).__name__}: {e}) — keeping freeform summary"
         )
         return fallback_summary, fallback_caption
@@ -1206,9 +1248,16 @@ def invoke_consolidation_agent(
             agent_pool, engine, comp_instance, comp_state_key, caller_name,
             timeout_label='Consolidation',
         )
+        if not _summary_has_consolidation_template_heading(summary):
+            summary, caption = _maybe_nudge_compressor_for_consolidation_template(
+                agent_pool, engine, comp_instance, comp_state_key, caller_name,
+                summary, caption,
+            )
 
         return summary, caption
 
+    except AgentTerminatedError:
+        raise
     except Exception as e:
         raise RuntimeError(f"Consolidation failed: {e}") from e
     finally:

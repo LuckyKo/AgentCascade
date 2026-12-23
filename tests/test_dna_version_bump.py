@@ -133,6 +133,13 @@ _KNOWN_DNA_PAIRS = {
     # changed ae13ef8a6cfe66c2 -> 0411232bf29515df. Shared template/rules + reconciliation
     # fragments stay lowercase (hash-invisible; embedded into the uppercase constants).
     ('1.15.0', '0411232bf29515df'): 'BUG_0706 structured compaction prompt (template + update + nudge)',
+    # 1.16.0: BUG_0707 — dedicated L2 consolidation structured summary template + rules
+    # folded into CONSOLIDATION_PROMPT, correction-prompt structured-format wording, and
+    # reviewer DROP-OK alignment (reformatting into the L2 template and superseded content
+    # allowed). Uppercase str constants -> PROMPT_HASH changed 0411232bf29515df ->
+    # f506f46a01ed1082. Shared consolidation template/rules fragment stays lowercase
+    # (hash-invisible; embedded into the uppercase constant).
+    ('1.16.0', 'f506f46a01ed1082'): 'BUG_0707 L2 consolidation structured summary template (new hash)',
 }
 
 

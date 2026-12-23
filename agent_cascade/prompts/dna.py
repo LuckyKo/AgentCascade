@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.15.0'
+DNA_VERSION: str = '1.16.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -345,11 +345,50 @@ COMPRESSION_BASELINE_TEMPLATE = (COMPRESSION_MARKER + ' ({header}) ---\n'
                                  '{summary}\n'
                                  '</context_summary>')
 
+# Dedicated L2 consolidation structured-summary template + rules (BUG_0707). Lowercase on
+# purpose (hash-invisible fragment; CONSOLIDATION_PROMPT embeds it at definition time, so the
+# rendered prompt and PROMPT_HASH still gate it). Deliberately distinct from the L1 template
+# (BUG_0706): L2 rolls up a historical segment, so it asks for a segment timeline instead of
+# current-state Work State / Next Move headings that would present old work as current.
+consolidation_summary_template_and_rules = (
+    'You MUST use this format for your response (you may omit sections that aren\'t applicable). '
+    'Do not include the <template> tags in your response.\n'
+    '<template>\n'
+    '## Segment Overview\n'
+    '- [one or two brief sentences describing what this segment covered and its outcome; or "(none)"]\n\n'
+    '## Timeline / Milestones\n'
+    '- [date/time anchor]: [key milestone, event, or outcome, earliest first; or "(none)"]\n\n'
+    '## Decisions & Outcomes\n'
+    '- [decision or architectural choice made and its outcome; or "(none)"]\n\n'
+    '## Open Threads at End of Segment\n'
+    '- [unfinished work, open questions, blockers, or pending items at the end of this segment; or "(none)"]\n\n'
+    '## Relevant Files & References\n'
+    '- `[file or directory path]`: [brief reason it matters]\n\n'
+    '## Important Context\n'
+    '- [facts a later segment needs that cannot easily be recovered from the code or files; or "(none)"]\n'
+    '</template>\n\n'
+    'Rules:\n'
+    '- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\n'
+    '- Prefer short references over detailed restatement. It is fine to leave out information a later '
+    'agent can recover from the code or the files listed above.\n'
+    '- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\n'
+    '- Maintain chronological order (earliest events first) and preserve meaningful date/time anchors '
+    'wherever they anchor later work; never invent dates.\n'
+    '- Newer summaries always take precedence on conflict: preserve earlier information unless newer '
+    'history contradicts, supersedes, resolves, or makes it stale.\n'
+    '- Describe this as a historical segment, not the current live state: treat earlier Active or '
+    'pending-next-step fields as segment state at that point in time, never as current work.\n'
+    '- Input summaries may be structured or legacy freeform prose: extract the same facts from either '
+    'and always emit the template headings above.\n'
+    '- Do not mention the summary, consolidation, or compaction process.\n'
+)
+
 CONSOLIDATION_PROMPT = (
     'You are consolidating multiple existing conversation summaries into a single higher-level summary.\n\n'
     'The input below contains several sequential summaries from earlier compression cycles. '
     'Each represents a compressed window of past conversation and is labelled with the start '
-    'time of that window (sessions can span multiple days).\n\n'
+    'time of that window (sessions can span multiple days). Input summaries may use the structured '
+    'template or legacy freeform prose.\n\n'
     'Your task: merge them into ONE cohesive, chronological narrative that:\n'
     '1. Preserves the overall story arc and major milestones.\n'
     '2. Keeps key decisions, architectural choices, important facts, and task outcomes.\n'
@@ -360,6 +399,8 @@ CONSOLIDATION_PROMPT = (
     '- Maintain chronological order implicitly (earliest events first).\n'
     '- Keep date/time references where they anchor later work (do not invent dates).\n'
     '- If conflicting information appears across summaries, prefer the most recent version.\n\n'
+    + consolidation_summary_template_and_rules +
+    '\n'
     '--- START EXISTING SUMMARIES ---\n{summaries_text}\n--- END EXISTING SUMMARIES ---\n\n'
     'Present the consolidated summary below.{end_instruction}')
 
@@ -369,7 +410,7 @@ CONSOLIDATION_PRESERVE_ITEMS_INSTRUCTION = (
 
 CONSOLIDATION_CORRECTION_PROMPT = (
     'Your previous consolidated summary DROPPED required items. Re-issue '
-    'the consolidated summary now, correcting that loss.'
+    'the consolidated summary now using the required structured format, correcting that loss.'
     '{preserve_items_instruction} {end_instruction}')
 
 # Post-consolidation data-integrity audit. The reviewer runs as a separate, tool-less Compressor
@@ -377,8 +418,9 @@ CONSOLIDATION_CORRECTION_PROMPT = (
 # contract — the Compressor soul would otherwise bias the model toward summarizing. The reviewer is
 # a diff-check: it compares the summaries that went INTO a consolidation hop against the one that
 # came OUT and returns a single scalar verdict. The DROP-OK wording mirrors CONSOLIDATION_PROMPT's
-# own contract so the reviewer does not flag content the consolidation is explicitly allowed to
-# discard. `max_retries` documents the bounded retry (COMPRESSION_REVIEW_MAX_RETRIES) the gate runs;
+# own contract (including the BUG_0707 L2 structured template) so the reviewer does not flag
+# content the consolidation is explicitly allowed to discard or reformat. `max_retries` documents
+# the bounded retry (COMPRESSION_REVIEW_MAX_RETRIES) the gate runs;
 # on exhaustion the best-so-far summary is kept (advisory fail-open), never blocking compaction.
 COMPACTION_REVIEWER_PROMPT = (
     'You are a Compressor agent acting as a DATA-INTEGRITY REVIEWER for a memory-consolidation step.\n'
@@ -388,9 +430,13 @@ COMPACTION_REVIEWER_PROMPT = (
     'the inputs and should have survived the hop.\n\n'
     '--- INCOMING SUMMARIES (inputs to the consolidation) ---\n{incoming_summaries}\n--- END INCOMING SUMMARIES ---\n\n'
     '--- OUTGOING SUMMARY (the consolidated output to audit) ---\n{outgoing_summary}\n--- END OUTGOING SUMMARY ---\n\n'
-    'Be conservative. A consolidation is EXPECTED to be shorter and one level more abstract. Redundant\n'
-    'details, minor steps, and intermediate reasoning are ALLOWED to be dropped — do NOT flag them, and\n'
-    'do NOT flag faithful paraphrase or abstraction of the same meaning.\n\n'
+    'Be conservative. A consolidation is EXPECTED to be shorter, one level more abstract, and\n'
+    'reformatted into the L2 structured summary template (Segment Overview, Timeline / Milestones,\n'
+    'Decisions & Outcomes, Open Threads at End of Segment, Relevant Files & References,\n'
+    'Important Context). Redundant details, minor steps, intermediate reasoning, and pure\n'
+    'reorganization or paraphrase into those headings are ALLOWED to be dropped or rewritten — do\n'
+    'NOT flag them. Information clearly superseded or resolved by a newer summary may also be\n'
+    'dropped; do NOT flag faithful paraphrase or abstraction of the same meaning.\n\n'
     'Flag only real loss of genuinely important data: open/pending tasks and task status, the carried\n'
     'supervisor instruction, key decisions and architectural choices, bug-ticket numbers / file paths /\n'
     'file:line references / instance names, explicit user instructions and constraints, temporal anchors\n'

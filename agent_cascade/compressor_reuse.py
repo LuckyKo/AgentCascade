@@ -215,7 +215,9 @@ class WarmCompressorSession:
             # contract so the output parser applies unchanged (§3f F-3). BUG_0439: the caption rides
             # here too, so a warm-refine winner yields a real segment caption via _res[1] instead of
             # a structurally-empty one (otherwise the warm path silently drops the caption and the
-            # archive hook falls back to the summary's first line).
+            # archive hook falls back to the summary's first line). BUG_0707: the correction text
+            # points back at the required L2 structured format already carried in this append-only
+            # session's original task, without adding a nested retry inside the review loop.
             correction_task = CONSOLIDATION_CORRECTION_PROMPT.format(
                 preserve_items_instruction=_preserve_items_instruction(preserve_items),
                 end_instruction=L2_END_MARKER_INSTRUCTION)
