@@ -9,7 +9,7 @@ import re
 import threading
 import time as _time
 import uuid
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 
 from agent_cascade import compressor_reuse
 from agent_cascade.agent_instance import AgentState
@@ -729,6 +729,82 @@ def _ensure_compressor_loaded(agent_pool) -> None:
         raise RuntimeError('Compressor is None after loading')
 
 
+def _compressor_endpoint_head(router: Any, comp_state_key: str) -> Optional[str]:
+    """Label the head of the compressor's current endpoint chain as ``model@api_base``.
+
+    Moves no cursor and commits no endpoint state (the router briefly takes its internal
+    lock and may update its own log-dedup set), so calling this BEFORE
+    ``advance_instance_endpoint`` yields the endpoint that just spent its budget, and
+    calling it AFTER yields the one now in use. Returns None on any failure (empty or
+    unresolvable chain config, router without the method) so the caller can fall back to
+    generic notice text; a surfacing helper must never be able to break a compression retry.
+    """
+    try:
+        cfg = router.get_endpoint_chain('Compressor', instance_name=comp_state_key)[0]
+        return (
+            f"{cfg.get('model', 'unknown')}@"
+            f"{cfg.get('api_base') or cfg.get('model_server', 'unknown')}")
+    except Exception as _head_exc:
+        # Notice-only helper — mirror router.py's failover bookkeeping: log the cause, never raise.
+        logger.debug(
+            f"Compressor endpoint-chain head unresolved for '{comp_state_key}': {_head_exc}")
+        return None
+
+
+def _notify_compressor_endpoint_switch(agent_pool: Any, caller_name: str, router: Any,
+                                       comp_state_key: str, from_ep: Optional[str],
+                                       ep_index: int, pool_size: int, reason: str) -> None:
+    """BUG_0697 (BUG_0664-F1): surface a compressor cursor-advance switch to the supervisor.
+
+    BUG_0664's failover record sits on ``call_with_fallback``'s success path and is gated
+    on a call landing OFF the chain head, so it can structurally never fire here: advancing
+    the cursor places the new endpoint AT chain head, so the next call lands at
+    ``cfg_idx == 0``. A mid-compression model switch after a spent soft-miss budget
+    therefore produced no agent-facing signal at all. Push one notice onto the canonical
+    ``_tool_warnings`` queue (same queue/drain as memory hints) addressed to the SUPERVISED
+    agent ``caller_name`` — the compressor instance is a different object whose queue never
+    reaches the user's turn.
+
+    Deliberately does NOT write the supervisor's ``_endpoint_failover_count`` / Endpoint
+    Health: a helper agent rotating which model compresses its context is not the
+    supervisor's own call falling off head, and counting it there would misreport exactly
+    the health signal BUG_0664 exists to provide. The reused ``ENDPOINT_FAILOVER_HEALTH_HINT``
+    is omitted for the same reason — the block it points at never shows this switch.
+
+    Never raises. A chain-resolution failure (``from_ep``/``to_ep`` is None) degrades to
+    generic text and still emits; any other failure is logged at DEBUG and skipped. The
+    caller's retry loop and cursor advance must be unaffected either way.
+
+    The from/to pair is a point-in-time snapshot, not a transactional record: chain
+    resolution depends on shared router state (cooldowns, tier-1.5 membership) that other
+    threads may change between the two resolutions. The labels are advisory diagnostics.
+    """
+    try:
+        # Lazy import: the invoker treats the router as an injected collaborator (see the
+        # getattr(agent_pool, 'api_router', None) above) — keep the module graph decoupled
+        # and reuse the single failover vocabulary verbatim.
+        from agent_cascade.api_router_pkg.router import (
+            ENDPOINT_FAILOVER_ACTIVE_LABEL, ENDPOINT_FAILOVER_FAILED_LABEL,
+            ENDPOINT_FAILOVER_WARNING_PREFIX)
+
+        to_ep = _compressor_endpoint_head(router, comp_state_key)
+        if from_ep and to_ep:
+            transition = (
+                f"{ENDPOINT_FAILOVER_FAILED_LABEL} {from_ep} -> "
+                f"{ENDPOINT_FAILOVER_ACTIVE_LABEL} {to_ep}")
+        else:
+            # Chain resolution failed — still report the switch, just without endpoint names.
+            transition = 'compressor advanced to the next endpoint'
+        warning = (
+            f"{ENDPOINT_FAILOVER_WARNING_PREFIX} {transition} : {reason} "
+            f"(round {ep_index + 1}/{pool_size})")
+        from agent_cascade.operation_manager.path_security import _queue_tool_warning
+        _queue_tool_warning(agent_pool, caller_name, warning)
+    except Exception as _ns_exc:
+        logger.debug(
+            f"Compressor endpoint-switch notice skipped for '{caller_name}': {_ns_exc}")
+
+
 @compress_phase('llm_call')
 def invoke_compression_agent(
     agent_pool: Any,
@@ -938,7 +1014,20 @@ def invoke_compression_agent(
                         _reset_terminated_compressor_for_retry(agent_pool, comp_instance, comp_state_key)
                         comp_instance.rebuild_conversation(initial_conversation)
                         if _router is not None:
+                            # Capture the endpoint that just spent its budget BEFORE the
+                            # cursor rotates: get_endpoint_chain puts the NEW endpoint at
+                            # chain head after the advance, so resolving later reports
+                            # to -> to instead of a real transition.
+                            _switch_from_ep = _compressor_endpoint_head(_router, comp_state_key)
                             _router.advance_instance_endpoint(comp_state_key)
+                            # BUG_0697: this switch is invisible to BUG_0664's failover
+                            # record (that record only fires when a call lands OFF chain
+                            # head, and rotation puts the new endpoint AT head) — tell the
+                            # supervised agent directly. Queued after the advance and
+                            # outside any lock; it must never affect the retry loop.
+                            _notify_compressor_endpoint_switch(
+                                agent_pool, caller_name, _router, comp_state_key,
+                                _switch_from_ep, ep_index, pool_size, str(e))
                     # else: last attempt on the LAST endpoint — fall through to the exhaustion
                     # raise below (conversation left dirty; it is discarded anyway).
 
