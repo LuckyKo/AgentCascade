@@ -920,6 +920,7 @@ function getActiveAgentName() {
     // Guard: static UI tabs are not agents
     if (name === AGENT_MESSAGES_TAB_NAME) return getSessionPrimaryInstanceName();
     if (name === SCHEDULED_JOBS_TAB_NAME) return getSessionPrimaryInstanceName();
+    if (name === MCP_CONFIG_TAB_NAME) return getSessionPrimaryInstanceName();
     return name;
 }
 
@@ -951,9 +952,9 @@ function cleanupStaleSubAgents(data, state) {
     }
   }
   // Reset active tab if it points to a now-dismissed agent — prevents blank panel rendering
-  // Guard: skip static UI tabs (e.g., Agent Messages, Scheduled Jobs) that aren't real agents
+  // Guard: skip static UI tabs (e.g., Agent Messages, Scheduled Jobs, MCP Config) that aren't real agents
   const _tabName = state.activeSubTab?.startsWith('sub-') ? state.activeSubTab.slice(4) : null;
-  const _staticTabs = [AGENT_MESSAGES_TAB_NAME, SCHEDULED_JOBS_TAB_NAME];
+  const _staticTabs = [AGENT_MESSAGES_TAB_NAME, SCHEDULED_JOBS_TAB_NAME, MCP_CONFIG_TAB_NAME];
   const activeAgentName = (_tabName && !_staticTabs.includes(_tabName)) ? _tabName : null;
   if (activeAgentName && !(activeAgentName in data.agent_instances)) {
     state.activeSubTab = null;
@@ -2110,6 +2111,28 @@ function saveWorkFolders() {
 }
 
 if (saveWorkFoldersBtn) saveWorkFoldersBtn.addEventListener('click', () => saveWorkFolders());
+
+// ── Default Workspace Editor ──────────────────────────────────────────────────
+// #editDefaultWS (pencil): prompt for a new base path and persist it through the
+// backend-authoritative delta path (queueSettingChange → update_settings →
+// _handle_default_workspace → operation_manager.set_base_dir; the server creates
+// missing dirs). Server stays authoritative — the next state frame re-hydrates the
+// display, so an invalid value self-corrects instead of sticking in the UI.
+const editDefaultWSBtn = $('#editDefaultWS');
+if (editDefaultWSBtn && defaultWorkspace) {
+  editDefaultWSBtn.addEventListener('click', () => {
+    const current = defaultWorkspace.textContent.replace(' (Pending restart)', '').trim();
+    const seed = (current && current !== 'Loading...') ? current : '';
+    const next = prompt('Default workspace path:', seed);
+    if (next === null) return;   // user cancelled
+    const path = next.trim();
+    if (!path) return;           // empty path is not a valid workspace
+    defaultWorkspace.textContent = path;
+    defaultWorkspace.title = path;
+    defaultWorkspace.style.color = '';
+    queueSettingChange('default_workspace', path);
+  });
+}
 
 // ── Export/Import Settings Buttons ────────────────────────────────────────────
 
