@@ -2047,11 +2047,16 @@ def format_skill_always_protected(value) -> str:
     return ','.join(sorted(parse_skill_always_protected(value)))
 
 
+SKILL_REBALANCE_MIN_INTERVAL_SECONDS: float = float(os.getenv(
+    'AGENT_CASCADE_SKILL_REBALANCE_MIN_INTERVAL', 300.0))  # Pool-level cooldown between run-end skill rebalance passes (BUG_0710)
+
 # ── Single source of truth for the skill-scoring clamp ranges ─
 # Each setting's (default, lo, hi, type) lives HERE exactly once. config_handlers.py,
 # pool/config_persist.py, pool/core.py and api_server.py all derive their clamps from this
 # table via clamp_skill_setting() instead of hardcoding min(max(lo, val), hi) in four places.
 SKILL_SCORE_SETTINGS = {
+    # BUG_0710 run-end rebalance cooldown (pool-level, read live at each run-end).
+    'skill_rebalance_min_interval': {'default': SKILL_REBALANCE_MIN_INTERVAL_SECONDS, 'lo': 0.0, 'hi': 3600.0, 'type': float},
     'skill_score_q0':            {'default': SKILL_SCORE_Q0,             'lo': 0.0,  'hi': 10.0,  'type': float},
     'skill_score_kq':            {'default': SKILL_SCORE_KQ,             'lo': 0,    'hi': 20,    'type': int},
     'skill_score_nhalf':         {'default': SKILL_SCORE_NHALF,          'lo': 1.0,  'hi': 50.0,  'type': float},
@@ -2098,8 +2103,6 @@ CANDIDATE_MIN_RATINGS: int = int(
               5))  # Ratings a candidate must accumulate before the decision gate compares it with the incumbent
 CANDIDATE_EVAL_INTERVAL_SECONDS: float = float(os.getenv(
     'AGENT_CASCADE_CANDIDATE_EVAL_INTERVAL', 30.0))  # Safety-net interval for the candidate evaluation timer
-SKILL_REBALANCE_MIN_INTERVAL_SECONDS: float = float(os.getenv(
-    'AGENT_CASCADE_SKILL_REBALANCE_MIN_INTERVAL', 300.0))  # Pool-level cooldown between run-end skill rebalance passes (BUG_0710)
 CANDIDATE_MAX_PENDING_DAYS: float = float(os.getenv(
     'AGENT_CASCADE_CANDIDATE_MAX_PENDING_DAYS', 14.0))  # A candidate still short of CANDIDATE_MIN_RATINGS after this
 # many days is resolved by expiry policy instead of hanging forever; 0 disables the deadline.

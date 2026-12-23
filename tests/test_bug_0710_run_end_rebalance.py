@@ -6,8 +6,6 @@ and a thin run()-finally wiring check via stubs.
 """
 import threading
 
-import pytest
-
 from agent_cascade.pool.core import AgentPool, _rebalance_due
 
 
@@ -108,50 +106,113 @@ class TestMaybeRebalanceAfterRun:
         assert pool.maybe_rebalance_after_run(now=1299.0) is False
 
 
+class TestMinIntervalClamp:
+    def test_clamped_to_bounds(self):
+        assert _make_pool({'skill_rebalance_min_interval': -5.0})._skill_rebalance_min_interval() == 0.0
+        assert _make_pool({'skill_rebalance_min_interval': 99999.0})._skill_rebalance_min_interval() == 3600.0
+
+    def test_unparseable_falls_back_to_default(self):
+        assert _make_pool({'skill_rebalance_min_interval': 'junk'})._skill_rebalance_min_interval() == 300.0
+        assert _make_pool({'skill_rebalance_min_interval': None})._skill_rebalance_min_interval() == 300.0
+
+
+class TestRebalanceKwargsParity:
+    def test_defaults_and_clamping(self):
+        kwargs = _make_pool()._skill_rebalance_kwargs()
+        assert kwargs['k'] == 1.0
+        assert kwargs['min_cap'] == 20
+        assert kwargs['max_cap'] == 200
+        # Score defaults come from the clamp SSOT, not literals here.
+        from agent_cascade.settings import SKILL_SCORE_SETTINGS, clamp_skill_setting
+        assert kwargs['q0'] == clamp_skill_setting('skill_score_q0', None)
+        assert kwargs['max_evictions_per_pass'] == SKILL_SCORE_SETTINGS['skill_max_evictions_per_pass']['default']
+        clamped = _make_pool({'skill_score_q0': 999.0, 'skill_max_evictions_per_pass': 99999})._skill_rebalance_kwargs()
+        assert clamped['q0'] == SKILL_SCORE_SETTINGS['skill_score_q0']['hi']
+        assert clamped['max_evictions_per_pass'] == 1000
+
+
+class _Inst:
+    instance_name = 'test-inst'
+    max_turns = 1
+
+
 class _FakePool:
-    def __init__(self, raise_on_hook=False):
-        self.calls = []
+    """Records finalize/hook order into one shared event list."""
+
+    def __init__(self, events, raise_on_hook=False):
+        self.events = events
         self.raise_on_hook = raise_on_hook
 
     def maybe_rebalance_after_run(self, instance, early_exit=False):
-        self.calls.append((instance, early_exit))
+        self.events.append(('hook', instance, early_exit))
         if self.raise_on_hook:
             raise RuntimeError('boom')
 
 
-def _make_engine(pool):
+def _make_engine(pool, events):
     from agent_cascade.engine.run_loop import RunLoopMixin
 
     engine = RunLoopMixin.__new__(RunLoopMixin)
     engine.pool = pool
     engine._run_preflight = lambda instance: None
-    engine._run_finalize = lambda instance, early_exit: engine.finalized.append((instance, early_exit))
-    engine.finalized = []
+    engine._run_finalize = lambda instance, early_exit: events.append(('finalize', instance, early_exit))
     return engine
+
+
+def _prime_turn_loop(engine):
+    """Stub the pre-loop setup so run() enters the turn loop (max_turns=0 or 1)."""
+    engine._run_acquire_initial_slot = lambda instance: True
+    engine._run_turn_setup = lambda instance: ([object()], [], [])
+    engine._effort_max_turns = lambda max_turns, instance: 0
+    engine._get_pool_setting = lambda key, default: default
+    engine._effort_level = lambda instance: 'ultra'
 
 
 class TestRunFinallyWiring:
     def test_hook_after_finalize_on_slot_failure_return(self):
-        pool = _FakePool()
-        engine = _make_engine(pool)
+        events = []
+        engine = _make_engine(_FakePool(events), events)
         engine._run_acquire_initial_slot = lambda instance: False
         sentinel = object()
         assert list(engine.run(sentinel)) == []
-        assert engine.finalized == [(sentinel, False)]
-        assert pool.calls == [(sentinel, False)]
+        assert events == [('finalize', sentinel, False), ('hook', sentinel, False)]
+
+    def test_hook_after_finalize_on_normal_exhaustion(self):
+        events = []
+        engine = _make_engine(_FakePool(events), events)
+        _prime_turn_loop(engine)  # max_turns=0: while loop skipped, generator exhausts
+        assert list(engine.run(_Inst())) == []
+        assert [e[0] for e in events] == ['finalize', 'hook']
+        assert events[1][2] is False
+
+    def test_hook_after_finalize_on_generator_exit(self):
+        from agent_cascade.agent_instance import AgentState
+        from agent_cascade.engine.helpers import SleepAction
+
+        events = []
+        engine = _make_engine(_FakePool(events), events)
+        _prime_turn_loop(engine)
+        engine._effort_max_turns = lambda max_turns, instance: 1
+        engine._handle_sleeping_state = (
+            lambda instance, messages, llm_messages, response: (SleepAction.CONTINUE_LOOP, ['yielded'])
+        )
+        inst = _Inst()
+        inst.state = AgentState.SLEEPING
+        engine.pool.instances = {inst.instance_name: inst}  # identity gate (stack-swap)
+        gen = engine.run(inst)
+        assert next(gen) == ['yielded']  # suspended inside the try
+        gen.close()  # GeneratorExit -> finally
+        assert [e[0] for e in events] == ['finalize', 'hook']
 
     def test_hook_on_exception_path_and_hook_error_swallowed(self):
-        pool = _FakePool(raise_on_hook=True)
-        engine = _make_engine(pool)
+        events = []
+        engine = _make_engine(_FakePool(events, raise_on_hook=True), events)
         engine._run_acquire_initial_slot = lambda instance: True
 
         def boom(instance):
             raise RuntimeError('turn setup failed')
 
         engine._run_turn_setup = boom
-        class _Inst:
-            instance_name = 'test-inst'
-
         out = list(engine.run(_Inst()))
         assert out and 'turn setup failed' in out[0][0].content
-        assert pool.calls, 'hook must be reached even on exception path'
+        assert [e[0] for e in events] == ['finalize', 'hook']

@@ -306,9 +306,10 @@ class RunLoopMixin:
             yield [error_msg]
         finally:
             self._run_finalize(instance, early_exit)
-            # BUG_0710: run-end rebalance trigger (no wall-clock timer). After
-            # _run_finalize the slot is released and state transitioned; pool-level
-            # cooldown throttles fan-out. Best-effort: never raise into the finally.
+            # BUG_0710: run-end rebalance trigger (no wall-clock timer). Runs
+            # after _run_finalize (state transitioned; slot released or deferred
+            # by _run_finalize itself); pool-level cooldown throttles fan-out.
+            # Best-effort: never raise into the finally.
             try:
                 self.pool.maybe_rebalance_after_run(instance, early_exit=early_exit)
             except Exception:  # noqa: BLE001

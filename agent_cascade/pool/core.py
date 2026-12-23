@@ -475,20 +475,17 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         """Cooldown window in seconds, read live from llm_cfg on every call.
 
         ``llm_cfg['skill_rebalance_min_interval']`` overrides the env default
-        (``AGENT_CASCADE_SKILL_REBALANCE_MIN_INTERVAL``, 300.0s); clamped to
-        [0.0, 3600.0]. Live read (not cached at pool init) so a config change
-        takes effect at the next run-end without a restart.
+        (``AGENT_CASCADE_SKILL_REBALANCE_MIN_INTERVAL``, 300.0s); clamped via
+        the SKILL_SCORE_SETTINGS single source of truth. Live read (not cached
+        at pool init) so a config change takes effect at the next run-end.
         """
-        default = float(getattr(settings, 'SKILL_REBALANCE_MIN_INTERVAL_SECONDS', 300.0))
-        try:
-            value = float((self.llm_cfg or {}).get('skill_rebalance_min_interval', default))
-        except (TypeError, ValueError):
-            value = default
-        return min(max(0.0, value), 3600.0)
+        from agent_cascade.settings import clamp_skill_setting
+        return clamp_skill_setting('skill_rebalance_min_interval',
+                                   (self.llm_cfg or {}).get('skill_rebalance_min_interval'))
 
     def _skill_rebalance_kwargs(self) -> dict:
         """Rebalance kwargs built from live llm_cfg (shared by boot + run-end)."""
-        from agent_cascade.settings import SKILL_SCORE_SETTINGS, clamp_skill_setting  # noqa: F401
+        from agent_cascade.settings import clamp_skill_setting
         _cfg = self.llm_cfg or {}
         return {
             'k': float(_cfg.get('skill_active_target_k', 1.0)),
@@ -523,20 +520,17 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
             return False
         if not (self.llm_cfg or {}).get('skill_auto_invalidate_enabled', True):
             return False
-        lock = getattr(self, '_skill_rebalance_cooldown_lock', None)
-        if lock is None:  # pools built without _init_skills (tests via __new__)
-            self._init_skill_rebalance_cooldown()
-            lock = self._skill_rebalance_cooldown_lock
         if now is None:
             now = time.monotonic()
-        with lock:
+        with self._skill_rebalance_cooldown_lock:
             if not _rebalance_due(self._skill_rebalance_last_at, now, self._skill_rebalance_min_interval()):
                 return False
             self._skill_rebalance_last_at = now  # claim before effect
         try:
             self.skill_manager.rebalance_active_skills(**self._skill_rebalance_kwargs())
         except Exception:  # noqa: BLE001 — rebalance must never break a finished run
-            logger.debug('[BUG_0710] run-end rebalance pass failed (non-critical)', exc_info=True)
+            logger.debug('[BUG_0710] run-end rebalance pass failed for %s (non-critical)',
+                         getattr(instance, 'instance_name', instance), exc_info=True)
         return True
 
     def _init_skill_background_threads(self) -> None:
