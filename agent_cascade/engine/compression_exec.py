@@ -23,7 +23,8 @@ from agent_cascade.engine.helpers import _invalidate_token_cache
 from agent_cascade.exceptions import ContextWindowExceeded
 from agent_cascade.llm.schema import USER, Message
 from agent_cascade.log import logger
-from agent_cascade.prompts.dna import COMPRESSION_PROMPT, LOOP_FEEDBACK_MESSAGES
+from agent_cascade.prompts.dna import (COMPRESSION_PROMPT, COMPRESSION_UPDATE_PROMPT,
+                                       LOOP_FEEDBACK_MESSAGES)
 from agent_cascade.settings import CHARS_PER_TOKEN_ESTIMATE, COMPRESSION_KV_PRECHECKPOINT, COMPRESSION_KV_PRECHECKPOINT_THRESHOLD, COMPRESSION_RECOUNT_THRESHOLD, DEFAULT_MAX_INPUT_TOKENS
 from agent_cascade.state_ops import save_precompression_checkpoint
 from agent_cascade.utils.tokenization_qwen import count_tokens as qwen_count
@@ -585,7 +586,10 @@ class CompressionExecMixin:
         if comp_agent and hasattr(comp_agent, 'system_message'):
             sys_prompt_tokens = len(str(comp_agent.system_message)) // CHARS_PER_TOKEN_ESTIMATE
 
-        prompt_template_chars = len(COMPRESSION_PROMPT.format(history_text='', end_instruction=''))
+        prompt_template_chars = max(
+            len(COMPRESSION_PROMPT.format(history_text='', end_instruction='')),
+            len(COMPRESSION_UPDATE_PROMPT.format(history_text='', end_instruction='')),
+        )
         prompt_overhead_tokens = sys_prompt_tokens + (prompt_template_chars // CHARS_PER_TOKEN_ESTIMATE)
 
         # Halve fraction iteratively until slice fits or we hit the minimum.

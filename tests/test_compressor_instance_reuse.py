@@ -393,7 +393,7 @@ def _call_compression(pool, *, enabled, warm_result=None):
             patch('agent_cascade.execution_engine.ExecutionEngine') as EE, \
             patch.object(agent_invoker, '_configure_compressor_instance') as cfg, \
             patch.object(agent_invoker, '_execute_compressor_and_extract_summary',
-                         return_value=('SUMMARY', '')) as x, \
+                         return_value=('## Objective\n- SUMMARY', '')) as x, \
             patch.object(compressor_reuse, 'acquire_compressor_agent',
                          return_value=warm_result) as acq, \
             patch.object(compressor_reuse, 'release_claim') as rel:
@@ -417,8 +417,9 @@ class TestInvokerCompressionWiring:
                 patch('agent_cascade.execution_engine.ExecutionEngine') as EE, \
                 patch.object(agent_invoker, '_configure_compressor_instance'), \
                 patch.object(agent_invoker, '_execute_compressor_and_extract_summary',
-                             return_value=('SUMMARY', '')) as x:
+                             return_value=('## Objective\n- SUMMARY', '')) as x:
             agent_invoker.invoke_compression_agent(pool, [MagicMock()], caller_name='Maine')
+        assert x.call_count == 1
         EE.return_value._acquire_reusable_system_agent.assert_not_called()
         fresh_name = EE.return_value._create_system_agent.call_args.kwargs['instance_name']
         assert fresh_name.startswith('Compressor_') and fresh_name != COMPRESSOR_WARM_NAME
@@ -432,7 +433,8 @@ class TestInvokerCompressionWiring:
         warm._generate_cfg_override = None
         result, EE, acq, cfg, x, rel = _call_compression(
             pool, enabled=True, warm_result=(warm, True, COMPRESSOR_WARM_NAME))
-        assert result == ('SUMMARY', '')
+        assert result == ('## Objective\n- SUMMARY', '')
+        assert x.call_count == 1
         assert acq.call_args.args[2] == COMPRESSOR_WARM_NAME   # warm name passed to the helper
         cfg.assert_called_once()                                # config re-applied after reset
         assert x.call_args.args[2] is warm                      # the WARM instance ran

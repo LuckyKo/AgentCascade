@@ -22,7 +22,8 @@ from agent_cascade.compression.helpers import (_effective_review_retries,
 from agent_cascade.compression.result import CompressResult
 from agent_cascade.engine.helpers import _get_active_functions_from_template
 from agent_cascade.llm.schema import FUNCTION, USER, Message
-from agent_cascade.prompts.dna import COMPRESSION_END_MARKER, COMPRESSION_MARKER, COMPRESSION_PROMPT
+from agent_cascade.prompts.dna import (COMPRESSION_END_MARKER, COMPRESSION_MARKER, COMPRESSION_PROMPT,
+                                       COMPRESSION_UPDATE_PROMPT)
 from agent_cascade.runtime_state import state as _runtime_state
 from agent_cascade.settings import (CHARS_PER_TOKEN_ESTIMATE,
                                     COMPRESSION_MARKER_PILE_MIN_TOKENS,
@@ -1447,9 +1448,14 @@ def compress_context(
             else:
                 sys_prompt_tokens = 50  # fallback estimate
 
-            # Actual COMPRESSION_PROMPT template size (with {history_text} replaced by empty string)
-            # since the history_text portion maps to target_messages which we already counted.
-            prompt_template_chars = len(COMPRESSION_PROMPT.format(history_text='', end_instruction=''))
+            # Actual compression prompt template size (with {history_text} replaced by empty
+            # string) since the history_text portion maps to target_messages which we already
+            # counted. Use the larger of the fresh/update variants (update prompt is used when a
+            # prior summary exists).
+            prompt_template_chars = max(
+                len(COMPRESSION_PROMPT.format(history_text='', end_instruction='')),
+                len(COMPRESSION_UPDATE_PROMPT.format(history_text='', end_instruction='')),
+            )
             prompt_template_tokens = prompt_template_chars // CHARS_PER_TOKEN_ESTIMATE
 
             prompt_overhead_tokens = sys_prompt_tokens + prompt_template_tokens
@@ -1541,6 +1547,7 @@ def compress_context(
                             want_caption=_want_caption,
                             max_turns=settings.SELF_COMPRESSION_MAX_TURNS,
                             compress_pct=int(round(fraction * 100)),
+                            existing_summary=existing_summary,
                         )
                     except SelfCompressionFailed as _sce:
                         logger.info(f"[SELF-COMP] '{target_agent_name}' falling back to Compressor: {_sce}")

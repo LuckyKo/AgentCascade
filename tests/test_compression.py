@@ -1738,7 +1738,7 @@ class TestCompressionRetryReuse:
 
             with patch(
                     'agent_cascade.compression.agent_invoker._execute_compressor_and_extract_summary',
-                    return_value=('Valid summary text', ''),
+                    return_value=('## Objective\n- Valid summary text', ''),
             ):
                 result = invoke_compression_agent(
                     agent_pool=pool,
@@ -1749,7 +1749,7 @@ class TestCompressionRetryReuse:
                     caller_name='TestCaller',
                 )
 
-        assert result == ('Valid summary text', '')
+        assert result == ('## Objective\n- Valid summary text', '')
         mock_instance.rebuild_conversation.assert_not_called()
         mock_engine._create_system_agent.assert_called_once()
 
@@ -1768,7 +1768,7 @@ class TestCompressionRetryReuse:
             if call_count[0] == 1:
                 raise RuntimeError("Compression output missing end marker '--- END SUMMARY ---' — "
                                    'compressor may have hallucinated or continued the task')
-            return ('Good summary on second try', '')
+            return ('## Objective\n- Good summary on second try', '')
 
         initial_conv = [
             {
@@ -1806,7 +1806,7 @@ class TestCompressionRetryReuse:
                     caller_name='TestCaller',
                 )
 
-        assert result == ('Good summary on second try', '')
+        assert result == ('## Objective\n- Good summary on second try', '')
         # Both attempts used the same instance
         assert len(executed_instances) == 2
         assert executed_instances[0] is mock_instance

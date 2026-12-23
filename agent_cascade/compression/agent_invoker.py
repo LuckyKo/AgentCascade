@@ -18,9 +18,11 @@ from agent_cascade.api_integration import broadcast_stream_update
 from agent_cascade.compression.helpers import _effective_review_retries, _is_transient_compression_miss, format_marker_timestamp
 from agent_cascade.compression.forensics import compress_phase
 from agent_cascade.exceptions import AgentTerminatedError
-from agent_cascade.llm.schema import ASSISTANT
+from agent_cascade.llm.schema import ASSISTANT, USER, Message
 from agent_cascade.prompts.dna import (COMPACTION_REVIEWER_PROMPT, COMPRESSION_END_MARKER, COMPRESSION_PROMPT,
-                                       CONSOLIDATION_PRESERVE_ITEMS_INSTRUCTION, CONSOLIDATION_PROMPT)
+                                       COMPRESSION_TEMPLATE_NUDGE, COMPRESSION_UPDATE_PROMPT,
+                                       CONSOLIDATION_PRESERVE_ITEMS_INSTRUCTION, CONSOLIDATION_PROMPT,
+                                       compression_summary_template_and_rules)
 from agent_cascade.settings import (COMPACTION_REVIEWER_MAX_TURNS, COMPRESSION_AGENT_TIMEOUT, COMPRESSION_MAX_RETRIES,
                                     COMPRESSOR_AGENT_MAX_TURNS, COMPRESSOR_REUSE_ENABLED,
                                     COMPRESSOR_REVIEWER_WARM_NAME, COMPRESSOR_WARM_NAME)
@@ -179,6 +181,21 @@ def _parse_compression_output(raw: str) -> Tuple[str, str]:
         caption = ''
 
     return summary_body, caption
+
+
+def _summary_has_template_heading(text: str) -> bool:
+    """Return True when *text* contains any heading from the shared summary template.
+
+    Headings are derived from the shared lowercase DNA fragment so the template and the
+    shape check stay in sync (single source of truth). Mirrors opencode's ``filled`` check:
+    any template heading counts as filled — this is a nudge trigger, not strict validation.
+    """
+    headings = {
+        line.strip()
+        for line in compression_summary_template_and_rules.splitlines()
+        if line.strip().startswith('##')
+    }
+    return any(line.strip() in headings for line in str(text or '').splitlines())
 
 
 def _parse_compaction_verdict(raw: str) -> tuple[bool, list[str]]:
@@ -640,6 +657,41 @@ def _execute_compressor_and_extract_summary(
     return summary_body, caption
 
 
+def _maybe_nudge_compressor_for_template(
+    agent_pool: Any,
+    engine: Any,
+    comp_instance: Any,
+    comp_state_key: str,
+    caller_name: str,
+    fallback_summary: str,
+    fallback_caption: str,
+) -> Tuple[str, str]:
+    """One-shot template nudge retry on the same Compressor instance (BUG_0706).
+
+    Called only after a valid, parsed L1 reply that skipped the structured template
+    headings. Appends the shared nudge as a USER turn and re-runs the compressor once.
+    Fail-open: any nudge failure (including a still-freeform second reply) keeps a usable
+    freeform summary rather than turning an advisory shape check into a compression failure.
+    """
+    if agent_pool.stopped:
+        raise AgentTerminatedError(comp_state_key)
+    try:
+        _reset_terminated_compressor_for_retry(agent_pool, comp_instance, comp_state_key)
+        comp_instance.append_message(Message(role=USER, content=COMPRESSION_TEMPLATE_NUDGE))
+        return _execute_compressor_and_extract_summary(
+            agent_pool, engine, comp_instance, comp_state_key, caller_name,
+            timeout_label='Compression',
+        )
+    except AgentTerminatedError:
+        raise
+    except Exception as e:
+        logger.warning(
+            f"[COMPRESSION] template nudge retry failed for '{comp_state_key}' "
+            f"({type(e).__name__}: {e}) — keeping freeform summary"
+        )
+        return fallback_summary, fallback_caption
+
+
 def _generate_compressor_instance_name() -> str:
     """Generate a unique instance name for a compressor operation.
 
@@ -749,7 +801,8 @@ def invoke_compression_agent(
     from agent_cascade.prompts.dna import CAPTION_INSTRUCTION, END_MARKER_INSTRUCTION
     end_instruction = ' ' + END_MARKER_INSTRUCTION + (CAPTION_INSTRUCTION if want_caption else '')
 
-    summary_prompt = COMPRESSION_PROMPT.format(history_text=history_text, end_instruction=end_instruction)
+    prompt_template = COMPRESSION_UPDATE_PROMPT if existing_summary else COMPRESSION_PROMPT
+    summary_prompt = prompt_template.format(history_text=history_text, end_instruction=end_instruction)
 
     # Get the caller name for parent tracking and slot management
     if caller_name is None:
@@ -824,6 +877,11 @@ def invoke_compression_agent(
                         agent_pool, engine, comp_instance, comp_state_key, caller_name,
                         timeout_label='Compression',
                     )
+                    if not _summary_has_template_heading(summary):
+                        summary, caption = _maybe_nudge_compressor_for_template(
+                            agent_pool, engine, comp_instance, comp_state_key, caller_name,
+                            summary, caption,
+                        )
                     # Warm-session hand-off: when keep_warm_session was requested AND the warm
                     # fixed-name instance (not the fresh per-op fallback) served the request, return
                     # the still-held session so the caller can thread L2 onto this instance's warm

@@ -125,7 +125,8 @@ def _valid_assistant(body, caption=None):
 def test_cache_hit_prefix_identity():
     view = _make_view()
     inst = _FakeInstance(view)
-    engine = _FakeEngine([[_valid_assistant('The deployment history.')]])
+    structured = '## Objective\n- The deployment history.'
+    engine = _FakeEngine([[_valid_assistant(structured)]])
     body, caption = summarize_self_compression(
         engine, inst, want_caption=False, max_turns=1)
 
@@ -141,7 +142,7 @@ def test_cache_hit_prefix_identity():
     assert get_message_role(captured[-1]) == USER
     # History is already in the KV prefix, so the instruction carries no re-embedded history.
     assert _HISTORY_START_MARKER not in _msg_content(captured[-1])
-    assert body == 'The deployment history.'
+    assert body == structured
     assert caption == ''
     assert engine.ephemeral_flags == [True], 'helper must drive the engine in ephemeral mode'
 
@@ -195,10 +196,11 @@ def test_n_turn_exhaustion_raises():
 def test_valid_same_agent_path():
     view = _make_view()
     inst = _FakeInstance(view)
-    engine = _FakeEngine([[_valid_assistant('full recap of work.', caption='rollout recap')]])
+    structured = '## Objective\n- full recap of work.'
+    engine = _FakeEngine([[_valid_assistant(structured, caption='rollout recap')]])
     body, caption = summarize_self_compression(
         engine, inst, want_caption=True, max_turns=3)
-    assert body == 'full recap of work.'
+    assert body == structured
     assert caption == 'rollout recap'
     assert len(engine.calls) == 1
 

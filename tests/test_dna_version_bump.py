@@ -127,6 +127,12 @@ _KNOWN_DNA_PAIRS = {
     # constant -> PROMPT_HASH changed 5477e95366449dbb -> ae13ef8a6cfe66c2. The matching
     # TOOL_METADATA 'retire' enum + propose_skill retire handler are hash-invisible (dict).
     ('1.14.0', 'ae13ef8a6cfe66c2'): 'BUG_0685 propose_skill retire mode (reflection rubric guidance)',
+    # 1.15.0: BUG_0706 — opencode-style structured summary template + rules folded into
+    # COMPRESSION_PROMPT / SELF_COMPRESS_PROMPT, update variants for re-compression over an
+    # existing summary, and one-shot template nudge. Uppercase str constants -> PROMPT_HASH
+    # changed ae13ef8a6cfe66c2 -> 0411232bf29515df. Shared template/rules + reconciliation
+    # fragments stay lowercase (hash-invisible; embedded into the uppercase constants).
+    ('1.15.0', '0411232bf29515df'): 'BUG_0706 structured compaction prompt (template + update + nudge)',
 }
 
 

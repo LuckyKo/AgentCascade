@@ -228,13 +228,13 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
         comp_instance.rebuild_conversation = MagicMock()
         side_effect = [
             RuntimeError('missing end marker'),
-            ('This is the recovered summary.', ''),
+            ('## Objective\n- This is the recovered summary.', ''),
         ]
 
         result = self._run(router=router, comp_instance=comp_instance,
                            max_retries=3, side_effect=side_effect)
 
-        assert result == ('This is the recovered summary.', '')
+        assert result == ('## Objective\n- This is the recovered summary.', '')
         # Same-instance retry: conversation rebuilt exactly once (before the resend).
         assert comp_instance.rebuild_conversation.call_count == 1
         # No endpoint advance yet — only the first attempt failed, not the whole round.

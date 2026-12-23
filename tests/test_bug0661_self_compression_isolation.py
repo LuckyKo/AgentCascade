@@ -124,7 +124,8 @@ def test_fcr_through_real_retry_path_propagates_without_pool_mutation():
 def test_ephemeral_engine_call_suppresses_streaming_ui_and_restores_state():
     inst = _Instance(_view())
     engine = _make_real_engine(inst)
-    summary_msg = Message(role=ASSISTANT, content=f'compact summary{COMPRESSION_END_MARKER}')
+    structured = f'## Objective\n- compact summary{COMPRESSION_END_MARKER}'
+    summary_msg = Message(role=ASSISTANT, content=structured)
 
     def _execute(*args, **kwargs):
         # Simulate the side effects the real call path applies: endpoint cache, token caches,
@@ -137,7 +138,7 @@ def test_ephemeral_engine_call_suppresses_streaming_ui_and_restores_state():
 
     engine._execute_llm_call = _execute
     body, caption = summarize_self_compression(engine, inst, want_caption=False, max_turns=1)
-    assert body == 'compact summary'
+    assert body == '## Objective\n- compact summary'
     assert caption == ''
     # BUG_0666 M2: after the call the finally clears _streaming_responses to [] (prefix hygiene);
     # the mock never drives a real streaming write, and neither the sub-turn partial nor the
@@ -299,13 +300,13 @@ def test_subturn_none_tick_forwards_streaming_broadcast():
         # Simulate the engine yielding a UI tick (partial already written under the lock by the
         # relaxed gate), then a valid end-marked summary.
         yield None
-        yield Message(role=ASSISTANT, content=f'compact summary{COMPRESSION_END_MARKER}')
+        yield Message(role=ASSISTANT, content=f'## Objective\n- compact summary{COMPRESSION_END_MARKER}')
 
     engine._call_llm_with_injection = _injection_gen
     with patch('agent_cascade.compression.self_compressor.broadcast_stream_update', _fake_broadcast):
         body, caption = summarize_self_compression(engine, inst, want_caption=False, max_turns=1)
 
-    assert body == 'compact summary'
+    assert body == '## Objective\n- compact summary'
     assert len(calls) == 1, 'exactly one None tick → exactly one broadcast'
     rec = calls[0]
     assert rec['lock_depth'] == 0, 'broadcast must occur with _compression_lock released (L1)'
@@ -339,7 +340,7 @@ def test_subturn_none_tick_throttle_is_per_call_fresh_locals():
     def _injection_gen(_engine_inst, _msgs, **kw):
         yield None
         yield None
-        yield Message(role=ASSISTANT, content=f'compact summary{COMPRESSION_END_MARKER}')
+        yield Message(role=ASSISTANT, content=f'## Objective\n- compact summary{COMPRESSION_END_MARKER}')
 
     engine._call_llm_with_injection = _injection_gen
     with patch('agent_cascade.compression.self_compressor.broadcast_stream_update', _fake_broadcast):

@@ -3,9 +3,11 @@
 When the pool toggle ``self_compression_enabled`` is ON and compression is reached from an
 engine-driven *in-loop* path (so the caller provably holds its live slot + KV/prefix cache),
 summarize the L1 window on the **same agent instance** instead of spawning a separate Compressor.
-The mechanism is deliberately thin (BUG_0641 simplification): append the single ``SELF_COMPRESS_PROMPT``
-instruction to the live working view the engine already prefilled for this instance and drive ONE
-non-logged ephemeral turn. The leading prompt tokens are byte-identical to that prefilled view, so
+The mechanism is deliberately thin (BUG_0641 simplification): append the single
+``SELF_COMPRESS_PROMPT`` (or ``SELF_COMPRESS_UPDATE_PROMPT`` when a prior summary exists)
+instruction to the live working view the engine already prefilled for this instance and drive a
+non-logged ephemeral turn (plus at most one template-nudge turn when the reply skips the
+structured headings). The leading prompt tokens are byte-identical to that prefilled view, so
 only the appended instruction is a cache MISS (see [[kv-cache-two-layers-prefix-vs-blob]] Layer B:
 the prefix cache is token-position keyed; AC keeps the prompt identical rather than computing a
 hash). No cut/head slicing, no re-embedded history — the model summarizes what is already in
@@ -46,14 +48,19 @@ from typing import Any, List, Tuple
 # agent_invoker.py:17 (safe here because this module is only ever imported lazily
 # from compression/core.py, by which time engine.core is fully loaded).
 from agent_cascade.api_integration import broadcast_stream_update
-from agent_cascade.compression.agent_invoker import _SUMMARY_PREFIXES, _parse_compression_output
+from agent_cascade.compression.agent_invoker import (_SUMMARY_PREFIXES, _parse_compression_output,
+                                                      _summary_has_template_heading)
 from agent_cascade.compression.helpers import get_message_role
-from agent_cascade.exceptions import FallbackCompressionRequired
+from agent_cascade.exceptions import AgentTerminatedError, FallbackCompressionRequired
 from agent_cascade.llm.schema import ASSISTANT, USER, Message
-from agent_cascade.prompts.dna import (CAPTION_INSTRUCTION,
-                                       END_MARKER_INSTRUCTION, SELF_COMPRESS_PROMPT)
+from agent_cascade.log import _AppLoggerProxy
+from agent_cascade.prompts.dna import (CAPTION_INSTRUCTION, COMPRESSION_TEMPLATE_NUDGE,
+                                       END_MARKER_INSTRUCTION, SELF_COMPRESS_PROMPT,
+                                       SELF_COMPRESS_UPDATE_PROMPT)
 from agent_cascade.utils.thinking_block import strip_thinking_blocks
 from agent_cascade.utils.utils import extract_text_from_message
+
+logger = _AppLoggerProxy()
 
 
 class SelfCompressionFailed(Exception):
@@ -80,18 +87,20 @@ def _msg_content(msg) -> Any:
     return msg.get('content') if isinstance(msg, dict) else getattr(msg, 'content', None)
 
 
-def build_self_summarize_instruction(want_caption: bool, compress_pct: int = 70) -> Message:
+def build_self_summarize_instruction(want_caption: bool, compress_pct: int = 70,
+                                     is_update: bool = False) -> Message:
     """Build the single USER instruction message appended to the warm working view.
 
-    Uses SELF_COMPRESS_PROMPT (prompts/dna.py) — a distinct prompt from COMPRESSION_PROMPT that
-    points at the conversation already in the caller's KV/prefix cache, carrying NO re-embedded
-    history. ``compress_pct`` tells the model to focus on summarizing the oldest ~that fraction,
-    since the most recent messages are kept verbatim by the caller's push. Mirrors the Compressor's
-    end-instruction construction (agent_invoker.py:706-707) verbatim so output validation is
-    identical.
+    Uses SELF_COMPRESS_PROMPT (or SELF_COMPRESS_UPDATE_PROMPT when updating an existing summary)
+    from prompts/dna.py — a distinct prompt from COMPRESSION_PROMPT that points at the
+    conversation already in the caller's KV/prefix cache, carrying NO re-embedded history.
+    ``compress_pct`` tells the model to focus on summarizing the oldest ~that fraction, since the
+    most recent messages are kept verbatim by the caller's push. Mirrors the Compressor's
+    end-instruction construction (agent_invoker.py) verbatim so output validation is identical.
     """
     end_instruction = ' ' + END_MARKER_INSTRUCTION + (CAPTION_INSTRUCTION if want_caption else '')
-    content = SELF_COMPRESS_PROMPT.format(end_instruction=end_instruction, compress_pct=compress_pct)
+    prompt_template = SELF_COMPRESS_UPDATE_PROMPT if is_update else SELF_COMPRESS_PROMPT
+    content = prompt_template.format(end_instruction=end_instruction, compress_pct=compress_pct)
     return Message(role=USER, content=content)
 
 
@@ -123,10 +132,12 @@ def _last_assistant_summary(msgs: List[Any]) -> str:
 
 def summarize_self_compression(
     engine, instance, want_caption: bool, max_turns: int, compress_pct: int = 70,
+    existing_summary: str | None = None,
 ) -> Tuple[str, str]:
     """Produce an L1 summary on the same warm instance. The prompt is appended to the live working
-    view already in context; the turn is not logged (uses _call_llm_with_injection). Raises
-    SelfCompressionFailed on any failure so core.py falls back to the Compressor."""
+    view already in context; the turn is not logged (uses _call_llm_with_injection). When an
+    existing summary is present, uses the update prompt variant (still no re-embedded history).
+    Raises SelfCompressionFailed on any failure so core.py falls back to the Compressor."""
     if engine is None or instance is None:
         raise SelfCompressionFailed('engine/instance unavailable')
     cached_view = getattr(instance, '_cached_llm_messages', None)
@@ -140,8 +151,10 @@ def summarize_self_compression(
             _value = copy.deepcopy(_value)
         _snapshot[_name] = _value
     try:
-        instruction = build_self_summarize_instruction(want_caption, compress_pct)
+        instruction = build_self_summarize_instruction(
+            want_caption, compress_pct, is_update=bool(existing_summary))
         ephemeral = list(cached_view) + [instruction]
+        nudge_message = Message(role=USER, content=COMPRESSION_TEMPLATE_NUDGE)
         last_error = ''
         # BUG_0666: enable streaming for the summary sub-turn. llm_call reads this flag at four
         # sites: :652/:930/:950 relax the three streaming-WRITE gates; :1201 suppresses the
@@ -155,11 +168,14 @@ def summarize_self_compression(
         last_send = 0.0
         last_len = 0
         tick_num = 0
-        for attempt in range(1, max(1, int(max_turns)) + 1):
+        max_attempts = max(1, int(max_turns))
+
+        def _drive_turn(request, label):
+            nonlocal last_send, last_len, tick_num
             turn_assistant = []
             try:
                 for msg in engine._call_llm_with_injection(
-                        instance, ephemeral, ephemeral=True):
+                        instance, request, ephemeral=True):
                     if msg is None:
                         # Engine yielded a UI-update tick — the relaxed streaming-write gate has
                         # already written the partial under _compression_lock. Mirror the
@@ -186,17 +202,44 @@ def summarize_self_compression(
             except FallbackCompressionRequired as fcr:
                 raise SelfCompressionFailed(f'FallbackCompressionRequired escaped: {fcr}') from fcr
             except Exception as e:  # non-retryable (BUG_0203 class): payload unchanged → fail fast
-                raise SelfCompressionFailed(f'ephemeral turn {attempt} raised {type(e).__name__}: {e}') from e
+                raise SelfCompressionFailed(
+                    f'{label} raised {type(e).__name__}: {e}') from e
             raw = _last_assistant_summary(turn_assistant)
             if not raw:
-                raise SelfCompressionFailed(f'ephemeral turn {attempt} produced no usable assistant summary')
+                raise SelfCompressionFailed(f'{label} produced no usable assistant summary')
+            return raw
+
+        for attempt in range(1, max_attempts + 1):
+            raw = _drive_turn(ephemeral, f'ephemeral turn {attempt}')
             try:
                 parsed = _parse_compression_output(raw)
             except RuntimeError as e:  # retryable format failure (missing marker) → keep N-turn budget
                 last_error = f'ephemeral turn {attempt} invalid summary: {e}'
                 continue
-            return parsed
-        raise SelfCompressionFailed(f'no valid same-agent summary in {max(1, int(max_turns))} turns (last: {last_error})')
+            if _summary_has_template_heading(parsed[0]):
+                return parsed
+            # One-shot template nudge (BUG_0706): append the prior freeform reply + nudge to the
+            # same warm prefix so the model sees what it is being corrected on. This is a single
+            # advisory retry outside the max_turns format-retry budget; any failure fails open to
+            # the valid freeform summary rather than breaking compression.
+            nudge_request = ephemeral + [Message(role=ASSISTANT, content=raw), nudge_message]
+            try:
+                nudged_raw = _drive_turn(nudge_request, 'template nudge turn')
+            except SelfCompressionFailed as e:
+                if isinstance(e.__cause__, AgentTerminatedError):
+                    raise e.__cause__
+                logger.warning(
+                    f"[SELF-COMP] template nudge retry failed ({e}) — keeping freeform summary")
+                return parsed
+            try:
+                nudged_parsed = _parse_compression_output(nudged_raw)
+            except RuntimeError as e:
+                logger.warning(
+                    f"[SELF-COMP] template nudge retry invalid summary ({e}) — "
+                    f"keeping freeform summary")
+                return parsed
+            return nudged_parsed
+        raise SelfCompressionFailed(f'no valid same-agent summary in {max_attempts} turns (last: {last_error})')
     finally:
         # BUG_0666 (R4): always clear the sub-turn flag, and do it BEFORE the state restore,
         # so it can never leak into the next real turn even if the restore below raises.
