@@ -282,6 +282,51 @@ class TestBuildConsolidationMarkerMessage:
         assert '→' not in content
 
 
+class TestStrayTemplateTagSanitization:
+    """BUG_0709: a stray <template> tag leaked by the compressor LLM (the DNA prompts forbid it
+    but the model leaks a lone opener anyway) makes everything after it INVISIBLE in the UI,
+    because HTML <template> content is inert. The marker builders must strip stray
+    <template>/</template> tags from the raw summary before it enters the <context_summary> body
+    (single source of truth = _strip_stray_template_tags, used by both build functions).
+    """
+
+    def test_l1_marker_strips_lone_opening_template_tag(self):
+        msg = build_marker_message('Work done. <template>\nText after the stray tag.')
+        content = str(msg.content)
+        assert '<template>' not in content
+        assert '</context_summary>' in content          # body stays renderable
+        assert 'Text after the stray tag.' in content   # text after the leak survives
+
+    def test_l2_marker_strips_lone_opening_template_tag(self):
+        msg = build_consolidation_marker_message('Roll-up. <template>\nMore roll-up.')
+        content = str(msg.content)
+        assert '<template>' not in content
+        assert 'More roll-up.' in content
+
+    def test_strips_paired_template_tags_preserving_inner_text(self):
+        from agent_cascade.compression.helpers import _strip_stray_template_tags
+        assert _strip_stray_template_tags('<template>inner body</template>') == 'inner body'
+
+    def test_case_insensitive_and_whitespace_tolerant(self):
+        from agent_cascade.compression.helpers import _strip_stray_template_tags
+        assert _strip_stray_template_tags('<TEMPLATE>x</Template>') == 'x'
+        assert _strip_stray_template_tags('< template >y</ template >') == 'y'
+
+    def test_does_not_strip_words_starting_with_template(self):
+        from agent_cascade.compression.helpers import _strip_stray_template_tags
+        assert _strip_stray_template_tags('<templating> and templating') == '<templating> and templating'
+
+    def test_non_string_passthrough(self):
+        from agent_cascade.compression.helpers import _strip_stray_template_tags
+        assert _strip_stray_template_tags(None) is None
+
+    def test_builder_leaves_clean_summary_unchanged(self):
+        # No stray tags -> summary preserved byte-for-byte (no collateral stripping).
+        original = 'Plain summary with no tags at all.'
+        msg = build_marker_message(original)
+        assert original in str(msg.content)
+
+
 class TestParseMarkerTimestamps:
     """Test _parse_marker_timestamps() extraction and graceful failure."""
 

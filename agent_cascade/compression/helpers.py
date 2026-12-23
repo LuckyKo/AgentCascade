@@ -19,6 +19,13 @@ logger = _AppLoggerProxy()
 # datetime, (2) end datetime.
 _MARKER_TS_RE = re.compile(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}) → (\d{4}-\d{2}-\d{2} \d{2}:\d{2})')
 
+# BUG_0709: a stray HTML <template> tag in a compression summary makes every byte AFTER it
+# invisible in the UI — marked.parse → DOMPurify → innerHTML treats <template> content as inert.
+# The DNA prompts (dna.py) forbid the tags, but the compressor LLM leaks a lone opener anyway, so
+# both marker builders strip any <template>/</template> occurrence (case-insensitive, tolerant of
+# whitespace and attributes) from the summary before it enters the <context_summary> body.
+_STRAY_TEMPLATE_TAG_RE = re.compile(r'<\s*/?\s*template\b[^>]*>', re.IGNORECASE)
+
 # Trailing block appended to a compression marker carrying the verbatim text of the last
 # genuine supervisor task found in the discarded window (todo.md:143). Rendered AFTER
 # </context_summary> — never inside it — because every summary consumer
@@ -697,6 +704,25 @@ def _append_last_task_section(content: str, last_task: str | None) -> str:
     return content + LAST_TASK_SECTION.format(task=task)
 
 
+def _strip_stray_template_tags(summary_text):
+    """Strip stray HTML <template>/</template> tags from a raw compression summary (BUG_0709).
+
+    A lone <template> opener in the <context_summary> body makes the entire summary after it
+    invisible in the UI (HTML <template> content is inert through the marked.parse → DOMPurify →
+    innerHTML render path), even though the raw marker text is intact. Matching is case-insensitive
+    and tolerant of whitespace/attributes; a word merely STARTING with "template" (e.g.
+    <templating>) is preserved. Non-string input passes through unchanged so a caller that does
+    not yet have a str summary cannot crash the builder.
+
+    Used by both :func:`build_marker_message` (L1) and
+    :func:`build_consolidation_marker_message` (L2) — the only two places compressor output
+    enters the <context_summary> body.
+    """
+    if not isinstance(summary_text, str):
+        return summary_text
+    return _STRAY_TEMPLATE_TAG_RE.sub('', summary_text)
+
+
 def build_marker_message(summary_text, first_ts=None, last_ts=None, n_messages=0,
                          last_task: str | None = None):
     """
@@ -730,7 +756,7 @@ def build_marker_message(summary_text, first_ts=None, last_ts=None, n_messages=0
 
     content = COMPRESSION_BASELINE_TEMPLATE.format(
         header=header,
-        summary=summary_text,
+        summary=_strip_stray_template_tags(summary_text),
     )
     content = _append_last_task_section(content, last_task)
     return _stamp_summary_span(Message(role=USER, content=str(content)), first_ts, last_ts)
@@ -777,7 +803,7 @@ def build_consolidation_marker_message(
 
     content = COMPRESSION_BASELINE_TEMPLATE.format(
         header=header,
-        summary=summary_text,
+        summary=_strip_stray_template_tags(summary_text),
     )
     if caption and caption.strip():
         content += L2_CAPTION_SECTION.format(caption=caption.strip())
