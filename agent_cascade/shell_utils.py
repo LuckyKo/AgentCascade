@@ -318,6 +318,153 @@ def build_protected_kill_pids(root_pid: int, get_parent_pid: Callable[[int], Opt
     return protected
 
 
+# ─── Kill-site forensics: the [ProcessKill] marker + protected sweeps ─────────
+# Every code path that can terminate a process must emit a greppable marker
+# immediately BEFORE issuing the kill, so ``grep "[ProcessKill]"`` reconstructs
+# the full kill history and attributes an otherwise-silent process death to the
+# path that issued it (see reports/kill_sites_audit_2026-12-22.md).
+
+
+def log_process_kill(site: str, pid: Optional[int] = None, *, action: str = '',
+                     container_id: Optional[str] = None,
+                     kernel_id: Optional[str] = None) -> None:
+    """Emit the standard ``[ProcessKill]`` marker for one kill, BEFORE the kill.
+
+    One format for every kill site — ``[ProcessKill] <site>: <action> <ids>``
+    (debug level) — matching the convention already used by the tracker/shell
+    chokepoints. PID sites carry ``pid=``; container-scoped kills have no host
+    PID and carry ``container=`` (plus ``kernel=`` where a kernel id is known).
+
+    Args:
+        site: Short site label identifying the code path, e.g. ``'comfyui'``.
+        pid: Numeric PID of the target. Required for every host-PID kill.
+        action: What the kill does, e.g. ``'taskkill /F /T'`` or
+            ``'proc.kill() (timeout)'``.
+        container_id: Container identifier for container-scoped kills.
+        kernel_id: Kernel identifier for container-scoped kills.
+
+    Raises:
+        ValueError: when no identifier can be emitted — a marker without a
+            numeric PID or a container id is not attributable, i.e. the same
+            forensic hole as having no marker at all.
+    """
+    ids = []
+    if pid is not None:
+        ids.append(f"pid={int(pid)}")
+    if container_id is not None:
+        ids.append(f"container={container_id}")
+    if kernel_id is not None:
+        ids.append(f"kernel={kernel_id}")
+    if not ids:
+        raise ValueError(
+            f"log_process_kill({site!r}): requires a numeric pid or container_id")
+    parts = [f"[ProcessKill] {site}:"]
+    if action:
+        parts.append(action)
+    parts.append(' '.join(ids))
+    logger.debug(' '.join(parts))
+
+
+def get_windows_child_pids(parent_pid: int, timeout: int = 5) -> Optional[List[int]]:
+    """Direct child PIDs of ``parent_pid`` via one WMIC query; None on failure.
+
+    None (the query could not answer) and [] (the query succeeded with no
+    children) are deliberately distinct: the guarded sweep treats None as
+    "closure cannot be proven" and keeps the conservative accounting.
+    """
+    try:
+        res = subprocess.run(
+            ['wmic', 'process', 'where', f'ParentProcessId={int(parent_pid)}',
+             'get', 'ProcessId'],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            encoding='utf-8',
+            errors='replace',
+        )
+    except Exception as e:
+        logger.debug(f"[ProcessKill] Child-PID query for pid={parent_pid} "
+                     f"failed (non-critical): {e}")
+        return None
+    if res.returncode != 0:
+        return None
+    return [int(line.strip()) for line in res.stdout.splitlines() if line.strip().isdigit()]
+
+
+def _default_get_parent_pid_windows(pid: int) -> Optional[int]:
+    """Parent-PID lookup for the protected set: delegate to the OM chokepoint's
+    WMIC helper. Lazy import — ``operation_manager.shell`` imports this module
+    at top level, so a top-level import back the other way would be circular."""
+    from agent_cascade.operation_manager.shell import _get_parent_pid_windows
+    return _get_parent_pid_windows(pid)
+
+
+def guarded_windows_descendants(root_pid: int, site: str,
+                                get_parent_pid: Optional[Callable[[int], Optional[int]]] = None,
+                                child_func: Optional[Callable[[int], Optional[List[int]]]] = None,
+                                max_depth: int = 10) -> Tuple[List[int], List[int], bool]:
+    """Protected-PID-filtered descendant closure for a Windows ``/T`` tree sweep.
+
+    ``taskkill /T`` resolves the process tree internally and supports NO
+    exclusions, so a stale/recycled ParentProcessId that places a never-kill
+    process inside the root's closure makes ``/T`` unsafe (the BUG_0353 class:
+    PID reuse makes the server look like a child of a dead wrapper). Callers
+    that want a ``/T`` sweep first ask this function: it walks the PPID map
+    downward from ``root_pid``, stops at the never-kill boundary, and logs every
+    protected PID it skips (skip-and-log), so a caller never reaps its own host.
+
+    Args:
+        root_pid: PID of the tree root being reaped.
+        site: Marker label, used for the skip lines' ``[ProcessKill] <site>``.
+        get_parent_pid: Parent-PID lookup (defaults to the OM WMIC helper);
+            injectable so tests are deterministic without a live process table.
+        child_func: Child-PID query (defaults to ``get_windows_child_pids``);
+            returns None when the query cannot answer.
+        max_depth: Hard bound on the BFS, mirroring the ancestor-walk bound.
+
+    Returns:
+        ``(killable, protected_skipped, enumeration_ok)``:
+        ``killable`` — discovered killable descendants in BFS order (reverse it
+        to kill leaves first); ``protected_skipped`` — never-kill PIDs seen
+        inside the closure (may be non-empty even when ``enumeration_ok`` is
+        False, e.g. a protected hit at level 1 followed by a failed query at
+        level 2; callers must branch on ``protected_skipped`` truthiness, which
+        is conservative either way); ``enumeration_ok`` — True only when every
+        child query succeeded.
+    """
+    get_pp = get_parent_pid or _default_get_parent_pid_windows
+    children_of = child_func or get_windows_child_pids
+    protected = build_protected_kill_pids(root_pid, get_pp, max_depth=max_depth) - {root_pid}
+    killable: List[int] = []
+    skipped_protected: List[int] = []
+    seen = {root_pid}
+    enumeration_ok = True
+    level = [root_pid]
+    for _ in range(max_depth):
+        if not level:
+            break
+        next_level = []
+        for current in level:
+            children = children_of(current)
+            if children is None:  # Cannot answer — never treat unknown as proven.
+                enumeration_ok = False
+                continue
+            for child in children:
+                if child in protected:
+                    if child not in skipped_protected:
+                        skipped_protected.append(child)
+                        logger.debug(
+                            f"[ProcessKill] {site}: skipping protected PID {child} "
+                            f"(never-kill set for tree root {root_pid})")
+                    continue
+                if child not in seen and child != root_pid:
+                    seen.add(child)
+                    killable.append(child)
+                    next_level.append(child)
+        level = next_level
+    return killable, skipped_protected, enumeration_ok
+
+
 # ─── BUG_0663: creation-time gate for descendant sweeps ──────────────────────
 # A descendant sweep walks the Windows ParentProcessId map downward from a shell
 # wrapper. That map is a mutable snapshot and can be wrong: PID reuse / stale

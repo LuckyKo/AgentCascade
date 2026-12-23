@@ -41,6 +41,7 @@ from typing import Dict, List, Optional, Union
 import jsonschema
 
 from agent_cascade.log import logger
+from agent_cascade.shell_utils import log_process_kill
 from agent_cascade.prompts.dna import TOOL_METADATA
 from agent_cascade.tool_utils import truncate_with_spillover
 from agent_cascade.tools.base import BaseToolWithFileAccess, register_tool
@@ -1369,6 +1370,8 @@ class CodeInterpreter(BaseToolWithFileAccess):
 
                 if container_id:
                     try:
+                        log_process_kill('code-interpreter', container_id=container_id,
+                                         kernel_id=kernel_id, action='docker exec kill -INT 1')
                         subprocess.run(['docker', 'exec', container_id, 'kill', '-INT', '1'],
                                        timeout=5,
                                        capture_output=True,
@@ -1399,6 +1402,8 @@ class CodeInterpreter(BaseToolWithFileAccess):
 
                 if container_id:
                     try:
+                        log_process_kill('code-interpreter', container_id=container_id,
+                                         kernel_id=kernel_id, action='docker kill -s KILL')
                         subprocess.run(['docker', 'kill', '-s', 'KILL', container_id],
                                        timeout=10,
                                        capture_output=True,

@@ -10,6 +10,7 @@ import time
 from typing import Callable, Optional
 
 from agent_cascade.log import logger
+from agent_cascade.shell_utils import guarded_windows_descendants, log_process_kill
 from agent_cascade.slot_queue import QUEUE_WAIT_TIMEOUT, SLOT_QUEUE_HARD_CAP_DEFAULT
 
 # Per-instance code_interpreter kernel teardown (BUG_0457): cleanup_kernels_for_session
@@ -40,6 +41,15 @@ def _fallback_kill_foreground_handle(proc) -> bool:
     as the floor so the Popen handle itself is always signalled. Best-effort: each
     stage failure is logged and the next stage still runs.
 
+    The Windows ``/T`` sweep is protected-PID filtered (the degrade path had no
+    never-kill set at all, so a stale ParentProcessId under a reused root could
+    reach the server ancestry): when the guarded walk finds a protected PID inside
+    the root's closure, the unfilterable ``/T`` is replaced by leaf-by-leaf ``/F``
+    kills of the clean closure (protected PIDs are skipped and logged by
+    ``guarded_windows_descendants``). Markers: ``_run_taskkill`` already emits the
+    standard ``[ProcessKill] shell:`` line, so the tree stages are not re-marked
+    here; the POSIX ``killpg`` and the ``proc.kill()`` floor get their own.
+
     Returns:
         True if the handle was killed (``proc.kill()`` did not raise).
     """
@@ -48,12 +58,26 @@ def _fallback_kill_foreground_handle(proc) -> bool:
         try:
             if os.name == 'nt':
                 from agent_cascade.operation_manager.shell import _run_taskkill
-                _run_taskkill(pid, tree=True)
+                descendants, protected_skipped, _enumeration_ok = guarded_windows_descendants(
+                    pid, 'slots-fallback')
+                if not protected_skipped:
+                    # Marked inside _run_taskkill via shell.py — do not double-mark.
+                    _run_taskkill(pid, tree=True)
+                else:
+                    # Guarded mode: reap the clean closure leaves first, root last,
+                    # plain /F per PID — never ask taskkill to walk a tree it
+                    # cannot exclude from.
+                    for dpid in reversed(descendants):
+                        _run_taskkill(dpid)
+                    _run_taskkill(pid)
             else:
+                log_process_kill('slots-fallback', pid, action='killpg SIGKILL')
                 os.killpg(os.getpgid(pid), signal.SIGKILL)
         except Exception as e:
             logger.debug(f'Foreground degrade fallback: tree sweep failed for pid {pid}: {e}')
     try:
+        if pid is not None:
+            log_process_kill('slots-fallback', pid, action='proc.kill()')
         proc.kill()
         return True
     except Exception as e:

@@ -34,6 +34,7 @@ import httpx
 
 from .base import _project_root
 from agent_cascade.log import _AppLoggerProxy
+from agent_cascade.shell_utils import log_process_kill
 
 logger = _AppLoggerProxy()
 
@@ -144,6 +145,7 @@ def _kill_process_tree(pid: int) -> None:
     """
     if os.name == 'nt':
         try:
+            log_process_kill('comfyui', pid, action='taskkill /F /T')
             subprocess.run(
                 ['taskkill', '/F', '/T', '/PID', str(pid)],
                 stdin=subprocess.DEVNULL,
@@ -155,6 +157,7 @@ def _kill_process_tree(pid: int) -> None:
         except OSError:
             pass
     try:
+        log_process_kill('comfyui', pid, action='os.kill SIGKILL')
         os.kill(pid, 9)
     except OSError:
         pass

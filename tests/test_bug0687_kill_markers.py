@@ -1,0 +1,512 @@
+"""BUG_0687: kill-site forensics — [ProcessKill] markers before every kill, and
+never-kill (protected-PID) filtering of the previously unfiltered ``/T`` sweeps.
+
+Three families, all mock-only (no real taskkill/wmic/docker/processes):
+1. Helpers in agent_cascade.shell_utils: log_process_kill format/attribution,
+   get_windows_child_pids parse-vs-failure (None != []), guarded_windows_descendants
+   protected-skip + boundary stop + enumeration_ok accounting.
+2. Per-site ORDERING tests: the marker call is recorded in the same event list as
+   the fake kill primitive, so ``[marker, kill]`` ordering is asserted directly.
+3. PIN coverage test: every taskkill / docker kill / os.kill / os.killpg /
+   .kill() / .terminate() call site in agent_cascade/ must have marker evidence
+   ([ProcessKill] or log_process_kill) within a 15-line lookback window, or an
+   explicit (file, line) allowlist entry with a reason.
+
+POSIX arms (killpg) are exercised via create=True patches — safe on any host
+because every touched symbol is mocked.
+"""
+
+import ast
+import glob
+import logging
+import os
+import re
+import sys
+import threading
+import types
+from pathlib import Path
+from unittest.mock import MagicMock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import pytest  # noqa: E402
+
+import agent_cascade.operation_manager.shell as om_shell  # noqa: E402
+import agent_cascade.pool.slots as slots_mod  # noqa: E402
+import agent_cascade.tools.mcp_manager as mcp_mod  # noqa: E402
+import agent_cascade.tools.media_backends.comfyui_server as comfyui_mod  # noqa: E402
+import agent_cascade.tools.media_backends.kobold_tts as kobold_mod  # noqa: E402
+from agent_cascade.shell_utils import (  # noqa: E402
+    guarded_windows_descendants,
+    get_windows_child_pids,
+    log_process_kill,
+)
+
+ME = os.getpid()
+ROOT = 100          # tree root being reaped
+ANCESTOR = 25988    # a server-like ancestor of ROOT (in the never-kill set)
+LEGIT1 = 4444       # real orphaned descendant — must stay killable
+LEGIT2 = 5555       # grandchild of LEGIT1 — must stay killable
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# log_process_kill — the single marker format
+# ─────────────────────────────────────────────────────────────────────────────
+class TestLogProcessKill:
+    def test_pid_site_format(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        log_process_kill('comfyui', 4242, action='taskkill /F /T')
+        lines = [r.getMessage() for r in caplog.records if '[ProcessKill]' in r.getMessage()]
+        assert lines == ['[ProcessKill] comfyui: taskkill /F /T pid=4242']
+
+    def test_container_site_carries_container_and_kernel(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        log_process_kill('code-interpreter', container_id='abc123', kernel_id='k7',
+                         action='docker kill -s KILL')
+        msg = [r.getMessage() for r in caplog.records if '[ProcessKill]' in r.getMessage()][0]
+        assert msg == '[ProcessKill] code-interpreter: docker kill -s KILL container=abc123 kernel=k7'
+
+    def test_empty_action_no_double_space(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        log_process_kill('x', 7)
+        assert [r.getMessage() for r in caplog.records if '[ProcessKill]' in r.getMessage()] \
+            == ['[ProcessKill] x: pid=7']
+
+    def test_requires_an_identifier(self):
+        """A marker without a numeric PID or container id is not attributable —
+        exactly the forensic hole the marker exists to close, so it is a hard error."""
+        with pytest.raises(ValueError):
+            log_process_kill('x', action='no target')
+
+    def test_pid_must_be_numeric(self):
+        with pytest.raises(ValueError):
+            log_process_kill('x', 'not-a-pid')
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# get_windows_child_pids — None (unanswerable) vs [] (clean)
+# ─────────────────────────────────────────────────────────────────────────────
+class TestGetWindowsChildPids:
+    def test_parses_pids_filters_junk(self, monkeypatch):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            return MagicMock(returncode=0,
+                             stdout='ProcessId\n1000\n2000\njunk\n\n', stderr='')
+        monkeypatch.setattr('agent_cascade.shell_utils.subprocess.run', fake_run)
+        assert get_windows_child_pids(ROOT) == [1000, 2000]
+        assert 'ParentProcessId=100' in calls[0]
+
+    def test_nonzero_returncode_is_none(self, monkeypatch):
+        monkeypatch.setattr('agent_cascade.shell_utils.subprocess.run',
+                            lambda cmd, **kw: MagicMock(returncode=1, stdout='', stderr=''))
+        assert get_windows_child_pids(ROOT) is None
+
+    def test_query_exception_is_none(self, monkeypatch):
+        def boom(cmd, **kw):
+            raise OSError('wmic missing')
+        monkeypatch.setattr('agent_cascade.shell_utils.subprocess.run', boom)
+        assert get_windows_child_pids(ROOT) is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# guarded_windows_descendants — protected skip + boundary + enumeration_ok
+# ─────────────────────────────────────────────────────────────────────────────
+class TestGuardedWindowsDescendants:
+    def _ppid_map(self):
+        # ME is an ancestor of ROOT, so ME lands in the never-kill set.
+        return {ROOT: ME, ME: 4, 4: 0}.get
+
+    def test_protected_child_skipped_and_logged_boundary_stops_walk(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        queried = []
+
+        def children(pid):
+            queried.append(pid)
+            return {ROOT: [LEGIT1, ME], ME: [8888], LEGIT1: [LEGIT2]}.get(pid, [])
+
+        killable, skipped, ok = guarded_windows_descendants(
+            ROOT, 'unit', get_parent_pid=self._ppid_map(), child_func=children)
+        assert killable == [LEGIT1, LEGIT2]           # BFS order (reversed = leaves first)
+        assert skipped == [ME]
+        assert ok is True
+        assert ME not in queried                       # never queried the protected subtree
+        skip_lines = [r.getMessage() for r in caplog.records
+                      if 'skipping protected PID' in r.getMessage()]
+        assert len(skip_lines) == 1 and f'PID {ME}' in skip_lines[0] and str(ROOT) in skip_lines[0]
+
+    def test_query_failure_flags_enumeration_incomplete(self):
+        def children(pid):
+            return [LEGIT1] if pid == ROOT else None
+        killable, skipped, ok = guarded_windows_descendants(
+            ROOT, 'unit', get_parent_pid=self._ppid_map(), child_func=children)
+        assert killable == [LEGIT1]
+        assert skipped == []
+        assert ok is False
+
+    def test_cycle_and_depth_are_bounded(self):
+        def children(pid):
+            return [ROOT] if pid == LEGIT1 else [LEGIT1]
+        killable, skipped, ok = guarded_windows_descendants(
+            ROOT, 'unit', get_parent_pid=self._ppid_map(), child_func=children, max_depth=3)
+        assert killable == [LEGIT1]                    # no revisit, no infinite loop
+
+    def test_empty_closure_is_clean(self):
+        killable, skipped, ok = guarded_windows_descendants(
+            ROOT, 'unit', get_parent_pid=self._ppid_map(), child_func=lambda pid: [])
+        assert (killable, skipped, ok) == ([], [], True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Site ordering: comfyui — taskkill /F /T (nt) and os.kill SIGKILL (posix)
+# ─────────────────────────────────────────────────────────────────────────────
+class TestComfyuiMarkers:
+    def test_nt_taskkill_marked_before_kill(self, monkeypatch):
+        events = []
+        monkeypatch.setattr(comfyui_mod.os, 'name', 'nt')
+        monkeypatch.setattr(comfyui_mod, 'log_process_kill',
+                            lambda site, pid=None, **kw: events.append(
+                                ('marker', site, pid, kw.get('action'))))
+
+        def fake_run(cmd, **kw):
+            events.append(('taskkill', cmd))
+            return MagicMock(returncode=0)
+        monkeypatch.setattr(comfyui_mod, 'subprocess',
+                            types.SimpleNamespace(run=fake_run, DEVNULL=0))
+        comfyui_mod._kill_process_tree(4242)
+        assert events == [('marker', 'comfyui', 4242, 'taskkill /F /T'),
+                          ('taskkill', ['taskkill', '/F', '/T', '/PID', '4242'])]
+
+    def test_posix_os_kill_marked_before_kill(self, monkeypatch):
+        events = []
+        monkeypatch.setattr(comfyui_mod.os, 'name', 'posix')
+        monkeypatch.setattr(comfyui_mod.os, 'kill', lambda pid, sig: events.append(('os_kill', pid, sig)))
+        monkeypatch.setattr(comfyui_mod, 'log_process_kill',
+                            lambda site, pid=None, **kw: events.append(
+                                ('marker', site, pid, kw.get('action'))))
+        comfyui_mod._kill_process_tree(4242)
+        assert events == [('marker', 'comfyui', 4242, 'os.kill SIGKILL'),
+                          ('os_kill', 4242, 9)]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Site ordering + protection: kobold tree kill
+# ─────────────────────────────────────────────────────────────────────────────
+def _install_kobold_fakes(monkeypatch, events, guarded_result):
+    monkeypatch.setattr(kobold_mod, 'guarded_windows_descendants',
+                        lambda pid, site: guarded_result)
+    monkeypatch.setattr(kobold_mod, 'log_process_kill',
+                        lambda site, pid=None, **kw: events.append(
+                            ('marker', site, pid, kw.get('action'))))
+
+    def fake_run(cmd, **kw):
+        events.append(('taskkill', cmd))
+        return MagicMock(returncode=0)
+    monkeypatch.setattr(kobold_mod, 'subprocess',
+                        types.SimpleNamespace(run=fake_run, DEVNULL=0,
+                                              TimeoutExpired=__import__('subprocess').TimeoutExpired))
+
+
+class TestKoboldTreeKill:
+    def test_clean_closure_single_T_sweep_marked(self, monkeypatch):
+        events = []
+        _install_kobold_fakes(monkeypatch, events, ([LEGIT1, LEGIT2], [], True))
+        kobold_mod._kill_process_tree(ROOT)
+        assert events[0] == ('marker', 'kobold-tts', ROOT, 'taskkill /T /F + 2 descendant(s)')
+        tsk = [e for e in events if e[0] == 'taskkill']
+        assert len(tsk) == 1 and tsk[0][1] == ['taskkill', '/T', '/F', '/PID', str(ROOT)]
+
+    def test_protected_hit_switches_to_leaf_by_leaf_F_no_T(self, monkeypatch):
+        events = []
+        _install_kobold_fakes(monkeypatch, events, ([LEGIT1, LEGIT2], [ANCESTOR], True))
+        kobold_mod._kill_process_tree(ROOT)
+        tsk = [e[1] for e in events if e[0] == 'taskkill']
+        # Leaves first (reversed BFS), root last; /T never appears in guarded mode.
+        assert tsk == [['taskkill', '/F', '/PID', str(LEGIT2)],
+                       ['taskkill', '/F', '/PID', str(LEGIT1)],
+                       ['taskkill', '/F', '/PID', str(ROOT)]]
+        for cmd in tsk:
+            assert '/T' not in cmd
+        markers = [e for e in events if e[0] == 'marker']
+        assert len(markers) == 3
+        # Interleaving: every kill call is preceded by its marker.
+        seq = [e[0] for e in events]
+        assert seq == ['marker', 'taskkill', 'marker', 'taskkill', 'marker', 'taskkill']
+        assert markers[-1][3] == 'taskkill /F guarded root (no /T)'
+
+    def test_non_enumerable_keeps_T_sweep(self, monkeypatch):
+        """Documented policy: an unanswerable query fabricates no staleness — /T
+        still runs (the kernel walks the live tree) so the GPU child is never orphaned."""
+        events = []
+        _install_kobold_fakes(monkeypatch, events, ([], [], False))
+        kobold_mod._kill_process_tree(ROOT)
+        tsk = [e[1] for e in events if e[0] == 'taskkill']
+        assert tsk == [['taskkill', '/T', '/F', '/PID', str(ROOT)]]
+        assert events[0] == ('marker', 'kobold-tts', ROOT, 'taskkill /T /F')
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Site ordering + protection: pool/slots degrade fallback
+# ─────────────────────────────────────────────────────────────────────────────
+class TestSlotsFallbackKill:
+    def _patch_common(self, monkeypatch, events):
+        monkeypatch.setattr(slots_mod, 'log_process_kill',
+                            lambda site, pid=None, **kw: events.append(
+                                ('marker', site, pid, kw.get('action'))))
+
+    def test_nt_clean_uses_tree_taskkill_floor_marked_before_kill(self, monkeypatch):
+        events = []
+        self._patch_common(monkeypatch, events)
+        monkeypatch.setattr(slots_mod, 'guarded_windows_descendants',
+                            lambda pid, site: ([], [], True))
+        monkeypatch.setattr(om_shell, '_run_taskkill',
+                            lambda pid, timeout=10, tree=False: events.append(
+                                ('taskkill', pid, tree)))
+        proc = MagicMock()
+        proc.pid = ROOT
+        assert slots_mod._fallback_kill_foreground_handle(proc) is True
+        assert events == [('taskkill', ROOT, True),
+                          ('marker', 'slots-fallback', ROOT, 'proc.kill()')]
+        proc.kill.assert_called_once_with()
+
+    def test_nt_protected_reaps_leaves_without_tree_flag(self, monkeypatch):
+        events = []
+        self._patch_common(monkeypatch, events)
+        monkeypatch.setattr(slots_mod, 'guarded_windows_descendants',
+                            lambda pid, site: ([LEGIT1, LEGIT2], [ANCESTOR], True))
+        monkeypatch.setattr(om_shell, '_run_taskkill',
+                            lambda pid, timeout=10, tree=False: events.append(
+                                ('taskkill', pid, tree)))
+        proc = MagicMock()
+        proc.pid = ROOT
+        assert slots_mod._fallback_kill_foreground_handle(proc) is True
+        # No /T anywhere: guarded mode calls _run_taskkill without tree=True.
+        assert events == [('taskkill', LEGIT2, False), ('taskkill', LEGIT1, False),
+                          ('taskkill', ROOT, False),
+                          ('marker', 'slots-fallback', ROOT, 'proc.kill()')]
+        proc.kill.assert_called_once_with()
+
+    def test_posix_killpg_marked_before_kill(self, monkeypatch):
+        events = []
+        self._patch_common(monkeypatch, events)
+        monkeypatch.setattr(slots_mod.os, 'name', 'posix')
+        monkeypatch.setattr(slots_mod.os, 'getpgid', lambda pid: 7, raising=False)
+        monkeypatch.setattr(slots_mod.os, 'killpg',
+                            lambda pgid, sig: events.append(('killpg', pgid, sig)), raising=False)
+        monkeypatch.setattr(slots_mod.signal, 'SIGKILL', 9, raising=False)  # absent on Windows hosts
+        proc = MagicMock()
+        proc.pid = ROOT
+        assert slots_mod._fallback_kill_foreground_handle(proc) is True
+        import signal as sig_mod
+        assert events == [('marker', 'slots-fallback', ROOT, 'killpg SIGKILL'),
+                          ('killpg', 7, sig_mod.SIGKILL),
+                          ('marker', 'slots-fallback', ROOT, 'proc.kill()')]
+
+    def test_missing_pid_still_kills_floor_without_marker(self, monkeypatch):
+        """proc.kill() floor must run even without an attributable pid; no marker
+        rather than raising (the marker helper forbids identifier-less marks)."""
+        events = []
+        self._patch_common(monkeypatch, events)
+        proc = MagicMock()
+        proc.pid = None
+        assert slots_mod._fallback_kill_foreground_handle(proc) is True
+        proc.kill.assert_called_once_with()
+        assert events == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# exec_start omission pin: foreground handles have no launch baseline
+# ─────────────────────────────────────────────────────────────────────────────
+def test_foreground_terminate_called_without_exec_start():
+    """Deliberate omission (documented in kill_foreground_process_trees): the
+    foreground registry stores only (instance, proc) — no exec_start baseline —
+    so the shared tree-killer runs ungated for AC-owned foreground handles. If
+    registration ever stores a baseline, this test must change with it."""
+    calls = []
+
+    class FakeOM:
+        def _terminate_shell_process(self, proc, *args, **kwargs):
+            calls.append((proc, args, kwargs))
+
+    pool = types.SimpleNamespace(
+        operation_manager=FakeOM(),
+        _foreground_lock=threading.Lock(),
+        _foreground_processes={'inst': {object()}},
+    )
+    killed = slots_mod.SlotsMixin.kill_foreground_process_trees(pool, 'inst')
+    assert killed == 1
+    assert len(calls) == 1
+    proc, args, kwargs = calls[0]
+    assert args == () and kwargs == {}   # exactly one positional, no exec_start
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Site: MCP shutdown — marker before terminate, bounded hard-kill fallback
+# ─────────────────────────────────────────────────────────────────────────────
+class _FakeMCPProc:
+    def __init__(self, pid, alive, events):
+        self.pid = pid
+        self.alive = alive          # returncode stays None → terminate ignored
+        self.events = events
+
+    @property
+    def returncode(self):
+        return None if self.alive else 0
+
+    def terminate(self):
+        self.events.append('terminate')
+
+    def kill(self):
+        self.events.append('kill')
+        self.alive = False
+
+
+def _make_mcp_manager(processes):
+    mgr = object.__new__(mcp_mod.MCPManager)
+    mgr.clients = {}
+    mgr._mcp_lock = threading.Lock()
+    for name in ('_connected_servers', '_server_tools', '_parked_servers',
+                 '_connecting', '_tool_server_map', '_suppressed', '_config_disabled'):
+        setattr(mgr, name, {})
+    mgr.processes = processes
+    mgr.loop = MagicMock()
+    mgr.loop_thread = MagicMock()
+    return mgr
+
+
+def _install_mcp_fakes(monkeypatch, events, all_tasks):
+    monkeypatch.setattr(mcp_mod, 'log_process_kill',
+                        lambda site, pid=None, **kw: events.append(
+                            ('marker', site, pid, kw.get('action'))))
+    monkeypatch.setattr(mcp_mod.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mcp_mod, 'MCP_HARD_KILL_GRACE_S', 0.05)
+    monkeypatch.setattr(mcp_mod.asyncio, 'all_tasks', all_tasks)
+
+
+class TestMCPShutdownFallback:
+    def test_hung_child_hard_killed_after_terminate_marker(self, monkeypatch):
+        events = []
+        proc = _FakeMCPProc(111, alive=True, events=events)
+        _install_mcp_fakes(monkeypatch, events, lambda loop: [1])
+        _make_mcp_manager([proc]).shutdown()
+        assert events == [('marker', 'mcp', 111, 'terminate()'), 'terminate',
+                          ('marker', 'mcp', 111, 'kill() (terminate ignored)'), 'kill']
+
+    def test_exited_child_not_hard_killed(self, monkeypatch):
+        events = []
+        proc = _FakeMCPProc(222, alive=False, events=events)
+        _install_mcp_fakes(monkeypatch, events, lambda loop: [1])
+        _make_mcp_manager([proc]).shutdown()
+        assert events == [('marker', 'mcp', 222, 'terminate()'), 'terminate']
+
+    def test_graceful_path_issues_no_fallback_kills(self, monkeypatch):
+        events = []
+        proc = _FakeMCPProc(333, alive=True, events=events)
+        _install_mcp_fakes(monkeypatch, events, lambda loop: [])
+        _make_mcp_manager([proc]).shutdown()
+        assert events == []
+        assert proc.events == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PIN coverage: every kill primitive in agent_cascade/ is marked or allowlisted
+# ─────────────────────────────────────────────────────────────────────────────
+_PKG_DIR = Path(__file__).resolve().parents[1] / 'agent_cascade'
+
+# (relative path, line) → reason. Only two legitimate non-obvious exclusions:
+# - SIGINT killpg sites are graceful interrupts, not kills (auto-detected: SIGINT arg)
+# - pool/lifecycle inst.terminate() is an instance-lifecycle state transition
+#   that DELEGATES the OS kill to the marked tracker chokepoints.
+_KILL_ALLOWLIST = {
+    ('pool\\lifecycle.py',): 'AgentInstance.terminate(): logical lifecycle transition; OS kills happen in the marked tracker chokepoints (delegation caller per BUG_0687 do-not-touch list)',
+}
+
+
+def _allowlisted(relpath: str, lineno: int) -> bool:
+    for key, reason in _KILL_ALLOWLIST.items():
+        for pat in key:
+            if relpath.replace('/', '\\') == pat:
+                return True
+    return False
+
+
+def _classify_kill_sites(tree, lines):
+    """Yield (lineno, kind) for every kill primitive, auto-skipping SIGINT sends."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        # os.kill / os.killpg (attribute chain ending in kill/killpg on 'os')
+        if isinstance(f, ast.Attribute) and f.attr in ('kill', 'killpg') \
+                and isinstance(f.value, ast.Name) and f.value.id == 'os':
+            # SIGINT arg → graceful interrupt, not a kill (e.g. tracker send_ctrl_c).
+            arg_srcs = [ast.unparse(a) for a in node.args]
+            if any('SIGINT' in s for s in arg_srcs):
+                continue
+            yield node.lineno, 'os.' + f.attr
+            continue
+        # subprocess.run/Popen(...) whose first argument is a literal list whose
+        # argv[0] is taskkill, or docker with a 'kill' element.
+        if isinstance(f, ast.Attribute) and f.attr in ('run', 'Popen') and node.args:
+            first = node.args[0]
+            if isinstance(first, (ast.List, ast.Tuple)):
+                el0 = first.elts[0] if first.elts else None
+                if isinstance(el0, ast.Constant) and isinstance(el0.value, str):
+                    vals = [e.value for e in first.elts if isinstance(e, ast.Constant)]
+                    if el0.value == 'taskkill' or \
+                            (el0.value == 'docker' and 'kill' in vals):
+                        yield node.lineno, 'subprocess.' + f.attr
+                continue
+        # bare handle .kill() / .terminate()
+        if isinstance(f, ast.Attribute) and f.attr in ('kill', 'terminate') and not node.args:
+            yield node.lineno, f.attr
+
+
+def test_every_kill_site_has_marker_evidence():
+    sites = {}
+    for path in sorted(glob.glob(str(_PKG_DIR / '**' / '*.py'), recursive=True)):
+        rel = os.path.relpath(path, _PKG_DIR)
+        src = Path(path).read_text(encoding='utf-8')
+        lines = src.splitlines()
+        try:
+            tree = ast.parse(src)
+        except SyntaxError as e:
+            raise AssertionError(f'PIN test cannot parse {rel}: {e}')
+        for lineno, kind in _classify_kill_sites(tree, lines):
+            if _allowlisted(rel, lineno):
+                continue
+            lo = max(0, lineno - 16)           # 15-line lookback window
+            window = '\n'.join(lines[lo:lineno])
+            if '[ProcessKill]' not in window and 'log_process_kill' not in window:
+                sites.setdefault(rel, []).append((lineno, kind))
+    if sites:
+        detail = '; '.join(f'{f}:{[f"{l}:{k}" for l, k in v]}' for f, v in sorted(sites.items()))
+        pytest.fail(f'BUG_0687 PIN: unmarked kill sites — add log_process_kill before the kill '
+                    f'(or an allowlisted reason): {detail}')
+
+
+# Text-sweep supplement: the AST classifier only sees taskkill argv built with a
+# literal list, so a parameterized helper (e.g. kobold's _taskkill(args)) hides
+# its call sites from the AST PIN. This sweep catches any line that *assembles*
+# a taskkill argv (`['taskkill'...)`) regardless of how it is later dispatched,
+# requiring marker evidence in a ±15-line window. Log-message strings that merely
+# mention taskkill are not argv assembly and are intentionally not matched.
+_TASKKILL_ARGV_RE = re.compile(r"\[\s*['\"]taskkill", re.IGNORECASE)
+
+
+def test_every_taskkill_argv_assembly_has_marker_evidence():
+    offenders = {}
+    for path in sorted(glob.glob(str(_PKG_DIR / '**' / '*.py'), recursive=True)):
+        rel = os.path.relpath(path, _PKG_DIR)
+        lines = Path(path).read_text(encoding='utf-8').splitlines()
+        for i, line in enumerate(lines):
+            if not _TASKKILL_ARGV_RE.search(line):
+                continue
+            window = '\n'.join(lines[max(0, i - 15):i + 16])  # ±15-line evidence window
+            if '[ProcessKill]' not in window and 'log_process_kill' not in window:
+                offenders.setdefault(rel, []).append((i + 1, line.strip()))
+    if offenders:
+        detail = '; '.join(f'{f}:{[f"{l} ({s})" for l, s in v]}' for f, v in sorted(offenders.items()))
+        pytest.fail(f'BUG_0687 PIN supplement: taskkill argv assembled without marker '
+                    f'evidence (±15 lines): {detail}')

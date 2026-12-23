@@ -43,6 +43,7 @@ from .base import (
 from .manifest import BackendManifest, FieldSpec
 
 from agent_cascade.utils.tool_path_resolver import resolve_tool_path
+from agent_cascade.shell_utils import guarded_windows_descendants, log_process_kill
 
 logger = _AppLoggerProxy()
 
@@ -177,20 +178,51 @@ def _wait_until_ready(base_url: str, port: int, ready_timeout: float,
 
 
 def _kill_process_tree(pid: int) -> None:
-    """Windows: force-kill the whole process tree rooted at ``pid`` (taskkill /T /F).
+    """Windows: force-kill the process tree rooted at ``pid`` (taskkill /T /F).
 
     koboldcpp re-execs, so the GPU-holding server is a child of our Popen handle; a
     plain proc.kill() only removes the top parent and orphans the child. Bounded so a
     hung taskkill can't stall teardown; failures are swallowed (the final wait below
     still reports a genuinely stuck tree).
+
+    The sweep is protected-PID filtered (mirrors the async tracker's guarded tree
+    kill): the never-kill set (this process + the root's ancestry) is consulted
+    before any kill, and every protected PID found inside the root's closure is
+    skipped and logged. When a protected PID is present the unfilterable ``/T`` is
+    replaced by leaf-by-leaf ``/F`` kills of the clean closure. When the closure
+    cannot be enumerated at all (WMIC absent), ``/T`` still runs: the kernel walks
+    the live tree, and this module's core contract is not to orphan the
+    GPU-holding child. Markers are emitted before every kill.
     """
-    try:
-        subprocess.run(
-            ['taskkill', '/T', '/F', '/PID', str(pid)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TEARDOWN_WAIT,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    def _taskkill(args: list) -> None:
+        try:
+            subprocess.run(
+                args,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TEARDOWN_WAIT,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    descendants, protected_skipped, enumeration_ok = guarded_windows_descendants(pid, 'kobold-tts')
+    if not protected_skipped:
+        action = 'taskkill /T /F'
+        if enumeration_ok and descendants:
+            action += f' + {len(descendants)} descendant(s)'
+        elif not enumeration_ok:
+            logger.debug(
+                'koboldcpp TTS: descendant closure not enumerable; '
+                'taskkill /T walks the live kernel tree (unfilterable by design)')
+        log_process_kill('kobold-tts', pid, action=action)
+        _taskkill(['taskkill', '/T', '/F', '/PID', str(pid)])
+        return
+
+    # Guarded mode: never ask taskkill to walk a tree it cannot exclude from.
+    # Reap leaves first, root last — same targets, no /T, protected spared.
+    for dpid in reversed(descendants):
+        log_process_kill('kobold-tts', dpid, action='taskkill /F guarded (no /T)')
+        _taskkill(['taskkill', '/F', '/PID', str(dpid)])
+    log_process_kill('kobold-tts', pid, action='taskkill /F guarded root (no /T)')
+    _taskkill(['taskkill', '/F', '/PID', str(pid)])
 
 
 def _tree_alive(image_name: str) -> bool:
@@ -270,6 +302,7 @@ def _terminate(proc) -> None:
     else:
         # POSIX: proc.kill() signals the group/process; no taskkill equivalent needed.
         try:
+            log_process_kill('kobold-tts', proc.pid, action='proc.kill()')
             proc.kill()
         except OSError:
             logger.debug('koboldcpp TTS child already terminated, skipping kill')

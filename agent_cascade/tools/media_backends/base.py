@@ -34,6 +34,7 @@ from typing import Optional
 
 import json
 from agent_cascade.log import _AppLoggerProxy
+from agent_cascade.shell_utils import log_process_kill
 import os
 import subprocess
 
@@ -401,6 +402,7 @@ def run_registered_subprocess(argv, req: 'MediaRequest', *, timeout, **popen_kwa
         # just performs the timed wait. Same code path covers capture_output and file logs.
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        log_process_kill('media-backend', proc.pid, action='proc.kill() (timeout)')
         proc.kill()
         stdout, stderr = proc.communicate()
         raise

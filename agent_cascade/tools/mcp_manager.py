@@ -31,6 +31,7 @@ from typing import Dict, List, Optional, Union
 from dotenv import load_dotenv
 
 from agent_cascade.log import logger
+from agent_cascade.shell_utils import log_process_kill
 from agent_cascade.tools.base import BaseTool
 from agent_cascade.utils.media_utils import save_media_to_media, MediaStorageError
 
@@ -50,6 +51,12 @@ MCP_CONNECT_TIMEOUT_S: float = float(os.getenv('AGENT_CASCADE_MCP_CONNECT_TIMEOU
 # DMS `_in_blocking_tool` bound around an on-use connect (see lazy_connect_dms_bound), so
 # the holder is shielded slightly past the hard connect cap.
 _MCP_CONNECT_TEARDOWN_MARGIN_S: float = 5.0
+
+# Upper bound on the wait for a force-terminated MCP child to exit before the
+# hard-kill fallback in shutdown() (BUG_0687). terminate() is a request, not a
+# guarantee: a child that ignores it used to leave NO kill path at all, stalling
+# the loop join below on its pipes.
+MCP_HARD_KILL_GRACE_S: float = 1.0
 
 
 # Canonical location of the lazy tool-metadata cache (config/mcp_tools_cache.json).
@@ -1008,9 +1015,26 @@ class MCPManager:
             )
             for process in self.processes:
                 try:
+                    log_process_kill('mcp', process.pid, action='terminate()')
                     process.terminate()
                 except ProcessLookupError:
                     pass  # it's ok, the process may exit earlier
+            # Hard-kill fallback: terminate() alone leaves a hung MCP child with no
+            # kill path, stalling the loop join below on its pipes. Give every
+            # terminated child one shared grace window, then hard-kill the ones
+            # still reported alive. returncode is absent on some wrappers
+            # (mcp's FallbackProcess) — unknown is treated as alive, and the kill
+            # on an already-exited process is a no-op / ProcessLookupError.
+            hard_kill_deadline = time.monotonic() + MCP_HARD_KILL_GRACE_S
+            for process in self.processes:
+                try:
+                    while getattr(process, 'returncode', None) is None and time.monotonic() < hard_kill_deadline:
+                        time.sleep(0.05)
+                    if getattr(process, 'returncode', None) is None:
+                        log_process_kill('mcp', process.pid, action='kill() (terminate ignored)')
+                        process.kill()
+                except ProcessLookupError:
+                    pass  # exited between the liveness check and the kill
 
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.loop_thread.join()

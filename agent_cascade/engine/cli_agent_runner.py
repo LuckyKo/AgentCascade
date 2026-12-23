@@ -31,6 +31,7 @@ from typing import Any, Optional
 from agent_cascade.engine.cli_agent_adapters import (
     HarnessNotFoundError, RuntimeAdapter, get_adapter)
 from agent_cascade.log import logger
+from agent_cascade.shell_utils import log_process_kill
 
 # Repo-root logs/ — same directory the agent JSONL logs use, so read_logs finds the file.
 _LOGS_DIR = Path(__file__).resolve().parents[2] / 'logs'
@@ -479,6 +480,7 @@ def _kill_container(container_name: str) -> None:
     the original timeout result.
     """
     try:
+        log_process_kill('cli-agent', container_id=container_name, action='docker kill')
         subprocess.run(['docker', 'kill', container_name],
                        capture_output=True, text=True, timeout=15,
                        encoding='utf-8', errors='replace')
