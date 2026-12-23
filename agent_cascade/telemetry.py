@@ -155,6 +155,61 @@ from agent_cascade.instance_id import get_instance_id, make_instance_dir
 from agent_cascade.settings import DEFAULT_RECENT_EVENT_COUNT, MAX_EVENTS_IN_MEMORY, MODEL_PRICING
 
 
+def _canonical_hash(value) -> Optional[str]:
+    """sha256 hex of a canonical JSON encoding of ``value``, or None on failure.
+
+    sort_keys=True makes the digest stable under dict key-order variation; default=str
+    stringifies an ordinary non-JSON field. A truly un-encodable input (circular refs,
+    unhashable keys) is caught and yields None rather than raising — telemetry must
+    never break an LLM call.
+    """
+    try:
+        blob = json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(blob.encode('utf-8')).hexdigest()
+
+
+def _message_payload(message) -> object:
+    """Canonical serializable view of a Message for hashing.
+
+    A pydantic ``Message`` exposes ``model_dump()`` (which forces ``exclude_none=True``
+    and honors the ``exclude=True`` UI-only timestamps such as ``.ts``), so hashing its
+    dump reflects exactly the payload sent to the provider — a wall-clock stamp that
+    only lives on the client must NOT change the prefix hash. Plain dicts pass through;
+    anything else falls back to its string form.
+    """
+    dump = getattr(message, 'model_dump', None)
+    if callable(dump):
+        try:
+            return dump()
+        except Exception:
+            pass
+    if isinstance(message, dict):
+        return message
+    return str(message)
+
+
+def compute_prefix_hashes(first_message, active_functions) -> tuple:
+    """Return ``(conv0_hash, tool_schema_hash)`` for cache-waste sub-attribution.
+
+    BUG_0694 (pure additive telemetry). Hashes ONLY the two parts of the prompt that
+    should be byte-stable turn-to-turn — ``conversation[0]`` (typically the system
+    message / cached prefix) and the tool-schema block — NOT the whole history: prefix
+    drift is what a turn-append cache bust would otherwise be attributed to.
+
+    Returns ``(None, None)`` for an absent message / empty tool list, so a caller that
+    never supplies hashes leaves the downstream classifier in its legacy behavior.
+    Never raises: any serialization failure degrades to ``(None, None)``.
+    """
+    try:
+        conv0 = _canonical_hash(_message_payload(first_message)) if first_message is not None else None
+        tool = _canonical_hash(active_functions) if active_functions else None
+        return (conv0, tool)
+    except Exception:
+        return (None, None)
+
+
 class TelemetryCollector:
     """Collects and persists telemetry events for agent performance tracking."""
 
@@ -1127,7 +1182,8 @@ class TelemetryCollector:
 
     def record_llm_call_start(self, instance_name: str, input_tokens_est: int = 0,
                               model: str = '', pricing: Optional[Dict] = None,
-                              cache_key: str = ''):
+                              cache_key: str = '', conv0_hash: str = '',
+                              tool_schema_hash: str = ''):
         """Mark the start of an LLM API call.
 
         If a call for ``instance_name`` is already in flight, the previous attempt
@@ -1174,6 +1230,11 @@ class TelemetryCollector:
                 # BUG_0503: tiered-routing decision ("weak:score" / "strong:sticky" / ...)
                 # bound later by record_routing_decision; None when routing is off/inert.
                 'routing_decision': None,
+                # BUG_0694: prefix hashes for cache-waste 'other' sub-attribution, snapshotted
+                # at start alongside the other per-call attribution fields. '' when the caller
+                # does not supply them (default-off — the detector falls back to 'other').
+                'conv0_hash': conv0_hash or '',
+                'tool_schema_hash': tool_schema_hash or '',
             }
 
     def record_llm_first_token(self, instance_name: str):
@@ -1300,7 +1361,8 @@ class TelemetryCollector:
             return None
 
     @staticmethod
-    def detect_cache_waste(prev, prompt_tokens, cached_tokens, model, now_ms):
+    def detect_cache_waste(prev, prompt_tokens, cached_tokens, model, now_ms,
+                           conv0_hash='', tool_schema_hash=''):
         """Estimate needlessly reprocessed prompt tokens for a call vs. its predecessor.
 
         Token-level, provider-agnostic cache-waste detector, mirroring
@@ -1323,7 +1385,14 @@ class TelemetryCollector:
 
         Otherwise returns ``{'missed': int, 'root_cause': str, 'idle_ms': float}`` where
         ``root_cause`` is one of ``'cold_start'`` (first call, no baseline),
-        ``'model_change'`` (different model than prev — the cache key moved), or ``'other'``.
+        ``'model_change'`` (different model than prev — the cache key moved), or one of the
+        ``'other'`` sub-causes (BUG_0694): ``'conv0_drift'`` (``conversation[0]`` changed),
+        ``'tool_schema_drift'`` (tool-schema block changed), ``'history_growth'`` (prefix
+        byte-stable, bust still happened), or plain ``'other'`` when the hashes needed to
+        tell them apart are unavailable on either side (prev snapshot and/or this call).
+        Sub-attribution activates ONLY when BOTH sides carry BOTH hashes; a caller that
+        never supplies them sees the legacy ``'other'`` unchanged. ``model_change`` and
+        ``cold_start`` take precedence over any hash comparison.
         ``idle_ms`` is a raw inter-call measurement (no eviction inference); the retired
         idle-eviction heuristic now reports large idle gaps as ``'other'``.
         For the differential case ``missed = min(prev_prompt, cur_prompt) - cached``; for a
@@ -1359,9 +1428,22 @@ class TelemetryCollector:
                 return None
             idle_ms = now_ms - (prev.get('prev_ts_ms') or 0)
             if model != prev.get('prev_model'):
-                root_cause = 'model_change'
+                root_cause = 'model_change'   # cache key moved — beats any prefix drift
             else:
-                root_cause = 'other'   # honest "unknown gap", not a fabricated eviction claim
+                # BUG_0694: sub-attribute the honest "unknown gap". Only when BOTH sides
+                # carry BOTH prefix hashes can we tell WHY the cached prefix got busted;
+                # any missing hash leaves the legacy 'other' (backward compatible).
+                prev_conv0 = prev.get('conv0_hash') or ''
+                prev_tool = prev.get('tool_schema_hash') or ''
+                if prev_conv0 and prev_tool and conv0_hash and tool_schema_hash:
+                    if conv0_hash != prev_conv0:
+                        root_cause = 'conv0_drift'          # conversation[0] changed
+                    elif tool_schema_hash != prev_tool:
+                        root_cause = 'tool_schema_drift'    # tool block changed
+                    else:
+                        root_cause = 'history_growth'       # prefix stable, still busted
+                else:
+                    root_cause = 'other'
             return {'missed': missed, 'root_cause': root_cause, 'idle_ms': idle_ms}
         except (TypeError, ValueError):
             return None
@@ -1568,7 +1650,11 @@ class TelemetryCollector:
         model = call.get('model') or ''
         now_ms = time.time() * 1000
         prev = self._cache_scan_state.get(instance_name)
-        scan = self.detect_cache_waste(prev, prompt_tokens, cached_tokens, model, now_ms)
+        scan = self.detect_cache_waste(
+            prev, prompt_tokens, cached_tokens, model, now_ms,
+            conv0_hash=call.get('conv0_hash') or '',
+            tool_schema_hash=call.get('tool_schema_hash') or '',
+        )
         if scan is not None:
             self._session_stats['llm_wasted_tokens'] += scan['missed']
             self._session_stats['llm_waste_count'] += 1
@@ -1591,6 +1677,10 @@ class TelemetryCollector:
             'prev_ts_ms': now_ms,
             'prev_model': model,
             'reported_cache': (prev.get('reported_cache', False) if prev else False) or (cached_tokens > 0),
+            # BUG_0694: this call's prefix hashes become the NEXT call's prev baseline for
+            # the 'other' sub-attribution. '' when the call carried none (default-off).
+            'conv0_hash': call.get('conv0_hash') or '',
+            'tool_schema_hash': call.get('tool_schema_hash') or '',
         }
 
         # Session spend ($): accumulate this call's cost using the
@@ -2151,6 +2241,10 @@ class TelemetryCollector:
                 'prev_model': '',
                 'reported_cache': False,
                 'post_compression': True,
+                # BUG_0694: clear the prefix hashes too (uniform shape + no stale
+                # pre-compression hashes carried into the post-compression baseline).
+                'conv0_hash': '',
+                'tool_schema_hash': '',
             }
             event = {
                 'type': 'compression',

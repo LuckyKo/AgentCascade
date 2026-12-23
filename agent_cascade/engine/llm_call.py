@@ -38,6 +38,7 @@ from agent_cascade.settings import (FUZZY_ESCALATION_TURNS, FUZZY_WARNING_COOLDO
                                     STREAM_MAX_TOTAL_SECONDS, STREAM_UPDATE_MIN_INTERVAL_SEC,
                                     TOKEN_ESTIMATE_CHAR_DIVISOR, TOOL_LOOP_SIM_THRESHOLD)
 from agent_cascade.settings import InnerLoopSettings as _InnerLoopSettings
+from agent_cascade.telemetry import compute_prefix_hashes
 from agent_cascade.tool_loop_detect import detect_tool_loop as _detect_tool_loop
 from agent_cascade.utils.utils import get_message_stats, msg_field
 
@@ -706,6 +707,20 @@ class LLMCallMixin:
             _last_ep = getattr(instance, '_last_endpoint_config', None) or {}
             _cache_key = _tel.cache_attribution_key(
                 _last_ep.get('api_base', ''), _last_ep.get('model', ''))
+        # BUG_0694: hash the two prefix parts that should be byte-stable across turns —
+        # conversation[0] and the tool-schema block — so a later cache miss can be
+        # sub-attributed (conv0_drift / tool_schema_drift / history_growth). Best-effort:
+        # hashing must never break an LLM call, so any failure degrades to '' and the
+        # detector falls back to the legacy 'other' root cause.
+        _conv0_hash = ''
+        _tool_schema_hash = ''
+        try:
+            _c0h, _tsh = compute_prefix_hashes(
+                llm_messages[0] if llm_messages else None, active_functions)
+            _conv0_hash = _c0h or ''
+            _tool_schema_hash = _tsh or ''
+        except Exception:
+            pass
         self._record_telemetry_event(
             inst_name,
             'start',
@@ -713,6 +728,8 @@ class LLMCallMixin:
             model=getattr(template.llm, 'model', '') or '',
             pricing=_ep_pricing,
             cache_key=_cache_key,
+            conv0_hash=_conv0_hash,
+            tool_schema_hash=_tool_schema_hash,
         )
 
         # Streaming UI Content Update: Track partial LLM content
