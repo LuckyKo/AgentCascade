@@ -9,6 +9,7 @@ CodeInterpreter DO require a Docker daemon — CodeInterpreter.__init__ calls
 _check_docker_availability() unconditionally — so they are marked requires_docker
 and skip cleanly on a runner without Docker.
 """
+import hashlib
 import os
 import re
 import shutil
@@ -79,6 +80,157 @@ class TestComputeDockerImageTag(unittest.TestCase):
         self.assertEqual(_compute_docker_image_tag(missing, self.requirements), 'code-interpreter:latest')
         self.assertEqual(_compute_docker_image_tag(self.dockerfile, missing), 'code-interpreter:latest')
         self.assertEqual(_compute_docker_image_tag(missing, missing), 'code-interpreter:latest')
+
+
+class TestComputeDockerImageTagCopySources(unittest.TestCase):
+    """BUG_0690: _compute_docker_image_tag must hash every local Dockerfile COPY
+    source (resolved against the build context), not just Dockerfile + requirements."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.dockerfile = os.path.join(self.tmpdir, 'code_interpreter_image.dockerfile')
+        self.requirements = os.path.join(self.tmpdir, 'code_interpreter_requirements.txt')
+        self._write(self.requirements, 'numpy\n')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    @staticmethod
+    def _write(path, text):
+        with open(path, 'w') as f:
+            f.write(text)
+
+    def _tag(self):
+        from agent_cascade.tools.code_interpreter import _compute_docker_image_tag
+        return _compute_docker_image_tag(self.dockerfile, self.requirements)
+
+    def test_edit_copy_source_changes_tag(self):
+        """(a) Editing a COPYed file forces a new tag — the whole point of BUG_0690."""
+        self._write(os.path.join(self.tmpdir, 'entrypoint.sh'), 'echo v1\n')
+        self._write(self.dockerfile, 'FROM python:3.12\nCOPY entrypoint.sh /entrypoint.sh\n')
+        tag_before = self._tag()
+        self._write(os.path.join(self.tmpdir, 'entrypoint.sh'), 'echo v2\n')
+        tag_after = self._tag()
+        self.assertNotEqual(tag_before, tag_after)
+        self.assertRegex(tag_after, TAG_RE)
+
+    def test_edit_non_copy_file_does_not_change_tag(self):
+        """(b) A file in the build context that is NOT COPYed must not feed the hash."""
+        self._write(os.path.join(self.tmpdir, 'entrypoint.sh'), 'x\n')
+        self._write(os.path.join(self.tmpdir, 'notes.txt'), 'hello\n')
+        self._write(self.dockerfile, 'FROM python:3.12\nCOPY entrypoint.sh /entrypoint.sh\n')
+        tag_before = self._tag()
+        self._write(os.path.join(self.tmpdir, 'notes.txt'), 'changed\n')
+        self.assertEqual(tag_before, self._tag())
+
+    def test_copy_from_stage_is_skipped(self):
+        """(c) A `COPY --from=<stage>` copies from another build stage (no local file
+        needed); it must not require a file or crash — the tag is still computed."""
+        self._write(self.dockerfile,
+                    'FROM python:3.12 AS build\nRUN true\n'
+                    'COPY --from=build /out/app /app\n')
+        self.assertRegex(self._tag(), TAG_RE)
+
+    def test_missing_copy_source_falls_back_to_latest(self):
+        """(d) A COPY source referenced but not on disk → safe :latest fallback, no crash."""
+        self._write(self.dockerfile, 'FROM python:3.12\nCOPY does_not_exist.sh /x\n')
+        self.assertEqual(self._tag(), 'code-interpreter:latest')
+
+    def test_flag_copy_still_hashes_source(self):
+        """(e) `COPY --chown=` flags are dropped but the source is still hashed."""
+        self._write(os.path.join(self.tmpdir, 'app.txt'), 'v1\n')
+        self._write(self.dockerfile,
+                    'FROM python:3.12\nCOPY --chown=app:app app.txt /app/app.txt\n')
+        tag_before = self._tag()
+        self._write(os.path.join(self.tmpdir, 'app.txt'), 'v2\n')
+        self.assertNotEqual(tag_before, self._tag())
+
+    def test_multi_source_copy_hashes_all(self):
+        """(f) A multi-source COPY (`COPY a b /dest/`) hashes EVERY source, not just the first."""
+        self._write(os.path.join(self.tmpdir, 'a'), 'a1\n')
+        self._write(os.path.join(self.tmpdir, 'b'), 'b1\n')
+        self._write(self.dockerfile, 'FROM python:3.12\nCOPY a b /dest/\n')
+        base = self._tag()
+        # editing the second source (b) alone changes the tag → b is hashed
+        self._write(os.path.join(self.tmpdir, 'b'), 'b2\n')
+        self.assertNotEqual(base, self._tag())
+        # and so is the first (a)
+        self._write(os.path.join(self.tmpdir, 'b'), 'b1\n')
+        reverted = self._tag()
+        self._write(os.path.join(self.tmpdir, 'a'), 'a2\n')
+        self.assertNotEqual(reverted, self._tag())
+
+    def test_requirements_as_copy_source_hashed_once(self):
+        """(g) The requirements file is read both directly and as a COPY source; it must
+        contribute exactly once to the COPY pass, which pins the whole digest formula."""
+        self._write(self.requirements, 'numpy\nscipy\n')
+        entry_path = os.path.join(self.tmpdir, 'entry.sh')
+        self._write(entry_path, '#!/bin/sh\necho hi\n')
+        self._write(self.dockerfile,
+                    'FROM python:3.12\n'
+                    'COPY entry.sh /entry.sh\n'
+                    'COPY code_interpreter_requirements.txt .\n')
+        # Hash the real on-disk bytes (newline translation differs across platforms);
+        # this pins the concatenation order: dockerfile, requirements, then each COPY
+        # source as (token, bytes) in Dockerfile order.
+        with open(self.dockerfile, 'rb') as f:
+            dfb = f.read()
+        with open(self.requirements, 'rb') as f:
+            rqb = f.read()
+        with open(entry_path, 'rb') as f:
+            entryb = f.read()
+        expected = hashlib.sha256(
+            dfb + rqb + b'entry.sh' + entryb + b'code_interpreter_requirements.txt' + rqb
+        ).hexdigest()[:12]
+        self.assertEqual(self._tag(), f'code-interpreter:{expected}')
+
+    def test_duplicate_copy_source_hashed_once(self):
+        """(g) Two COPY lines referencing the same file dedup to one hash contribution."""
+        lib_path = os.path.join(self.tmpdir, 'lib.txt')
+        self._write(lib_path, 'v\n')
+        self._write(self.dockerfile,
+                    'FROM python:3.12\n'
+                    'COPY lib.txt /a/lib.txt\n'
+                    'COPY lib.txt /b/lib.txt\n')
+        with open(self.dockerfile, 'rb') as f:
+            dfb = f.read()
+        with open(self.requirements, 'rb') as f:
+            rqb = f.read()
+        with open(lib_path, 'rb') as f:
+            libb = f.read()
+        # Same source twice → hashed once, token once (dedup, not double-count).
+        expected = hashlib.sha256(dfb + rqb + b'lib.txt' + libb).hexdigest()[:12]
+        self.assertEqual(self._tag(), f'code-interpreter:{expected}')
+
+
+class TestExtractCopySources(unittest.TestCase):
+    """Unit tests for the _extract_copy_sources parser used by the tag digest."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _sources(self, df_text):
+        from agent_cascade.tools.code_interpreter import _extract_copy_sources
+        return _extract_copy_sources(df_text.encode(), self.tmpdir)
+
+    def test_case_insensitive_copy(self):
+        srcs = self._sources('FROM x\ncopy foo /dest\n')
+        self.assertEqual([t for t, _ in srcs], ['foo'])
+
+    def test_backslash_continuation_is_joined(self):
+        srcs = self._sources('FROM x\nCOPY a \\\n  b /dest/\n')
+        self.assertEqual([t for t, _ in srcs], ['a', 'b'])
+
+    def test_from_copy_is_skipped(self):
+        srcs = self._sources('FROM x AS b\nCOPY --from=b /out /in\n')
+        self.assertEqual(srcs, [])
+
+    def test_resolves_relative_to_dockerfile_dir(self):
+        srcs = self._sources('FROM x\nCOPY sub/tool.sh /usr/bin/tool\n')
+        self.assertEqual(srcs[0][1], os.path.normpath(os.path.join(self.tmpdir, 'sub/tool.sh')))
 
 
 class TestCodeInterpreterImageName(unittest.TestCase):

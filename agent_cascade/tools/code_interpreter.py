@@ -116,20 +116,83 @@ _DRAIN_MAX_MESSAGES = 100  # Max IOPub messages to read per drain cycle
 _DRAIN_MAX_OUTPUT_BYTES = 10 * 1024 * 1024  # 10 MB cap on accumulated output
 
 
+def _extract_copy_sources(dockerfile_bytes: bytes, dockerfile_dir: str) -> list:
+    """Return the local ``COPY`` sources of a Dockerfile as ``[(token, path)]``.
+
+    Parses ``COPY`` instructions (case-insensitive) from the raw Dockerfile bytes:
+    backslash line-continuations are joined, full-line comments are skipped, and
+    ``--flag`` tokens (``--from=``, ``--chown=``, ``--chmod=``, ...) are dropped.
+    A COPY carrying ``--from=`` is skipped entirely — it copies from another build
+    stage, not a local file, so it contributes nothing to the tag. All remaining
+    positional tokens except the last (the destination) are treated as sources.
+    Each source is resolved relative to *dockerfile_dir* (the build context passed
+    to ``docker build``) and deduped by resolved path, preserving Dockerfile order.
+
+    Reading of the source files is intentionally left to the caller so a missing
+    source can be handled by the caller's fallback path rather than raising here.
+    """
+    text = dockerfile_bytes.decode('utf-8', errors='replace')
+    # Join backslash line-continuations into logical lines; skip full-line comments.
+    logical = []
+    buf = ''
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if line.lstrip().startswith('#'):
+            if buf:
+                logical.append(buf)
+                buf = ''
+            continue
+        if line.endswith('\\'):
+            buf = (buf + ' ' + line[:-1].strip()).strip()
+        else:
+            buf = (buf + ' ' + line.strip()).strip()
+            logical.append(buf)
+            buf = ''
+    if buf:
+        logical.append(buf)
+
+    sources = []
+    seen = set()
+    for line in logical:
+        tokens = line.split()
+        if not tokens or tokens[0].upper() != 'COPY':
+            continue
+        args = tokens[1:]
+        if any(a.startswith('--from') for a in args):
+            continue  # copies from a build stage, not a local file — not a tag input
+        positional = [a for a in args if not a.startswith('--')]
+        if len(positional) < 2:
+            continue  # malformed / no source token
+        for token in positional[:-1]:  # last positional is the destination
+            resolved = os.path.normpath(os.path.join(dockerfile_dir, token))
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            sources.append((token, resolved))
+    return sources
+
+
 def _compute_docker_image_tag(dockerfile: str = DOCKER_IMAGE_FILE, requirements_file: str = DOCKER_REQUIREMENTS_FILE) -> str:
     """Compute a content-derived Docker image tag for the code interpreter sandbox.
 
     The tag is ``code-interpreter:<hex>`` where the hash is sha256 over the
-    concatenated bytes of the Dockerfile and the requirements file, truncated to
-    TAG_DIGEST_LENGTH hex chars. Any change to either file yields a new tag, which
-    forces a rebuild in _build_docker_image() so newly spawned containers always
-    pick up the current dependencies — no manual ``docker rmi`` required.
+    concatenated bytes of the Dockerfile, the requirements file, and every local
+    file the Dockerfile ``COPY``s, truncated to TAG_DIGEST_LENGTH hex chars. Any
+    change to any build input yields a new tag, which forces a rebuild in
+    _build_docker_image() so newly spawned containers always pick up the current
+    dependencies — no manual ``docker rmi`` required (see BUG_0690).
+
+    COPY sources are resolved relative to the Dockerfile's directory (the same
+    build context passed to ``docker build``), deduped, and hashed in Dockerfile
+    order along with their source token, so a rename also changes the tag.
+    ``--from=`` COPYs (build-stage copies) are skipped.
 
     The files are re-read on every call (no import-time caching), so edits take
     effect for the next kernel start without a process restart.
 
-    If either file is missing/unreadable, falls back to ``code-interpreter:latest``
-    with a warning instead of crashing (keeps the tool usable in test envs).
+    If any input (Dockerfile, requirements, or a COPY source) is missing/unreadable,
+    falls back to ``code-interpreter:latest`` with a warning instead of crashing
+    (keeps the tool usable in test envs).
     """
     try:
         with open(dockerfile, 'rb') as f:
@@ -140,7 +203,25 @@ def _compute_docker_image_tag(dockerfile: str = DOCKER_IMAGE_FILE, requirements_
         logger.warning(f'Could not read Docker image build inputs ({e}); '
                        f'falling back to default tag {DOCKER_IMAGE_BASE_NAME}:latest')
         return f'{DOCKER_IMAGE_BASE_NAME}:latest'
-    digest = hashlib.sha256(dockerfile_bytes + requirements_bytes).hexdigest()[:TAG_DIGEST_LENGTH]
+    # Hash every local COPY source too (resolved against the build context), so an
+    # edit to any copied file — not just the Dockerfile / requirements — forces a
+    # rebuild by construction (BUG_0690).
+    dockerfile_dir = os.path.dirname(os.path.abspath(dockerfile))
+    h = hashlib.sha256()
+    h.update(dockerfile_bytes)
+    h.update(requirements_bytes)
+    for token, source_path in _extract_copy_sources(dockerfile_bytes, dockerfile_dir):
+        try:
+            with open(source_path, 'rb') as f:
+                source_bytes = f.read()
+        except OSError as e:
+            logger.warning(f'Could not read Dockerfile COPY source {source_path} ({e}); '
+                           f'falling back to default tag {DOCKER_IMAGE_BASE_NAME}:latest')
+            return f'{DOCKER_IMAGE_BASE_NAME}:latest'
+        # Feed the source token too so a rename (same bytes, new name) changes the tag.
+        h.update(token.encode('utf-8'))
+        h.update(source_bytes)
+    digest = h.hexdigest()[:TAG_DIGEST_LENGTH]
     return f'{DOCKER_IMAGE_BASE_NAME}:{digest}'
 
 
