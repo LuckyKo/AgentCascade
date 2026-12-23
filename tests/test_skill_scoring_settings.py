@@ -193,7 +193,9 @@ class TestSixSeamWiring:
             assert f'id="{dom_id}"' in index_html, f"{key}: missing input id {dom_id} in index.html"
 
     def test_skill_score_keys_broadcast_and_excluded_from_llm(self):
-        """All 10 SKILL_SCORE_SETTINGS keys must be broadcast to the UI
+        """All SKILL_SCORE_SETTINGS keys in the _SCORING_SETTINGS grid (10; the
+        11th, skill_rebalance_min_interval, is deliberately outside this grid/
+        broadcast set — pool-read only, no UI control) must be broadcast to the UI
         (POOL_SETTINGS_TO_BROADCAST) yet excluded from LLM API payloads (NON_LLM_KEYS).
         Mirrors test_candidate_keys_broadcast_and_excluded_from_llm; closes BUG_0696. Driven off
         the _SCORING_SETTINGS grid so the two non-prefixed knobs (skill_fair_window_turns /

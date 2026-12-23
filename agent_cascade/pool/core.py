@@ -507,7 +507,8 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         """Run-end skill rebalance trigger (BUG_0710). Returns True iff a pass fired.
 
         Synchronous, on the run thread, called from ``run()``'s finally after
-        ``_run_finalize`` (slot already released). Best-effort: the caller
+        ``_run_finalize`` (state transitioned; slot released or deferred by
+        ``_run_finalize`` itself). Best-effort: the caller
         wraps this in try/except, and ``rebalance_active_skills`` itself never
         raises. Gates, in order: early-exit wakeups consume no cooldown; the
         ``skill_auto_invalidate_enabled`` master switch (same as boot); then an
