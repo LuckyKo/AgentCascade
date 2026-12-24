@@ -199,3 +199,129 @@ def test_resolution_is_idempotent():
 
     assert resolved == resolved2
     assert second_count == 0
+
+
+# ── BUG_0708: extension-gated single-segment backslash-relative remainder ──────
+#
+# The class BUG_0630 left open: a SINGLE-segment backslash-relative literal
+# (e.g. r"\styles.css") is never routed by branch B, which demands >=2 segments,
+# so concatenating it with a mapped prefix produced a hybrid path like
+# '/extra_rw_5/src/web_ui\styles.css' that no filesystem resolves.
+#
+# Fix (branch C, single-site): the routing regex gained a third alternative that
+# matches a lone segment ONLY when it carries a ".ext" (>=2 alnum chars) — a
+# shape a Python escape prefix cannot form ("\subdir" ~ \s+ubdir, "\README" ~
+# \r+EADM). The ticket's '+->*' relaxation is DELIBERATELY NOT applied: it
+# corrupts \nfoo / x\ty / x\subdir / file\.txt (silent wrong code — see plan §3).
+# The shared escape+extension residual (a\nfoo.log) is ACCEPTED as status quo:
+# branch B already rewrites the equivalent multi-segment form (a\nsubdir\file.py)
+# at HEAD, so branch C introduces no NEW failure class.
+
+def test_single_segment_relative_remainder_is_normalised():
+    """The no-match fallback already normalises a routed single-segment remainder."""
+    _mount()
+    assert _resolve_single_path(r'\styles.css') == '/styles.css'
+
+
+def test_single_segment_relative_remainder_is_routed():
+    """New behaviour: branch C now ROUTES a single-segment remainder (was never routed)."""
+    _mount()
+    code = 'x = r"\\styles.css"'
+    resolved, count = resolve_code_paths(code)
+    assert resolved == 'x = r"/styles.css"'
+    assert count == 1
+
+
+def test_single_segment_concat_yields_clean_path():
+    """The reported open(base + r"\\file.ext") class resolves fully forward-slash."""
+    _mount()
+    code = 'p = r"N:\\work\\WD\\ninfer-all\\src\\web_ui" + r"\\styles.css"'
+    resolved, _ = resolve_code_paths(code)
+    assert '\\' not in resolved, f"backslash leaked into resolved line: {resolved!r}"
+    assert '/extra_rw_5/src/web_ui' in resolved
+    assert '/styles.css' in resolved
+
+
+@pytest.mark.parametrize('remainder', [
+    r'\index.html',
+    r'\report.pdf',
+    r'\data.v1.json',
+], ids=['html', 'pdf', 'dot-versioned'])
+def test_single_segment_various_extensions_are_routed(remainder):
+    """Any single segment carrying a >=2-char extension is routed (count == 1)."""
+    _mount()
+    code = f'x = r"{remainder}"'
+    resolved, count = resolve_code_paths(code)
+    expected = 'x = r"' + remainder.replace('\\', '/') + '"'
+    assert resolved == expected, f"single-segment remainder not routed: {resolved!r}"
+    assert count == 1
+
+
+def test_single_segment_resolution_is_idempotent():
+    """A resolved /styles.css matches nothing on a second pass (branch C needs a backslash)."""
+    _mount()
+    code = 'x = r"\\styles.css"'
+    resolved, first_count = resolve_code_paths(code)
+    resolved2, second_count = resolve_code_paths(resolved)
+    assert first_count == 1  # the first pass must actually route (else the guard is vacuous)
+    assert resolved == resolved2
+    assert second_count == 0
+
+
+# ── Inertness guards: the shape discriminator must never touch non-path literals ─
+
+def test_escape_char_glued_to_word_is_not_a_path():
+    r"""``\nfoo`` (escape at string start, no extension) must stay byte-identical.
+
+    This is the case the ticket's '+->*' fix corrupted to ``/nfoo``; it proves
+    branch C is gated on a real ".ext" and does not degrade to the unsafe form.
+    """
+    _mount()
+    code = 'x = "\\nfoo"'
+    resolved, count = resolve_code_paths(code)
+    assert resolved == code
+    assert count == 0
+
+
+@pytest.mark.parametrize('literal', [r'\subdir', r'\README'], ids=['bare-dir', 'bare-upper'])
+def test_bare_single_segment_without_extension_untouched(literal):
+    r"""Deliberate scope boundary: a single segment WITHOUT an extension is
+    genuinely ambiguous with a Python escape prefix (``\subdir`` ~ ``\s``+ubdir,
+    ``\README`` ~ ``\r``+EADM). No lexical rule separates them, and the project
+    prioritises not corrupting code over catching every path — so these stay inert.
+    """
+    _mount()
+    code = f'q = r"{literal}"'
+    resolved, count = resolve_code_paths(code)
+    assert resolved == code, f"bare segment rewritten: {resolved!r}"
+    assert count == 0
+
+
+def test_literal_escaped_dot_is_not_a_path():
+    """``re.search(r'file\\.txt', s)`` must stay byte-identical."""
+    _mount()
+    code = "re.search(r'file\\.txt', s)"
+    resolved, count = resolve_code_paths(code)
+    assert resolved == code, f"escaped-dot literal corrupted: {resolved!r}"
+    assert count == 0
+
+
+def test_escape_glued_to_extension_token_matches_known_residual():
+    r"""LOCKS the accepted residual (plan §9) — NOT a must-not-match guard.
+
+    An escape char glued to an extension-bearing token IS rewritten: branch C
+    matches ``\nfoo.log`` inside ``"a\nfoo.log"`` -> ``"a/nfoo.log"``. This is the
+    SAME class branch B already exhibits at HEAD for the multi-segment form
+    ``a\nsubdir\file.py`` -> ``a/nsubdir/file.py``; branch C only extends the
+    already-accepted trade-off to the single-segment-with-extension shape. Making
+    the limitation executable means a future change to it is a conscious decision,
+    not a silent surprise. See .agent_lessons/bug0630-* and plan §9.
+    """
+    _mount()
+    code = 'x = "a\\nfoo.log"'
+    resolved, count = resolve_code_paths(code)
+    assert resolved == 'x = "a/nfoo.log"'
+    assert count == 1
+    # Branch-B parity: the equivalent multi-segment form already behaves this way.
+    branch_b_code = 'x = "a\\nsubdir\\file.py"'
+    assert resolve_code_paths(branch_b_code)[0] == 'x = "a/nsubdir/file.py"'

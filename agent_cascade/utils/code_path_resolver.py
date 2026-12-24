@@ -373,14 +373,27 @@ def _process_string_literal(string_literal: str) -> Tuple[str, int]:
     #     [A-Za-z0-9_.-], so single-char escape sequences (\n \t \r \b) and
     #     regex metachar tokens (\d+ \w+ \. \b\c) never match;
     #   - (?<!\\) prevents a match starting on the second backslash of a \\ run;
-    #   - the '+(?:...)+' shape requires >=2 segments.
+    #   - branch B requires >=2 segments (the '+(?:...)+' tail);
+    #   - branch C (BUG_0708) closes the single-segment gap (r"\styles.css") but
+    #     only when the lone segment carries a ".ext" (>=2 alnum chars), a shape
+    #     a Python escape prefix cannot form ("\subdir" ~ \s+ubdir, "\README" ~
+    #     \r+EADM). This catches the reported open(base + r"\file.ext") class
+    #     without the ticket's '+->*' relaxation, which corrupted \nfoo and x\ty.
     # Known out-of-scope limitations (pre-existing, no container semantics): UNC
     # \\server\share paths, a trailing separator (r"\dir\"), relative paths whose
     # segments are single characters (r"\a\b" — rejected by {2,} to keep regex
-    # escapes out), and segments containing spaces or non-ASCII names.
+    # escapes out), and segments containing spaces or non-ASCII names. Also out of
+    # scope: BARE single-segment remainders WITHOUT an extension (r"\subdir",
+    # r"\README") — no purely lexical rule separates them from an escape char glued
+    # to literal text, so matching them is not safely expressible.
+    # Shared residual accepted as status quo (branches B and C alike): an escape
+    # char glued to a token that already spells "<seg>.<ext>" (a\nfoo.log; branch B
+    # already rewrites the equivalent a\nsubdir\file.py). Closing it needs a
+    # semantic check the resolver deliberately does not perform.
     windows_path_pattern = re.compile(
         r'[A-Za-z]:[\\/][^\r\n\'"]*'
         r'|(?<!\\)\\[A-Za-z0-9_.-]{2,}(?:\\[A-Za-z0-9_.-]{2,})+'
+        r'|(?<!\\)\\[A-Za-z0-9_.-]{2,}\.[A-Za-z0-9]{2,}'
     )
 
     def replace_single_path(path_match):
