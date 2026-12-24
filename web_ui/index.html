@@ -477,11 +477,11 @@
                   <span title="Force compress when context usage exceeds this percentage">Compression Force Threshold (%)</span>
                     <input autocomplete="off" type="number" id="setting-compression-force-threshold" min="51" max="99" step="1" value="95" />
                   </label>
-                  <label class="setting-field toggle-field">
+                  <label class="setting-field toggle-field" style="display:none;">
                   <span title="When enabled, AC pre-saves a dedicated KV checkpoint (L1ckp_<instance>) and restores it just before the same-agent self-compression turn, so the prefix cache hits the warm pre-compression prefix. AC does not clean up these files; the autoloader's own eviction reaps them and the checkpoint is kept for reuse. Only applies to the same-agent self-compression path. Takes effect without a restart.">Precompression KV Checkpoint (warm prefix)</span>
                     <input autocomplete="off" type="checkbox" id="setting-precompression-kv" />
                   </label>
-                  <label class="setting-field">
+                  <label class="setting-field" style="display:none;">
                   <span title="When Precompression KV Checkpoint is enabled, pre-save the warm KV checkpoint once context usage exceeds this percentage (independent of the warning/force thresholds)">Pre-Checkpoint Save (%)</span>
                     <input autocomplete="off" type="number" id="setting-compression-precheckpoint-threshold" min="50" max="99" step="1" value="90" />
                   </label>
