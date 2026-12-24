@@ -225,3 +225,105 @@ class TestUseLastEndpoint:
             'priority list should remain, now sentinel-only'
         assert canon not in router._agent_types_with_priorities, \
             'sentinel-only list must not be Tier-3 eligible after the last real endpoint is removed'
+
+
+class TestUseLastEndpointPositional:
+    """BUG_0703 — Tier 1.5 honors the sentinel's configured POSITION.
+
+    Pre-fix, the resolved last-active endpoint was always `.append()`-ed after every
+    Tier-1 config regardless of where ``USE_LAST_ENDPOINT`` sits in the priority list.
+    These tests assert the FULL ordered api_base list (order-sensitive) so each fails
+    before the fix (T3/T4/T6 document the intentionally preserved cases).
+    """
+
+    def _setup(self, router):
+        """own1/own2 assigned to 'coder', c is the global last-active marker endpoint."""
+        _add_endpoint(router, 'own1', 'http://own1-api', model='model-own1')
+        _add_endpoint(router, 'own2', 'http://own2-api', model='model-own2')
+        _add_endpoint(router, 'c', 'http://c-api', model='model-c')
+        with router._lock:
+            router._last_active_endpoint = 'ep_c'
+
+    def test_T1_sentinel_first_leads_tier1(self, router):
+        """T1: [sentinel, own1, own2] → last-active LEADS the Tier-1 configs."""
+        self._setup(router)
+        router.set_agent_priorities('coder', [USE_LAST_ENDPOINT, 'ep_own1', 'ep_own2'])
+
+        chain = router.get_endpoint_chain('coder', instance_name='w1')
+        bases = [c['api_base'] for c in chain]
+        assert bases == ['http://c-api', 'http://own1-api', 'http://own2-api', 'http://default-api'], \
+            f"sentinel first must place last-active at the head, got {bases}"
+
+    def test_T2_sentinel_middle_inserts_at_position(self, router):
+        """T2: [own1, sentinel, own2] → last-active lands between own1 and own2."""
+        self._setup(router)
+        router.set_agent_priorities('coder', ['ep_own1', USE_LAST_ENDPOINT, 'ep_own2'])
+
+        chain = router.get_endpoint_chain('coder', instance_name='w1')
+        bases = [c['api_base'] for c in chain]
+        assert bases == ['http://own1-api', 'http://c-api', 'http://own2-api', 'http://default-api'], \
+            f"mid-list sentinel must insert at its configured slot, got {bases}"
+
+    def test_T3_sentinel_last_matches_legacy_append(self, router):
+        """T3: [own1, own2, sentinel] → append position preserved (today's behavior)."""
+        self._setup(router)
+        router.set_agent_priorities('coder', ['ep_own1', 'ep_own2', USE_LAST_ENDPOINT])
+
+        chain = router.get_endpoint_chain('coder', instance_name='w1')
+        bases = [c['api_base'] for c in chain]
+        assert bases == ['http://own1-api', 'http://own2-api', 'http://c-api', 'http://default-api'], \
+            f"sentinel-last must keep today's append position, got {bases}"
+
+    def test_T4_sentinel_first_dedups_with_tier1(self, router):
+        """T4: [sentinel, own1] with marker = own1 → deduped to [own1, default] (R7 rule at position)."""
+        _add_endpoint(router, 'own1', 'http://own1-api', model='model-own1')
+        router.set_agent_priorities('coder', [USE_LAST_ENDPOINT, 'ep_own1'])
+        with router._lock:
+            router._last_active_endpoint = 'ep_own1'  # last-active already IS a Tier-1 entry
+
+        chain = router.get_endpoint_chain('coder', instance_name='w1')
+        bases = [c['api_base'] for c in chain]
+        assert bases == ['http://own1-api', 'http://default-api'], \
+            f"sentinel resolving to a Tier-1 endpoint must dedup, got {bases}"
+
+    def test_T5_disabled_real_before_sentinel_excluded(self, router):
+        """T5: disabled ep before the sentinel is excluded from both sides — sentinel leads among enabled."""
+        _add_endpoint(router, 'own1', 'http://own1-api', model='model-own1')
+        _add_endpoint(router, 'own2', 'http://own2-api', model='model-own2')
+        _add_endpoint(router, 'c', 'http://c-api', model='model-c')
+        with router._lock:
+            router._last_active_endpoint = 'ep_c'
+        router.set_agent_priorities('coder', ['ep_own1', USE_LAST_ENDPOINT, 'ep_own2'])
+        assert router.update_endpoint('ep_own1', {'enabled': False}) is True
+
+        chain = router.get_endpoint_chain('coder', instance_name='w1')
+        bases = [c['api_base'] for c in chain]
+        assert bases == ['http://c-api', 'http://own2-api', 'http://default-api'], \
+            f"disabled real must drop out; sentinel leads the enabled remainder, got {bases}"
+
+    def test_T6_no_sentinel_auto_tier15_unchanged(self, router):
+        """T6 (mirror R6): assigned agent WITHOUT sentinel keeps auto-T1.5 append before default."""
+        self._setup(router)
+        router.set_agent_priorities('coder', ['ep_own1'])
+
+        chain = router.get_endpoint_chain('coder', instance_name='w1')
+        bases = [c['api_base'] for c in chain]
+        assert bases == ['http://own1-api', 'http://c-api', 'http://default-api'], \
+            f"no-sentinel assigned agent must keep today's insertion point, got {bases}"
+
+    def test_T7_cursor_rotation_on_reordered_chain(self, router):
+        """T7: sentinel-first chain + cursor advance rotates the non-default tiers; default stays last."""
+        self._setup(router)
+        router.set_agent_priorities('coder', [USE_LAST_ENDPOINT, 'ep_own1', 'ep_own2'])
+
+        chain = router.get_endpoint_chain('coder', instance_name='w1')
+        assert [c['api_base'] for c in chain] == [
+            'http://c-api', 'http://own1-api', 'http://own2-api', 'http://default-api',
+        ], 'base chain must lead with the sentinel-resolved endpoint'
+
+        assert router.advance_instance_endpoint('w1') == 1
+
+        chain = router.get_endpoint_chain('coder', instance_name='w1')
+        bases = [c['api_base'] for c in chain]
+        assert bases == ['http://own1-api', 'http://own2-api', 'http://c-api', 'http://default-api'], \
+            f"cursor rotation must permute the reordered tiers and keep default last, got {bases}"

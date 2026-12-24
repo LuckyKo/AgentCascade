@@ -1288,8 +1288,10 @@ class APIRouter:
         Returns an ordered list of LLM configs to try for the given agent type:
           1. Agent-specific endpoints (priority order, enabled only) — Tier 1
           2. Last active endpoint (most recent successful call by any agent) — Tier 1.5.
-             Leads the chain for UNASSIGNED agents; for ASSIGNED agents it is inserted AFTER the
-             agent's own Tier-1 configs and BEFORE the Tier-4 default (deduped against Tier-1).
+             Leads the chain for UNASSIGNED agents; for ASSIGNED agents it is inserted at the
+             USE_LAST_ENDPOINT sentinel's configured position among the agent's own Tier-1
+             configs (end of Tier 1 when the sentinel is absent), BEFORE the Tier-4 default
+             (deduped against Tier-1). See BUG_0703.
           3. Last successful endpoint (if available and validated) — Tier 3
           4. General Settings default (always last) — Tier 4
 
@@ -1355,9 +1357,10 @@ class APIRouter:
             #     it LEADS the chain — the agent inherits whatever the parent (or anyone) just used. No
             #     instance_name is required to look it up. An unassigned agent WITHOUT the sentinel
             #     skips this tier entirely and falls straight to the Tier-4 global default.
-            #   * ASSIGNED agents: it is inserted AFTER the agent's own Tier-1 configs and BEFORE the
-            #     Tier-4 default, so once the Tier-1 list is exhausted the endpoint that "just worked"
-            #     is retried before dropping to the global default.
+            #   * ASSIGNED agents: it is inserted at the USE_LAST_ENDPOINT sentinel's configured
+            #     position among the agent's own Tier-1 configs (end of Tier 1 when the sentinel is
+            #     absent), so once the endpoints configured before it are exhausted the endpoint that
+            #     "just worked" is tried in the admin's intended order (BUG_0703).
             # Maps the stored endpoint ID (UUID) back to an ENABLED endpoint in self.endpoints via
             # O(1) dict lookup. On no match (endpoint removed/disabled by a UI reload) the tier logs
             # a WARN and Tier-4 remains the last resort. Read-only w.r.t. the markers — no writes.
@@ -1409,7 +1412,21 @@ class APIRouter:
                         if ep_limit <= 0 and general_limit > 0:
                             cfg['max_input_tokens'] = general_limit
                         # max_input_tokens kept as the endpoint's TRUE limit (see Tier-1 note).
-                        endpoint_configs.append(cfg)
+                        # BUG_0703: position-aware Tier 1.5 — place the last-active endpoint at the
+                        # sentinel's configured position among the agent's real Tier-1 endpoints.
+                        # No sentinel (assigned-agent auto-T1.5, or sentinel after all reals) →
+                        # _idx == len(endpoint_configs) == append (today's behavior).
+                        _idx = 0
+                        for _eid in self.agent_priorities.get(normalized_agent_type, []):
+                            if _eid == USE_LAST_ENDPOINT:
+                                break
+                            _e = self.endpoints.get(_eid)
+                            if _e is not None and _e.enabled:  # mirrors _resolve_own_endpoints' filter
+                                _idx += 1
+                        # Clamp is defensive-only: the index scan and _resolve_own_endpoints run
+                        # under the same lock with the same enabled filter, so _idx can never
+                        # overshoot. Kept as cheap insurance against future divergence.
+                        endpoint_configs.insert(min(_idx, len(endpoint_configs)), cfg)
                 elif not endpoint_configs:
                     # Stale ID / disabled endpoint — warn ONLY when the agent actually depends on
                     # Tier 1.5 (its Tier-1 list is empty). For an ASSIGNED agent with its own
