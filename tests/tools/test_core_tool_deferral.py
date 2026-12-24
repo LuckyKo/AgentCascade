@@ -238,10 +238,15 @@ def _wire_pool():
 
 
 def test_tool_search_unlocks_core_tool():
-    from agent_cascade.tools.search_tools.tool_search import ToolSearch
+    from agent_cascade.tools.search_tools.tool_search import (
+        ToolSearch, TOOL_SEARCH_ENVELOPE_KEY, DISCOVERED_KEY, MATCHED_KEY)
     pool, inst = _wire_pool()
     res = ToolSearch().call({'query': 'zzzunique'}, agent_obj=types.SimpleNamespace(pool=pool), agent_instance_name='i1')
-    assert 'Unlocked 1 deferred tool(s)' in res
+    # BUG_0702: envelope-driven, not prose-pinned — single-term queries are immune to the
+    # new relevance gate, so the unlock itself is asserted machine-readably.
+    inner = json.loads(res.strip().splitlines()[-1])[TOOL_SEARCH_ENVELOPE_KEY]
+    assert inner[DISCOVERED_KEY] == ['calculate']
+    assert inner[MATCHED_KEY] is True
     assert inst._discovered_mcp_tools == ['calculate']
     # And the offer path now offers it.
     offered = order_offered_tool_names(pool.tpl_map['coder'].function_map, set(), inst,
@@ -342,12 +347,18 @@ def test_tool_search_revives_discovered_then_unloaded_core():
 def test_active_discovery_stays_out_of_search_candidates():
     # T2 (no over-widening): a discovered-and-NOT-unloaded core name must remain a
     # non-candidate — re-searching it is a pointless no-op that would churn the prompt cache.
-    from agent_cascade.tools.search_tools.tool_search import ToolSearch
+    from agent_cascade.tools.search_tools.tool_search import (
+        ToolSearch, TOOL_SEARCH_ENVELOPE_KEY, DISCOVERED_KEY, MATCHED_KEY)
     fm, pool, inst = _core_both_state()
     inst._unloaded_mcp_tools = []  # active discovery, not suppressed
     res = ToolSearch().call({'query': 'zzzmedia'},
                             agent_obj=types.SimpleNamespace(pool=pool), agent_instance_name='i1')
-    assert 'No deferred tools matched' in res
+    # BUG_0702: machine-readable miss sentinel instead of the prose wording pin — the
+    # candidate set is empty (sole candidate is an active discovery), so the envelope is
+    # loaded=[] + matched=False and nothing thawed.
+    inner = json.loads(res.strip().splitlines()[-1])[TOOL_SEARCH_ENVELOPE_KEY]
+    assert inner[DISCOVERED_KEY] == []
+    assert inner[MATCHED_KEY] is False
     assert inst.rebuild_count == 0
 
 

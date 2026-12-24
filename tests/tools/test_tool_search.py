@@ -28,6 +28,8 @@ from agent_cascade.tools.search_tools.tool_search import (
     CATALOG_KEY,
     COUNT_KEY,
     DISCOVERED_KEY,
+    MATCHED_KEY,
+    MISSING_KEY,
     TOOL_SEARCH_ENVELOPE_KEY,
     TRUNCATED_KEY,
     ToolSearch,
@@ -357,6 +359,224 @@ def test_envelope_always_carries_loaded_key(registered_mcp):
     assert DISCOVERED_KEY in search_inner
     assert DISCOVERED_KEY in catalog_inner
     assert catalog_inner[DISCOVERED_KEY] == []
+
+
+# ── Relevance acceptance gate (BUG_0702) ────────────────────────────────────────────
+
+
+def test_gate_drops_weak_multi_term_hit():
+    # The ticket's pathological case: a multi-term query whose high-IDF term matches NO
+    # doc; the three docs survive only on the shared throwaway term 'common' (tiny IDF
+    # mass) and must ALL be gated out — [] instead of least-wrong top-5.
+    docs = [
+        {'name': 'alpha-tool1', 'text': 'common alpha thing'},
+        {'name': 'beta-tool2', 'text': 'common beta thing'},
+        {'name': 'gamma-tool3', 'text': 'common gamma thing'},
+    ]
+    assert rank_deferred_tools('common zzztool', docs, limit=5) == []
+
+
+def test_gate_never_drops_single_term_query():
+    # Tiny-corpus hazard guard (load-bearing for the gate design): with ONE candidate, a
+    # unique text-only term has df/n_docs == 1.0, so a naive document-frequency gate would
+    # call it 'generic' and drop the ONLY genuine hit. The relative-IDF floor is immune:
+    # the single matched term carries the whole query's IDF mass (ratio 1.0).
+    docs = [{'name': 'srv-widget', 'text': 'zzzunique text-only mention'}]
+    assert rank_deferred_tools('zzzunique', docs, limit=5) == ['srv-widget']
+
+
+def test_gate_keeps_multi_term_coverage():
+    # Rule 2: >=2 covered query terms passes regardless of term rarity; the weak docs
+    # (single low-mass term each) still fall out.
+    docs = [
+        {'name': 'alpha-tool1', 'text': 'common alpha thing'},
+        {'name': 'beta-tool2', 'text': 'common beta thing'},
+        {'name': 'gamma-tool3', 'text': 'common gamma thing'},
+    ]
+    assert rank_deferred_tools('common alpha', docs, limit=5) == ['alpha-tool1']
+
+
+def test_gate_keeps_single_name_term_hit_below_floor():
+    # Rule 3: covered==1 with the term IN the name is name-locked and kept even when its
+    # IDF mass is below the floor (the 'misc-thing' half of the local-name-bonus fixture).
+    docs = [
+        {'name': 'alpha-common', 'text': 'zzz unrelated filler'},
+        {'name': 'beta-other', 'text': 'common other filler'},
+    ]
+    assert rank_deferred_tools('common zzztool', docs, limit=5) == ['alpha-common']
+
+
+# ── Machine-readable match sentinel (BUG_0702) ──────────────────────────────────────
+
+
+def test_call_weak_hit_returns_sentinel_and_unlocks_nothing(registered_mcp):
+    # Same corpus as test_gate_drops_weak_multi_term_hit, driven through call(): the
+    # envelope must say machine-readable miss, and no side of the unlock seam may fire.
+    registered_mcp('alpha-tool1', 'beta-tool2', 'gamma-tool3')
+    tools = {
+        'alpha-tool1': 'common alpha thing',
+        'beta-tool2': 'common beta thing',
+        'gamma-tool3': 'common gamma thing',
+    }
+    agent_obj, inst_name, inst = _make_context(tools)
+    inst._discovered_mcp_tools = []
+    # Pre-arm the toolset-change seam state. AgentInstance is a slotted dataclass, so
+    # request_system_prompt_rebuild cannot be monkey-spied per instance; observe its
+    # side effects instead (the method sets _system_prompt_frozen=False /
+    # _last_config_version=-1). A miss must leave both intact = no thaw fired.
+    inst._system_prompt_frozen = True
+    inst._last_config_version = 7
+
+    result = ToolSearch().call({'query': 'common zzztool'},
+                               agent_obj=agent_obj, agent_instance_name=inst_name)
+    inner = _envelope_inner(result)
+
+    assert inner[DISCOVERED_KEY] == []
+    assert inner[MATCHED_KEY] is False           # sentinel: searched, nothing relevant
+    assert MISSING_KEY not in inner              # search mode never requests `missing`
+    assert CATALOG_KEY not in inner
+    assert inst._discovered_mcp_tools == []      # nothing unlocked
+    assert (inst._system_prompt_frozen, inst._last_config_version) == (True, 7)  # no thaw
+
+
+def test_call_strong_hit_unlocks_and_reports_matched_true(registered_mcp):
+    registered_mcp('srv-readfile')
+    tools = {'srv-readfile': 'read a file from disk'}
+    agent_obj, inst_name, inst = _make_context(tools)
+
+    result = ToolSearch().call({'query': 'read file', 'limit': 1},
+                               agent_obj=agent_obj, agent_instance_name=inst_name)
+    inner = _envelope_inner(result)
+
+    assert inner[DISCOVERED_KEY] == ['srv-readfile']
+    assert inner[MATCHED_KEY] is True
+    assert inst._discovered_mcp_tools == ['srv-readfile']  # discovery grew
+
+
+def test_catalog_and_nocontext_envelopes_omit_sentinel_keys(registered_mcp):
+    # Backward-compat guard: catalog mode (and {} → catalog) and the unwired no-context
+    # degrade must stay byte-shaped as before BUG_0702 — no MATCHED_KEY / MISSING_KEY.
+    registered_mcp('srv-readfile')
+    tools = {'srv-readfile': 'read a file from disk'}
+    agent_obj, inst_name, _ = _make_context(tools)
+
+    for params in ({'query': ''}, {}):
+        inner = _envelope_inner(ToolSearch().call(
+            params, agent_obj=agent_obj, agent_instance_name=inst_name))
+        assert CATALOG_KEY in inner              # confirms this is catalog mode
+        assert MATCHED_KEY not in inner
+        assert MISSING_KEY not in inner
+
+    noctx_inner = _envelope_inner(ToolSearch().call({'query': 'anything'}))
+    assert noctx_inner[DISCOVERED_KEY] == []
+    assert MATCHED_KEY not in noctx_inner
+    assert MISSING_KEY not in noctx_inner
+
+
+# ── Exact-names mode (BUG_0702) ─────────────────────────────────────────────────────
+
+
+def test_names_mode_unlocks_exact_name(registered_mcp):
+    registered_mcp('srv-readfile', 'srv-writefile')
+    tools = {'srv-readfile': 'read a file from disk',
+             'srv-writefile': 'write a file to disk'}
+    agent_obj, inst_name, inst = _make_context(tools)
+
+    result = ToolSearch().call({'names': ['srv-readfile']},
+                               agent_obj=agent_obj, agent_instance_name=inst_name)
+    inner = _envelope_inner(result)
+
+    assert inner[DISCOVERED_KEY] == ['srv-readfile']
+    assert inner[MATCHED_KEY] is True
+    assert inner[MISSING_KEY] == []
+    assert inst._discovered_mcp_tools == ['srv-readfile']  # only the named tool unlocked
+
+
+def test_names_mode_separator_fold_resolves(registered_mcp):
+    # Request `dev_radius` against a registered `dev-radius` (and the reverse) — the
+    # resolution must use _normalize_name, the same fold the ranker uses for exact.
+    registered_mcp('dev-radius', 'misc_x')
+    tools = {'dev-radius': 'radius ops', 'misc_x': 'x ops'}
+    agent_obj, inst_name, _ = _make_context(tools)
+    inner = _envelope_inner(ToolSearch().call(
+        {'names': ['dev_radius']}, agent_obj=agent_obj, agent_instance_name=inst_name))
+    assert inner[DISCOVERED_KEY] == ['dev-radius']
+    assert inner[MISSING_KEY] == []
+
+    agent_obj2, inst_name2, _ = _make_context(tools)
+    inner2 = _envelope_inner(ToolSearch().call(
+        {'names': ['misc-x']}, agent_obj=agent_obj2, agent_instance_name=inst_name2))
+    assert inner2[DISCOVERED_KEY] == ['misc_x']
+
+
+def test_names_mode_reports_missing(registered_mcp):
+    registered_mcp('srv-readfile')
+    tools = {'srv-readfile': 'read a file from disk'}
+    agent_obj, inst_name, inst = _make_context(tools)
+
+    result = ToolSearch().call({'names': ['srv-readfile', 'no-such-tool']},
+                               agent_obj=agent_obj, agent_instance_name=inst_name)
+    inner = _envelope_inner(result)
+
+    assert inner[DISCOVERED_KEY] == ['srv-readfile']   # hit still unlocked
+    assert inner[MATCHED_KEY] is True
+    assert inner[MISSING_KEY] == ['no-such-tool']      # miss reported explicitly
+    assert inst._discovered_mcp_tools == ['srv-readfile']
+
+
+def test_names_mode_all_missing_returns_sentinel_and_unlocks_nothing(registered_mcp):
+    registered_mcp('srv-readfile')
+    tools = {'srv-readfile': 'read a file from disk'}
+    agent_obj, inst_name, inst = _make_context(tools)
+    inst._discovered_mcp_tools = []
+    inst._system_prompt_frozen = True
+    inst._last_config_version = 7
+
+    result = ToolSearch().call({'names': ['no-such']},
+                               agent_obj=agent_obj, agent_instance_name=inst_name)
+    inner = _envelope_inner(result)
+
+    assert inner[DISCOVERED_KEY] == []
+    assert inner[MATCHED_KEY] is False
+    assert inner[MISSING_KEY] == ['no-such']
+    assert inst._discovered_mcp_tools == []
+    assert (inst._system_prompt_frozen, inst._last_config_version) == (True, 7)  # no thaw
+
+
+def test_names_mode_already_active_is_noop(registered_mcp):
+    # Pinned design decision (plan Q2): loaded = found (incl. already-active), so
+    # re-derivation replay is idempotent; already-active names must NOT append, thaw,
+    # or reorder the discovered list (no prompt-cache churn).
+    registered_mcp('srv-readfile')
+    tools = {'srv-readfile': 'read a file from disk'}
+    agent_obj, inst_name, inst = _make_context(tools)
+    inst._discovered_mcp_tools = ['srv-readfile']
+    inst._system_prompt_frozen = True
+    inst._last_config_version = 7
+
+    result = ToolSearch().call({'names': ['srv-readfile']},
+                               agent_obj=agent_obj, agent_instance_name=inst_name)
+    inner = _envelope_inner(result)
+
+    assert inner[DISCOVERED_KEY] == ['srv-readfile']
+    assert inner[MATCHED_KEY] is True
+    assert inner[MISSING_KEY] == []
+    assert inst._discovered_mcp_tools == ['srv-readfile']  # unchanged — no churn
+    assert (inst._system_prompt_frozen, inst._last_config_version) == (True, 7)  # no thaw
+
+
+def test_names_mode_beats_fuzzy_query(registered_mcp):
+    # Precedence: names wins over query; only the named tool is resolved/unlocked.
+    registered_mcp('srv-readfile', 'srv-writefile')
+    tools = {'srv-readfile': 'read a file', 'srv-writefile': 'write a file'}
+    agent_obj, inst_name, inst = _make_context(tools)
+
+    result = ToolSearch().call({'query': 'file', 'names': ['srv-readfile']},
+                               agent_obj=agent_obj, agent_instance_name=inst_name)
+    inner = _envelope_inner(result)
+
+    assert inner[DISCOVERED_KEY] == ['srv-readfile']
+    assert inst._discovered_mcp_tools == ['srv-readfile']
 
 
 if __name__ == '__main__':

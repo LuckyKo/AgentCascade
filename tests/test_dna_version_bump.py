@@ -147,6 +147,11 @@ _KNOWN_DNA_PAIRS = {
     # focus-the-oldest-turns (dropped the "INCREMENTAL" label — meta-jargon the compressor does not need).
     # Uppercase str constants -> PROMPT_HASH changed f506f46a01ed1082 -> c4694083d8dc11e1.
     ('1.17.0', 'c4694083d8dc11e1'): 'BUG_0713 L1 prompt unification (reference-only + focus oldest)',
+    # 1.18.0: BUG_0702 — tool_search schema gains the `names` exact-unlock param, `required`
+    # relaxed to [] (names-only calls), description mentions names mode. All TOOL_METADATA
+    # (dict) edits = PROMPT_HASH-INVISIBLE (documented case, e.g. 1.13.0 opt-in-param bump).
+    # MINOR bump (additive tool-interface change, per the 1.13.0 precedent).
+    ('1.18.0', 'c4694083d8dc11e1'): 'BUG_0702 tool_search names-mode schema (hash-invisible dict; hash unchanged)',
 }
 
 

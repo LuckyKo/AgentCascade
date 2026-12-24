@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.17.0'
+DNA_VERSION: str = '1.18.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -1390,9 +1390,11 @@ TOOL_METADATA = {
         'description': ('Search the deferred tools (MCP + opt-in core) by name/description and '
                         'unlock the best matches so they become callable on your NEXT call. Use '
                         'this when a capability you need is not currently in your tool list — '
-                        'deferred tools are not loaded until discovered. Returns the unlocked '
-                        'tool names. Pass an empty query to list all deferred tools '
-                        '(grouped) without unlocking any.'),
+                        'deferred tools are not loaded until discovered. Already know the exact '
+                        'name(s)? Pass `names` to unlock them directly (bypasses fuzzy ranking; '
+                        'reports which were found and missing). Returns the unlocked tool names. '
+                        'Pass an empty query to list all deferred tools (grouped) without '
+                        'unlocking any.'),
         # Assigned directly to ToolSearch.parameters (validated by BaseTool._verify_json_format_args via
         # jsonschema), so it is full OpenAI JSON-Schema form — unlike the simple {param: desc} mappings.
         'parameters': {
@@ -1409,8 +1411,18 @@ TOOL_METADATA = {
                     'default': 5,
                     'description': 'Optional maximum number of tools to unlock. Default: 5.',
                 },
+                'names': {
+                    'type': 'array',
+                    'items': {'type': 'string'},
+                    'description': ('Optional list of exact deferred-tool names to unlock directly '
+                                    '(separator-folded, so `dev-radius` matches `dev_radius`); '
+                                    'bypasses fuzzy ranking. Reports which names were found and '
+                                    'which were missing. Takes precedence over `query`.'),
+                },
             },
-            'required': ['query'],
+            # BUG_0702: was ['query'] — a names-only call must validate; {} then resolves to
+            # catalog mode (query defaults to ''), exactly like today's {query: ''}.
+            'required': [],
         },
     },
     'code_map': {

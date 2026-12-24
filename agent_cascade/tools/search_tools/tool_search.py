@@ -49,6 +49,15 @@ from agent_cascade.tools.tool_deferral import CATALOG_DESC_LEN
 # source of truth — import them (do not hardcode) in tests and in session re-derivation.
 TOOL_SEARCH_ENVELOPE_KEY = 'tool_search'
 DISCOVERED_KEY = 'loaded'
+# BUG_0702 machine-readable match sentinel. ``MATCHED_KEY`` distinguishes a searched-but-
+# nothing-relevant miss (False) from the catalog / no-context shapes that also carry
+# ``loaded: []``; ``MISSING_KEY`` reports exact-names-mode requests that resolved to no
+# deferred tool. Like the catalog keys below, both are emitted only when REQUESTED
+# (``is not None``) — session re-derivation reads DISCOVERED_KEY only, so the catalog and
+# no-context envelopes stay byte-identical to their pre-BUG_0702 shapes. Names are the
+# single source of truth — import (do not hardcode) them in tests.
+MATCHED_KEY = 'matched'
+MISSING_KEY = 'missing'
 
 # ── Catalog mode (empty query → read-only listing of ALL deferred MCP tools) ──
 # The catalog is a bounded tool RESULT (conversation text), NOT part of the ``functions``
@@ -77,6 +86,17 @@ _NAME_WEIGHT = 3.0
 # AC MCP tool naming separator: ``server_name + '-' + tool.name`` (mcp_manager.py). pi
 # uses ``__``; the local-name bonus and exact-name match must key on ``-`` for AC.
 _NAME_SEP = '-'
+
+# ── Relevance acceptance gate (BUG_0702) ─────────────────────────────────────────────
+# A candidate matched by exactly ONE query term outside its NAME is kept only if that term
+# carries at least this fraction of the query's TOTAL IDF mass. RELATIVE IDF mass, NOT
+# document frequency: in a tiny candidate corpus (n_docs=1, common late in a session) a
+# unique query term has df/n_docs == 1.0, so a df-ratio floor would flag the query's only
+# term "generic" and drop the sole genuine hit; IDF mass is self-normalising, which also
+# makes every single-term query immune (its matched mass equals the total mass, ratio 1.0).
+# Exact-name hits, >=2-term coverage, and name-term hits bypass the floor — see the
+# acceptance predicate in ``rank_deferred_tools``.
+_IDF_COVERAGE_FLOOR = 0.25
 
 # English stop words (subset of pi's), so short queries are not dominated by function
 # words. Kept in-module (no dependency on keyword_search's larger list).
@@ -128,6 +148,11 @@ def rank_deferred_tools(query: str, documents: List[Dict[str, str]], limit: int)
       bonus worth one more match of every query term.
     - A query equal to the whole name or its local part ranks that tool first, before coverage.
     - Only ``text`` is length-normalized, so a long name does not penalize a tool.
+    - Relevance acceptance gate (BUG_0702): a doc is kept iff it is an exact name hit, covers
+      >=2 query terms, hits a term in its NAME, or — for a single text-only term — carries at
+      least ``_IDF_COVERAGE_FLOOR`` of the query's total IDF mass. Weak incidental matches are
+      dropped HERE so ``ToolSearch.call`` falls to its miss branch instead of unlocking the
+      least-wrong top-N.
     """
     query_terms = list(dict.fromkeys(_tokenize(query)))
     if not query_terms or not documents or limit <= 0:
@@ -157,17 +182,23 @@ def rank_deferred_tools(query: str, documents: List[Dict[str, str]], limit: int)
     local_name_bonus = sum(idf.values())
 
     exact_query = _normalize_name(query)
+    total_idf = sum(idf.values())
     matches = []
     for x in indexed:
         length_norm = _K1 * (1.0 - _B + (_B * x['text_length']) / avg_length)
         score = 0.0
         covered = 0
+        matched_idf = 0.0   # IDF mass of the query terms THIS doc matched (BUG_0702 gate)
+        name_hit = False    # any matched term is in the doc's name terms (BUG_0702 gate)
         for term in query_terms:
             count = x['text_counts'].get(term, 0)
-            weight = ((_NAME_WEIGHT if term in x['name_terms'] else 0.0)
+            in_name = term in x['name_terms']
+            weight = ((_NAME_WEIGHT if in_name else 0.0)
                       + (count * (_K1 + 1.0)) / (count + length_norm))
             if weight > 0:
                 covered += 1
+                matched_idf += idf[term]
+                name_hit = name_hit or in_name
             score += idf[term] * weight
         if score == 0:
             continue
@@ -177,6 +208,12 @@ def rank_deferred_tools(query: str, documents: List[Dict[str, str]], limit: int)
         full_norm = _normalize_name(x['name'])
         local_norm = _normalize_name(x['name'].split(_NAME_SEP)[-1])
         exact = exact_query == full_norm or exact_query == local_norm
+        # Acceptance gate (BUG_0702): exact name, >=2 covered query concepts, or a name-locked
+        # term are always kept; a lone text-only term must carry a meaningful fraction of the
+        # query's IDF mass (see _IDF_COVERAGE_FLOOR for why this is relative-IDF, not df).
+        if not (exact or covered >= 2 or name_hit
+                or matched_idf >= _IDF_COVERAGE_FLOOR * total_idf):
+            continue
         matches.append({'name': x['name'], 'score': score, 'covered': covered, 'exact': exact})
 
     matches.sort(key=lambda m: (not m['exact'], -m['covered'], -m['score']))
@@ -326,6 +363,12 @@ class ToolSearch(BaseTool):
             _ts_name, _ts_type,
             disabled=_resolve_effective_disabled_tools(template, instance, _ts_pool))
 
+        # Precedence (BUG_0702, documented order): 1) non-empty ``names`` → exact names mode
+        # (query ignored); 2) blank query → catalog mode; 3) otherwise → BM25 search mode.
+        names = self._coerce_names(params)
+        if names:
+            return self._unlock_names(names, func_map, deferred_core, instance, _ts_pool)
+
         if not query.strip():
             # Catalog mode: read-only listing of ALL deferred tools. Do NOT touch
             # instance._discovered_mcp_tools (unlocks nothing); loaded stays [].
@@ -345,70 +388,160 @@ class ToolSearch(BaseTool):
         ranked = rank_deferred_tools(query, docs, limit)
 
         if ranked:
-            # Single-writer model: this dispatcher thread appends; the main loop (Seam A)
-            # reads only. Do NOT mutate/rebind the list here — append in place (F5).
-            if getattr(instance, '_discovered_mcp_tools', None) is None:
-                instance._discovered_mcp_tools = []
-            existing = set(instance._discovered_mcp_tools)
-            grew = False
-            for name in ranked:
-                if name not in existing:
-                    instance._discovered_mcp_tools.append(name)
-                    existing.add(name)
-                    grew = True
-            # Re-unlock: a name just loaded by this search must drop out of the unloaded tail,
-            # or the offer guard would keep suppressing it. Mutate in place (same append-in-place
-            # discipline as the discovered list above — never rebind); cheap + idempotent, and a
-            # no-op when the knob is off (the list stays empty).
-            _unl = getattr(instance, '_unloaded_mcp_tools', None)
-            if _unl:
-                _loaded = set(ranked)
-                _revived = [n for n in _unl if n in _loaded]
-                for name in _revived:
-                    _unl.remove(name)
-                # A re-unlock also grows the offered set (the name was suppressed, now offered
-                # again), so it counts as a toolset change for the seam below.
-                if _revived:
-                    grew = True
-            # Toolset-change seam: when the offered deferred set actually grew this turn, thaw
-            # conv[0] so the per-turn refresh MAY re-derive it and pick up any other stale content.
-            # This ONLY clears the freeze barrier — the single NOT-frozen branch in
-            # _refresh_system_prompt does the actual rebuild and _sync_turn_cache re-freezes at
-            # turn end. No-op when the unlock changed nothing (re-search of already-discovered
-            # tools with no re-unlock), so the freeze barrier survives a pointless search.
-            if grew:
-                instance.request_system_prompt_rebuild()
-            # Lazy connect (BUG_0310 follow-up, Q1 primary trigger): fire-and-forget pre-warm
-            # of the parked server(s) behind the tools just unlocked, on a background daemon
-            # thread, so THIS call never blocks on connect latency (tool_search itself runs in
-            # the dispatcher's generic branch, so an inline connect would also make it
-            # DMS-vulnerable). The dispatcher pre-flight is the correctness backstop; this is
-            # the latency-hiding path (the server is usually live by the time the agent calls).
-            try:
-                from agent_cascade import settings
-                if settings.MCP_LAZY_CONNECT:
-                    from agent_cascade.tools.mcp_manager import MCPManager
-                    if _ts_pool is not None:
-                        # Lazy-connect applies to MCP servers only — a deferred CORE tool
-                        # has no server to warm (BUG_0552).
-                        _mcp_ranked = [n for n in ranked if MCPManager.is_mcp_tool(n)]
-                        if _mcp_ranked:
-                            _mgr = MCPManager()
-                            _mgr.ensure_connected_async(
-                                [_mgr.server_for_tool(n) for n in _mcp_ranked], _ts_pool)
-            except Exception as e:  # noqa: BLE001 — must never break the search envelope
-                logger.debug('tool_search lazy-connect skipped: %s', e)
+            self._apply_unlock(instance, ranked, _ts_pool)
             message = (f'Unlocked {len(ranked)} deferred tool(s) — available on your NEXT call: '
                        f'{', '.join(ranked)}. Call them directly; you do not need to re-search to use them.')
-        else:
+            return self._format_result(ranked, message, matched=True)
+        # Search miss (BUG_0702): machine-identical either way — ``loaded: []`` +
+        # ``matched: False`` — the wording only differs humanly. ``docs`` empty means there
+        # was nothing to search (every candidate is an active discovery or non-deferred);
+        # docs present with ``ranked`` empty means nothing relevant survived scoring/gating.
+        if not docs:
             message = ('No deferred tools matched the query. '
-                       'Try a broader term or a different tool name.')
+                       'Try a broader term or pass exact `names`.')
+        else:
+            message = ('No relevant deferred tool found for that query. '
+                       'Try a broader term or pass exact `names`.')
+        return self._format_result([], message, matched=False)
 
-        return self._format_result(ranked, message)
+    @staticmethod
+    def _coerce_names(params: Dict[str, Any]) -> List[str]:
+        """Normalize the ``names`` param to a usable exact-name list (BUG_0702): keep only
+        non-empty ``str`` entries (stripped). A malformed, non-list, or fully-empty ``names``
+        returns ``[]`` so the call falls through to the normal query path."""
+        names = params.get('names')
+        if not isinstance(names, list):
+            return []
+        return [n.strip() for n in names if isinstance(n, str) and n.strip()]
+
+    def _unlock_names(self, names: List[str], func_map: Dict[str, Any],
+                      deferred_core: frozenset, instance: Any, pool: Any) -> str:
+        """Exact-names mode (BUG_0702): deterministic yes/no unlock of already-known tool
+        names — no BM25, exact resolution IS the filter. Each name is folded with
+        ``_normalize_name`` (the SAME separator fold the ranker uses, so ``dev-radius``
+        resolves a registered ``dev_radius``) against the deferred universe — the same
+        ``is_deferred_tool`` membership predicate as ``_catalog`` — so already-discovered
+        names resolve too and can be classified as already-active no-ops.
+
+        ``loaded`` is reported as the FOUND set (newly unlocked ∪ already-active), in
+        ``names`` order: stable for callers and idempotent under session re-derivation
+        (already-active names are already in ``_discovered_mcp_tools``, so replaying the
+        envelope changes nothing). All-missing → ``loaded: []`` + ``matched: False`` + no
+        unlock, matching the sentinel shape of a gated search miss."""
+        from agent_cascade.tools.tool_deferral import is_deferred_tool
+        discovered = list(getattr(instance, '_discovered_mcp_tools', None) or [])
+        unloaded = set(getattr(instance, '_unloaded_mcp_tools', None) or [])
+        active = set(discovered) - unloaded
+        # norm -> actual deferred name(s). Distinct names folding to one norm (e.g. 'a-b'
+        # vs 'a_b') keep ALL actuals so a request deterministically unlocks the whole
+        # equivalence class; ``server-tool`` naming makes real collisions vanishingly rare.
+        index: Dict[str, List[str]] = {}
+        for name in func_map:
+            if is_deferred_tool(name, deferred_core=deferred_core):
+                index.setdefault(_normalize_name(name), []).append(name)
+        found: List[str] = []
+        missing: List[str] = []
+        to_unlock: List[str] = []
+        seen = set()
+        for want in names:
+            actuals = index.get(_normalize_name(want)) or []
+            if not actuals:
+                missing.append(want)
+                continue
+            for actual in actuals:
+                if actual in seen:
+                    continue
+                seen.add(actual)
+                found.append(actual)
+                if actual not in active:
+                    to_unlock.append(actual)
+        # Already-active found names never reach _apply_unlock -> no append -> no ``grew``
+        # -> the prompt-freeze barrier survives a pointless names request (same invariant
+        # as the active-discovery exclusion in search mode).
+        self._apply_unlock(instance, to_unlock, pool)
+        if found:
+            message = (f'Resolved {len(found)} requested tool name(s): {', '.join(found)}'
+                       + (f' — {len(to_unlock)} newly unlocked, available on your NEXT call.'
+                          if to_unlock else ' — all already active (nothing to unlock).'))
+        else:
+            message = 'None of the requested names matched a deferred tool.'
+        if missing:
+            message += f' Missing: {', '.join(missing)}.'
+        return self._format_result(found, message, matched=bool(found), missing=missing)
+
+    def _apply_unlock(self, instance: Any, names: List[str], pool: Any) -> bool:
+        """The single unlock seam, shared by search mode and exact-names mode (BUG_0702 —
+        one path, no drift between two). Appends ``names`` to the instance's discovered tail,
+        pops re-unlocked names from the unloaded tail, thaws the toolset-change seam iff the
+        offered set actually grew, and best-effort lazy-connects the servers behind unlocked
+        MCP names. Returns True iff the offered set grew. Pure extraction from ``call`` —
+        every discipline comment below is load-bearing, kept verbatim.
+
+        ``names`` are candidate names (active discoveries already excluded by ``_candidate_docs``
+        in search mode); already-active names are not passed in names mode either, so the
+        empty-list short-circuit below never skips a required side effect.
+        """
+        if not names:
+            return False
+        # Single-writer model: this dispatcher thread appends; the main loop (Seam A)
+        # reads only. Do NOT mutate/rebind the list here — append in place (F5).
+        if getattr(instance, '_discovered_mcp_tools', None) is None:
+            instance._discovered_mcp_tools = []
+        existing = set(instance._discovered_mcp_tools)
+        grew = False
+        for name in names:
+            if name not in existing:
+                instance._discovered_mcp_tools.append(name)
+                existing.add(name)
+                grew = True
+        # Re-unlock: a name just loaded by this search must drop out of the unloaded tail,
+        # or the offer guard would keep suppressing it. Mutate in place (same append-in-place
+        # discipline as the discovered list above — never rebind); cheap + idempotent, and a
+        # no-op when the knob is off (the list stays empty).
+        _unl = getattr(instance, '_unloaded_mcp_tools', None)
+        if _unl:
+            _loaded = set(names)
+            _revived = [n for n in _unl if n in _loaded]
+            for name in _revived:
+                _unl.remove(name)
+            # A re-unlock also grows the offered set (the name was suppressed, now offered
+            # again), so it counts as a toolset change for the seam below.
+            if _revived:
+                grew = True
+        # Toolset-change seam: when the offered deferred set actually grew this turn, thaw
+        # conv[0] so the per-turn refresh MAY re-derive it and pick up any other stale content.
+        # This ONLY clears the freeze barrier — the single NOT-frozen branch in
+        # _refresh_system_prompt does the actual rebuild and _sync_turn_cache re-freezes at
+        # turn end. No-op when the unlock changed nothing (re-search of already-discovered
+        # tools with no re-unlock), so the freeze barrier survives a pointless search.
+        if grew:
+            instance.request_system_prompt_rebuild()
+        # Lazy connect (BUG_0310 follow-up, Q1 primary trigger): fire-and-forget pre-warm
+        # of the parked server(s) behind the tools just unlocked, on a background daemon
+        # thread, so THIS call never blocks on connect latency (tool_search itself runs in
+        # the dispatcher's generic branch, so an inline connect would also make it
+        # DMS-vulnerable). The dispatcher pre-flight is the correctness backstop; this is
+        # the latency-hiding path (the server is usually live by the time the agent calls).
+        try:
+            from agent_cascade import settings
+            if settings.MCP_LAZY_CONNECT:
+                from agent_cascade.tools.mcp_manager import MCPManager
+                if pool is not None:
+                    # Lazy-connect applies to MCP servers only — a deferred CORE tool
+                    # has no server to warm (BUG_0552).
+                    _mcp_names = [n for n in names if MCPManager.is_mcp_tool(n)]
+                    if _mcp_names:
+                        _mgr = MCPManager()
+                        _mgr.ensure_connected_async(
+                            [_mgr.server_for_tool(n) for n in _mcp_names], pool)
+        except Exception as e:  # noqa: BLE001 — must never break the search envelope
+            logger.debug('tool_search lazy-connect skipped: %s', e)
+        return grew
 
     def _format_result(self, loaded: List[str], message: str,
                        catalog: Optional[List[str]] = None, count: Optional[int] = None,
-                       truncated: Optional[bool] = None) -> str:
+                       truncated: Optional[bool] = None, matched: Optional[bool] = None,
+                       missing: Optional[List[str]] = None) -> str:
         """Human text plus the trailing JSON envelope line (the re-derivation parse target).
 
         ``loaded`` (DISCOVERED_KEY) is present in EVERY envelope — populated in search mode,
@@ -417,11 +550,19 @@ class ToolSearch(BaseTool):
         ``catalog is None`` means "catalog not requested" (search mode) and omits the keys;
         an empty catalog ``[]`` is a DISTINCT shape — requested, zero tools — and still emits
         them. Gate on identity (``is not None``), never truthiness, or ``[]`` would be dropped.
+        ``matched``/``missing`` (BUG_0702) follow the same identity discipline: search mode
+        emits ``matched`` (True on a hit, False on the relevance-gate/miss branch), names
+        mode emits both (``missing`` is always a list there — possibly empty), and catalog /
+        no-context modes pass neither, leaving their envelopes byte-identical to pre-BUG_0702.
         """
         inner = {DISCOVERED_KEY: loaded}
         if catalog is not None:
             inner[CATALOG_KEY] = catalog
             inner[COUNT_KEY] = count
             inner[TRUNCATED_KEY] = truncated
+        if matched is not None:
+            inner[MATCHED_KEY] = matched
+        if missing is not None:
+            inner[MISSING_KEY] = missing
         envelope = json.dumps({TOOL_SEARCH_ENVELOPE_KEY: inner}, ensure_ascii=False)
         return f'{message}\n{envelope}'
