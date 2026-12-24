@@ -72,6 +72,7 @@ def _make_manager(mode='keyword', router=None):
     mgr._matcher._field_index = {'x': 1}  # non-empty → skip lazy rebuild
     mgr._disabled_names = set()
     mgr._write_lock = threading.RLock()
+    mgr._matcher_index_invalid = False  # BUG_0699 flag; __new__ bypasses __init__
     mgr.pool = _FakePool(mode=mode, router=router)
     return mgr
 

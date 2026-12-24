@@ -47,7 +47,7 @@ from agent_cascade.settings import (AUTO_SKILL_AUTO_PROMOTE, AUTO_SKILL_MIN_TURN
                                     SKILLS_DISABLED, parse_skill_always_protected)
 
 from .cache_helper import compute_scan_signature
-from .matcher import SkillMatcher, _TOP_K
+from .matcher import SkillMatcher, _TOP_K, _TOKEN_RE, skill_frontmatter_text
 from .selector import ApiSelector
 from .parser import parse_frontmatter, parse_skill_file
 from .scoring import (CLASS_BAD, CLASS_PROTECTED, CLASS_UNPROVEN, CLASS_USEFUL, CLASS_USELESS,
@@ -385,6 +385,14 @@ class SkillManager:
     def __init__(self):
         self._skills_registry: Dict[str, Dict[str, Any]] = {}  # name -> parsed skill data
         self._matcher = SkillMatcher()
+        # BUG_0699: True when the LAST _rebuild_index failed. build_index's atomic
+        # swap keeps the previous index by design (BUG_0020 — never clear it), so a
+        # failed rebuild can leave the shared index describing names the live
+        # registry no longer contains (phantom skills). While this flag is set,
+        # _keyword_match routes to _registry_fallback_match (registry-derived
+        # scoring) instead of steering against stale data. Cleared by the next
+        # successful rebuild. Plain bool — atomic under the GIL, not lock-guarded.
+        self._matcher_index_invalid: bool = False
         self._write_lock = threading.RLock()
         self._cache_signature: Tuple = None
         self._cache_timestamp: float = 0.0
@@ -2012,12 +2020,127 @@ class SkillManager:
         try:
             metadata = self.get_all_metadata(include_active_only=False)
             self._matcher.build_index(metadata)
+            self._matcher_index_invalid = False  # healthy shared index again (BUG_0699)
         except Exception as e:
             # BUG_0020: a build failure is a data-integrity problem, not a transient
             # condition — it must be visible at WARNING (DEBUG is off in normal
             # operation). build_index itself is atomic + per-skill isolated, so this
             # catch is the last-resort backstop for unexpected failures.
-            logger.warning('[SKILLS] Failed to rebuild matcher index: %s', e)
+            # BUG_0699: mark the index invalid so matching degrades to the
+            # registry-derived fallback instead of silently scoring against a
+            # stale index (phantom skills). The previous index is deliberately
+            # NOT cleared — an empty index would collapse match() to zero
+            # results, the exact BUG_0020 regression this must not reproduce.
+            self._matcher_index_invalid = True
+            logger.warning('[SKILLS] Failed to rebuild matcher index; matcher_index marked '
+                           'invalid, matching falls back to registry-only scoring: %s', e)
+
+    def _registry_fallback_match(self, query: str, include_inactive: bool = False,
+                                 cap: Optional[int] = None,
+                                 with_stats: bool = False):
+        """Registry-derived scorer used while the shared matcher index is invalid (BUG_0699).
+
+        Called by :meth:`_keyword_match` / the two stats siblings when
+        ``_matcher_index_invalid`` is set, i.e. the shared SkillMatcher index may
+        describe names the live registry no longer contains. Guarantees:
+
+        - **(a) no phantoms:** candidates are built from the LIVE registry only —
+          a name absent from it can never be returned, so every downstream
+          consumer (scan_skills, AUTO-mode call_agent, the skill advisor, memory
+          hints) sees a registry-resolvable candidate without needing its own
+          guard (the BUG_0678 guard stays as defense-in-depth).
+        - **(b) no degrade-to-zero:** a non-empty registry still yields matches,
+          which is exactly why the stale index must not simply be cleared
+          (BUG_0020: ``match()`` returns [] on an empty index).
+
+        Candidates mirror what ``get_all_metadata(include_active_only=False)``
+        feeds a healthy rebuild (active registry entries + servable inactive
+        re-surface via ``_servable_index``), but are assembled directly from the
+        in-memory structures — ``get_all_metadata`` is deliberately NOT reused
+        because in the failure scenario it may itself be the failing source.
+        The post-filter (inactive drop) + cap contract is identical to the
+        healthy :meth:`_keyword_match` path.
+
+        Degradation ladder:
+          1. a throwaway :class:`SkillMatcher` built from these candidates —
+             reuses the proven G+C3 scorer byte-for-byte (no second scorer to
+             drift);
+          2. if even that build/match raises (total corruption of the registry
+             content), a plain token-overlap scan so any registry skill sharing a
+             query term still surfaces.
+
+        Args are as in :meth:`_keyword_match`; when ``with_stats`` is True the
+        return is ``(results, n_tokens, n_in_vocab)`` with the counts derived
+        from the SAME registry-derived index as the results, satisfying the
+        ``match_skills_with_stats`` contract under the invalid flag (the memory
+        hint's adaptive floor must never see stale shared-index counts).
+        """
+        candidates: List[Dict[str, Any]] = []
+        with self._write_lock:  # RLock: re-entrant when called under _keyword_match
+            present = set()
+            for name, data in self._skills_registry.items():
+                candidates.append({
+                    'name': data.get('name', name),
+                    'description': data.get('description', ''),
+                    'triggers': data.get('triggers', []),
+                })
+                present.add(str(data.get('name', name)).lower())
+            # Re-surface disabled-but-servable names exactly like get_all_metadata's
+            # default path does, so include_inactive=True keeps its healthy contract
+            # and IDF mass comes from the same corpus shape as a normal rebuild.
+            for nm in sorted({n.lower() for n in self._disabled_names}):
+                if nm in present:
+                    continue
+                hit = self._servable_index.get(nm)
+                if hit is None:
+                    continue
+                _path, parsed = hit
+                fm = parsed.get('frontmatter', {})
+                candidates.append({
+                    'name': nm,
+                    'description': fm.get('description', ''),
+                    'triggers': fm.get('triggers', []),
+                })
+
+        try:
+            local = SkillMatcher()
+            local.build_index(candidates)
+            # Same k semantics as the healthy path: uncapped when the caller
+            # asked for a cap (post-truncation below), else the scorer's top-10.
+            results, n_tokens, n_in_vocab = local.match_with_stats(
+                query, k=None if cap is not None else _TOP_K)
+        except Exception as e:
+            logger.warning('[SKILLS] Registry fallback scorer failed (%s); '
+                           'degrading to token-overlap scan', e)
+            tokens = set(_TOKEN_RE.findall((query or '').lower()))
+            n_tokens = len(tokens)
+            results = []
+            vocab = set()
+            for cand in candidates:
+                vocab.update(kw for kw in _TOKEN_RE.findall(skill_frontmatter_text(
+                    cand['name'], cand['description'], cand['triggers']).lower())
+                    if len(kw) >= 2)  # match _MIN_TOKEN_LEN so counts stay comparable
+            if tokens:
+                for cand in candidates:
+                    overlap = len(tokens.intersection(
+                        _TOKEN_RE.findall(skill_frontmatter_text(
+                            cand['name'], cand['description'],
+                            cand['triggers']).lower())))
+                    if overlap:
+                        results.append((cand['name'], overlap / len(tokens)))
+                results.sort(key=lambda x: (-x[1], x[0]))
+            n_in_vocab = sum(1 for kw in tokens if kw in vocab)
+
+        if not include_inactive:
+            # Same live _disabled_names post-filter as the healthy path, so the
+            # active-only contract holds byte-for-byte in semantics.
+            results = [(name, score) for name, score in results
+                       if name.lower() not in self._disabled_names]
+        if cap is not None and cap >= 0:
+            results = results[:cap]
+        if with_stats:
+            return results, n_tokens, n_in_vocab
+        return results
 
     # ── Tier 1 Queries (Metadata Only) ───────────────────────────────────────
 
@@ -2202,6 +2325,12 @@ class SkillManager:
         with self._write_lock:
             if not self._skills_registry and not self._matcher._field_index:
                 self._rebuild_index()
+            if self._matcher_index_invalid:
+                # BUG_0699: the last rebuild failed — the shared index may describe
+                # names the live registry no longer holds. Score against the
+                # registry directly (no phantoms, never empty while the registry
+                # can serve) instead of steering against stale data.
+                return self._registry_fallback_match(query, include_inactive, cap)
             # cap (advisor path) needs a ranking wider than the scorer's default top-10,
             # so ask for an uncapped ranking and truncate to `cap` after filtering.
             results = self._matcher.match(query, k=None if cap is not None else _TOP_K)
@@ -2222,6 +2351,14 @@ class SkillManager:
                                  cap: Optional[int] = None
                                  ) -> Tuple[List[Tuple[str, float]], int, int]:
         """Fast pure-keyword sibling of ``match_skills_with_stats`` (never hits ApiSelector)."""
+        if self._matcher_index_invalid:
+            # BUG_0699: results AND counts from the same registry-derived fallback
+            # (single scorer run) — the memory-hint adaptive floor must never read
+            # stale shared-index counts. (Flag read unlocked: if a concurrent
+            # successful rebuild flips it mid-call, results/counts stay
+            # registry-consistent — worst case is transient provenance, never a
+            # phantom.)
+            return self._registry_fallback_match(query, include_inactive, cap, with_stats=True)
         results = self._keyword_match(query, include_inactive=include_inactive, cap=cap)
         _, n_tokens, n_in_vocab = self._matcher.match_with_stats(query)
         return results, n_tokens, n_in_vocab
@@ -2248,7 +2385,17 @@ class SkillManager:
         and the caller silently fell back to ``match_skills`` with zero counts.
         """
         results = self.match_skills(query, include_inactive=include_inactive, cap=cap)
-        _, n_tokens, n_in_vocab = self._matcher.match_with_stats(query)
+        if self._matcher_index_invalid:
+            # BUG_0699: shared-index counts are stale (or the rebuild that
+            # produced them failed) — derive counts from the same registry the
+            # results were produced from. Results stay the match_skills
+            # contract's own (registry-safe: its keyword path also falls back).
+            # Unlocked flag read: a mid-call flip is transient provenance only,
+            # never a phantom (same as _keyword_match_with_stats).
+            _, n_tokens, n_in_vocab = self._registry_fallback_match(
+                query, include_inactive, cap, with_stats=True)
+        else:
+            _, n_tokens, n_in_vocab = self._matcher.match_with_stats(query)
         return results, n_tokens, n_in_vocab
 
     def get_all_metadata(self, include_active_only: bool = False) -> List[Dict[str, Any]]:
