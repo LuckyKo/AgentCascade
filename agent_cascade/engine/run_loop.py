@@ -45,6 +45,95 @@ class _RunAction(Enum):
     BREAK_LOOP = auto()
 
 
+def _inner_loop_endpoint_head(router, agent_type: str, inst_name: str) -> Optional[str]:
+    """Label the head of the instance's current endpoint chain as ``model@api_base``.
+
+    Moves no cursor and commits no endpoint state (the router briefly takes its internal
+    lock and may update its own log-dedup set), so calling this BEFORE
+    ``advance_instance_endpoint`` yields the endpoint that just produced the loop, and
+    calling it AFTER yields the one now selected for the next retry. Returns None on any
+    failure (empty or unresolvable chain config, router without the method) so the caller
+    can fall back to generic notice text — a surfacing helper must never break an LLM retry.
+
+    BUG_0698 (BUG_0664-F2): generalization of compression's ``_compressor_endpoint_head``,
+    parametrized by ``agent_type`` because the inner loop advances the AGENT's own cursor
+    (resolved from ``instance.agent_class``), not a helper's state key.
+    """
+    try:
+        cfg = router.get_endpoint_chain(agent_type, instance_name=inst_name)[0]
+        return (
+            f"{cfg.get('model', 'unknown')}@"
+            f"{cfg.get('api_base') or cfg.get('model_server', 'unknown')}")
+    except Exception as _head_exc:  # noqa: BLE001 — notice-only helper, never raise
+        logger.debug(
+            f"[INNER_LOOP] endpoint-chain head unresolved for '{inst_name}': {_head_exc}")
+        return None
+
+
+def _notify_inner_loop_endpoint_switch(pool, instance: 'AgentInstance',
+                                       from_ep: Optional[str], to_ep: Optional[str],
+                                       reason: str) -> None:
+    """BUG_0698 (BUG_0664-F2): surface an inner-loop cursor-advance endpoint switch to the agent.
+
+    BUG_0664's failover record sits on ``call_with_fallback``'s success path gated on a call
+    landing OFF the chain head, so it structurally never covers this path: advancing the cursor
+    places the new endpoint AT chain head, so the next retry lands at ``cfg_idx == 0``. A
+    strong-signal inner-loop detection (max-token / context-window / character-run) therefore
+    swapped the agent's serving endpoint/model mid-turn with no agent-facing signal at all — only
+    a console ``[INNER_LOOP]`` line that scrolls past.
+
+    Unlike the compressor switch (BUG_0697), this IS the agent's own call abandoning its assigned
+    endpoint, so — matching BUG_0664's canonical record shape — it:
+      * increments ``instance._endpoint_failover_count`` and records ``instance._last_endpoint_failover``
+        so ``system_info``'s "Endpoint Health" block reflects the switch; and
+      * INCLUDES ``ENDPOINT_FAILOVER_HEALTH_HINT`` (the block it points at does show this switch).
+    This is the deliberate own-call-vs-helper distinction the two sibling tickets converge on: the
+    compressor helper omits both because a helper rotating which model compresses is NOT the
+    supervised agent falling off head. The reason string carries the detection reason so the
+    recorded entry is self-documenting.
+
+    Pushes ONE notice onto the canonical ``_tool_warnings`` queue for the agent itself
+    (``instance.instance_name``), reusing the router's failover vocabulary verbatim.
+
+    Never raises. A chain-resolution failure (``from_ep``/``to_ep`` is None) degrades to generic
+    text and still emits; any other failure is logged at DEBUG and skipped — the caller's retry
+    loop and cursor advance must be unaffected either way. The caller must invoke this WITHOUT the
+    router lock held (``_queue_tool_warning`` takes ``inst._compression_lock``); the inner-loop
+    advance site holds no router lock, preserving the lock-ordering invariant.
+    """
+    try:
+        # Lazy import: reuse the single failover vocabulary verbatim and keep the module graph
+        # decoupled (same house pattern as router.py's own emit and the compressor helper).
+        from agent_cascade.api_router_pkg.router import (
+            ENDPOINT_FAILOVER_ACTIVE_LABEL, ENDPOINT_FAILOVER_FAILED_LABEL,
+            ENDPOINT_FAILOVER_HEALTH_HINT, ENDPOINT_FAILOVER_WARNING_PREFIX)
+
+        inst_name = instance.instance_name
+        _fo_ts = time.strftime('%Y-%m-%d %H:%M', time.localtime())
+        if from_ep and to_ep:
+            _fo_transition = f"{from_ep} -> {to_ep} : {reason} @ {_fo_ts}"
+            _fo_suffix = (
+                f"{ENDPOINT_FAILOVER_FAILED_LABEL} {from_ep} -> "
+                f"{ENDPOINT_FAILOVER_ACTIVE_LABEL} {to_ep}")
+        else:
+            # Chain resolution failed — still report the switch, just without endpoint names.
+            _fo_transition = f"advanced to the next endpoint : {reason} @ {_fo_ts}"
+            _fo_suffix = 'advanced to the next endpoint'
+        # Canonical record fields (BUG_0664 shape) so system_info reflects the switch.
+        _fo_count = getattr(instance, '_endpoint_failover_count', 0) + 1
+        instance._endpoint_failover_count = _fo_count
+        instance._last_endpoint_failover = _fo_transition
+        _fo_warning = (
+            f"{ENDPOINT_FAILOVER_WARNING_PREFIX} {_fo_suffix} : {reason} @ {_fo_ts} "
+            f"(failovers this run: {_fo_count}); {ENDPOINT_FAILOVER_HEALTH_HINT}")
+        from agent_cascade.operation_manager.path_security import _queue_tool_warning
+        _queue_tool_warning(pool, inst_name, _fo_warning)
+    except Exception as _ns_exc:  # noqa: BLE001 — surfacing must never affect the retry loop
+        logger.debug(
+            f"[INNER_LOOP] endpoint-switch notice skipped for "
+            f"'{getattr(instance, 'instance_name', '?')}': {_ns_exc}")
+
+
 class RunLoopMixin:
     """Main turn-loop orchestration and phase dispatch."""
 
@@ -1593,10 +1682,18 @@ class RunLoopMixin:
         # again because call_with_fallback builds a fresh chain each time.
         _reason = getattr(e, 'detection_reason', '')
         if isinstance(e, (MaxTokenExceeded, ContextWindowExceeded)) or _reason.startswith('character run'):
-            new_pos = self.pool.api_router.advance_instance_endpoint(inst_name)
+            _agent_type = getattr(instance, 'agent_class', '') or 'generalist'
+            _router = self.pool.api_router
+            _from_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name)  # BEFORE rotation
+            new_pos = _router.advance_instance_endpoint(inst_name)
             logger.warning(f"[INNER_LOOP] Endpoint cursor advanced for '{inst_name}' "
                            f"to position {new_pos} (detection: {_reason}). "
                            f"Next retry will use a different endpoint.")
+            _to_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name)  # AFTER rotation
+            # Surface the switch to the agent (never raises; no router lock held here). Reuses
+            # the telemetry reason (detection_reason or str(e)) so the notice is meaningful even
+            # when e carries no detection_reason (e.g. a bare MaxTokenExceeded).
+            _notify_inner_loop_endpoint_switch(self.pool, instance, _from_ep, _to_ep, _det_reason)
         else:
             logger.info(f"[INNER_LOOP] Detection triggered for '{inst_name}' "
                         f"(reason: {_reason}), but not strong enough to advance cursor. "
