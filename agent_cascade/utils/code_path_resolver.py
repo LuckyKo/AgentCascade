@@ -449,6 +449,82 @@ def build_path_resolution_notice(count: int) -> str:
     return f"[SYSTEM] {count} path(s) auto-resolved before execution. If this interfered with your intended code, please use fix_paths=false"
 
 
+# Branch-A (drive-shaped) fragment of ``windows_path_pattern`` above, reused ONLY
+# by ``build_upfront_fix_paths_notice`` to label which rewritten literals were
+# drive-shaped. It is never a fire condition (that is the resolver's own count).
+_DRIVE_LITERAL_RE = re.compile(r'[A-Za-z]:[\\/][^\r\n\'"]*')
+
+
+def build_upfront_fix_paths_notice(code: str, resolved_code: str, count: int) -> str:
+    r"""Build a PRE-execution notice when ``fix_paths`` is going to rewrite literals.
+
+    Mirrors ``build_path_resolution_notice`` but is meant to be emitted BEFORE the
+    run, as a tool-result preamble, so a path resolver / test harness whose
+    drive-shaped literal is silently rewritten sees the signal *before* it mistakes
+    the rewrite for a bug in its own code.
+
+    The fire condition is the rewrite predicate itself — ``count > 0`` — the same
+    value ``resolve_code_paths`` returns and ``build_path_resolution_notice``
+    consumes. It is deliberately NOT a standalone drive-shaped scan: such a scan
+    false-fires on unmapped drive siblings / comments / triple-quote lines (regex
+    hit, no rewrite) and misses branch B/C (rewritten, not drive-shaped).
+
+    Args:
+        code: The submitted source, before path resolution.
+        resolved_code: ``resolve_code_paths``'s output for ``code``. Compared
+            line-by-line to find the literals that actually changed.
+        count: ``resolve_code_paths``'s rewrite count (the fire condition).
+
+    Returns:
+        A one-line notice, or ``''`` when no rewrite will happen (``count <= 0``).
+        Only the ORIGINAL host literals are listed — never the resolved container
+        paths, which would self-trigger the BUG_0054 artifact check downstream.
+
+    Note:
+        The ``drive-shaped:`` list is a labeling aid, not a guarantee: on a single
+        line rewritten by branch B/C, a co-located *unmapped* drive literal on that
+        same line may be named. The count is always authoritative; only the label
+        can be approximate.
+
+    Examples:
+        >>> build_upfront_fix_paths_notice("x = 1 + 2", "x = 1 + 2", 0)
+        ''
+    """
+    if count <= 0:
+        return ''
+
+    # Collect the ORIGINAL host literals from the lines that actually changed.
+    # resolve_code_paths preserves line count (splits/joins on '\n' with no
+    # adds/removes), so zip() pairs each submitted line with its resolved twin.
+    drive_literals = []
+    for original, resolved in zip(code.split('\n'), resolved_code.split('\n')):
+        if original == resolved:
+            continue
+        for match in _DRIVE_LITERAL_RE.finditer(original):
+            literal = match.group(0)
+            if literal not in drive_literals:
+                drive_literals.append(literal)
+
+    if drive_literals:
+        head = drive_literals[:3]
+        tail = f' …+{len(drive_literals) - 3} more' if len(drive_literals) > 3 else ''
+        listed = ', '.join(head) + tail
+        return (
+            f'[fix_paths notice] {count} Windows path literal(s) in your submitted '
+            f'code will be auto-rewritten to container paths before execution '
+            f'(drive-shaped: {listed}). Set fix_paths=false if these literals are '
+            f'load-bearing (path resolvers / test harnesses).'
+        )
+
+    # Rewritten, but not one changed literal is drive-shaped (branch B/C
+    # separator-normalise only) — do not mislabel them as drive-shaped.
+    return (
+        f'[fix_paths notice] {count} path literal(s) in your submitted code will be '
+        f'auto-rewritten to container paths before execution. Set fix_paths=false if '
+        f'these literals are load-bearing.'
+    )
+
+
 # ============================================================================
 # EXPORTS
 # ============================================================================
@@ -456,6 +532,7 @@ def build_path_resolution_notice(count: int) -> str:
 __all__ = [
     'resolve_code_paths',
     'build_path_resolution_notice',
+    'build_upfront_fix_paths_notice',
     'set_active_mappings',
     'get_active_mappings',
 ]

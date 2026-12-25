@@ -46,7 +46,7 @@ from agent_cascade.prompts.dna import TOOL_METADATA
 from agent_cascade.tool_utils import truncate_with_spillover
 from agent_cascade.tools.base import BaseToolWithFileAccess, register_tool
 from agent_cascade.tools.schema_common import tool_params
-from agent_cascade.utils.code_path_resolver import build_path_resolution_notice, resolve_code_paths, set_active_mappings
+from agent_cascade.utils.code_path_resolver import build_path_resolution_notice, build_upfront_fix_paths_notice, resolve_code_paths, set_active_mappings
 from agent_cascade.utils.utils import (append_signal_handler, extract_code, has_chinese_chars, json_loads,
                                        print_traceback)
 
@@ -1384,6 +1384,15 @@ class CodeInterpreter(BaseToolWithFileAccess):
                 resolved_code = code
                 path_resolve_count = 0
 
+        # BUG_0718: up-front notice that a rewrite WILL happen, shown before the
+        # execution output. Keyed on path_resolve_count (the rewrite predicate) so
+        # it can never advertise a rewrite that did not occur. Built here — while
+        # resolved_code is still the raw resolver output — because the countdown-timer
+        # line below would misalign the line-by-line diff used to name the literals.
+        upfront_notice = build_upfront_fix_paths_notice(
+            code, resolved_code, path_resolve_count,
+        )
+
         if exec_timeout:
             resolved_code = f'_M6CountdownTimer.start({exec_timeout})\n{resolved_code}'
 
@@ -1570,6 +1579,9 @@ class CodeInterpreter(BaseToolWithFileAccess):
         path_notice = build_path_resolution_notice(path_resolve_count)
 
         if not result.strip():
+            if upfront_notice:
+                tail = f'\n\n{path_notice}' if path_notice else ''
+                return f'{upfront_notice}\nFinished execution.{tail}'
             if path_notice:
                 return f'Finished execution.\n\n{path_notice}'
             return 'Finished execution.'
@@ -1593,6 +1605,15 @@ class CodeInterpreter(BaseToolWithFileAccess):
         artifact_note = _check_fix_paths_artifact(result)
         if artifact_note:
             result = f'{result}{artifact_note}'
+
+        # BUG_0718: prepend the up-front rewrite notice so it appears BEFORE the
+        # execution output, and before truncation so it survives in the visible
+        # head (and the spill file). Placed after the artifact check above so that
+        # check scans exactly the string it always did; the post-run note is kept
+        # (both serve different moments — up-front = "about to happen", post-run =
+        # "what did happen").
+        if upfront_notice:
+            result = f'{upfront_notice}\n{result}'
 
         if char_limit != -1 and len(result) > char_limit:
             instance_name = kwargs.get('agent_instance_name', 'unknown')
