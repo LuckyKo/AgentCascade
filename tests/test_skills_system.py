@@ -2767,6 +2767,262 @@ class TestScanSkillsPreview:
         assert 'name: empty-body' in out
 
 
+def _scan_preview(manager, params):
+    """Drive ScanSkills.call against ``manager`` (mirrors TestScanSkillsPreview._scan)."""
+    from agent_cascade.tools.custom.scan_skills import ScanSkills
+    pool = SimpleNamespace(skill_manager=manager)
+    return ScanSkills(agent_pool=pool).call(params)
+
+
+def _candidate_and_global_corpus(tmp_path, name, global_body, global_version,
+                                 cand_body, cand_version):
+    """Write two same-named copies: a SYSTEM one under agents/global/skills and a
+    CANDIDATE one under agents/global/candidates. The candidate always wins the serving
+    race, so the global copy is a shadow. Returns (global_root, candidate_root)."""
+    agents = tmp_path / 'agents' / 'global'
+    global_root = agents / 'skills'
+    cand_root = agents / 'candidates'
+    _write_skill_file_custom_body(global_root, name, global_body, global_version, source='system')
+    _write_skill_file_custom_body(cand_root, name, cand_body, cand_version, source='user')
+    return global_root, cand_root
+
+
+class TestScanSkillsPreviewSources:
+    """scan_skills preview can report the live-served path and enumerate
+    shadow copies. Off by default (``sources`` omitted/false → byte-identical preview);
+    the differ predicate is the parser-normalised body hash, not the version string."""
+
+    def _scan(self, manager, params):
+        return _scan_preview(manager, params)
+
+    def test_sources_live_path_is_candidate_and_global_is_differing_shadow(
+            self, hermetic_skill_manager, tmp_path):
+        """A. Candidate wins serving; the lower-priority global copy is listed as a shadow
+        flagged DIFFERS, and the LIVE line points at the candidate file (absolute)."""
+        m = hermetic_skill_manager
+        name = 'shadowed'
+        g_root, c_root = _candidate_and_global_corpus(
+            tmp_path, name, 'GLOBAL BODY AAAA', '1.0.2', 'CANDIDATE BODY BBBB', '1.0.5')
+        m._cache_ttl = 0.0
+        m.discover([g_root, c_root])
+
+        out = self._scan(m, {'preview': name, 'sources': True})
+        assert '### Source & Shadow Copies' in out
+
+        # LIVE (served) line must carry the candidate's absolute SKILL.md path.
+        live_line = next(line for line in out.splitlines() if 'LIVE (served)' in line)
+        expected_live = str((c_root / name / 'SKILL.md').resolve())
+        assert expected_live in live_line, f'live path must be the candidate file:\n{live_line}'
+
+        # The global copy is reported as a shadow, with its tier and a DIFFERS verdict.
+        shadow_line = next((line for line in out.splitlines()
+                            if '[system]' in line), None)
+        assert shadow_line is not None, 'global copy must be listed with its [system] tier'
+        assert str((g_root / name / 'SKILL.md').resolve()) in shadow_line
+        assert 'DIFFERS' in shadow_line
+
+        # The bug-prevention payoff: exactly one differing shadow triggers a WARNING.
+        assert 'WARNING: 1 shadow copy differs' in out
+        assert 'Edit the LIVE path' in out
+
+    def test_sources_no_shadow_reports_none_and_no_warning(
+            self, hermetic_skill_manager, tmp_path):
+        """B. A single copy with sources=True → 'Shadows: none', and NO WARNING."""
+        m = hermetic_skill_manager
+        root = tmp_path / 'skills'
+        _write_skill_file_custom_body(root, 'solo', 'SOLO BODY', '1.0.0')
+        m._cache_ttl = 0.0
+        m.discover([root])
+
+        out = self._scan(m, {'preview': 'solo', 'sources': True})
+        assert '### Source & Shadow Copies' in out
+        assert 'Shadows: none (1 total copy of this skill on disk).' in out
+        assert 'WARNING' not in out
+        assert 'DIFFERS' not in out
+
+    def test_sources_off_is_byte_identical_and_discriminating(
+            self, hermetic_skill_manager, tmp_path):
+        """C. The additive-only guarantee: on a corpus where sources=True clearly changes
+        the bytes, both `sources` omitted and `sources=False` must return the exact
+        original preview — byte-identical to each other and a strict prefix of the
+        sources=True output (so the footer is purely appended, never perturbing the base)."""
+        m = hermetic_skill_manager
+        name = 'shadowed'
+        g_root, c_root = _candidate_and_global_corpus(
+            tmp_path, name, 'GLOBAL BODY AAAA', '1.0.2', 'CANDIDATE BODY BBBB', '1.0.5')
+        m._cache_ttl = 0.0
+        m.discover([g_root, c_root])
+
+        on_out = self._scan(m, {'preview': name, 'sources': True})
+        off_out = self._scan(m, {'preview': name})                 # omitted
+        off_false = self._scan(m, {'preview': name, 'sources': False})  # explicit false
+
+        # Omitted and explicit-False are identical.
+        assert off_out == off_false
+        # The report is entirely absent when off.
+        assert '### Source & Shadow Copies' not in off_out
+        assert 'WARNING' not in off_out
+        # Discriminating inertness proof: the base preview is byte-identical (OFF is a strict
+        # prefix of ON), and ON only appends — if the footer leaked when off, the 'not in'
+        # assert fails; if the base diverged, the startswith assert fails.
+        assert on_out.startswith(off_out), 'OFF output must be a byte-identical prefix of ON'
+        assert on_out != off_out, 'ON must differ from OFF (the footer is real, not a no-op)'
+
+    def test_same_version_different_body_still_flags_differs(
+            self, hermetic_skill_manager, tmp_path):
+        """D. Locks D-DIFFER: two copies with the SAME version but different bodies must
+        still be flagged DIFFERS (a version string alone must not hide a real content gap)."""
+        m = hermetic_skill_manager
+        name = 'liever'
+        g_root, c_root = _candidate_and_global_corpus(
+            tmp_path, name, 'GLOBAL BODY AAAA', '1.0.2', 'CANDIDATE BODY BBBB', '1.0.2')
+        m._cache_ttl = 0.0
+        m.discover([g_root, c_root])
+
+        out = self._scan(m, {'preview': name, 'sources': True})
+        shadow_line = next((line for line in out.splitlines() if '[system]' in line), None)
+        assert shadow_line is not None
+        # Same version on both sides, yet the verdict is DIFFERS — driven by body hash.
+        assert 'v1.0.2 vs live v1.0.2' in shadow_line
+        assert 'DIFFERS' in shadow_line
+        assert 'WARNING: 1 shadow copy differs' in out
+
+    def test_same_body_different_version_reports_identical_body(
+            self, hermetic_skill_manager, tmp_path):
+        """D-inverse. Same body (equal hash) but different version → the verdict is
+        'identical body' (no WARNING): content identity, not version, is what matters."""
+        m = hermetic_skill_manager
+        name = 'eqbody'
+        g_root, c_root = _candidate_and_global_corpus(
+            tmp_path, name, 'SHARED IDENTICAL BODY', '1.0.0', 'SHARED IDENTICAL BODY', '9.9.9')
+        m._cache_ttl = 0.0
+        m.discover([g_root, c_root])
+
+        out = self._scan(m, {'preview': name, 'sources': True})
+        shadow_line = next((line for line in out.splitlines() if '[system]' in line), None)
+        assert shadow_line is not None
+        assert 'identical body' in shadow_line
+        assert 'DIFFERS' not in out
+        assert 'WARNING' not in out
+
+    def test_schema_exposes_sources_param(self):
+        """E. The live tool schema (class .parameters → .function) exposes `sources` as a
+        boolean defaulting to false, mirroring the `preview` schema-exposure guard. The
+        dna.py TOOL_METADATA match is enforced by TestToolMetadataSingleSourceOfTruth."""
+        from agent_cascade.tools.custom.scan_skills import ScanSkills
+        props = ScanSkills.parameters['properties']
+        assert 'sources' in props, 'the `sources` param must be visible to the LLM'
+        assert props['sources']['type'] == 'boolean'
+        assert props['sources'].get('default') is False
+        fn = ScanSkills(agent_pool=None).function
+        assert 'sources' in fn['parameters']['properties']
+
+    def test_sources_works_on_single_word_query_preview_path(
+            self, hermetic_skill_manager, tmp_path):
+        """F. sources threads through the SINGLE-WORD-QUERY preview short-circuit too, not
+        just the explicit `preview` param (scan_skills.py single-word branch)."""
+        m = hermetic_skill_manager
+        name = 'shadowed'
+        g_root, c_root = _candidate_and_global_corpus(
+            tmp_path, name, 'GLOBAL BODY AAAA', '1.0.2', 'CANDIDATE BODY BBBB', '1.0.5')
+        m._cache_ttl = 0.0
+        m.discover([g_root, c_root])
+
+        # No `preview` key at all — the query token alone must trigger preview + the report.
+        out = self._scan(m, {'query': name, 'sources': True})
+        assert out.startswith('## Skill Preview: shadowed')
+        assert '### Source & Shadow Copies' in out
+        assert 'DIFFERS' in out
+
+    def test_all_skill_paths_superset_and_zero_extra_parse(self, tmp_path):
+        """G. Index memory + zero extra I/O: the multi-index keeps every on-disk copy
+        (a superset of the first-wins _servable_index, incl. a disabled copy), discover()
+        parses each file exactly once (the index is a byproduct), and get_skill_copies does
+        not re-parse (it reads the cached parsed dicts)."""
+        import agent_cascade.skills.manager as mgr_mod
+
+        agents = tmp_path / 'agents' / 'global'
+        glob_root = agents / 'skills'
+        cand_root = agents / 'candidates'
+        # 'shadowed': two copies (candidate wins serving). 'gone': a single DISABLED copy
+        # that must still be indexed (it is servable, just not served).
+        _write_skill_file_custom_body(glob_root, 'shadowed', 'GLOBAL BODY', '1.0.2', source='system')
+        _write_skill_file_custom_body(cand_root, 'shadowed', 'CANDIDATE BODY', '1.0.5', source='user')
+        _write_skill_file_custom_body(glob_root, 'gone', 'GONE DISABLED BODY', '1.0.0', source='system')
+        n_files = 3
+
+        m = make_hermetic_skill_manager(tmp_path)
+        m._disabled_names = {'gone'}
+
+        real_parse = mgr_mod.parse_skill_file
+        counter = {'n': 0}
+
+        def counting_parse(path):
+            counter['n'] += 1
+            return real_parse(path)
+
+        m._cache_ttl = 0.0
+        with patch.object(mgr_mod, 'parse_skill_file', counting_parse):
+            m.discover([glob_root, cand_root])
+            n_discover = counter['n']
+            assert n_discover == n_files, (
+                f'discover() must parse each file exactly once (multi-index is a byproduct): '
+                f'{n_discover} != {n_files}')
+            copies = m.get_skill_copies('shadowed')
+            n_after_copies = counter['n']
+
+        # get_skill_copies reads cached parsed dicts — zero new parse calls.
+        assert n_after_copies == n_discover, 'get_skill_copies must not re-parse (zero extra I/O)'
+
+        # Superset: the multi-index keeps BOTH copies of 'shadowed'; _servable_index keeps one.
+        assert len(m._all_skill_paths.get('shadowed', [])) == 2
+        assert m._servable_index.get('shadowed') is not None
+        # A disabled copy is still indexed (servable, just not served).
+        assert len(m._all_skill_paths.get('gone', [])) == 1
+        # Exactly one copy of the shadowed name is flagged live (resolved against the registry).
+        assert sum(1 for c in copies if c['is_live']) == 1
+
+    def test_sources_caps_rendered_shadows_but_warns_across_all(
+            self, hermetic_skill_manager, tmp_path):
+        """When a name is shadowed more than _SHADOW_REPORT_MAX times, only that many
+        copy lines render, but the WARNING still counts every differing shadow. The list
+        is keyed by the shared frontmatter name, not the directory names."""
+        m = hermetic_skill_manager
+        agents = tmp_path / 'agents' / 'global'
+        g_root = agents / 'skills'
+        c_root = agents / 'candidates'
+        # Live copy = candidate (highest priority).
+        _write_skill_file_custom_body(c_root, 'caps', 'CANDIDATE BODY LIVE', '9.0.0', source='user')
+        # 12 same-named system copies in DISTINCT directories, each with a distinct body.
+        n_shadows = 12
+        for i in range(n_shadows):
+            d = g_root / f'sys{i:02d}'
+            d.mkdir(parents=True, exist_ok=True)
+            (d / 'SKILL.md').write_text(
+                '---\n'
+                'name: caps\n'
+                f'description: caps shadow copy {i}\n'
+                'version: "1.0.0"\n'
+                'source: system\n'
+                'triggers:\n  - test\n'
+                f'---\nSYSTEM BODY {i}\n',
+                encoding='utf-8')
+        m._cache_ttl = 0.0
+        m.discover([g_root, c_root])
+
+        out = self._scan(m, {'preview': 'caps', 'sources': True})
+        from agent_cascade.tools.custom.scan_skills import ScanSkills
+        cap = ScanSkills._SHADOW_REPORT_MAX
+
+        assert 'Shadow copies (12):' in out
+        # Only `cap` shadow lines actually render (all differing → each carries the verdict).
+        assert out.count(' — DIFFERS') == cap
+        # The remainder is summarized with the correct plural ("copies" for 2 hidden).
+        assert f'plus {n_shadows - cap} more shadow copies' in out
+        # The WARNING counts EVERY differing shadow, not just the rendered slice.
+        assert f'WARNING: {n_shadows} shadow copies differ' in out
+
+
 # ===========================================================================
 # 9. Skill Invalidation Phase 2 — adaptive count-cap rebalance pass
 # ===========================================================================

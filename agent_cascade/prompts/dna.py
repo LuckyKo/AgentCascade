@@ -1475,7 +1475,10 @@ TOOL_METADATA = {
                 'inactive skills are included and marked with an " (inactive)" suffix.',
             'preview':
                 'Skill name to preview: returns the full raw SKILL.md text in a code block. Overrides '
-                'query/listing.'
+                'query/listing.',
+            'sources':
+                'If true, append a live-served-path + shadow-copy report to a preview. Default false '
+                '(preview unchanged).'
         }
     },
     'propose_skill': {

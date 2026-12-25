@@ -25,6 +25,18 @@ logger = _AppLoggerProxy()
 SKILL_SCAN_MAX_RESULTS = 10
 
 
+def _abs_skill_path(path) -> str:
+    """Absolute path string for a SKILL.md, for stable display and identity comparison.
+
+    Falls back to ``str(path)`` when the filesystem rejects ``resolve()`` (e.g. a broken
+    symlink), so an opt-in diagnostic can never raise while formatting a copy's path.
+    """
+    try:
+        return str(Path(path).resolve())
+    except (OSError, ValueError):
+        return str(Path(path))
+
+
 def _format_chars(chars: int) -> str:
     """Format a character count as a rounded '~N.Nk chars' display string."""
     return f"~{chars // 1000}.{'0' if chars % 1000 < 500 else '5'}k chars"
@@ -51,6 +63,11 @@ class ScanSkills(BaseTool):
                 'type': 'string',
                 'description': TOOL_METADATA['scan_skills']['parameters']['preview'],
             },
+            'sources': {
+                'type': 'boolean',
+                'default': False,
+                'description': TOOL_METADATA['scan_skills']['parameters']['sources'],
+            },
         },
         required=[],
     )
@@ -73,6 +90,7 @@ class ScanSkills(BaseTool):
         query = parsed.get('query', '')
         active_only = parsed.get('active', False)
         preview_name = parsed.get('preview', '')
+        sources = parsed.get('sources', False)
 
         # Get SkillManager from pool
         skill_manager = getattr(self.agent_pool, 'skill_manager', None)
@@ -89,13 +107,13 @@ class ScanSkills(BaseTool):
         #      catches the natural "agent types the skill name" case without ever touching
         #      multi-word queries (those still go to the matcher below).
         if isinstance(preview_name, str) and preview_name.strip():
-            return self._preview_skill(skill_manager, preview_name.strip())
+            return self._preview_skill(skill_manager, preview_name.strip(), sources=sources)
         # Single-word query that exactly matches a registered name (case-insensitive).
         # get_skill_names() returns exact-case keys, so compare against their lowercase set.
         if not preview_name:
             q = query.strip()
             if q and ' ' not in q and q.lower() in {n.lower() for n in skill_manager.get_skill_names()}:
-                return self._preview_skill(skill_manager, q)
+                return self._preview_skill(skill_manager, q, sources=sources)
 
         # Data path: the DEFAULT listing includes disabled/inactive skills (each marked " (inactive)"
         # below); active=True restricts to the active registry only. In production disabled skills are
@@ -194,7 +212,7 @@ class ScanSkills(BaseTool):
             lines.append(f"(showing top {SKILL_SCAN_MAX_RESULTS} of {total_matches} matches)")
         return '\n'.join(lines)
 
-    def _preview_skill(self, skill_manager, name: str) -> str:
+    def _preview_skill(self, skill_manager, name: str, sources: bool = False) -> str:
         """Return the full raw SKILL.md text for ``name`` in a fenced code block.
 
         Preview is a READ-ONLY anchor for editing an existing skill: it returns the
@@ -284,5 +302,77 @@ class ScanSkills(BaseTool):
             parts.append(source)
         parts.append(f'{byte_count}/{size_cap} bytes')
         meta = f" ({', '.join(parts)})"
-        return (f"## Skill Preview: {display_name}{meta}\n\n"
-                f"{fence}markdown\n{content}\n{fence}")
+        result = (f"## Skill Preview: {display_name}{meta}\n\n"
+                  f"{fence}markdown\n{content}\n{fence}")
+        # Optional live-served-path + shadow-copy report. Appended AFTER the closing
+        # fence so the existing preview contract (startswith / first-line / fence-widening) is
+        # untouched, and only when explicitly requested so the sources=False path returns the
+        # exact string the original code produced (pinned by the OFF-unchanged regression test).
+        if sources:
+            result += self._source_report(skill_manager, display_name, file_path, content, version)
+        return result
+
+    # Upper bound on rendered shadow-copy lines. A name shadowed dozens of times
+    # still reports accurate totals + a WARNING across ALL copies, but renders only the top N
+    # paths so this opt-in diagnostic cannot blow up the agent's context.
+    _SHADOW_REPORT_MAX = 10
+
+    def _source_report(self, skill_manager, display_name: str, file_path: str,
+                       content: str, version) -> str:
+        """Build the source + shadow-copy block appended to a preview.
+
+        Enumerates every on-disk copy of the served skill (via ``SkillManager.
+        get_skill_copies``) and flags how each differs from the live-served copy. The
+        differ predicate is the parser-normalised body hash (D-DIFFER): equal hashes serve
+        byte-identical instructions, so a *body* difference — not a version string — is what
+        actually misleads a reader claiming "this skill contains X". Version is shown
+        alongside purely as a secondary, human-readable hint.
+
+        ``content`` is the raw file text the preview already read; hashing its
+        parser-normalised body keeps the LIVE hash comparable to the shadow hashes
+        ``get_skill_copies`` computes the same way (``parse_frontmatter(content)[1]`` ==
+        ``parse_skill_file(path)['body']``).
+        """
+        import hashlib
+
+        from agent_cascade.skills.parser import parse_frontmatter
+
+        live_hash = hashlib.sha256((parse_frontmatter(content)[1] or '').encode('utf-8')).hexdigest()[:10]
+        live_version = version or '?'
+        live_abs = _abs_skill_path(file_path)
+
+        copies = skill_manager.get_skill_copies(display_name)
+        # Shadows = every copy that is NOT the live-served file. Excluded by the registry-
+        # winner is_live flag AND by resolved-path equality, so the served file is never
+        # listed as its own shadow even when the registry's path string and the on-disk
+        # index entry differ only in path normalisation.
+        shadows = [c for c in copies
+                   if not (c['is_live'] or _abs_skill_path(c['path']) == live_abs)]
+
+        lines = ['', '### Source & Shadow Copies',
+                 f'- LIVE (served): `{live_abs}` (v{live_version}, body {live_hash})']
+
+        if not shadows:
+            total = len(copies)
+            unit = 'copy' if total == 1 else 'copies'
+            lines.append(f'- Shadows: none ({total} total {unit} of this skill on disk).')
+        else:
+            differs_total = sum(1 for c in shadows if c['body_hash'] != live_hash)
+            lines.append(f'- Shadow copies ({len(shadows)}):')
+            for c in sorted(shadows, key=lambda c: c['path'])[:self._SHADOW_REPORT_MAX]:
+                if c['body_hash'] == live_hash:
+                    lines.append(f"  - `{_abs_skill_path(c['path'])}` [{c['tier']}] — identical body "
+                                 f"(v{c['version'] or '?'}, body {c['body_hash']})")
+                else:
+                    lines.append(f"  - `{_abs_skill_path(c['path'])}` [{c['tier']}] — DIFFERS "
+                                 f"(v{c['version'] or '?'} vs live v{live_version}, body {c['body_hash']})")
+            hidden = len(shadows) - self._SHADOW_REPORT_MAX
+            if hidden > 0:
+                suffix = 'y' if hidden == 1 else 'ies'
+                lines.append(f'  - ... plus {hidden} more shadow cop{suffix} (not listed).')
+            if differs_total >= 1:
+                noun = 'copy differs' if differs_total == 1 else 'copies differ'
+                lines.append(f'- WARNING: {differs_total} shadow {noun} in body from the live-served copy.')
+                lines.append('  Edit the LIVE path; edits to shadows are never served.')
+
+        return '\n' + '\n'.join(lines)

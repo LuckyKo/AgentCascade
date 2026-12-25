@@ -10,6 +10,7 @@ Handles:
 
 import copy as _copy
 import datetime
+import hashlib
 import json as _json
 import os as _os
 import sys as _sys
@@ -153,6 +154,16 @@ _PRIORITY_USER = 3  # User-defined skills (workspace/skills/)
 _PRIORITY_CANDIDATE = 4  # Upgrade candidates (agents/global/candidates/) — strictly highest;
 # a candidate ALWAYS wins the serving race while it exists, until the rating-based
 # decision gate promotes or discards it.
+
+# Human-readable tier labels keyed by the priority constants above. Used only by
+# get_skill_copies() to annotate shadow-report lines; never consulted by
+# the registration/serving path, so it cannot affect winner selection.
+_TIER_LABELS = {
+    _PRIORITY_SYSTEM: 'system',
+    _PRIORITY_AGENT: 'agent',
+    _PRIORITY_USER: 'user',
+    _PRIORITY_CANDIDATE: 'candidate',
+}
 
 # Candidate storage: stable name-keyed dirs under agents/global/candidates/<name>/SKILL.md.
 _CANDIDATES_DIR = Path('agents/global/candidates')
@@ -404,6 +415,13 @@ class SkillManager:
         # It is a derived cache: NOT reset by invalidate_cache() (a status flip alone leaves it
         # valid); discover() rebuilds it whenever the scan signature changes. See discover().
         self._servable_index: Dict[str, Tuple[Path, dict]] = {}  # lower_name -> (SKILL.md Path, parsed)
+        # EVERY on-disk copy per lowercased name (both frontmatter name and directory
+        # name, mirroring the _servable_index keys), including shadowed lower-priority copies
+        # that the registry and _servable_index each collapse to one winner. Built as a byproduct
+        # of the same discover() parse loop as _servable_index (reuses the already-parsed dict;
+        # zero extra I/O). Derived cache: NOT reset by invalidate_cache(); discover() rebuilds it
+        # whenever the scan signature changes. Read only by get_skill_copies().
+        self._all_skill_paths: Dict[str, List[Tuple[Path, dict]]] = {}
 
         # Metrics infrastructure (batched activation tracking)
         self._metrics_file = Path(_os.getenv('AGENT_CASCADE_SKILLS_METRICS_FILE')
@@ -738,6 +756,62 @@ class SkillManager:
             return None
         hit = self._servable_index.get(str(name).lower())
         return hit[0] if hit else None
+
+    def get_skill_copies(self, name: str) -> List[dict]:
+        """Every on-disk copy of ``name`` found by the last ``discover()`` pass.
+
+        Used by scan_skills' live-path/shadow report. The registry and
+        ``_servable_index`` each retain only ONE copy per name (the priority winner and
+        the first-wins pick respectively), so a lower-priority "shadow" file that shadows
+        the live-served copy is invisible to both. This reads the ``_all_skill_paths``
+        multi-index — which keeps every copy, including shadowed/disabled ones — and flags
+        which entry is actually served.
+
+        Returns a list of dicts, each with:
+          ``path``      — ``str`` path to that copy's SKILL.md.
+          ``version``   — normalized frontmatter version (``''`` when absent).
+          ``tier``      — 'candidate' | 'agent' | 'user' | 'system', derived from the
+                          copy's scan root via :func:`_priority_for_root`.
+          ``body_hash`` — sha256 (first 10 hex chars) of the parser-normalised ``body``.
+                          This is the D-DIFFER predicate: two copies with equal hashes
+                          serve byte-identical instructions, so a hash difference means the
+                          served content genuinely differs (a version string can lie).
+          ``is_live``   — True for the copy the registry actually serves, resolved against
+                          the registry winner (NOT the first-wins servable index, whose pick
+                          can differ); False otherwise.
+
+        Zero extra I/O: reads only the already-built multi-index; each ``parsed`` dict was
+        produced during discovery, so the body hash is computed from cached data. Returns
+        an empty list when the name has no on-disk copy (or discovery has not run).
+        """
+        lower = str(name).lower()
+        # Shared-state reads (multi-index + registry winner) under _write_lock so they are
+        # atomic against a concurrent discover() swap; hashing runs outside the lock on the
+        # snapshot taken here (the multi-index entry itself is stable once swapped in).
+        with self._write_lock:
+            snapshot = list(self._all_skill_paths.get(lower, []))
+            winner = self._skills_registry.get(name)
+            if winner is None:  # case-insensitive fallback, mirroring _preview_skill
+                for entry in self._skills_registry.values():
+                    if str(entry.get('name', '')).lower() == lower:
+                        winner = entry
+                        break
+            live_path = str(winner['file_path']) if winner else None
+
+        copies = []
+        for skill_file, parsed in snapshot:
+            # Tier from the copy's root: in discover() skill_file == <root>/<dir>/SKILL.md,
+            # so skill_file.parent.parent == root and reproduces that pass's root_priority.
+            tier = _TIER_LABELS.get(_priority_for_root(skill_file.parent.parent), 'system')
+            body_hash = hashlib.sha256((parsed.get('body') or '').encode('utf-8')).hexdigest()[:10]
+            copies.append({
+                'path': str(skill_file),
+                'version': parsed.get('version', ''),
+                'tier': tier,
+                'body_hash': body_hash,
+                'is_live': bool(live_path) and str(skill_file) == live_path,
+            })
+        return copies
 
     def _migrate_metrics_to_v13(self) -> None:
         """One-time port of the metrics store from schema 1.2 to 1.3 (idempotent).
@@ -1839,6 +1913,11 @@ class SkillManager:
         # locally and swapped in atomically after the loop so a mid-loop failure leaves the
         # previous index intact (same discipline as the registry swap in Phase 2).
         servable_index: Dict[str, Tuple[Path, dict]] = {}
+        # Parallel multi-index of EVERY copy (not just the first-wins servable pick),
+        # appended in the same loop below and swapped in atomically with _servable_index so a
+        # mid-loop failure leaves the previous multi-index intact. Additive: only get_skill_copies
+        # reads it; the serving path is untouched.
+        all_skill_paths: Dict[str, List[Tuple[Path, dict]]] = {}
 
         for root in skill_paths:
             if not root.exists():
@@ -1875,6 +1954,21 @@ class SkillManager:
                         servable_index.setdefault(fm_name.lower(), (skill_file, parsed))
                     servable_index.setdefault(skill_dir.name.lower(), (skill_file, parsed))
 
+                    # Record EVERY on-disk copy under each key it resolves to. The
+                    # setdefault calls above keep only the first-wins copy; this retains the
+                    # shadowed lower-priority copies too, so get_skill_copies can report what
+                    # the registry collapsed away. Keys and their empty-name guard mirror the
+                    # servable_index above (dir name always, frontmatter name only when
+                    # non-empty), and are de-duplicated so a file whose frontmatter name
+                    # equals its directory name is never listed twice under the same key.
+                    # Reuses this iteration's `parsed` dict by reference — no re-parse, no
+                    # extra disk I/O (this is what the parse-call-count guard pins).
+                    copy_keys = [skill_dir.name.lower()]
+                    if fm_name and fm_name.lower() != skill_dir.name.lower():
+                        copy_keys.append(fm_name.lower())
+                    for _copy_key in copy_keys:
+                        all_skill_paths.setdefault(_copy_key, []).append((skill_file, parsed))
+
                     if name.lower() in self._disabled_names:
                         # logger.debug("[SKILLS] Skill '%s' is disabled, skipping", name)
                         skipped_count += 1
@@ -1896,6 +1990,8 @@ class SkillManager:
         # from this index + the live _disabled_names at call time, so it stays correct across
         # status flips without needing its own snapshot.
         self._servable_index = servable_index
+        # Swap in the parallel multi-index with the same atomicity discipline.
+        self._all_skill_paths = all_skill_paths
 
         # Phase 2: Clear stale registry + register + rebuild atomically under lock.
         # NOTE (BUG_0020): do NOT clear the matcher index here — _rebuild_index ->
