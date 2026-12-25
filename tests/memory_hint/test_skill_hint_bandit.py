@@ -17,6 +17,7 @@ Bandit math (per candidate, O(1), over the ≤10 post-gate candidates):
 In-memory fire-rate controller drifts θ_min to hold TARGET_FIRE, bounded to [0, θ_max].
 """
 
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -577,3 +578,68 @@ def test_bandit_controller_knob_defaults_off_and_env_backed(monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.SKILL_BANDIT_CONTROLLER == 1, 'SKILL_BANDIT_CONTROLLER must honour the env var'
+
+
+# ── (h) Positive observability: "skill-bandit active" line (BUG_0712) ────────────
+
+def _active_lines(caplog):
+    return [r for r in caplog.records if 'skill-bandit active' in r.getMessage()]
+
+
+def test_bandit_active_log_fires_at_weight_above_zero(tmp_path, monkeypatch, caplog):
+    """Weight > 0.0 must emit exactly one positive 'skill-bandit active' line carrying the
+    resolved weight, mode and theta_min bar — the only positive bandit-ON signal."""
+    _bandit_on(monkeypatch, weight=0.5)
+    monkeypatch.setattr(manager_mod, 'SKILL_BANDIT_CONTROLLER', False)
+    sm = _StubSkillManager(
+        matches=[('a', 0.55), ('b', 0.45)],
+        metrics={'a': {'agent_selected_loads': 10, 'hints': 10},
+                 'b': {'agent_selected_loads': 0, 'hints': 20}},
+    )
+    mgr, inst = _make_mgr(tmp_path, sm)
+    _neutralize_gates(mgr, monkeypatch)
+    _determinize_sampler(mgr)
+    with caplog.at_level(logging.INFO, logger='agent_cascade_logger'):
+        out = mgr._match_skills_for_hint(_job(), _settings(), inst)
+    assert out, 'bandit-on drive must still return hints'
+    lines = _active_lines(caplog)
+    assert len(lines) == 1, f'expected exactly one bandit-active line, got {lines}'
+    msg = lines[0].getMessage()
+    assert 'weight=0.500' in msg, msg
+    assert 'mode=rank-only' in msg, msg
+    assert 'theta_min=0.0000' in msg, msg
+    assert lines[0].levelno == logging.INFO
+
+
+def test_bandit_active_log_mode_controller_when_toggle_on(tmp_path, monkeypatch, caplog):
+    """With SKILL_BANDIT_CONTROLLER on the same line must report mode=controller."""
+    _bandit_on(monkeypatch, weight=0.5)
+    monkeypatch.setattr(manager_mod, 'SKILL_BANDIT_CONTROLLER', True)
+    sm = _StubSkillManager(
+        matches=[('a', 0.55)], metrics={'a': {'agent_selected_loads': 5, 'hints': 10}},
+    )
+    mgr, inst = _make_mgr(tmp_path, sm)
+    _neutralize_gates(mgr, monkeypatch)
+    _determinize_sampler(mgr)
+    with caplog.at_level(logging.INFO, logger='agent_cascade_logger'):
+        mgr._match_skills_for_hint(_job(), _settings(), inst)
+    lines = _active_lines(caplog)
+    assert len(lines) == 1, f'expected exactly one bandit-active line, got {lines}'
+    assert 'mode=controller' in lines[0].getMessage(), lines[0].getMessage()
+
+
+def test_bandit_active_log_silent_at_zero(tmp_path, monkeypatch, caplog):
+    """Weight 0.0 (default-OFF deploy) must emit NO bandit-active line — byte-identical."""
+    monkeypatch.setattr(manager_mod, 'SKILL_BANDIT_WEIGHT', 0.0)
+    monkeypatch.setattr(manager_mod, 'SKILL_PRECISION_WEIGHT', 1)
+    sm = _StubSkillManager(
+        matches=[('a', 0.55), ('b', 0.45)],
+        metrics={'a': {'agent_selected_loads': 0, 'hints': 40},
+                 'b': {'agent_selected_loads': 10, 'hints': 10}},
+    )
+    mgr, inst = _make_mgr(tmp_path, sm)
+    _neutralize_gates(mgr, monkeypatch)
+    with caplog.at_level(logging.INFO, logger='agent_cascade_logger'):
+        out = mgr._match_skills_for_hint(_job(), _settings(), inst)
+    assert out, 'precision fallback must still return hints'
+    assert _active_lines(caplog) == [], 'weight 0.0 must stay silent (no bandit-active line)'

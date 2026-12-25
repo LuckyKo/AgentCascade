@@ -1945,6 +1945,12 @@ class MemoryHintManager:
                 theta_min = self._get_skill_bandit_bar()
             except Exception:                              # best-effort: admit-all on bar-read failure
                 theta_min = 0.0
+            # Positive observability (BUG_0712): the only positive "bandit ON" signal —
+            # every other bandit-scope line is failure-debug. Fires iff weight > 0.0,
+            # so the default-OFF deploy stays byte-identical (no line at all).
+            logger.info('[MEMORY_HINT] %s: skill-bandit active weight=%.3f mode=%s theta_min=%.4f',
+                        name, SKILL_BANDIT_WEIGHT,
+                        'controller' if SKILL_BANDIT_CONTROLLER else 'rank-only', theta_min)
             m0 = SKILL_BANDIT_PRIOR_MASS
             m_floor = SKILL_PRECISION_FLOOR                # reuse demote floor — demote-only
             w = min(1.0, max(0.0, SKILL_BANDIT_WEIGHT))    # 0 ⇒ raw order, 1 ⇒ full TS re-rank
