@@ -359,6 +359,86 @@ def _get_session_extra_roots(agent_pool: Any) -> Optional[Any]:
         return None
 
 
+def _reason_body(text: str, justification: str) -> str:
+    """Full caller-visible reject reason from a security-advisor answer (BUG_0719).
+
+    ``_parse_verdict`` reads only the marker line, so an advisor that emits a short
+    header followed by the actual reasons::
+
+        [NO] Two issues:
+        1. nested quoting in cmd.exe
+        2. writes outside workspace [END]
+
+    reaches the caller as the bare header ``'Two issues:'``. This helper widens exactly
+    that case WITHOUT modifying ``_parse_verdict`` (its exact-equality pins stay intact),
+    and is used ONLY on the reject path — approvals keep using ``justification`` verbatim.
+
+    Contract:
+    - Widening is *header-based*: the marker line's justification must be a bare marker
+      (empty) or a short header ending with ``':'`` AND be followed by further non-empty
+      lines. Any normal single-line verdict is returned UNCHANGED, so the pinned reason
+      tests and the single-line approval-side contract stay byte-identical.
+    - The body is the already marker-stripped ``justification`` plus the following
+      non-empty lines, so for a normal single-verdict answer the ``[NO]``/``[YES]`` token
+      never leaks into it (degenerate multi-marker text is outside the prompt contract;
+      ``_parse_verdict``'s last-wins heuristic governs the verdict there regardless).
+    - The trigger keys on the verdict marker, so text carrying no marker — e.g. the
+      approval cache replaying its own widened reason — passes through unchanged
+      (replay-idempotent). A bare marker with nothing after it returns ``''`` so the
+      caller's ``or <generic>`` fallback lands on the generic literal.
+    - Any internal error falls back to ``justification``.
+    """
+    try:
+        if not text:
+            return justification
+        from agent_cascade.utils.thinking_block import (_JUSTIFICATION_PREFIX_RE, _MARKDOWN_BOLD_RE,
+                                                        _THINK_BLOCK_BRACKET_RE, _THINK_BLOCK_RE)
+
+        # Mirror _parse_verdict's cleaning so the line structure aligns with its verdict line.
+        cleaned = text
+        if '<think' in cleaned.lower() or '<thought' in cleaned.lower():
+            cleaned = _THINK_BLOCK_RE.sub('', cleaned)
+        if '[think' in cleaned.lower() or '[thought' in cleaned.lower():
+            cleaned = _THINK_BLOCK_BRACKET_RE.sub('', cleaned).strip()
+        cleaned = re.sub(r'\s*\[END\]\s*', ' ', cleaned, flags=re.IGNORECASE).strip()
+
+        lines = [l.strip() for l in cleaned.split('\n') if l.strip()]
+        if not lines:
+            return justification
+
+        # Locate the verdict-marker line using the same token match _parse_verdict uses.
+        marker_idx = None
+        for i, ln in enumerate(lines):
+            line_upper = _MARKDOWN_BOLD_RE.sub('', ln).strip().upper()
+            if line_upper.startswith('[YES]') or line_upper.startswith('[NO]'):
+                marker_idx = i
+                break
+        if marker_idx is None:
+            # Fallback 2 shape: marker embedded mid-line.
+            for i, ln in enumerate(lines):
+                line_upper = _MARKDOWN_BOLD_RE.sub('', ln).strip().upper()
+                if '[YES]' in line_upper or '[NO]' in line_upper:
+                    marker_idx = i
+                    break
+        if marker_idx is None:
+            return justification  # no marker (e.g. cache replay): pass through unchanged
+
+        following = lines[marker_idx + 1:]
+
+        # Widen only when the marker line is a bare header that expects a list below it.
+        header = re.sub(r'\[YES\]', '', lines[marker_idx], count=1, flags=re.IGNORECASE)
+        header = re.sub(r'\[NO\]', '', header, count=1, flags=re.IGNORECASE).strip()
+        header = _JUSTIFICATION_PREFIX_RE.sub('', header).strip()
+        if not (following and (header == '' or header.endswith(':'))):
+            return justification
+
+        if justification:
+            return '\n'.join([justification] + following)
+        return '\n'.join(following)
+    except Exception:
+        return justification
+
+
 class SecurityAdvisorHandler:
     """Handles ask_security WebSocket messages.
 
@@ -1117,8 +1197,14 @@ class SecurityAdvisorHandler:
             # ambiguous results and dead-man's-switch timeouts are deliberately
             # NOT stored, so the guard re-reviews those.
             if (is_yes or is_no) and not sec_timeout_reached and SECURITY_APPROVAL_CACHE_ENABLED:
+                # BUG_0719: for NO verdicts cache the widened reject body so a cached replay
+                # does not re-truncate the caller-visible reason; YES keeps justification
+                # verbatim (approval-side text stays single-line).
+                cache_reason = justification
+                if is_no:
+                    cache_reason = _reason_body(parsing_response, justification) or justification
                 _get_security_approval_cache(self.app_state).put(
-                    _security_approval_signature(ap), is_yes, justification)
+                    _security_approval_signature(ap), is_yes, cache_reason)
 
             # ── Handle result: timeout / verdict / ambiguous ───────────────
             loop = _get_ws_loop(self.agent_pool)
@@ -1527,7 +1613,11 @@ class SecurityAdvisorHandler:
                 self.agent_pool.operation_manager.user_approve(rid, reason=justification)
             else:
                 logger.info(f"[SECURITY] Automatic Rejection for {rid} with reason: {justification[:50]}...")
-                reject_msg = justification or 'The security advisor flagged this operation as unsafe.'
+                # BUG_0719: widen a multi-issue reason so the caller sees every line, not
+                # just the header. Falls back to justification, then the generic literal
+                # (a bare marker yields '' from _reason_body). Log line keeps [:50] (log-only).
+                reject_msg = _reason_body(parsing_response, justification) \
+                    or justification or 'The security advisor flagged this operation as unsafe.'
                 self.agent_pool.operation_manager.user_reject(rid, reject_msg)
 
             # Broadcast updated approvals list to UI after auto-apply
