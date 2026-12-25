@@ -20,8 +20,8 @@ Design under test (usage-tracking keep-set + a single queued marker notification
   - hook: ``compression/core.py:_unload_unused_mcp_tools`` keeps = ``_mcp_tools_used`` ∪
     names in the summary, unloads the rest of discovered MCP, announces ONE
     ``[SYSTEM] MCP_TOOLS_UNLOADED`` marker queued onto the next tool result (zero new
-    conversation messages), and CLEARS ``_mcp_tools_used`` (consolidation = window boundary).
-    Fires ONLY from the L2 consolidation branch of compress_context, not on every L1 summarize.
+    conversation messages), and CLEARS ``_mcp_tools_used`` (L1 summarize = window boundary).
+    Fires on every successful L1 summarize of compress_context (BUG_0704; previously L2-only).
   - offer guard: ``engine/helpers.py:order_offered_tool_names`` skips ``_unloaded_mcp_tools``
     names, with ``__all_mcp_tools__`` sentinel precedence and core tools untouched.
   - reload: ``pool/session_io._rederive_discovered_mcp_tools`` re-derives discovery strictly
@@ -307,7 +307,7 @@ def test_rederive_into_real_agentinstance_seeds_both_fields():
 # ── compression/core unload seam + queued marker notification ──────────────────
 
 def _pool(instance):
-    """Minimal pool double for the L2-only gate. ``.settings`` is the real settings module so a
+    """Minimal pool double for the L1-cadence gate. ``.settings`` is the real settings module so a
     monkeypatched UNLOAD_UNUSED_TOOLS_POST_COMPRESSION drives the pool-safe env fallback;
     get_instance resolves the target instance (the gate fetches it by name)."""
     return SimpleNamespace(settings=settings, get_instance=lambda name: instance)
@@ -433,6 +433,37 @@ def test_maybe_wrapper_runs_when_knob_on(monkeypatch):
         inst._mcp_tools_used = {'srv-a'}
         _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated')
         assert inst._unloaded_mcp_tools == ['srv-b']
+
+
+def test_l1_window_lru_shrinks_across_consecutive_l1s(monkeypatch):
+    """BUG_0704: the unload now runs on the L1 cadence (compress_context step 13b drives this exact
+    gated wrapper), so the LRU window is 'successful invocations since the PREVIOUS L1'. Drives the
+    REAL wrapper through two consecutive L1 summarizations of one instance:
+      L1 #1 — srv-a used, srv-b not (and not named in the summary) -> srv-b unloaded + ONE marker
+              queued; the window (used set) clears.
+      L1 #2 — nothing used, nothing named -> srv-a, used only in window #1, now sits OUTSIDE the LRU
+              window and is unloaded too, so the kept set shrinks to match the window.
+    Proves the keep-set, the single-marker announcement, the marker-seq discriminator, and that the
+    window boundary closes on EVERY L1 (not just on consolidation as before BUG_0704)."""
+    monkeypatch.setattr(settings, 'UNLOAD_UNUSED_TOOLS_POST_COMPRESSION', True)
+    with _registered_mcp('srv-a', 'srv-b'):
+        inst = _make_instance()
+        inst._discovered_mcp_tools = ['srv-a', 'srv-b']
+
+        # ── L1 #1: srv-a used since the previous L1 -> kept; srv-b unused -> unloaded + marked ──
+        inst._mcp_tools_used = {'srv-a'}
+        _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated summary')
+        assert inst._unloaded_mcp_tools == ['srv-b']
+        assert list(inst._pending_notifications) == [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-b']
+        # Window boundary closes on every L1: the used set is cleared so the next window starts fresh.
+        assert inst._mcp_tools_used == set()
+
+        # ── L1 #2: nothing used -> srv-a leaves the LRU window and is unloaded (kept set shrinks) ──
+        _maybe_unload_unused(_pool(inst), inst.instance_name, 'still unrelated')
+        assert inst._unloaded_mcp_tools == ['srv-b', 'srv-a']
+        assert list(inst._pending_notifications) == [
+            f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-b',
+            f'{MCP_TOOLS_UNLOADED_MARKER} #2: srv-a']
 
 
 # ── Usage-tracking guard: drives the REAL engine/tool_execution.py dispatch ─────
@@ -642,39 +673,50 @@ def test_reunlock_refinds_discovered_then_unloaded_mcp():
         assert mcp_name in order_offered_tool_names(fm, set(), instance=inst)
 
 
-# ── L2-only placement + consolidation-success gate (regression guards, reviewer Finding 2) ──
+# ── L1-cadence placement (regression guards, BUG_0704) ──
 _CORE_SRC = (Path(__file__).resolve().parent.parent / 'agent_cascade' / 'compression' / 'core.py')
 # Exact call-site text. The def line has a different arg list, so this literal matches ONLY the call.
 _UNLOAD_CALL = '_maybe_unload_unused_mcp_tools(agent_pool, target_agent_name, generated_summary)'
-# Indentation-sensitive gated block: the call must sit under `if consolidated:` (the
-# consolidation-SUCCESS gate), which itself lives inside step-14's `if should_run:` branch.
-_GATED_CALL = ('                    if consolidated:\n'
-               '                        ' + _UNLOAD_CALL)
+# BUG_0704: the SOLE call must sit directly under step-13b's `if not dry_run:` L1-success gate
+# (fires on every L1 summarize). Indentation-sensitive so the disambiguating multi-line literal
+# cannot match step-14's `if not dry_run:` (which is followed by `try:`, not the call).
+_L1_GATED_CALL = ('        if not dry_run:\n'
+                  '            ' + _UNLOAD_CALL)
+# The PRE-BUG_0704 placement: a second call gated on `if consolidated:` in step 14. Must be GONE —
+# keeping it (or reverting step 13b back into that branch) would double-clear the LRU window and
+# double-announce whenever an L1 compress_context also consolidates.
+_CONSOLIDATED_GATED_CALL = ('                    if consolidated:\n'
+                            '                        ' + _UNLOAD_CALL)
 
 
-def test_mcp_unload_fires_only_on_consolidation_success_gate():
-    """Source-drift guard: the deferred-MCP unload must be called EXACTLY once in core.py and
-    gated by `if consolidated:`, so it can never fire on a routine L1 summarize or on an aborted
-    consolidation. Re-pointing the call outside the consolidation-success branch (the exact
-    regression this change exists to prevent) breaks the indentation-pinned block and fails here.
+def test_mcp_unload_fires_on_l1_success_path_not_consolidation_gate():
+    """Source-drift guard (BUG_0704): the deferred-MCP unload must be called EXACTLY once in core.py
+    and sit directly under the L1 success gate `if not dry_run:` (step 13b), so it fires on every
+    successful L1 summarize. The pre-BUG_0704 step-14 `if consolidated:` gate must be GONE: reverting
+    the call into that branch (the old L2-only behavior) OR leaving a second, consolidation-gated call
+    site (which would double-clear the LRU window / double-announce when L2 also runs) both fail here.
     """
     src = _CORE_SRC.read_text(encoding='utf-8')
-    # Only the L2 step-14 call site invokes the wrapper (the def uses a different arg list).
+    # Exactly one call site → a compress_context that also consolidates can never run a second unload.
     assert src.count(_UNLOAD_CALL) == 1, (
         'expected exactly one _maybe_unload_unused_mcp_tools call site in core.py, '
         f"found {src.count(_UNLOAD_CALL)}")
-    # The sole call must be gated on consolidation SUCCESS (`consolidated = _consolidate_markers(...)`).
-    assert 'consolidated = _consolidate_markers(' in src, \
-        "step 14 must capture _consolidate_markers' boolean result"
-    assert _GATED_CALL in src, (
-        "the unload call must sit inside `if consolidated:` within step-14's `if should_run:` block — "
-        'moving it out re-enables unloading on every L1 compression or on aborted consolidations')
+    # The sole call must sit directly under step-13b's `if not dry_run:` L1-success gate.
+    assert _L1_GATED_CALL in src, (
+        'the unload call must sit directly under `if not dry_run:` at the L1 success path (step 13b) — '
+        'it must fire on every L1 summarize, not only when L2 consolidation runs')
+    # Regression guard against the pre-BUG_0704 L2-only placement.
+    assert _CONSOLIDATED_GATED_CALL not in src, (
+        'the unload must NOT be gated on `if consolidated:` — BUG_0704 moved it to the L1 cadence; '
+        'a consolidation-gated call would double-clear the window and double-announce')
 
 
 def test_consolidate_markers_returns_false_on_abort():
-    """Behavioral guard for the success gate: an aborted consolidation (here, target instance not
-    found — no marker roll-up committed) must return False, so step 14 skips the unload rather than
-    treating a no-op consolidation as a successful L2 pass.
+    """Behavioral guard for the consolidation bool contract: an aborted consolidation (here, target
+    instance not found — no marker roll-up committed) must return False, so step 14 reports the
+    roll-up outcome honestly (`'aborted'` log line) rather than treating a no-op consolidation as a
+    success. (BUG_0704 note: the unused-tool unload no longer rides this boolean — it fires on the
+    L1 cadence in step 13b — but the bool still drives the consolidation-outcome log.)
     """
     pool = SimpleNamespace(get_instance=lambda name: None)
     assert _consolidate_markers(pool, 'no-such-instance-name') is False

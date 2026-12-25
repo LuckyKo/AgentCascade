@@ -376,22 +376,22 @@ class AgentInstance:
         default_factory=list
     )  # Unlocked deferred (MCP) tool names this instance may be offered, in discovery order
     # Deferred (MCP) names this instance DISCOVERED but that have since been UNLOADED (after a
-    # post-consolidation unload of unused tools). MUST be a declared field for the same reason as
+    # post-L1 unload of unused tools). MUST be a declared field for the same reason as
     # _discovered_mcp_tools: slots=True, and both compression/core.py and session_io re-derive
     # assign to it directly. Kept SEPARATE from _discovered_mcp_tools so the discovery history stays
     # intact and unload is a distinct axis; re-unlock just pops a name back out of this list.
     _unloaded_mcp_tools: List[str] = field(
         default_factory=list
     )  # Discovered MCP names currently unloaded (suppressed from the offered set), append order
-    # MCP tool names SUCCESSFULLY INVOKED since the last consolidation. Written by the tool-dispatch
-    # path (engine/tool_execution.py) on a successful MCP call; the post-consolidation unload hook
-    # uses it as the keep-set and CLEARS it (consolidation is the window boundary). Declared
+    # MCP tool names SUCCESSFULLY INVOKED since the last L1 unload. Written by the tool-dispatch
+    # path (engine/tool_execution.py) on a successful MCP call; the post-L1 unload hook
+    # uses it as the keep-set and CLEARS it (the L1 summarize is the window boundary). Declared
     # field — slots=True — written directly by tool_execution. Empty by construction after a
-    # session reload ("nothing invoked since the last consolidation/reload"), which is correct.
+    # session reload ("nothing invoked since the last L1 unload/reload"), which is correct.
     _mcp_tools_used: Set[str] = field(
         default_factory=set
-    )  # MCP tool names invoked since the last consolidation (unload keep-set source)
-    # Monotonic per-instance counter of post-consolidation MCP unload events. Embedded as a #<n>
+    )  # MCP tool names invoked since the last L1 unload (unload keep-set source)
+    # Monotonic per-instance counter of post-compression MCP unload events. Embedded as a #<n>
     # discriminator in each unload marker so re-unloads of an identical tool set produce distinct
     # log lines (the notification dedup is exact-text, and an identical re-unload would otherwise be
     # dropped → over-offer on reload). Seeded from the replayed marker count on session reload
@@ -1338,9 +1338,9 @@ class PoolSettings:
     # regardless of slot-collision analysis (tool_dispatcher.py:397).
     allow_parallel_agents: bool = True
 
-    # MCP tool-unload toggle (web UI "Unload Unused MCP After Compression"). When True, after an
-    # L2 hierarchical consolidation the compression module unloads MCP tools that went unused in
-    # the rolled-up window (compression/core.py: _maybe_unload_unused_mcp_tools). Default is
+    # MCP tool-unload toggle (web UI "Unload Unused MCP After Compression"). When True, on every L1
+    # summarize the compression module unloads MCP tools that went unused since the previous L1
+    # (LRU window; compression/core.py: _maybe_unload_unused_mcp_tools). Default is
     # seeded from the AGENT_CASCADE_UNLOAD_UNUSED_TOOLS_POST_COMPRESSION env var (False when
     # unset), so documented env opt-in still works in pool-backed runs; a UI change overrides it
     # live and persists. The consumer reads pool.settings live so this applies without a restart.
