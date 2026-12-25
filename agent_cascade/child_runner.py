@@ -52,6 +52,11 @@ class ChildAgentInterruptedBySwap(Exception):
 # root as a normal call_agent task. When no block is present, the whole final message is
 # used as the task (the Admin skipped the block).
 _AFK_TASK_BLOCK_RE = re.compile(r'\[TASK\]\s*(.*?)\s*\[END\]', re.DOTALL)
+# BUG_0722: anchor on LINE-INITIAL [TASK] only (string start or just after a newline, with
+# optional leading indent). Real block openers sit on a fresh line, whereas prose quotes
+# ('...was tier-3: **"[TASK] Fix X"**') and in-content mentions are mid-line, so they are
+# never selected as the re-anchor point.
+_AFK_TASK_START_RE = re.compile(r'(?:^|(?<=\n))\s*\[TASK\]')
 
 
 def _extract_task_block(output: str) -> str:
@@ -62,15 +67,34 @@ def _extract_task_block(output: str) -> str:
     dispatch still posts a usable task. Empty output returns ''.
 
     Uses the LAST [TASK]…[END] block: the prompt contract requires the block to be the
-    final element of the message, so any earlier literal `[TASK]…[END]` mentions in the
-    Admin's prose (e.g. when it describes the format) are false positives. findall
-    returns each block's inner text; the last is the real task.
+    final element of the message, so any earlier *closed* ``[TASK]…[END]`` mention in the
+    Admin's prose (e.g. when it describes the format) is a false positive that findall
+    skips over. A CLOSED prose mention is harmless; an UNCLOSED one — a ``[TASK]`` token
+    quoted in prose with no matching ``[END]`` — hijacks the lazy match and swallows the
+    report + the real opener. That case (BUG_0722) is detected and re-anchored below.
     """
     if not output:
         return ''
     matches = _AFK_TASK_BLOCK_RE.findall(output)
     if matches:
-        return matches[-1].strip()
+        candidate = matches[-1].strip()
+        # BUG_0722: an UNCLOSED prose [TASK] (the recall-first quote of the prior
+        # dispatch) hijacks the lazy match and swallows the whole report + the real
+        # opener. Discriminator: marker imbalance AND the raw match is itself a
+        # multi-paragraph report blob. Re-anchor to the LAST LINE-INITIAL [TASK]
+        # (real block openers sit on a fresh line; prose quotes and in-content
+        # mentions are mid-line) and take up to its [END]. Both extra conditions are
+        # required: the paragraph gate keeps the guard inert on E773-shaped input
+        # (imbalanced yet a correct single-paragraph task) and on
+        # test_extract_task_block_content_mentions_marker.
+        if ('[TASK]' in candidate and output.count('[TASK]') > output.count('[END]')
+                and '\n\n' in candidate):
+            starts = [m.end() for m in _AFK_TASK_START_RE.finditer(output)]
+            if starts:
+                tail = output[starts[-1]:]
+                nxt = tail.find('[END]')
+                candidate = (tail[:nxt] if nxt != -1 else tail).strip()
+        return candidate
     # No [TASK]…[END] block: the Admin skipped the block, or the block lives in a
     # different message than the one extracted (root-cause candidate A).
     # Log the (truncated) output for offline diagnosis, then fall back to the whole

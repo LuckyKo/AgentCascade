@@ -339,3 +339,47 @@ def test_run_child_core_extract_task_parses_last_message_only_bug0406():
     # NOT old-vs-new extraction: on this happy-path conv the old fast-path also returns
     # conv[-1], so it cannot discriminate the backwards-search removal (user-owned design).
     assert result == 'Complete BUG_0404 Phase 2'
+
+
+def test_extract_task_block_unclosed_prose_task_bug0722():
+    """BUG_0722 discriminator: an UNCLOSED prose ``[TASK]`` (the Admin quoting the
+    prior dispatch) hijacks the lazy ``[TASK]…[END]`` match and swallows the whole
+    report + the real opener. The guard re-anchors to the last LINE-INITIAL ``[TASK]``
+    so the posted task equals the CURRENT block's content. Pre-fix this returns a
+    multi-paragraph blob starting with the PRIOR ticket's recall line (non-vacuous)."""
+    from agent_cascade.child_runner import _extract_task_block
+    out = ('recall: my last dispatch was "[TASK] Fix BUG_0715 (prev)."** I am not re-issuing it.\n\n'
+           'analysis paragraph one\n\nanalysis paragraph two\n\n[TASK] Fix BUG_0716: build the helper. [END]')
+    assert _extract_task_block(out) == 'Fix BUG_0716: build the helper.'
+
+
+def test_extract_task_block_imbalanced_single_line_task_inert_bug0722():
+    """BUG_0722 inert control: E773-shaped input — marker IMBALANCE (2/1) and an inner
+    ``[TASK]`` mention — but a SINGLE-PARAGRAPH task. The paragraph gate must keep the
+    re-anchor guard INERT here; this is the counterexample that refuted the count-only
+    draft. A regression here would shred the correct task into a tail fragment."""
+    from agent_cascade.child_runner import _extract_task_block
+    out = ('lead-in prose\n\n[TASK] File a ticket mentioning the [TASK] block format '
+           'and move to fixed/. [END]')
+    assert _extract_task_block(out) == 'File a ticket mentioning the [TASK] block format and move to fixed/.'
+
+
+def test_run_child_core_extract_task_contaminated_conv_bug0722():
+    """BUG_0722 end-to-end: drive a contaminated ``conv[-1]`` through the real
+    ``extract_task`` branch (mirrors the bug0406 index-sensitivity test). The posted
+    task is the CURRENT block's content, not the blob the naive lazy regex yields.
+    This exercises ``_extract_task_block`` inside ``run_child_core``; the guard fires
+    (imbalance + multi-paragraph) and re-anchors to the real block opener."""
+    from unittest.mock import MagicMock, patch
+    from agent_cascade import child_runner
+    conv = [{'role': 'assistant',
+             'content': ('was tier-3: "[TASK] Fix BUG_0715 (prev)."** not re-issuing.\n\n'
+                         'analysis body\n\n[TASK] Fix BUG_0716: current task. [END]')}]
+    engine = MagicMock()
+    engine._create_and_run_agent.return_value = (MagicMock(), conv)
+    with patch.object(child_runner, '_check_status', return_value=(False, False)), \
+         patch.object(child_runner, '_sum_subtree_tokens_and_cost', return_value=(0, 0.0)):
+        result = child_runner.run_child_core(
+            engine=engine, pool=MagicMock(), agent_class='admin', instance_name='AFK_Admin',
+            args={}, caller_name='Maine', child_depth=1, extract_task=True)
+    assert result == 'Fix BUG_0716: current task.'
