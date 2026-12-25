@@ -140,6 +140,38 @@ class TestDetectCacheWasteSubAttribution:
             prev, 5000, 0, 'm', 100.0, conv0_hash='c0', tool_schema_hash='t1')
         assert r['root_cause'] == 'other'
 
+    # ── BUG_0700: tool-less agents (empty tool block on BOTH sides) ──────────
+
+    def test_tool_less_stable_prefix_is_history_growth(self):
+        # active_functions == [] → compute_prefix_hashes yields an empty tool hash on
+        # both sides. An empty tool block is byte-stable, so a conv0-equal bust is
+        # history_growth — NOT the old plain 'other'.
+        r = TelemetryCollector.detect_cache_waste(
+            _prev(conv0='c0', tool=''), 5000, 0, 'm', 100.0,
+            conv0_hash='c0', tool_schema_hash='')
+        assert r['root_cause'] == 'history_growth'
+
+    def test_tool_less_conv0_change_is_conv0_drift(self):
+        # Tool-less, conv0 changed → conv0_drift. Reachable now; the BUG_0694 gate kept
+        # these agents in 'other' even for a genuine conv0 change.
+        r = TelemetryCollector.detect_cache_waste(
+            _prev(conv0='c0', tool=''), 5000, 0, 'm', 100.0,
+            conv0_hash='c0_new', tool_schema_hash='')
+        assert r['root_cause'] == 'conv0_drift'
+
+    @pytest.mark.parametrize('prev_tool,cur_tool', [
+        ('', 't1_new'),   # prev tool-less, current carries a tool hash
+        ('t1', ''),       # prev carries a tool hash, current is tool-less
+    ])
+    def test_tool_hash_on_only_one_side_stays_other(self, prev_tool, cur_tool):
+        # An asymmetric tool state is NOT comparable — keep the legacy 'other' even when
+        # conv0 is present on both sides and changed. Guards against over-attributing the
+        # tool-less special case to a hash that is genuinely missing on one side.
+        r = TelemetryCollector.detect_cache_waste(
+            _prev(conv0='c0', tool=prev_tool), 5000, 0, 'm', 100.0,
+            conv0_hash='c0_new', tool_schema_hash=cur_tool)
+        assert r['root_cause'] == 'other'
+
 
 # ── End-to-end wiring: start-site hashes → persisted waste_root_cause ─────────
 
@@ -195,6 +227,17 @@ class TestEndToEndSubAttribution:
         self._baseline(collector, conv0='AAA', tool='TTT')
         _classify_with_hashes(collector, 'inst', prompt=5000, cached=0,
                               conv0='AAA', tool='TTT')
+        evs = _wasted_events(collector)
+        assert len(evs) == 1
+        assert evs[0]['waste_root_cause'] == 'history_growth'
+
+    def test_tool_less_surfaces_history_growth(self, collector):
+        # BUG_0700: a tool-less agent carries tool='' through start→end (the value
+        # compute_prefix_hashes yields for active_functions == []). A conv0-stable bust
+        # must persist 'history_growth' here, where BUG_0694 persisted plain 'other'.
+        self._baseline(collector, conv0='AAA', tool='')
+        _classify_with_hashes(collector, 'inst', prompt=5000, cached=0,
+                              conv0='AAA', tool='')
         evs = _wasted_events(collector)
         assert len(evs) == 1
         assert evs[0]['waste_root_cause'] == 'history_growth'

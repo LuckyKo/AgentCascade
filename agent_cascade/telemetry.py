@@ -1388,10 +1388,17 @@ class TelemetryCollector:
         ``'model_change'`` (different model than prev — the cache key moved), or one of the
         ``'other'`` sub-causes (BUG_0694): ``'conv0_drift'`` (``conversation[0]`` changed),
         ``'tool_schema_drift'`` (tool-schema block changed), ``'history_growth'`` (prefix
-        byte-stable, bust still happened), or plain ``'other'`` when the hashes needed to
-        tell them apart are unavailable on either side (prev snapshot and/or this call).
-        Sub-attribution activates ONLY when BOTH sides carry BOTH hashes; a caller that
-        never supplies them sees the legacy ``'other'`` unchanged. ``model_change`` and
+        byte-stable, bust still happened), or plain ``'other'`` when the comparison is not
+        meaningful (see below).
+        Sub-attribution (BUG_0694/BUG_0700) activates when BOTH sides carry a ``conv0_hash``
+        AND the tool-block state is comparable — either BOTH sides carry a
+        ``tool_schema_hash``, or BOTH sides are tool-less (``tool_schema_hash`` empty on
+        both; ``compute_prefix_hashes`` emits ``None`` for ``active_functions == []``, and an
+        empty tool block is a *proven* byte-stable tool state, so a tool-less conv0-equal
+        bust is ``'history_growth'`` and a tool-less conv0 change is ``'conv0_drift'``). A
+        tool hash present on only ONE side, or a missing ``conv0_hash`` on either side,
+        leaves the legacy ``'other'`` — so a caller that never supplies hashes still sees
+        ``'other'`` unchanged (default-off). ``model_change`` and
         ``cold_start`` take precedence over any hash comparison.
         ``idle_ms`` is a raw inter-call measurement (no eviction inference); the retired
         idle-eviction heuristic now reports large idle gaps as ``'other'``.
@@ -1430,18 +1437,28 @@ class TelemetryCollector:
             if model != prev.get('prev_model'):
                 root_cause = 'model_change'   # cache key moved — beats any prefix drift
             else:
-                # BUG_0694: sub-attribute the honest "unknown gap". Only when BOTH sides
-                # carry BOTH prefix hashes can we tell WHY the cached prefix got busted;
-                # any missing hash leaves the legacy 'other' (backward compatible).
+                # BUG_0694/BUG_0700: sub-attribute the honest "unknown gap". We can tell
+                # WHY the cached prefix got busted only when the comparison is meaningful:
+                # BOTH sides must carry a conv0 hash, AND the tool-block state must be
+                # comparable — either BOTH sides carry a tool hash, or (BUG_0700) BOTH
+                # sides are tool-less. An empty tool block is a *proven* byte-stable tool
+                # state (compute_prefix_hashes emits None for active_functions == []), so
+                # a tool-less conv0-equal bust is definitionally history_growth and a
+                # tool-less conv0 change is conv0_drift. A tool hash present on only one
+                # side, or a missing conv0 hash on either side, stays legacy 'other'.
                 prev_conv0 = prev.get('conv0_hash') or ''
                 prev_tool = prev.get('tool_schema_hash') or ''
-                if prev_conv0 and prev_tool and conv0_hash and tool_schema_hash:
+                tool_both_present = bool(prev_tool and tool_schema_hash)
+                tool_both_empty = not prev_tool and not tool_schema_hash
+                if prev_conv0 and conv0_hash and (tool_both_present or tool_both_empty):
                     if conv0_hash != prev_conv0:
                         root_cause = 'conv0_drift'          # conversation[0] changed
                     elif tool_schema_hash != prev_tool:
                         root_cause = 'tool_schema_drift'    # tool block changed
                     else:
-                        root_cause = 'history_growth'       # prefix stable, still busted
+                        # prefix stable, still busted — covers tool-less (both ''), which
+                        # never reaches here as a drift because empty == empty.
+                        root_cause = 'history_growth'
                 else:
                     root_cause = 'other'
             return {'missed': missed, 'root_cause': root_cause, 'idle_ms': idle_ms}
