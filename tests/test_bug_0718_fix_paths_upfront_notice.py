@@ -29,6 +29,7 @@ plus a seeded stub kernel and a patched ``_execute_code`` (the transport).
 """
 
 import os
+import time
 
 import pytest
 
@@ -172,6 +173,9 @@ def _seeded_instance(monkeypatch, stdout_text):
     inst = object.__new__(ci.CodeInterpreter)
     inst.work_dir = '.'
     inst.cfg = {}
+    inst._operation_manager = None
+    inst.extra_work_folders_rw = []
+    inst.extra_work_folders_ro = []
 
     session_name = 'bug0718_wiring'
     safe_session = ''.join(c if c.isalnum() or c == '_' else '_' for c in session_name)
@@ -184,7 +188,17 @@ def _seeded_instance(monkeypatch, stdout_text):
 
     ci._KERNEL_CLIENTS[kernel_id] = StubKC()
     ci._DOCKER_CONTAINERS[kernel_id] = 'stub_container'
+    ci._KERNEL_ACTIVITY[kernel_id] = {
+        'last_active': time.time(),
+        'work_dir': '.',
+        'watchdog_timeout': ci.CONTAINER_WATCHDOG_TIMEOUT,
+        'stale_ttl': ci.STALE_CONTAINER_TTL,
+    }
     monkeypatch.setattr(inst, '_execute_code', lambda *a, **k: stdout_text)
+    # Neutralize GC-eviction: CodeInterpreter.__del__ (line 1789) sweeps all
+    # _KERNEL_CLIENTS entries matching _{pid} via _cleanup_single_kernel.
+    # A no-op prevents a neighbor's GC'd instance from evicting our stub.
+    monkeypatch.setattr(ci, '_cleanup_single_kernel', lambda *a, **k: None)
 
     def _cleanup():
         ci._KERNEL_CLIENTS.pop(kernel_id, None)

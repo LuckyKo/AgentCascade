@@ -1827,7 +1827,7 @@ class CodeInterpreter(BaseToolWithFileAccess):
         Returns:
             Tuple of (extra_rw_list, extra_ro_list) as lists of strings.
         """
-        if self._operation_manager is not None:
+        if getattr(self, '_operation_manager', None) is not None:
             om = self._operation_manager
             extra_rw = [str(p) for p in getattr(om, 'extra_work_folders_rw', [])]
             extra_ro = [str(p) for p in getattr(om, 'extra_work_folders_ro', [])]
@@ -1835,8 +1835,8 @@ class CodeInterpreter(BaseToolWithFileAccess):
             # Fall back to config-set values (backward compatible)
             # Note: In production via agent_factory.py, _operation_manager is always set,
             # so this path primarily serves standalone/testing use cases.
-            extra_rw = list(self.extra_work_folders_rw)
-            extra_ro = list(self.extra_work_folders_ro)
+            extra_rw = list(getattr(self, 'extra_work_folders_rw', []))
+            extra_ro = list(getattr(self, 'extra_work_folders_ro', []))
         return extra_rw, extra_ro
 
     def _process_extra_folders(self, folders: List[str], allowed_prefixes: set, is_ro: bool) -> List[dict]:
