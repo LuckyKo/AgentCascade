@@ -984,8 +984,10 @@ TOOL_METADATA = {
     'shell_cmd': {
         'description': (
             'Execute a shell command on the host. Prefer a dedicated tool when one exists — this '
-            'requires security/user approval. execution_mode: auto (default; background if timeout > 60s, '
-            'else blocking), sync, async, safe. Async returns a tool_id immediately and delivers the '
+            'requires security/user approval. execution_mode: auto (default; background if timeout exceeds '
+            'the user-configured auto-async threshold — pool setting auto_async_timeout_threshold, default '
+            '60s; 0 disables auto-async — else blocking; an explicit execution_mode always wins over the '
+            'threshold), sync, async, safe. Async returns a tool_id immediately and delivers the '
             'result later; control it with __help / __wait / __status / __kill / __ctrl_c / __heartbeat=N '
             '(no justification required). Do not use async for redirects, pipes, or filters — use sync. '
             'A truly silent async job (no console output) can trip the stall watchdog and be killed — '
@@ -1004,11 +1006,13 @@ TOOL_METADATA = {
             'cwd':
                 'Optional working directory, absolute or relative to the workspace root.',
             'timeout':
-                'Timeout in seconds. In auto mode, values over 60s run in the background. Default: 30.',
+                'Timeout in seconds. In auto mode, values above the configured auto-async threshold run '
+                'in the background. Default: 30.',
             'execution_mode':
-                '"auto" (default) = background if timeout>60s else blocking; "sync" = always blocking; '
-                '"async" = always background with heartbeat updates; "safe" = sync but frees local model '
-                'RAM/VRAM around the command (use for GPU/memory-heavy work); null ≡ auto.',
+                '"auto" (default) = background if timeout exceeds the configured auto-async threshold, else '
+                'blocking; "sync" = always blocking; "async" = always background with heartbeat updates; '
+                '"safe" = sync but frees local model RAM/VRAM around the command (use for GPU/memory-heavy '
+                'work); null ≡ auto.',
             'heartbeat_interval':
                 'Seconds between heartbeat output updates (-1 = only notify on completion; 0 or positive = '
                 'periodic). Only effective in async mode. Default: -1.',
