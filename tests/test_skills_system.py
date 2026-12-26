@@ -5549,13 +5549,28 @@ class TestSkillCachePhase2:
         app_logger.setLevel(logging.INFO)
         try:
             eng._consume_turn(child, 2)
+            # The worker normally runs synchronously in-process (Thread stub), but if it ever
+            # lands on a real thread (patch-timing / neighbor interaction), the boundary line and
+            # rec.calls arrive asynchronously. Poll — bounded 2s/10ms — WHILE the collector is
+            # still attached (before the finally restores level/propagate). The boundary line is
+            # logged last, so seeing it implies prefetch+evict already ran.
+            boundary, deadline = [], time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                boundary = [m for m in records if '[SKILL-CACHE] boundary' in m]
+                if boundary:
+                    break
+                time.sleep(0.01)
+            # Primary behavior assertion, independent of log capture: the worker actually ran.
+            assert ('prefetch', 'zebra quantum') in rec.calls, \
+                f'boundary worker did not prefetch the task text, got {rec.calls}'
+            assert ('evict',) in rec.calls, \
+                f'boundary worker did not run the eviction tick, got {rec.calls}'
+            assert boundary, f'expected a boundary trace line, got {records}'
+            assert 'instance=trace-sub' in boundary[-1]
         finally:
             app_logger.removeHandler(h)
             app_logger.setLevel(prev_level)
             app_logger.propagate = prev_prop
-        boundary = [m for m in records if '[SKILL-CACHE] boundary' in m]
-        assert boundary, f'expected a boundary trace line, got {records}'
-        assert 'instance=trace-sub' in boundary[-1]
 
     def test_rebalance_yields_eviction_to_cache(self, tmp_path):
         """Finding 1: once the cache owns eviction, rebalance_active_skills must NOT one-way-ratchet
