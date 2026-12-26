@@ -12,6 +12,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -1716,3 +1717,131 @@ def echo_server():
         # server + listening socket + handler threads.
         srv.shutdown()
         srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Fixtures: _queue_tool_warning recording spy (shared by warning-surfacing tests)
+# ---------------------------------------------------------------------------
+
+
+class _QueueToolWarningSpy(MagicMock):
+    """Recording spy for ``operation_manager.path_security._queue_tool_warning``.
+
+    A bare ``MagicMock(return_value=True)`` records every call and NEVER dedups, so
+    it cannot tell apart the two producer patterns the real function drives
+    (``agent_cascade/operation_manager/path_security.py:75``):
+
+    * a producer that VARIES the warning_text across rounds so the banner
+      re-surfaces each time — each text is a distinct string, so it survives the
+      exact-string dedup guard at ``path_security.py:103``; versus
+    * a producer that REPEATS an identical text, which that guard collapses to a
+      single append.
+
+    Set ``emulate_dedup = True`` to mirror :103 exactly: a text lands in
+    ``._queued`` only on its first occurrence, and the per-call return value follows
+    the real ``bool`` contract (``True`` on append, ``False`` on an exact-dup).
+    Default (``False``) is pure recording returning ``return_value`` (``True``) —
+    matching the hand-rolled spies this fixture replaces.
+    """
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault('return_value', True)
+        super().__init__(*args, **kwargs)
+        # REAL attributes on purpose: they must not be auto-created as truthy
+        # MagicMock children, else ``if self.emulate_dedup`` would read truthy by
+        # accident (see .agent_lessons/magicmock-pool-setting-truthy-default.md).
+        self.emulate_dedup = False
+        self._queued: List[str] = []
+
+    def _record(self, *args, **kwargs) -> bool:
+        if self.emulate_dedup:
+            warning_text = args[2] if len(args) > 2 else kwargs.get('warning_text', '')
+            if warning_text in self._queued:
+                return False
+            self._queued.append(warning_text)
+            return True
+        return self.return_value
+
+    @property
+    def warning_texts(self) -> List[str]:
+        """warning_text (arg 2) of every recorded call, in order."""
+        return [c.args[2] for c in self.call_args_list]
+
+    @property
+    def targets(self) -> List[str]:
+        """instance_name (arg 1) of every recorded call, in order."""
+        return [c.args[1] for c in self.call_args_list]
+
+    def assert_payloads_distinct(self, expected: Optional[int] = None) -> None:
+        """Assert every recorded warning_text is pairwise distinct.
+
+        Pairwise-distinct payloads ⇒ each would survive the real exact-string dedup at
+        ``path_security.py:103`` (the intended re-surfacing pattern). If ``expected``
+        is given, also assert the recorded call count.
+        """
+        texts = self.warning_texts
+        dupes = sorted({t for t in texts if texts.count(t) > 1})
+        assert len(set(texts)) == len(texts), (
+            f"warning_texts not pairwise distinct — repeats {dupes} would be "
+            f"collapsed by the real _queue_tool_warning dedup guard "
+            f"(path_security.py:103); got {texts}"
+        )
+        if expected is not None:
+            assert len(texts) == expected, (
+                f"expected {expected} recorded warnings, got {len(texts)}: {texts}"
+            )
+
+    def assert_dedup_collapsed(self, warning_text: str) -> None:
+        """Assert ``warning_text`` was emitted >=2x but landed exactly once.
+
+        Demonstrates the repeat-suppression path; requires ``emulate_dedup`` so the
+        landing list mirrors the real dedup guard.
+        """
+        assert self.emulate_dedup, (
+            'assert_dedup_collapsed requires spy.emulate_dedup=True — the landing '
+            'list ._queued is only maintained in dedup-emulation mode'
+        )
+        raw = self.warning_texts.count(warning_text)
+        landed = self._queued.count(warning_text)
+        assert raw >= 2, (
+            f"{warning_text!r} recorded {raw}x — needs >=2 to demonstrate "
+            f"repeat-suppression collapsing"
+        )
+        assert landed == 1, (
+            f"{warning_text!r} landed {landed}x in ._queued — the exact-string dedup "
+            f"guard (path_security.py:103) collapses repeats to a single append"
+        )
+
+
+@pytest.fixture
+def spy_tool_warning(monkeypatch) -> _QueueToolWarningSpy:
+    """Monkeypatch ``path_security._queue_tool_warning`` with a recording spy.
+
+    Yields the spy (a ``MagicMock`` subclass); request it by name and use it
+    directly — no ``with`` block needed. Teardown restore is handled by
+    monkeypatch, so the real function is reinstated after the test.
+
+    Patch target is the home module ``agent_cascade.operation_manager.path_security``
+    — the binding most production callers resolve via a lazy in-function
+    ``from ...path_security import _queue_tool_warning`` (re-looked-up at call time,
+    so patching the module attribute intercepts every emit).
+
+    ⚠️ CAVEAT (re-export seam): two callers — ``tools/mcp_manager.py`` and
+    ``tools/custom/shell_cmd.py`` — instead import it as a PACKAGE re-export
+    (``from agent_cascade.operation_manager import _queue_tool_warning``, bound in
+    ``operation_manager/__init__.py``). Patching the home module does NOT retarget
+    those import-time bindings, so a test that drives mcp_manager/shell_cmd must ALSO
+    patch that importing module's own attribute, or the spy silently misses the call
+    (a vacuously-passing spy). See the helper-move patch-retarget lesson.
+
+    Spy API: ``.warning_texts`` / ``.targets`` (list of arg[2]/arg[1] per call),
+    ``._queued`` (dedup-emulated landing list), ``.emulate_dedup`` flag (default
+    False = pure record), and helpers ``assert_payloads_distinct`` /
+    ``assert_dedup_collapsed``.
+    """
+    import agent_cascade.operation_manager.path_security as path_security_mod
+
+    spy = _QueueToolWarningSpy()
+    spy.side_effect = spy._record
+    monkeypatch.setattr(path_security_mod, '_queue_tool_warning', spy)
+    return spy

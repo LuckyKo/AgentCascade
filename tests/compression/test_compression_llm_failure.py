@@ -278,19 +278,10 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
         assert 'Compression failed after 3 attempts' in str(exc_info.value)
 
     # ── BUG_0697 (BUG_0664-F1): a cursor-advance endpoint switch reaches the supervisor ──
-
-    def _spy_queue_tool_warning(self, monkeypatch) -> MagicMock:
-        """Spy the lazily-imported ``_queue_tool_warning``.
-
-        The fix imports it at call time (house pattern, router.py:2844), so patching the
-        module attribute intercepts every emit. Left unpatched, the notice would be queued
-        onto the MagicMock pool's auto-created instance and be unobservable.
-        """
-        import agent_cascade.operation_manager.path_security as path_security_mod
-
-        spy = MagicMock(return_value=True)
-        monkeypatch.setattr(path_security_mod, '_queue_tool_warning', spy)
-        return spy
+    # Spy the lazily-imported ``_queue_tool_warning`` via the shared ``spy_tool_warning``
+    # conftest fixture (patches the path_security home module, which the fix imports at
+    # call time — house pattern, router.py:2844). Left unpatched, the notice would be
+    # queued onto the MagicMock pool's auto-created instance and be unobservable.
 
     def _wire_rotating_chain(self, router, heads):
         """Model production cursor rotation on a mock router.
@@ -313,7 +304,7 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
         router.get_endpoint_chain = MagicMock(side_effect=_chain)
         router.advance_instance_endpoint = MagicMock(side_effect=_advance)
 
-    def test_endpoint_switch_notices_supervised_agent_on_advance(self, monkeypatch):
+    def test_endpoint_switch_notices_supervised_agent_on_advance(self, spy_tool_warning):
         """(BUG_0697 core) Each cursor advance emits exactly one _tool_warnings notice
         addressed to the SUPERVISED agent (caller_name), reusing the router's failover
         vocabulary and omitting the health hint (this switch never shows in Endpoint
@@ -322,7 +313,7 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
             ENDPOINT_FAILOVER_ACTIVE_LABEL, ENDPOINT_FAILOVER_FAILED_LABEL,
             ENDPOINT_FAILOVER_WARNING_PREFIX, ENDPOINT_FAILOVER_HEALTH_HINT)
 
-        spy = self._spy_queue_tool_warning(monkeypatch)
+        spy = spy_tool_warning
         router = self._make_router(pool_size=3)
         self._wire_rotating_chain(router, [
             {'model': 'm1', 'api_base': 'http://a'},
@@ -360,10 +351,10 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
             # Health hint points at a block that never shows this switch — must be omitted.
             assert ENDPOINT_FAILOVER_HEALTH_HINT not in text
 
-    def test_same_endpoint_retry_emits_no_switch_notice(self, monkeypatch):
+    def test_same_endpoint_retry_emits_no_switch_notice(self, spy_tool_warning):
         """No over-emission: a transient miss retried on the SAME endpoint advances no
         cursor, so the supervisor must receive no failover notice."""
-        spy = self._spy_queue_tool_warning(monkeypatch)
+        spy = spy_tool_warning
         router = self._make_router(pool_size=3)
         comp_instance = MagicMock()
         comp_instance.rebuild_conversation = MagicMock()
@@ -380,13 +371,13 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
         router.advance_instance_endpoint.assert_not_called()
         spy.assert_not_called()
 
-    def test_chain_resolution_failure_still_advances_and_degrades_notice(self, monkeypatch):
+    def test_chain_resolution_failure_still_advances_and_degrades_notice(self, spy_tool_warning):
         """Never-break-the-call: if chain resolution raises, the cursor still advances,
         the loop still exhausts and raises the same error, and the notice degrades to
         generic text (prefix kept, no endpoint names) rather than being lost."""
         from agent_cascade.api_router_pkg.router import ENDPOINT_FAILOVER_WARNING_PREFIX
 
-        spy = self._spy_queue_tool_warning(monkeypatch)
+        spy = spy_tool_warning
         router = self._make_router(pool_size=3)
         router.get_endpoint_chain = MagicMock(
             side_effect=RuntimeError('endpoint config unavailable'))
