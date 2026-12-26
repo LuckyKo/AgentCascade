@@ -60,7 +60,7 @@ from agent_cascade.settings import (
 # historical ``POOL_SETTINGS_KEYS``: the update_config save-trigger set and the
 # pool_settings.json persist set. Its size is pinned by ``_POOL_SETTINGS_KEY_COUNT``.
 _POOL_KEYS: Tuple[str, ...] = (
-    'allow_parallel_agents', 'approval_timeout_seconds', 'auto_continue', 'auto_effort_enabled', 'auto_effort_estimator', 'auto_rollback_on_loop',
+    'allow_parallel_agents', 'approval_timeout_seconds', 'auto_async_timeout_threshold', 'auto_continue', 'auto_effort_enabled', 'auto_effort_estimator', 'auto_rollback_on_loop',
     'auto_skill_enabled', 'auto_skill_extra_turns', 'auto_skill_min_turns', 'auto_skill_mode',
     'cache_pool_enabled', 'cache_pool_size', 'cache_threshold_chars',
     'candidate_eval_interval_seconds', 'candidate_expiry_policy', 'candidate_max_pending_days', 'candidate_min_ratings', 'ci_execution_timeout',
@@ -581,7 +581,7 @@ def spec(key: str) -> SettingSpec:
 
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
-_POOL_SETTINGS_KEY_COUNT: int = 147
+_POOL_SETTINGS_KEY_COUNT: int = 148
 _EXTRA_PERSIST_KEY_COUNT: int = 6
 
 

@@ -20,7 +20,7 @@ from typing import Any, Callable, List, Optional, Set, Tuple
 from agent_cascade.llm.schema import SYSTEM, Message
 from agent_cascade.settings import (
     AGENT_IDLE_CHECK_INTERVAL, AGENT_IDLE_TIMEOUT, AGENT_MAX_AUTO_ROLLBACKS, AGENT_MAX_NESTING_DEPTH, AGENT_MAX_WORKERS,
-    AGENT_SLEEPING_TIMEOUT, AGENT_SLEEPING_WAKEUP_INTERVAL, AUTO_EFFORT_ENABLED, AUTO_EFFORT_ESTIMATOR, AUTO_SKILL_EXTRA_TURNS, AUTO_SKILL_MIN_TURNS, CACHE_POOL_ENABLED, CACHE_POOL_SIZE, CACHE_THRESHOLD_CHARS, HOLDER_DMS_WINDOW_S, HOLDER_DMS_MAX_BOUND_S,
+    AGENT_SLEEPING_TIMEOUT, AGENT_SLEEPING_WAKEUP_INTERVAL, AUTO_ASYNC_TIMEOUT_THRESHOLD, AUTO_EFFORT_ENABLED, AUTO_EFFORT_ESTIMATOR, AUTO_SKILL_EXTRA_TURNS, AUTO_SKILL_MIN_TURNS, CACHE_POOL_ENABLED, CACHE_POOL_SIZE, CACHE_THRESHOLD_CHARS, HOLDER_DMS_WINDOW_S, HOLDER_DMS_MAX_BOUND_S,
     CI_EXECUTION_TIMEOUT, CI_STALE_CONTAINER_TTL, CI_WATCHDOG_TIMEOUT, CLI_AGENT_AGY_AUTH_VOLUME, CLI_AGENT_RATE_LIMIT_SECONDS, CLI_AGENT_TIMEOUT, CLI_AGENT_PATHS_RO_DEFAULT, COMPRESSION_CONSOLIDATION_THRESHOLD, COMPRESSION_COUNT_TRIGGER_ENABLED, COMPRESSION_FORCE_THRESHOLD, COMPRESSION_KV_PRECHECKPOINT, COMPRESSION_KV_PRECHECKPOINT_THRESHOLD, COMPRESSION_MARKER_PILE_MIN_TOKENS,
     COMPRESSION_MIN_USAGE_PCT, COMPRESSION_REVIEW_MAX_RETRIES, COMPRESSION_SECURITY_CHECK_TIMEOUT, COMPRESSION_SIZE_TRIGGER_ENABLED, COMPRESSION_TIMEOUT, COMPRESSION_WARNING_BAND_DEDUP, COMPRESSION_WARNING_BAND_SIZE, COMPRESSION_WARNING_THRESHOLD,
     DEFAULT_AUTO_SKILL_MODE, DEFAULT_COMPRESSION_CONTEXT_RESERVE_TOKENS, DEFAULT_COMPRESSION_COOLDOWN_SECONDS,
@@ -1382,6 +1382,13 @@ class PoolSettings:
     # below the RAM floor AUTO forces safe mode; VRAM is advisory-only. Explicit 'sync'/'safe' win.
     safe_mode_auto_ram_floor_mb: int = SAFE_MODE_AUTO_RAM_FLOOR_MB   # HARD — force safe mode
     safe_mode_auto_vram_floor_mb: int = SAFE_MODE_AUTO_VRAM_FLOOR_MB  # ADVISORY — warn only
+
+    # shell_cmd auto-async threshold (seconds): when execution_mode is omitted/'auto' and a
+    # command's timeout exceeds this value, shell_cmd backgrounds it to async. 0 disables
+    # auto-async entirely — long jobs then run blocking sync unless the caller explicitly
+    # passes execution_mode='async'. Explicit execution_mode (sync/async/safe) always wins.
+    # Read live by tools/custom/shell_cmd.py::_resolve_auto_async_threshold (BUG_0723).
+    auto_async_timeout_threshold: int = AUTO_ASYNC_TIMEOUT_THRESHOLD
 
     # Streaming timeout settings (layered defense against stuck streams)
     stream_max_silence_seconds: float = STREAM_MAX_SILENCE_SECONDS  # Max seconds between chunks before considering stream stalled

@@ -382,6 +382,40 @@ class ShellCmd(BaseTool):
                         params['execution_mode'])
         return params
 
+    @staticmethod
+    def _resolve_run_async(mode: str, timeout, threshold) -> bool:
+        """Pure decision: should a shell_cmd run in background (async) mode?
+
+        ``mode`` is the caller's execution_mode ALREADY normalized (absent / None → 'auto').
+        Explicit 'async' always backgrounds. Otherwise (auto) the command backgrounds ONLY
+        when a positive threshold is set and the caller's timeout strictly exceeds it — a
+        threshold of 0 (or negative) disables auto-async entirely, so long jobs run blocking
+        sync. 'sync' / 'safe' never auto-async here ('safe' is dispatched separately). This is
+        the whole auto-async rule in one place so it can be tested without spawning a shell.
+        """
+        if mode == 'async':
+            return True
+        return (mode == 'auto' and timeout is not None
+                and threshold is not None and threshold > 0 and timeout > threshold)
+
+    def _resolve_auto_async_threshold(self) -> int:
+        """Read the auto-async timeout threshold (seconds) from LIVE pool settings.
+
+        Falls back to the module constant (AUTO_ASYNC_TIMEOUT_THRESHOLD) when no pool, no
+        settings, or no field is present (tool-registry-less / standalone use). Read at CALL
+        time, not import time, so a UI change takes effect on the next shell_cmd without a
+        restart. Production pools always carry a real int here (PoolSettings field, coerced
+        by the config handler), so the constant fallback is the only path a non-int reaches.
+        """
+        settings = getattr(getattr(self, 'agent_pool', None), 'settings', None)
+        value = getattr(settings, 'auto_async_timeout_threshold', None)
+        # A real PoolSettings field is always an int. Fall back to the module constant for
+        # None (absent) AND for any non-int (a MagicMock auto-child int()-resolves to 1,
+        # which would silently async-ify every command > 1s — never a production value).
+        if value is None or not isinstance(value, int):
+            return AUTO_ASYNC_TIMEOUT_THRESHOLD
+        return value
+
     def call(self, params: Union[str, dict], **kwargs) -> str:
         try:
             params = self.validate_args(params)
@@ -403,13 +437,16 @@ class ShellCmd(BaseTool):
         # ── Parse execution parameters ──────────────────────────────
         # execution_mode is a tri-state parameter ('auto'/'sync'/'async'). 'auto' is the default and
         # is also what omission/null maps to (jsonschema default does not inject, so absence arrives as None):
-        #   auto/None/absent → async iff timeout > AUTO_ASYNC_TIMEOUT_THRESHOLD
+        #   auto/None/absent → async iff timeout exceeds the configured threshold (live pool
+        #                      setting `auto_async_timeout_threshold`, default 60; 0 disables)
         #   sync             → force blocking, never auto-async (even for long timeouts)
         #   async            → force background regardless of timeout
         mode = params.get('execution_mode') or 'auto'  # None/absent → 'auto'
         is_auto = (mode == 'auto')
         run_safe = (mode == 'safe')
-        run_async = (mode == 'async') or (is_auto and timeout is not None and timeout > AUTO_ASYNC_TIMEOUT_THRESHOLD)
+        # BUG_0723: threshold is read LIVE from pool settings (fallback to the module constant)
+        # so a UI change applies without a restart; explicit modes win via _resolve_run_async.
+        run_async = ShellCmd._resolve_run_async(mode, timeout, self._resolve_auto_async_threshold())
         heartbeat_interval = float(params.get('heartbeat_interval', -1))
         tool_id = params.get('tool_id')
 
@@ -439,7 +476,7 @@ class ShellCmd(BaseTool):
 
         # Validate justification is required for non-control commands.
         # Note: Control commands are detected here and routed before auto-async logic applies.
-        # Even if a control command has timeout > 60, it won't trigger auto-async mode.
+        # Even if a control command's timeout exceeds the auto-async threshold, it won't trigger auto-async mode.
         # When tool_id is provided, route to _handle_control_command which handles both
         # __control commands (__kill, __status, etc.) and stdin input (any other text).
         has_tool_id = tool_id is not None

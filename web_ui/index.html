@@ -841,6 +841,10 @@
                           <input autocomplete="off" type="number" id="setting-shell-char-limit" min="-1" max="8000" step="100" value="2000" />
                         </label>
                         <label class="setting-field">
+                          <span title="When a shell command's timeout exceeds this (seconds) and no execution_mode is set, it runs in the background (async). 0 disables auto-async so long jobs run blocking sync; explicit execution_mode always overrides.">Auto-Async Timeout (s, 0=off)</span>
+                          <input autocomplete="off" type="number" id="setting-auto-async-timeout" min="0" max="7200" step="10" value="60" />
+                        </label>
+                        <label class="setting-field">
                           <span>Code Output Char Limit</span>
                           <input autocomplete="off" type="number" id="setting-code-char-limit" min="-1" max="8000" step="100" value="2000" />
                         </label>

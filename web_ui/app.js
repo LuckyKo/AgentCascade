@@ -231,6 +231,7 @@ const POOL_SETTINGS_MAP = [
   { id: '#setting-grep-char-limit', prop: 'value', key: 'grep_char_limit' },
   { id: '#setting-grep-spillover', prop: 'checked', key: 'grep_spillover' },
   { id: '#setting-shell-char-limit', prop: 'value', key: 'shell_char_limit' },
+  { id: '#setting-auto-async-timeout', prop: 'value', key: 'auto_async_timeout_threshold' },
   { id: '#setting-code-char-limit', prop: 'value', key: 'code_char_limit' },
   { id: '#setting-list-dir-char-limit', prop: 'value', key: 'list_dir_char_limit' },
   { id: '#setting-read-file-max-chars', prop: 'value', key: 'read_file_max_chars' },
@@ -8287,6 +8288,13 @@ function getGenerateCfg() {
   if ($('#setting-grep-char-limit')) cfg.grep_char_limit = parseInt($('#setting-grep-char-limit').value) || -1;
   if ($('#setting-grep-spillover')) cfg.grep_spillover = $('#setting-grep-spillover').checked;
   if ($('#setting-shell-char-limit')) cfg.shell_char_limit = parseInt($('#setting-shell-char-limit').value) || -1;
+  // BUG_0723: shell_cmd auto-async threshold (seconds). 0 = DISABLED (never auto-async). We
+  // must NOT use the `parseInt(...) || 60` idiom here — that turns a legitimate 0 back into
+  // the default. Parse, then fall back to 60 only on a NaN (blank/garbage) input.
+  if ($('#setting-auto-async-timeout')) {
+    const _aavt = parseInt($('#setting-auto-async-timeout').value, 10);
+    cfg.auto_async_timeout_threshold = Number.isNaN(_aavt) ? 60 : Math.max(0, _aavt);
+  }
   if ($('#setting-code-char-limit')) cfg.code_char_limit = parseInt($('#setting-code-char-limit').value) || -1;
   if ($('#setting-list-dir-char-limit')) cfg.list_dir_char_limit = parseInt($('#setting-list-dir-char-limit').value) || -1;
   if ($('#setting-read-file-max-chars')) cfg.read_file_max_chars = parseInt($('#setting-read-file-max-chars').value) || 4000;

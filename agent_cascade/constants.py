@@ -297,6 +297,7 @@ NON_LLM_KEYS: tuple[str, ...] = (
     'compression_kv_precheckpoint',  # warm-prefix KV checkpoint toggle — execution control, must NOT leak to LLM API
     'safe_mode_auto_ram_floor_mb',
     'safe_mode_auto_vram_floor_mb',
+    'auto_async_timeout_threshold',  # shell_cmd auto-async threshold — execution control, not an LLM API param (BUG_0723)
     'max_parallel_agents',
     'max_input_tokens',  # Execution control (input truncation threshold) — not an LLM API parameter
 

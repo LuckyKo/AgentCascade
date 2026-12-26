@@ -1583,6 +1583,14 @@ def _handle_safe_mode_auto_vram_floor_mb(ui_cfg: dict, agent_pool: Optional[Any]
         agent_pool.settings.safe_mode_auto_vram_floor_mb = max(0, int(ui_cfg['safe_mode_auto_vram_floor_mb']))
 
 
+@register_config_handler('auto_async_timeout_threshold')
+def _handle_auto_async_timeout_threshold(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    # shell_cmd auto-async threshold (seconds). 0 disables auto-async (long jobs run blocking
+    # sync); read live by tools/custom/shell_cmd.py::_resolve_auto_async_threshold. BUG_0723.
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        agent_pool.settings.auto_async_timeout_threshold = max(0, int(ui_cfg['auto_async_timeout_threshold']))
+
+
 @register_config_handler('idle_check_interval')
 def _handle_idle_check_interval(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
