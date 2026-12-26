@@ -120,8 +120,8 @@ class TestHandlerMissingKey:
 class TestRegistryIntegrity:
 
     def test_pinned_count_bumped_for_two_new_keys(self):
-        """The drift guard must have been raised to 130 for the two new keys."""
-        assert _POOL_SETTINGS_KEY_COUNT == 146
+        """The drift guard must have been raised to 147 for the newly added key."""
+        assert _POOL_SETTINGS_KEY_COUNT == 147
         assert len(POOL_SETTINGS_KEYS) == _POOL_SETTINGS_KEY_COUNT
 
     def test_validate_registry_passes(self):

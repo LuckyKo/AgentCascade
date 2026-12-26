@@ -486,6 +486,7 @@ class TestPreserveItemsPrompt:
         fake_engine = MagicMock()
         fake_engine._create_system_agent.side_effect = fake_create
         pool = MagicMock()
+        pool.stopped = False  # MagicMock auto-truthy .stopped would trip agent_invoker.py:719 (AgentTerminatedError) before any wording assertion
         pool.get_agent.return_value = MagicMock()  # _ensure_compressor_loaded short-circuits
 
         with patch.object(ai, '_configure_compressor_instance'), \

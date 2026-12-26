@@ -5503,10 +5503,12 @@ class TestSkillCachePhase2:
         assert any(c[0] == 'prefetch' for c in rec2.calls), 'sub-agent must prefetch its task'
         assert any(c[0] == 'evict' for c in rec2.calls)
 
-    def test_boundary_trace_line_carries_instance_name(self, tmp_path, monkeypatch, caplog):
+    def test_boundary_trace_line_carries_instance_name(self, tmp_path, monkeypatch):
         """The boundary worker emits one [SKILL-CACHE] boundary line naming the instance, so a
         call_agent -> prefetch is observable. Driven synchronously through the Thread stub so the
-        worker runs in-process; caplog targets the SHARED app logger (agent_cascade.log.logger)."""
+        worker runs in-process; a collector is attached straight to the SHARED app logger
+        (agent_cascade.log.logger), so capture is immune to neighbor tests mutating global
+        root-propagation (the old root-caplog capture flaked under xdist)."""
         import logging
         from agent_cascade.log import logger as app_logger
         from agent_cascade.engine import core as ac_core
@@ -5534,14 +5536,25 @@ class TestSkillCachePhase2:
         child = SimpleNamespace(instance_name='trace-sub', _turn_consumed=False,
                                 parent_instance=SimpleNamespace(),
                                 conversation=[{'role': 'user', 'content': 'zebra quantum'}])
-        caplog.set_level(logging.INFO, logger=app_logger.name)
+        # Attach a collector straight to the emitting logger so capture does NOT depend on root
+        # propagation (a neighbor leaving app_logger.propagate=False starved the old caplog capture
+        # under xdist). prev_level/prev_prop restore + removeHandler in `finally` keep it hermetic.
+        records = []
+        class _Collect(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage())
+        h = _Collect(level=logging.INFO)
+        prev_level, prev_prop = app_logger.level, app_logger.propagate
+        app_logger.addHandler(h)
+        app_logger.setLevel(logging.INFO)
         try:
             eng._consume_turn(child, 2)
         finally:
-            caplog.set_level(logging.NOTSET, logger=app_logger.name)   # never leak DEBUG/INFO
-        boundary = [r.getMessage() for r in caplog.records
-                    if '[SKILL-CACHE] boundary' in r.getMessage()]
-        assert boundary, f'expected a boundary trace line, got {[r.getMessage() for r in caplog.records]}'
+            app_logger.removeHandler(h)
+            app_logger.setLevel(prev_level)
+            app_logger.propagate = prev_prop
+        boundary = [m for m in records if '[SKILL-CACHE] boundary' in m]
+        assert boundary, f'expected a boundary trace line, got {records}'
         assert 'instance=trace-sub' in boundary[-1]
 
     def test_rebalance_yields_eviction_to_cache(self, tmp_path):

@@ -301,8 +301,8 @@ def test_stack_swap_keys_registry_coverage():
         _POOL_SETTINGS_KEY_COUNT,
     )
 
-    # Counts are pinned: pool is now 146 (log_index_prune_dead_files + log_index_max_db_mb for BUG_0470, + 2 skill-relevance keys for BUG_0469, + 2 context-warning band-dedup keys for BUG_0605, + self_compression_enabled for BUG_0631, + compression_kv_precheckpoint + compression_kv_precheckpoint_threshold, + 4 candidate-promotion gate keys for skill-UI-knobs), extra persist is 6 (auto_load_skills for BUG_0572).
-    assert _POOL_SETTINGS_KEY_COUNT == 146, 'pool key count must stay 146'
+    # Counts are pinned: pool is now 147 (log_index_prune_dead_files + log_index_max_db_mb for BUG_0470, + 2 skill-relevance keys for BUG_0469, + 2 context-warning band-dedup keys for BUG_0605, + self_compression_enabled for BUG_0631, + compression_kv_precheckpoint + compression_kv_precheckpoint_threshold, + 4 candidate-promotion gate keys for skill-UI-knobs, + skill_rebalance_min_interval for BUG_0710), extra persist is 6 (auto_load_skills for BUG_0572).
+    assert _POOL_SETTINGS_KEY_COUNT == 147, 'pool key count must stay 147'
     assert _EXTRA_PERSIST_KEY_COUNT == 6, 'extra-persist key count must be 6 (auto_load_skills added for BUG_0572)'
 
     for key in ('enable_stack_swap', 'stack_restore_on_boot'):

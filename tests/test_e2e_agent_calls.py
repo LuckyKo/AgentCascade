@@ -78,13 +78,15 @@ def e2e_config_isolation(tmp_path_factory):
 class MockRequest:
     """Represents a logged request to the mock LLM server."""
 
-    __slots__ = ('seq', 'path', 'method', 'body_summary', 'timestamp')
+    __slots__ = ('seq', 'path', 'method', 'body_summary', 'last_msg_full', 'timestamp')
 
-    def __init__(self, seq: int, path: str, method: str, body_summary: str, timestamp: float):
+    def __init__(self, seq: int, path: str, method: str, body_summary: str, timestamp: float,
+                 last_msg_full: str = ''):
         self.seq = seq
         self.path = path
         self.method = method
         self.body_summary = body_summary
+        self.last_msg_full = last_msg_full  # untruncated last-msg string for sentinel assertions
         self.timestamp = timestamp
 
 
@@ -124,6 +126,7 @@ class ProgrammableMockLLMHandler(BaseHTTPRequestHandler):
             with self._lock:
                 self._seq_counter += 1
                 seq = self._seq_counter
+                last_msg_full = ''  # always defined for the MockRequest below, even on early raise
                 try:
                     parsed = json.loads(body) if body else {}
                     messages = parsed.get('messages', [])
@@ -156,6 +159,7 @@ class ProgrammableMockLLMHandler(BaseHTTPRequestHandler):
                         if isinstance(raw_last, list):
                             last_msg = raw_last[:80]  # prior multimodal behavior, unchanged
                         else:
+                            last_msg_full = raw_last  # full, untruncated string — robust to mid-message sentinels
                             last_msg = (raw_last[:80] + '…' + raw_last[-80:]) if len(raw_last) > 160 else raw_last
                     except Exception:
                         last_msg = ''
@@ -163,7 +167,8 @@ class ProgrammableMockLLMHandler(BaseHTTPRequestHandler):
                 except Exception as e:
                     summary = f"PARSE_ERROR({type(e).__name__}): {body[:100]}"
 
-                self._request_log.append(MockRequest(seq, self.path, 'POST', summary, time.time()))
+                self._request_log.append(MockRequest(seq, self.path, 'POST', summary, time.time(),
+                                                     last_msg_full=last_msg_full))
                 print(f"[MOCK-SERVER] Logged request #{seq}: {summary[:60]}, log_len={len(self._request_log)}",
                       flush=True)
 
@@ -1091,10 +1096,13 @@ class TestAgentCallSchedulingStress:
         assert len(
             resume_reqs) >= 1, f"No E2ETestSession resume request found. Log: {[r.body_summary[:60] for r in log]}"
         maine_resume = resume_reqs[-1]
-        has_sentinel = any(s in maine_resume.body_summary
+        # Assert against the UNTRUNCATED last message: under contention the wrapped child result
+        # exceeds the head+tail window and SENTINEL_A_FINAL_T5 can land mid-message, where the
+        # body_summary [:80]+…+[-80:] rendering misses it (harness observation defect, not a race).
+        has_sentinel = any(s in maine_resume.last_msg_full
                            for s in ['SENTINEL_A_FINAL_T5', 'SENTINEL_B_COMPLETE_T5', 'SENTINEL_C_COMPLETE_T5'])
         assert has_sentinel, (
-            f"E2ETestSession resume request missing child sentinels: {maine_resume.body_summary[:150]}")
+            f"E2ETestSession resume request missing child sentinels: {maine_resume.last_msg_full[:300]}")
 
     def test_t6_mass_contention(self, ac_server):
         """T6 — Mass contention: 5 async children from one parent, all serialized.

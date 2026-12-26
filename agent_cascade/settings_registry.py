@@ -85,7 +85,7 @@ _POOL_KEYS: Tuple[str, ...] = (
     'self_compression_enabled', 'shell_char_limit', 'skill_active_max_cap', 'skill_active_min_cap', 'skill_active_target_k',
     'skill_always_protected', 'skill_auto_invalidate_enabled', 'skill_bandit_weight', 'skill_cache_active_enabled',
     'skill_cache_commit_enabled', 'skill_fair_window_turns',
-    'skill_max_evictions_per_pass', 'skill_score_dq', 'skill_score_ghalf', 'skill_score_kq',
+    'skill_max_evictions_per_pass', 'skill_rebalance_min_interval', 'skill_score_dq', 'skill_score_ghalf', 'skill_score_kq',
     'skill_score_nhalf', 'skill_score_nmin', 'skill_score_q0', 'skill_score_rflood',
     'skill_score_tau_turns', 'skill_selector_mode', 'sleeping_wakeup_interval', 'slot_queue_timeout_seconds',
     'soft_turn_limit', 'state_kv_save_enabled', 'stream_max_silence_seconds', 'stream_max_total_seconds',
@@ -151,7 +151,7 @@ _LLM_CFG_SOURCED: FrozenSet[str] = frozenset({
     'skill_cache_active_enabled', 'skill_cache_commit_enabled',
     'skill_score_q0', 'skill_score_kq', 'skill_score_nhalf', 'skill_score_ghalf',
     'skill_score_rflood', 'skill_score_tau_turns', 'skill_score_dq', 'skill_score_nmin',
-    'skill_fair_window_turns', 'skill_max_evictions_per_pass', 'skill_always_protected',
+    'skill_fair_window_turns', 'skill_max_evictions_per_pass', 'skill_rebalance_min_interval', 'skill_always_protected',
     'candidate_eval_interval_seconds', 'candidate_expiry_policy', 'candidate_max_pending_days', 'candidate_min_ratings',
 })
 
@@ -581,7 +581,7 @@ def spec(key: str) -> SettingSpec:
 
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
-_POOL_SETTINGS_KEY_COUNT: int = 146
+_POOL_SETTINGS_KEY_COUNT: int = 147
 _EXTRA_PERSIST_KEY_COUNT: int = 6
 
 
