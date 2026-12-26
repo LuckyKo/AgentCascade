@@ -47,19 +47,6 @@ def _make_instance(**overrides):
     return SimpleNamespace(**base)
 
 
-def _spy_queue_tool_warning(monkeypatch) -> MagicMock:
-    """Spy the lazily-imported ``_queue_tool_warning`` (patched at call time on its home module).
-
-    Left unpatched the notice would be queued onto whatever pool we hand back and be
-    unobservable, so intercepting the module attribute is the only reliable seam.
-    """
-    import agent_cascade.operation_manager.path_security as path_security_mod
-
-    spy = MagicMock(return_value=True)
-    monkeypatch.setattr(path_security_mod, '_queue_tool_warning', spy)
-    return spy
-
-
 def _wire_rotating_chain(router, heads):
     """Model production cursor rotation: ``get_endpoint_chain(instance_name=...)`` returns the
     cursor-indexed head; ``advance_instance_endpoint`` moves the cursor.
@@ -90,8 +77,8 @@ class TestInnerLoopEndpointSwitchSurfacing:
         pytest.param(CharacterRunDetected('boom', detection_reason="character run ' ' (142)"),
                      id='character_run'),
     ])
-    def test_strong_signal_emits_one_switch_notice(self, monkeypatch, exc):
-        spy = _spy_queue_tool_warning(monkeypatch)
+    def test_strong_signal_emits_one_switch_notice(self, spy_tool_warning, exc):
+        spy = spy_tool_warning
         router = MagicMock()
         _wire_rotating_chain(router, [
             {'model': 'm1', 'api_base': 'http://a'},
@@ -116,9 +103,9 @@ class TestInnerLoopEndpointSwitchSurfacing:
         assert ENDPOINT_FAILOVER_HEALTH_HINT in notice
         assert '(failovers this run: 1)' in notice
 
-    def test_character_run_carries_detection_reason(self, monkeypatch):
+    def test_character_run_carries_detection_reason(self, spy_tool_warning):
         """The detection reason is surfaced in the notice (self-documents the switch)."""
-        spy = _spy_queue_tool_warning(monkeypatch)
+        spy = spy_tool_warning
         router = MagicMock()
         _wire_rotating_chain(router, [
             {'model': 'm1', 'api_base': 'http://a'},
@@ -135,8 +122,7 @@ class TestInnerLoopEndpointSwitchSurfacing:
 
     # ── D1 = YES: the agent's Endpoint Health fields are updated on a strong-signal switch ──
 
-    def test_failover_fields_updated_on_strong_switch(self, monkeypatch):
-        _spy_queue_tool_warning(monkeypatch)
+    def test_failover_fields_updated_on_strong_switch(self, spy_tool_warning):
         router = MagicMock()
         _wire_rotating_chain(router, [
             {'model': 'm1', 'api_base': 'http://a'},
@@ -159,10 +145,10 @@ class TestInnerLoopEndpointSwitchSurfacing:
 
     # ── gating preserved: weak detections advance no cursor and emit no notice ──
 
-    def test_weak_signal_emits_no_notice(self, monkeypatch):
+    def test_weak_signal_emits_no_notice(self, spy_tool_warning):
         """A weak detection (not max-token/context-window, reason not starting with
         'character run') retries the SAME endpoint — no cursor advance, no notice."""
-        spy = _spy_queue_tool_warning(monkeypatch)
+        spy = spy_tool_warning
         router = MagicMock()
         _wire_rotating_chain(router, [
             {'model': 'm1', 'api_base': 'http://a'},
@@ -183,10 +169,9 @@ class TestInnerLoopEndpointSwitchSurfacing:
 
     # ── console log is additive, not replaced ──
 
-    def test_console_log_still_fires(self, monkeypatch):
+    def test_console_log_still_fires(self, monkeypatch, spy_tool_warning):
         import agent_cascade.engine.run_loop as run_loop_mod
 
-        _spy_queue_tool_warning(monkeypatch)
         fake_log = MagicMock()
         monkeypatch.setattr(run_loop_mod, 'logger', fake_log)
         router = MagicMock()
@@ -227,9 +212,9 @@ class TestInnerLoopEndpointSwitchSurfacing:
         # Cursor advance is unaffected by the surfacing failure.
         assert router.advance_instance_endpoint.call_count == 1
 
-    def test_endpoint_head_unresolved_degrades_gracefully(self, monkeypatch):
+    def test_endpoint_head_unresolved_degrades_gracefully(self, spy_tool_warning):
         """Chain resolution failure still emits a (generic) notice and never raises."""
-        spy = _spy_queue_tool_warning(monkeypatch)
+        spy = spy_tool_warning
         router = MagicMock()
         router.get_endpoint_chain = MagicMock(side_effect=RuntimeError('endpoint config unavailable'))
         router.advance_instance_endpoint = MagicMock(return_value=1)

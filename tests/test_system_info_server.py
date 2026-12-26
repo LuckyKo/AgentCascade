@@ -1339,14 +1339,13 @@ class TestSystemInfoEndpointHealth:
         assert f"{router_mod.ENDPOINT_FAILOVER_FAILED_LABEL} model-a@http://a-api" in warning
         assert f"{router_mod.ENDPOINT_FAILOVER_ACTIVE_LABEL} model-b@http://b-api" in warning
 
-    def test_endpoint_failover_warning_failure_does_not_break_call(self, router, monkeypatch):
+    def test_endpoint_failover_warning_failure_does_not_break_call(self, router, spy_tool_warning):
         """A queue/helper failure must be fail-soft: the succeeded call still returns its
         result and the failover bookkeeping fields are still recorded."""
         from unittest.mock import patch
         from tests.conftest import _add_endpoint
         from agent_cascade.llm.base import ModelServiceError
         import agent_cascade.api_router_pkg.router as router_mod
-        import agent_cascade.operation_manager.path_security as path_security_mod
 
         _add_endpoint(router, 'a', 'http://a-api', model='model-a', max_retries=0)
         _add_endpoint(router, 'b', 'http://b-api', model='model-b', max_retries=0)
@@ -1360,10 +1359,9 @@ class TestSystemInfoEndpointHealth:
 
         router._pool = _PoolStub()
 
-        def _boom(*a, **k):
-            raise RuntimeError('queue exploded')
-
-        monkeypatch.setattr(path_security_mod, '_queue_tool_warning', _boom)
+        # Shared recording spy with a raising side_effect — mirrors the real fail-soft
+        # guard: _queue_tool_warning must never propagate into the retry path.
+        spy_tool_warning.side_effect = RuntimeError('queue exploded')
 
         def call_fn(cfg, *a, **k):
             if cfg['api_base'] == 'http://a-api':
