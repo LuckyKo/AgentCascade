@@ -20,7 +20,7 @@ from agent_cascade.engine.system_prompt import build_instance_system_prompt
 from agent_cascade.llm.schema import ASSISTANT, FUNCTION, SYSTEM, Message
 from agent_cascade.log import logger
 from agent_cascade.settings import (AUTO_SKILL_MODE_NONE, DEFAULT_LOAD_SKILL_MODE, LOAD_SKILL_AUTO,
-                                    LOAD_SKILL_NONE)
+                                    LOAD_SKILL_NONE, effective_turn_cap)
 from agent_cascade.utils.streaming import instance_llm_in_flight
 from agent_cascade.reuse_reason import ReuseRejectReason
 from agent_cascade.utils.utils import msg_field
@@ -413,15 +413,26 @@ class SystemAgentMixin:
         """Build the task message, initialize conversation, and boot the child."""
         # Generic call_agent children keep the original builder call (no Security
         # run-identity relocation here; that gate belongs to the system-agent paths).
-        task_msg = self.lifecycle.build_task_message(args, caller)
+        # BUG_0740: resolve the budget BEFORE the builder so the turn notice
+        # states the enforced cap; propagate_settings reuses the same tuple
+        # (apply_auto_effort fires once). No-router fallback resolves to None
+        # -> effective_turn_cap(None, ...) = notch-capped DEFAULT_MAX_TURNS,
+        # matching run_loop enforcement.
+        resolved_budget = self.lifecycle._resolve_dispatch_budget(
+            inst, caller, inst.agent_class, call_agent_args=args)
+        task_msg = self.lifecycle.build_task_message(
+            args, caller,
+            effective_turn_cap=effective_turn_cap(resolved_budget[0], resolved_budget[1]),
+            effort_level=resolved_budget[1])
         conv = self.lifecycle.initialize_conversation(inst,
-                                                      sys_msg,
-                                                      task_msg,
-                                                      is_reuse,
-                                                      instance_name,
-                                                      inst.agent_class,
-                                                      from_external_load=session_was_loaded)
-        self.lifecycle.propagate_settings(inst, caller, inst.agent_class, call_agent_args=args)
+                                                     sys_msg,
+                                                     task_msg,
+                                                     is_reuse,
+                                                     instance_name,
+                                                     inst.agent_class,
+                                                     from_external_load=session_was_loaded)
+        self.lifecycle.propagate_settings(inst, caller, inst.agent_class, call_agent_args=args,
+                                          resolved_budget=resolved_budget)
         # Read-only oversight classes must never inherit write capability from the caller.
         # restricted_shell is set only on the system-agent spawn path, never on call_agent;
         # and propagate_settings always writes a (possibly empty) disabled_tools into the

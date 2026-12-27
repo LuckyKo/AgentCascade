@@ -586,7 +586,9 @@ class AgentLifecycleManager:
         sys_content = soul_base_content(template, instance_name)
         return Message(role=SYSTEM, content=sys_content)
 
-    def build_task_message(self, args: dict, caller: str) -> Message:
+    def build_task_message(self, args: dict, caller: str, *,
+                           effective_turn_cap: Optional[int] = None,
+                           effort_level: Optional[str] = None) -> Message:
         """Build a plain-text task message from the explicit task and context arguments.
 
         No images are automatically forwarded from the parent conversation. If the
@@ -634,7 +636,20 @@ class AgentLifecycleManager:
         # the turn-budget notice stays byte-identical (turns-mode unchanged).
         if 'token_budget' in args and isinstance(args['token_budget'], int) and args['token_budget'] > 0:
             max_turns_info = budget_allocation_notice(args['token_budget'], 'tokens')
-        elif 'max_turns' in args and isinstance(args['max_turns'], int) and args['max_turns'] > 0:
+        elif isinstance(effective_turn_cap, int) and effective_turn_cap > 1:
+            # Pre-resolved (caller-clamped, notch-clamped) cap from
+            # _resolve_dispatch_budget; pool-free builder, so the caller
+            # resolves it. A 1-turn cap is suppressed (single-turn runs).
+            _note = None
+            if isinstance(effort_level, str) and effort_level.strip().lower() in settings.EFFORT_TURN_CAPS:
+                _lvl = effort_level.strip().lower()
+                _note = 'Max Turns per Run' if _lvl == 'ultra' else f'{_lvl} effort'
+            max_turns_info = budget_allocation_notice(effective_turn_cap, 'turns', note=_note)
+        elif isinstance(effective_turn_cap, int) and effective_turn_cap == 1:
+            max_turns_info = ''
+        elif 'max_turns' in args and isinstance(args['max_turns'], int) and args['max_turns'] > 1:
+            # Legacy pool-free fallback when no cap was pre-resolved
+            # (system-agent / preview callers): raw value, as before.
             max_turns_info = budget_allocation_notice(args['max_turns'], 'turns')
 
         # Match main AC branch formatting behavior
@@ -874,12 +889,106 @@ class AgentLifecycleManager:
 
         return conv
 
+    def _resolve_dispatch_budget(self, instance, caller, agent_class, call_agent_args=None):
+        """Resolve a call_agent child's budget BEFORE its task message is built.
+
+        Single source for the auto-effort override, ``instance.max_turns`` and
+        ``instance.token_budget``/``budget_unit`` that ``propagate_settings``
+        used to compute after the fact. Returns
+        ``(resolved_max_turns, effort_level, token_budget, budget_unit)`` where
+        ``resolved_max_turns`` is the caller-clamped (not yet notch-clamped)
+        bound; the caller applies ``settings.effective_turn_cap`` to it, the
+        same formula ``run_loop._effort_max_turns`` enforces.
+
+        Early-return parity: when there is no ``api_router`` / caller /
+        caller template, ``propagate_settings`` never writes ``max_turns``,
+        so this returns ``(None, pool-dial effort, ...)`` and
+        ``effective_turn_cap(None, ...)`` reproduces enforcement exactly.
+        """
+        pool = getattr(self, 'pool', None)
+        _pool_settings = getattr(pool, 'settings', None) if pool is not None else None
+        _pool_dial = getattr(_pool_settings, 'effort_level', EFFORT_LEVEL_DEFAULT) \
+            if _pool_settings is not None else EFFORT_LEVEL_DEFAULT
+        _fallback = (None, effective_effort_level(_pool_dial, instance),
+                     getattr(instance, 'token_budget', 0) or 0,
+                     getattr(instance, 'budget_unit', 'turns'))
+        if pool is None or not hasattr(pool, 'api_router') or not pool.api_router:
+            return _fallback
+        try:
+            caller_inst = pool.get_instance(caller)
+        except Exception:
+            return _fallback
+        if not caller_inst:
+            return _fallback
+        try:
+            caller_template = pool.get_template(caller_inst.agent_class)
+        except Exception:
+            return _fallback
+        if not caller_template or not hasattr(caller_template, 'llm'):
+            return _fallback
+
+        caller_max_turns = getattr(caller_inst, 'max_turns', None) or DEFAULT_MAX_TURNS
+
+        if call_agent_args is not None:
+            if getattr(_pool_settings, 'auto_effort_enabled', False):
+                from agent_cascade.effort_estimator import apply_auto_effort
+                apply_auto_effort(
+                    pool, instance,
+                    task=str(call_agent_args.get('task') or ''),
+                    context=str(call_agent_args.get('context') or ''),
+                    agent_class=agent_class,
+                )
+            else:
+                instance.effort_level_override = None
+                instance.auto_effort_score = None
+
+        _effort = effective_effort_level(
+            getattr(_pool_settings, 'effort_level', EFFORT_LEVEL_DEFAULT), instance)
+        if effort_budgeting_forced_off(_effort):
+            enable_agent_budgeting = False
+        else:
+            enable_agent_budgeting = getattr(_pool_settings, 'enable_agent_budgeting', True) \
+                if _pool_settings is not None else True
+
+        if call_agent_args and 'max_turns' in call_agent_args and enable_agent_budgeting:
+            requested_max = call_agent_args['max_turns']
+            if not isinstance(requested_max, int) or requested_max < 1:
+                logger.debug(
+                    f"Invalid max_turns={requested_max} for {instance.instance_name}, using caller's limit")
+                resolved_max = caller_max_turns
+            else:
+                resolved_max = min(requested_max, caller_max_turns)
+        else:
+            resolved_max = caller_max_turns
+        instance.max_turns = resolved_max
+
+        caller_token_budget = (
+            getattr(caller_inst, 'token_budget', 0) or getattr(
+                _pool_settings, 'token_budget', DEFAULT_TOKEN_BUDGET)
+            if _pool_settings is not None else getattr(caller_inst, 'token_budget', 0)
+        )
+        if call_agent_args and 'token_budget' in call_agent_args and enable_agent_budgeting:
+            requested_tok = call_agent_args['token_budget']
+            if not isinstance(requested_tok, int) or requested_tok < 1:
+                logger.debug(f"Invalid token_budget={requested_tok} for {instance.instance_name}, using caller's")
+                resolved_tok = caller_token_budget
+            else:
+                resolved_tok = min(requested_tok, caller_token_budget) if caller_token_budget else requested_tok
+            resolved_unit = 'tokens'
+        else:
+            resolved_tok = caller_token_budget
+            resolved_unit = getattr(caller_inst, 'budget_unit', 'turns')
+        instance.token_budget = resolved_tok
+        instance.budget_unit = resolved_unit
+        return (resolved_max, _effort, resolved_tok, resolved_unit)
+
     def propagate_settings(
         self,
         instance: AgentInstance,
         caller: str,
         agent_class: str,
         call_agent_args: dict = None,
+        resolved_budget=None,
     ) -> None:
         """Propagate settings from caller to child instance.
 
@@ -921,93 +1030,22 @@ class AgentLifecycleManager:
             llm_cfg = getattr(caller_inst, '_generate_cfg_override', None) or getattr(
                 caller_template.llm, 'generate_cfg', {})
 
-            # Propagate max_turns from caller's instance directly.
-            # Do NOT read from llm_cfg — it was stripped out of
-            # _generate_cfg_override
-            # because 'max_turns' is in NON_LLM_KEYS and must not leak to the
-            # LLM API.
-            caller_max_turns = getattr(caller_inst, 'max_turns', None) or DEFAULT_MAX_TURNS
-
-            # If agent budgeting is enabled, allow per-agent max_turns
-            # overrides via call_agent args.
-            # Otherwise, all agents use the caller's max_turns limit regardless
-            # of call_agent args.
-            # Auto effort mode: on a fresh call_agent child (call_agent_args present), estimate
-            # the task's difficulty and set a per-dispatch effort notch BEFORE the effort gate
-            # below reads it. Gated on the pool toggle, so with auto-effort OFF this block is
-            # skipped entirely and the notch stays the pool dial (byte-identical). System agents
-            # call propagate_settings without call_agent_args, so they never receive an override.
-            if call_agent_args is not None:
-                _ae_ps = getattr(self.pool, 'settings', None)
-                if getattr(_ae_ps, 'auto_effort_enabled', False):
-                    from agent_cascade.effort_estimator import apply_auto_effort
-                    apply_auto_effort(
-                        self.pool, instance,
-                        task=str(call_agent_args.get('task') or ''),
-                        context=str(call_agent_args.get('context') or ''),
-                        agent_class=agent_class,
-                    )
-                else:
-                    # Reuse hygiene: a warm instance can still carry the override its
-                    # PREVIOUS dispatch received. Turning auto-effort OFF must restore the
-                    # pool dial for the next run, so clear the pair when the branch is
-                    # inactive (never when the toggle is ON — the estimator just set it).
-                    instance.effort_level_override = None
-                    instance.auto_effort_score = None
+            # Budget resolution (auto-effort, max_turns, token_budget) is
+            # hoisted into _resolve_dispatch_budget so _initialize_child_run
+            # can build the task message first. Reuse the pre-resolved tuple
+            # when supplied (initialize_conversation may have nulled
+            # instance.max_turns since); otherwise resolve here. Either way
+            # apply_auto_effort fires exactly once per dispatch.
+            if resolved_budget is None:
+                resolved_budget = self._resolve_dispatch_budget(
+                    instance, caller, agent_class, call_agent_args=call_agent_args)
+            instance.max_turns = resolved_budget[0]
+            instance.token_budget = resolved_budget[2]
+            instance.budget_unit = resolved_budget[3]
 
             # Tiered routing (BUG_0503): a fresh/rotated child always starts unsticky —
             # the sticky flag is per-session and must never leak across dispatches.
             instance.routed_tier = None
-
-            # Effort gate: 'ultra' forces budgeting OFF at READ time (the all-out notch
-            # always uses max turns, no per-call token budget) — without overwriting the
-            # stored toggle, so switching to a lower notch restores it verbatim.
-            # low/med/high honor the user's Enable Agent Budgeting toggle. Resolved for the
-            # child being configured so an auto-effort override drives budgeting too.
-            _effort = effective_effort_level(
-                getattr(getattr(self.pool, 'settings', None), 'effort_level', EFFORT_LEVEL_DEFAULT), instance)
-            if effort_budgeting_forced_off(_effort):
-                enable_agent_budgeting = False
-            else:
-                enable_agent_budgeting = getattr(self.pool.settings, 'enable_agent_budgeting', True) if hasattr(
-                    self.pool, 'settings') else True
-
-            # Use provided max_turns from call_agent args if specified,
-            # otherwise inherit from caller.
-            # The caller's limit (UI turn limit) acts as the hard cap.
-            if call_agent_args and 'max_turns' in call_agent_args and enable_agent_budgeting:
-                requested_max = call_agent_args['max_turns']
-                # Validate: must be a positive integer
-                if not isinstance(requested_max, int) or requested_max < 1:
-                    logger.debug(
-                        f"Invalid max_turns={requested_max} for {instance.instance_name}, using caller's limit")
-                    instance.max_turns = caller_max_turns
-                else:
-                    instance.max_turns = min(requested_max, caller_max_turns)
-            else:
-                instance.max_turns = caller_max_turns
-
-            # ── Tokens-mode budget (cost/token-budget Slice 2) ──────────────────
-            # Additive parallel to max_turns: instance.token_budget (0 = disabled).
-            # Gated on enable_agent_budgeting (default OFF); caller's token_budget is
-            # the hard cap. token_budget is in NON_LLM_KEYS so it must not leak to the
-            # LLM API (never written into _generate_cfg_override).
-            caller_token_budget = (
-                getattr(caller_inst, 'token_budget', 0) or getattr(
-                    self.pool.settings, 'token_budget', DEFAULT_TOKEN_BUDGET)
-                if hasattr(self.pool, 'settings') else getattr(caller_inst, 'token_budget', 0)
-            )
-            if call_agent_args and 'token_budget' in call_agent_args and enable_agent_budgeting:
-                requested_tok = call_agent_args['token_budget']
-                if not isinstance(requested_tok, int) or requested_tok < 1:
-                    logger.debug(f"Invalid token_budget={requested_tok} for {instance.instance_name}, using caller's")
-                    instance.token_budget = caller_token_budget
-                else:
-                    instance.token_budget = min(requested_tok, caller_token_budget) if caller_token_budget else requested_tok
-                instance.budget_unit = 'tokens'
-            else:
-                instance.token_budget = caller_token_budget
-                instance.budget_unit = getattr(caller_inst, 'budget_unit', 'turns')
 
             target_template = self.pool.get_template(agent_class)
             if not target_template or not getattr(target_template, 'llm', None):

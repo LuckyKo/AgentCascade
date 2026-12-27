@@ -80,10 +80,18 @@ def budget_message(
     raise ValueError(f"budget_message: unknown kind={kind!r}")
 
 
-def budget_allocation_notice(total: int, unit: str = 'turns', cost: Optional[float] = None) -> str:
-    """Child-spawn notice announcing the budget this task gets (``lifecycle_manager``)."""
+def budget_allocation_notice(total: int, unit: str = 'turns', cost: Optional[float] = None,
+                             note: Optional[str] = None) -> str:
+    """Child-spawn notice announcing the budget this task gets (``lifecycle_manager``).
+
+    ``note`` (e.g. ``'low effort'`` or ``'Max Turns per Run'``) is an optional
+    parenthetical for the turns notice only; when ``None`` the string is
+    byte-identical to the pre-note wording.
+    """
     if unit == 'tokens':
         return f"\n\nYour token budget for this task: {total:,} tok{_cost_suffix(cost)}."
+    if note:
+        return f"\n\nYour turn budget for this task: {total} turns ({note})."
     return f"\n\nYour turn budget for this task: {total} turns."
 
 
