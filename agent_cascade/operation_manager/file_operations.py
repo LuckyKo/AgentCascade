@@ -3158,6 +3158,7 @@ class FileOpsMixin:
                 diff_content=diff_content, backup_path_str=backup_path_str,
                 justification=justification, approver_reason=approver_reason,
                 norm_kind=norm_kind,
+                new_file_content=new_file_content,
             )
         except Exception as e:
             return f"ERROR: {self._file_failure_diagnostic(e, 'edit_file', f'path={path}, mode={match_mode}')}"
@@ -3196,6 +3197,42 @@ class FileOpsMixin:
                     f"For a whole-file replace use write_file; to append use range '0' (or a "
                     f"line number past the end), or match_mode='exact' on the last lines.",
                     None, None, None, total_lines)
+
+        # BUG_0732 (F1): a delete_and_insert range that ran ONE LINE TOO FAR can swallow a
+        # column-0 def/class header, leaving the following INDENTED body orphaned with no
+        # header. Every existing guard misses this shape: BUG_0224 inspects only the FIRST
+        # deleted line (in the 0731 report that was the previous function's body/def, whose
+        # replacement restored a def, so it stayed silent), and BUG_0213's residue check
+        # treats a header ending in ':' as "block closed cleanly" -> None. This is the
+        # natural extension of BUG_0224 from the first-deleted-line to the body-orphan case.
+        # Refuse PRE-WRITE (same position and tuple contract as the BUG_0109 whole-file
+        # refuse above) so the module is never corrupted and no orphan .bak is left.
+        # INERT for legitimate whole-function deletions (there the line right after the
+        # range is dedented/blank, not an indented body) and for edits whose new_content
+        # re-emits a def/class.
+        _swallowed = None
+        for _ln in file_lines[start_idx:end_idx]:
+            if re.match(r'^(?:def|class)\s+\w', _ln):
+                # Keep the LAST column-0 def/class in the span: that is the header whose
+                # body the indented survivor belongs to.
+                _swallowed = _ln
+        if _swallowed is not None and end_idx < total_lines:
+            _survivor = file_lines[end_idx].rstrip('\r\n')
+            if (_survivor.strip() != ''
+                    and _survivor[:1].isspace()
+                    and not _new_content_restores_opener(new_content, 'defclass')):
+                _sw_disp = _swallowed.rstrip('\r\n')
+                if len(_sw_disp) > 80:
+                    _sw_disp = _sw_disp[:80] + '…'
+                return (f"ERROR: range '{range_param}' deletes the column-0 header "
+                        f"{_sw_disp!r}, but the first line surviving right after the range "
+                        f"({_survivor.strip()!r}) is an INDENTED body with no header, and "
+                        f"new_content does not re-emit a def/class — this would leave "
+                        f"orphaned, headerless code. If you meant to delete this whole "
+                        f"function, end the range on its last body line rather than on the "
+                        f"next def/class; to delete or rewrite entire functions use "
+                        f"write_file.",
+                        None, None, None, total_lines)
 
         # Split file into before/deleted/after sections
         before = file_lines[:start_idx]
@@ -3244,7 +3281,8 @@ class FileOpsMixin:
                              exact_end_line, match_ratio, delta_width,
                              absorbed_tail, absorbed_suffix, indent_warnings,
                              duplicate_note, diff_content, backup_path_str,
-                             justification, approver_reason, norm_kind=None) -> str:
+                             justification, approver_reason, norm_kind=None,
+                             new_file_content=None) -> str:
         """Build the success message for a completed edit.
 
         Called from inside edit_file's post-write try, so any exception it
@@ -3426,6 +3464,29 @@ class FileOpsMixin:
 
         if backup_path_str:
             res_msg += f'\n  backup → {backup_path_str}'
+
+        # BUG_0732 (F2): post-edit ±2-line region snapshot for delete_and_insert. Rendered
+        # from the RESULTING file (new_file_content), NOT the pre-edit text and NOT the
+        # unified diff. The diff uses difflib's 3-line context and is truncated to 8 head /
+        # 8 tail / `...` past 20 diff lines, so an orphaned body that survives beyond the
+        # change is cut off — the reason the 0731 swallow was invisible. A literal slice of
+        # the post-edit file around the change makes a headerless / duplicated tail legible
+        # regardless of diff truncation. This is ADDITIVE: appended after the diff/backup
+        # blocks; it never touches `diff_content` (the shared single source for the dry-run
+        # and the approval-attached preview) nor any pinned echo format.
+        if match_mode == 'delete_and_insert' and old_lc > 0 and new_file_content is not None:
+            _post_lines = new_file_content.splitlines()
+            _base = max(0, start_idx - 2)
+            _stop = min(len(_post_lines), start_idx + new_lc + 2)
+            if _base < _stop:
+                _snap_rows = []
+                for _i in range(_base, _stop):
+                    # '<' marks the lines this edit actually inserted, as they now read.
+                    _mk = '<' if start_idx <= _i < start_idx + new_lc else ' '
+                    _snap_rows.append(f"{_i + 1:>5}{_mk} {_post_lines[_i]}")
+                res_msg += (f"\n  post-edit region (lines {_base + 1}-{_stop}; '<' marks the "
+                            f"{new_lc} inserted line(s) as they now read):\n"
+                            '```\n' + '\n'.join(_snap_rows) + '\n```')
 
         return res_msg
 

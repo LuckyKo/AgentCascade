@@ -14,6 +14,7 @@
 
 import json
 import os
+import re
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Union
 
@@ -345,6 +346,36 @@ class BaseTool(ABC):
                         msg += ('  | NOTE: arguments arrived empty ({}), which typically means '
                                 'the backend emitted no parameters (possible stale-daemon / '
                                 'degenerate-grammar emission).')
+                    # BUG_0732 (F3): a required key can be reported missing for two
+                    # distinct reasons that look identical from the parsed dict: (a) the
+                    # model genuinely omitted it, or (b) the value WAS present in the raw
+                    # argument text but was lost upstream of the dict — a json5-lenient
+                    # partial parse of a very long multi-line value, or a serializer that
+                    # truncated an otherwise balanced-looking fragment. BUG_0050 only
+                    # catches UNBALANCED braces, so case (b) with balanced braces slips
+                    # past it and lands right here. Localize it without guessing a fix:
+                    # check whether each missing key's NAME appears in the raw string we
+                    # were handed. Present => the drop happened before parsing
+                    # (serialization/truncation); absent => a genuine model omission, which
+                    # falls through to the unchanged flat message below.
+                    _raw_params = params if isinstance(params, str) else None
+                    if _raw_params is not None:
+                        # Match the JSON *key* token ("name" + optional whitespace +
+                        # colon), not a bare substring: a mere mention of the key name
+                        # inside another value's prose (e.g. a justification string)
+                        # must not misattribute a genuine model omission as a drop.
+                        _present_in_raw = [k for k in missing
+                                           if re.search(r'"' + re.escape(k) + r'"\s*:', _raw_params)]
+                        if _present_in_raw:
+                            msg += (f"  | NOTE: {sorted(_present_in_raw)} appear(s) by NAME "
+                                    f"in the raw argument text but not in the parsed dict — "
+                                    f"the value was most likely dropped upstream by "
+                                    f"serialization / truncation, not omitted by you; "
+                                    f"re-issue the call with the complete JSON object.")
+                            raise ToolArgumentValidationError(
+                                msg, tool_name=self.name,
+                                reason='required_key_present_in_raw',
+                                received=received) from e
                     raise ToolArgumentValidationError(msg, tool_name=self.name, reason='missing_required', received=received) from e
                 raise
         else:
