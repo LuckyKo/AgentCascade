@@ -92,7 +92,7 @@ def _fresh_cache(monkeypatch):
 def guard(monkeypatch):
     """Install a fake engine + stub LLM-adjacent helpers; count LLM runs."""
     counters = {'run': 0, 'engine_constructed': 0}
-    verdict_text = '[YES] safe [END]'
+    verdict_text = '{"verdict": "approve", "justification": "safe"}'
 
     class _FakeEngine:
         def __init__(self, pool):
@@ -228,7 +228,7 @@ def test_non_readonly_shell_falls_through_to_llm(guard):
     ap = _make_ap('op_hint_findexec', "find . -name '*.tmp' -exec rm {} \\;")
     _run(pool, guard, 'op_hint_findexec', ap)
     assert guard['run'] == 1  # no hint → the LLM guard ran
-    # The fake LLM yields [YES] → approved via the normal LLM path (not the hint).
+    # The fake LLM yields a JSON approve verdict → approved via the normal LLM path (not the hint).
     assert pool.operation_manager.approvals == [('op_hint_findexec', 'safe')]
 
 

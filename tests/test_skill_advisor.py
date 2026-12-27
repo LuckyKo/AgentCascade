@@ -137,9 +137,9 @@ class TestParseAdvisorOutput:
 
     def test_valid_approve_with_skills_and_notes(self):
         sm = MockSkillManager(['docker-best-practices', 'httpx-connection-pooling'])
-        out = ('[SKILLS] docker-best-practices, httpx-connection-pooling\n'
-               '[NOTES] Use --rm flag and pin image tags.\n'
-               '[VERDICT] APPROVE — needs both skills')
+        out = ('{"verdict": "approve", "reason": "needs both skills", '
+               '"recommended_skills": ["docker-best-practices", "httpx-connection-pooling"], '
+               '"task_notes": "Use --rm flag and pin image tags."}')
         r = parse_advisor_output(out, sm)
         assert r.verdict == 'approve'
         assert r.recommended_skills == ['docker-best-practices', 'httpx-connection-pooling']
@@ -148,7 +148,7 @@ class TestParseAdvisorOutput:
 
     def test_deny_returns_reason_and_no_skills(self):
         sm = MockSkillManager(['a', 'b'])
-        out = '[SKILLS] none\n[NOTES] none\n[VERDICT] DENY — trivial single-file read'
+        out = '{"verdict": "deny", "reason": "trivial single-file read", "recommended_skills": [], "task_notes": ""}'
         r = parse_advisor_output(out, sm)
         assert r.verdict == 'deny'
         assert r.recommended_skills == []
@@ -156,54 +156,50 @@ class TestParseAdvisorOutput:
 
     def test_missing_verdict_is_ambiguous(self):
         sm = MockSkillManager(['a'])
-        r = parse_advisor_output('[SKILLS] a\n[NOTES] something', sm)
+        r = parse_advisor_output('{"recommended_skills": ["a"]}', sm)  # no verdict field
         assert r.verdict == 'ambiguous'
-        assert 'VERDICT' in r.reason
 
     def test_empty_output_is_ambiguous(self):
         sm = MockSkillManager(['a'])
         r = parse_advisor_output('', sm)
         assert r.verdict == 'ambiguous'
 
-    def test_case_insensitive_markers_and_names(self):
+    def test_case_insensitive_names(self):
         sm = MockSkillManager(['docker-best-practices'])
-        out = ('[skills] Docker-Best-Practices\n'
-               '[notes] NONE\n'
-               '[verdict] approve - looks fine')
+        out = '{"verdict": "APPROVE", "reason": "looks fine", "recommended_skills": ["Docker-Best-Practices"], "task_notes": ""}'
         r = parse_advisor_output(out, sm)
         assert r.verdict == 'approve'
-        # Canonical (registered) name is returned, not the LLM's casing.
         assert r.recommended_skills == ['docker-best-practices']
-        assert r.task_notes == ''  # "NONE" → empty
+        assert r.task_notes == ''
 
     def test_unknown_skills_filtered_out(self):
         sm = MockSkillManager(['real-skill'])
-        out = '[SKILLS] real-skill, not-a-real-skill\n[VERDICT] APPROVE — ok'
+        out = '{"verdict": "approve", "reason": "ok", "recommended_skills": ["real-skill", "not-a-real-skill"]}'
         r = parse_advisor_output(out, sm)
         assert r.recommended_skills == ['real-skill']
 
     def test_self_augmentation_never_recommended(self):
         sm = MockSkillManager(['self-augmentation', 'docker-best-practices'])
-        out = '[SKILLS] self-augmentation, docker-best-practices\n[VERDICT] APPROVE — ok'
+        out = '{"verdict": "approve", "reason": "ok", "recommended_skills": ["self-augmentation", "docker-best-practices"]}'
         r = parse_advisor_output(out, sm)
         assert 'self-augmentation' not in r.recommended_skills
         assert r.recommended_skills == ['docker-best-practices']
 
     def test_unrecognized_verdict_line_is_ambiguous(self):
         sm = MockSkillManager(['a'])
-        out = '[SKILLS] a\n[VERDICT] MAYBE — not sure'
+        out = '{"verdict": "maybe", "reason": "not sure", "recommended_skills": ["a"]}'
         r = parse_advisor_output(out, sm)
         assert r.verdict == 'ambiguous'
 
     def test_duplicate_skills_deduplicated(self):
         sm = MockSkillManager(['a', 'b'])
-        out = '[SKILLS] a, b, a\n[VERDICT] APPROVE — ok'
+        out = '{"verdict": "approve", "reason": "ok", "recommended_skills": ["a", "b", "a"]}'
         r = parse_advisor_output(out, sm)
         assert r.recommended_skills == ['a', 'b']
 
-    def test_verdict_reason_split_on_em_dash(self):
+    def test_deny_reason_field(self):
         sm = MockSkillManager(['a'])
-        out = '[SKILLS] none\n[VERDICT] DENY — parent could do this itself'
+        out = '{"verdict": "deny", "reason": "parent could do this itself", "recommended_skills": []}'
         r = parse_advisor_output(out, sm)
         assert r.verdict == 'deny'
         assert r.reason == 'parent could do this itself'
@@ -219,7 +215,7 @@ class TestBuildSkillAdvisorPrompt:
     def test_excludes_self_augmentation_from_skills_list(self):
         sm = MockSkillManager(['self-augmentation', 'docker-best-practices'])
         prompt = build_skill_advisor_prompt(sm, 'Set up docker', 'ctx', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         assert any('docker-best-practices' in l for l in skill_lines)
         assert not any('self-augmentation' in l for l in skill_lines)
 
@@ -261,7 +257,7 @@ class TestBuildSkillAdvisorPrompt:
 
         sm = RatingManager(['delta', 'zeta', 'alpha', 'beta'])
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         names = [l[2:].split(' ')[0] for l in skill_lines]
         # zeta (9.0) first; alpha/beta tie at 6.5 → name asc; delta unrated last.
         assert names == ['zeta', 'alpha', 'beta', 'delta']
@@ -305,7 +301,7 @@ class TestBuildSkillAdvisorPromptFiltering:
         names = self._names(10)
         sm = FilteringMockSkillManager(names, matches={n: 1.0 for n in names})
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         assert len(skill_lines) == 10
         assert 'additional skills exist but were filtered' not in prompt
 
@@ -320,7 +316,7 @@ class TestBuildSkillAdvisorPromptFiltering:
         matches = {f"skill-{i:02d}": 1.0 for i in range(5)}  # only 5 confident matches
         sm = FilteringMockSkillManager(names, matches=matches)
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         assert len(skill_lines) == 5  # focused subset, not the full catalog
         assert 'additional skills exist but were filtered' in prompt
 
@@ -329,7 +325,7 @@ class TestBuildSkillAdvisorPromptFiltering:
         names = self._names(30)
         sm = FilteringMockSkillManager(names, matches={})  # empty → zero scores
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         assert len(skill_lines) == SKILL_ADVISOR_MAX_CANDIDATES  # bounded to N, not the full catalog
         assert 'additional skills exist but were filtered' in prompt
 
@@ -339,7 +335,7 @@ class TestBuildSkillAdvisorPromptFiltering:
         matches = {f"skill-{i:02d}": (i + 1) / 14.0 for i in range(14)}
         sm = FilteringMockSkillManager(names, matches=matches)
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         shown = {l[2:].split(' ')[0] for l in skill_lines}
         assert len(shown) == min(14, SKILL_ADVISOR_MAX_CANDIDATES)
 
@@ -349,7 +345,7 @@ class TestBuildSkillAdvisorPromptFiltering:
         matches = {f"skill-{i:02d}": (i + 1) / 25.0 for i in range(25)}
         sm = FilteringMockSkillManager(names, matches=matches)
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         shown = {l[2:].split(' ')[0] for l in skill_lines}
         assert len(shown) == SKILL_ADVISOR_MAX_CANDIDATES  # bounded to N via name-slice fallback
         # The name-slice picks the first N alphabetically.
@@ -366,7 +362,7 @@ class TestBuildSkillAdvisorPromptFiltering:
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
         expected_filtered = 30 - min(14, SKILL_ADVISOR_MAX_CANDIDATES)
         assert f'Note: {expected_filtered} additional skills exist but were filtered' in prompt
-        assert '[SKILLS] none' in prompt  # the note's escape-hatch hint
+        assert 'recommended_skills' in prompt  # the note's escape-hatch hint
 
     def test_rating_order_preserved_within_filtered_subset(self):
         """Among the focused subset, the list is still ordered by rating desc (unrated last)."""
@@ -381,7 +377,7 @@ class TestBuildSkillAdvisorPromptFiltering:
         matches = {f"skill-{i:02d}": 1.0 for i in range(14)}  # all 14 tied on score (< 50%)
         sm = RatedFilteringMock(names, matches=matches)
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         ordered_names = [l[2:].split(' ')[0] for l in skill_lines]
         # Rated skills must come before any unrated one; highest rating first.
         assert ordered_names.index('skill-01') < ordered_names.index('skill-02')
@@ -395,7 +391,7 @@ class TestBuildSkillAdvisorPromptFiltering:
         matches.update({f"skill-{i:02d}": (i + 1) / 14.0 for i in range(14)})
         sm = FilteringMockSkillManager(names, matches=matches)
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         shown = {l[2:].split(' ')[0] for l in skill_lines}
         assert 'self-augmentation' not in shown
         # 14 real skills matched, self-aug stripped → min(14, N) real candidates.
@@ -408,7 +404,7 @@ class TestBuildSkillAdvisorPromptFiltering:
         names = self._names(30)
         sm = MockSkillManager(names)  # no match_skills attr
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         assert len(skill_lines) == SKILL_ADVISOR_MAX_CANDIDATES  # exception → name-slice fallback
 
     def test_fallback_when_match_skills_raises(self):
@@ -422,7 +418,7 @@ class TestBuildSkillAdvisorPromptFiltering:
 
         sm = Broken(names, matches={n: 1.0 for n in names})
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         assert len(skill_lines) == SKILL_ADVISOR_MAX_CANDIDATES  # exception → name-slice fallback
 
     def test_n_boundary_exact(self):
@@ -430,7 +426,7 @@ class TestBuildSkillAdvisorPromptFiltering:
         names = self._names(SKILL_ADVISOR_MAX_CANDIDATES)
         sm = FilteringMockSkillManager(names, matches={n: 1.0 for n in names})
         prompt = build_skill_advisor_prompt(sm, 'task', '', 'coder', 'Maine')
-        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ')]
+        skill_lines = [l for l in prompt.splitlines() if l.startswith('- ') and ('(unrated)' in l or '(rating ' in l)]
         assert len(skill_lines) == SKILL_ADVISOR_MAX_CANDIDATES
         assert 'additional skills exist but were filtered' not in prompt
 
@@ -696,9 +692,9 @@ class TestRegistryValidation:
         sm = MockSkillManager(['docker-best-practices', 'httpx-connection-pooling'])
         pool = _make_pool(skill_manager=sm)
 
-        advisor_output = ('[SKILLS] docker-best-practices, bogus-skill\n'
-                          '[NOTES] pin tags\n'
-                          '[VERDICT] APPROVE — good')
+        advisor_output = ('{"verdict": "approve", "reason": "good", '
+                          '"recommended_skills": ["docker-best-practices", "bogus-skill"], '
+                          '"task_notes": "pin tags"}')
         fake_result = MagicMock()
         fake_result.was_timeout = False
         fake_result.was_error = False
@@ -802,8 +798,8 @@ class TestAdvisorCandidateSurface:
         assert 'operator-disabled' not in prompt
 
     def test_pick_of_cache_evicted_validates_operator_disabled_rejected(self, manager):
-        out = ('[VERDICT] APPROVE — cache-evicted skill is relevant\n'
-               '[SKILLS] cache-evicted-one, operator-disabled, not-a-skill\n')
+        out = ('{"verdict": "approve", "reason": "cache-evicted skill is relevant", '
+               '"recommended_skills": ["cache-evicted-one", "operator-disabled", "not-a-skill"]}')  # noqa: E501
         sm = manager
         r = parse_advisor_output(out, skill_manager=sm)
         assert r.verdict == 'approve'
@@ -1009,7 +1005,7 @@ class TestAdvisorRunner:
         def _gen(inst):
             # Turn 1: assistant produces verdict + (hypothetical) tool calls
             inst.conversation.append(
-                Message(role=ASSISTANT, content='[SKILLS] none\n[NOTES] ok\n[VERDICT] APPROVE — fine'))
+                Message(role=ASSISTANT, content='{"verdict": "approve", "reason": "fine", "recommended_skills": [], "task_notes": "ok"}'))
             call_count['n'] += 1
             yield [['turn1']]
             # Turns 2-3: should NEVER be reached if early-exit works

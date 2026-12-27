@@ -13,7 +13,9 @@ import pytest
 
 sys.path.insert(0, '.')  # not needed under pytest, harmless; keeps direct runs working
 
-from agent_cascade.tools.contracts import (CONTRACTS, CoderOutput, ResearcherOutput, ReviewerOutput,
+from agent_cascade.tools.contracts import (CONTRACTS, CompactionReviewOutput, CompressorOutput,
+                                           ResearcherOutput, ReviewerOutput, SecurityGuardOutput,
+                                           SkillAdvisorOutput, CoderOutput,
                                            validate_response)
 
 
@@ -70,6 +72,36 @@ def test_coder_output_dataclass_fields():
     names = [f.name for f in dataclasses.fields(CoderOutput)]
     assert names == ['files_changed', 'tests_passed', 'tests_failed', 'summary']
     assert ResearcherOutput(plan_path='p', findings=[]) is not None
+
+
+@pytest.mark.parametrize('key,schema,good', [
+    ('security', SecurityGuardOutput, '{"verdict": "approve", "justification": "ok"}'),
+    ('skill_advisor', SkillAdvisorOutput, '{"verdict": "deny", "reason": "trivial", "recommended_skills": [], "suggestion_action": "handle_directly"}'),
+    ('compressor', CompressorOutput, '{"summary": "body", "caption": "c"}'),
+    ('compaction_reviewer', CompactionReviewOutput, '{"is_pass": true, "missing_items": []}'),
+])
+def test_new_contracts_membership_and_valid(key, schema, good):
+    assert key in CONTRACTS and CONTRACTS[key].output_schema is schema
+    valid, err, data = validate_response(f'```json\n{good}\n```', schema)
+    assert valid is True and err == '' and isinstance(data, schema)
+
+
+@pytest.mark.parametrize('schema,missing,good', [
+    (SecurityGuardOutput, 'verdict', '{"verdict": "deny"}'),
+    (SkillAdvisorOutput, 'verdict', '{"verdict": "ambiguous"}'),
+    (CompressorOutput, 'summary', '{"summary": "x"}'),
+    (CompactionReviewOutput, 'is_pass', '{"is_pass": false, "missing_items": ["a"]}'),
+])
+def test_new_contracts_missing_required_and_wrong_type(schema, missing, good):
+    valid, err, data = validate_response('```json\n{}\n```', schema)
+    assert valid is False and missing in err and data is None
+    bad = good.replace('"deny"', '1').replace('"ambiguous"', '1').replace('"x"', '1').replace('false', '"no"')
+    valid, err, data = validate_response(f'```json\n{bad}\n```', schema)
+    assert valid is False and missing in err and data is None
+    valid, err, _ = validate_response('no json here', schema)
+    assert valid is False and err == 'no JSON block found'
+
+
 
 
 if __name__ == '__main__':

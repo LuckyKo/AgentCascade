@@ -1058,31 +1058,32 @@ class TestSecurityHandlerIntegration:
         assert call_kwargs['instance_name'] == f'Security_rid_off'
 
     def test_end_token_breaks_loop_only_after_commit(self):
-        """[END] must break the collection loop only on a COMMITTED (non-streaming) yield.
+        """JSON verdict must break the collection loop only on a COMMITTED yield.
 
         Regression guard for the streaming-yield trap: run() hands the consumer *uncommitted*
         partial text on streaming ticks, and the assistant message is only appended to the
         conversation in Phase 4 (engine/core.py). Breaking on the first tick that merely
-        *shows* "[END]" would leave extract_instance_output() with no verdict, degrading an
-        obedient model's [YES] to ambiguous/auto-reject.
+        *shows* the verdict JSON would leave extract_instance_output() with no verdict,
+        degrading an obedient model's approve to ambiguous/auto-reject.
         """
         pool = _make_integration_pool()
         handler = _make_handler(pool)
         warm = _make_warm_instance(REUSE_NAME)
 
         consumed = []
+        verdict = '{"verdict": "approve", "justification": "safe"}'
 
         def _run(inst):
-            # 1) Streaming tick: partial text already shows verdict + [END]. Must NOT break.
+            # 1) Streaming tick: partial text already shows the verdict JSON. Must NOT break.
             consumed.append('stream')
-            yield ([Message(role=ASSISTANT, content='[YES] safe [END]')], True)
+            yield ([Message(role=ASSISTANT, content=verdict)], True)
             # 2) Post-Phase-4 yield: mirror the real engine by committing the message first.
-            inst.append_message(Message(role=ASSISTANT, content='[YES] safe [END]'))
+            inst.append_message(Message(role=ASSISTANT, content=verdict))
             consumed.append('commit')
-            yield ([Message(role=ASSISTANT, content='[YES] safe [END]')], False)
-            # 3) Post-verdict tool-call turn — exactly what [END] exists to skip.
+            yield ([Message(role=ASSISTANT, content=verdict)], False)
+            # 3) Post-verdict turn — exactly what the JSON-verdict break exists to skip.
             consumed.append('post-verdict')
-            yield ([Message(role=ASSISTANT, content='[YES] safe again')], False)
+            yield ([Message(role=ASSISTANT, content=verdict)], False)
 
         engine_instance = MagicMock()
         engine_instance._acquire_reusable_system_agent.side_effect = lambda **kw: (warm, True, REUSE_NAME)
@@ -2197,15 +2198,14 @@ class TestT4ParserIsolation:
     """plan §8 T4 — a leading "## Run Identity" block must not break verdict parsing or .format() paths."""
 
     def test_verdict_parse_ignores_run_identity_block(self):
-        """A task body containing a (synthetic legacy) "## Run Identity" block still yields a parseable [VERDICT]."""
-        from agent_cascade.advisor_runner import _VERDICT_RE
+        """A task body containing a (synthetic legacy) "## Run Identity" block still yields a parseable JSON verdict."""
+        from agent_cascade.advisor_runner import _has_json_verdict
         # Synthetic block mirrors the current shape: a single "<caller>'s log file:" line with a
-        # full path (the self log-path line was removed for Security). Verdict parsing must still
-        # find [VERDICT] when this block precedes it.
-        final = ('## Run Identity\n- Maine\'s log file: /logs/orch.jsonl\n\n[VERDICT] APPROVE')
-        m = _VERDICT_RE.search(final)
-        assert m is not None, 'verdict regex must still match when the run-identity block precedes it'
-        assert m.group(1).upper() == 'APPROVE'
+        # full path (the self log-path line was removed for Security). JSON-verdict detection
+        # must still fire when this block precedes the verdict.
+        final = ('## Run Identity\n- Maine\'s log file: /logs/orch.jsonl\n\n'
+                 '{"verdict": "approve", "justification": "safe"}')
+        assert _has_json_verdict(final), 'JSON-verdict detection must fire when the run-identity block precedes it'
 
     def test_task_body_with_braces_does_not_raise_in_format(self):
         """A task body containing literal { } must not raise in the .format()-adjacent path.

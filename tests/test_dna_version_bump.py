@@ -168,6 +168,14 @@ _KNOWN_DNA_PAIRS = {
     # runtime untouched). TOOL_METADATA (dict) is hash-invisible, so
     # PROMPT_HASH is UNCHANGED from 1.20.0.
     ('1.21.0', '418ef5fc58745bdf'): 'BUG_0738 call_agent: remove expect schema param (hash-invisible dict; hash unchanged)',
+    # 1.22.0: BUG_0739 REFACTOR hard cut — security/compaction-reviewer/skill-
+    # advisor prompts now demand JSON output (contracts.py schemas); compressor
+    # end-marker instruction replaced by JSON contract; AFK_Admin machine-
+    # extracted [TASK]...[END] contract stated explicitly (marker kept).
+    ('1.22.0', '7ccacf6a76952a32'): 'BUG_0739 JSON-only output contracts (security/reviewer/advisor/compressor)',
+    # 1.22.0 (review fix): COMPRESSION_END_MARKER constant deleted from dna.py
+    # (JSON-only; no production callers remained) — hash changes, version same.
+    ('1.22.0', 'd3d265f04ab639c1'): 'BUG_0739 review fix: COMPRESSION_END_MARKER removed',
 }
 
 

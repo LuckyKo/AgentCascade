@@ -1,6 +1,7 @@
 """BUG_0706: opencode-style structured compaction prompt + one-shot nudge.
 BUG_0713: L1 prompts unified — one reference-only COMPRESSION_PROMPT / SELF_COMPRESS_PROMPT
 (existing summary is reference-only; no cumulative update variants)."""
+import json
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -19,7 +20,6 @@ from agent_cascade.compression.self_compressor import (
 from agent_cascade.exceptions import AgentTerminatedError
 from agent_cascade.llm.schema import ASSISTANT, USER, Message
 from agent_cascade.prompts.dna import (
-    COMPRESSION_END_MARKER,
     COMPRESSION_PROMPT,
     COMPRESSION_TEMPLATE_NUDGE,
     END_MARKER_INSTRUCTION,
@@ -33,8 +33,10 @@ def _msg_content(msg):
 
 
 def _assistant(content, caption=None):
-    suffix = f' CAPTION: {caption}' if caption is not None else ''
-    return {'role': ASSISTANT, 'content': f'{content}{COMPRESSION_END_MARKER}{suffix}'}
+    payload = {'summary': content}
+    if caption is not None:
+        payload['caption'] = caption
+    return {'role': ASSISTANT, 'content': json.dumps(payload)}
 
 
 class _FakeInstance:
@@ -323,7 +325,7 @@ def test_self_freeform_reply_nudges_once_with_prior_reply_in_context():
     assert nudge_request[:len(first_request)] == first_request
     prior_assistant = nudge_request[len(first_request)]
     assert get_message_role(prior_assistant) == ASSISTANT
-    assert _msg_content(prior_assistant) == f'{freeform}{COMPRESSION_END_MARKER}'
+    assert _msg_content(prior_assistant) == json.dumps({'summary': freeform})
     nudge = nudge_request[len(first_request) + 1]
     assert get_message_role(nudge) == USER
     assert _msg_content(nudge) == COMPRESSION_TEMPLATE_NUDGE

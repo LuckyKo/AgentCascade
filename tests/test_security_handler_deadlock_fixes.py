@@ -536,7 +536,7 @@ class TestConcurrentSecurityChecks:
         timeline_lock = threading.Lock()
 
         def quick_gen():
-            yield ('[YES] Safe', False)
+            yield ('{"verdict": "approve", "justification": "Safe"}', False)
 
         template = MagicMock()
         template.llm = MagicMock()
@@ -870,8 +870,8 @@ class TestDeadMansSwitch:
                 yield (f'thinking step {i}', False)
                 time.sleep(0.1)
             sec_instance.conversation.append(
-                {'role': 'assistant', 'content': '[YES] safe to proceed'})
-            yield ('[YES] safe to proceed', False)
+                {'role': 'assistant', 'content': '{"verdict": "approve", "justification": "safe to proceed"}'})
+            yield ('{"verdict": "approve", "justification": "safe to proceed"}', False)
 
         elapsed = self._run_check(handler, ap, 'test_rid_dm_slow',
                                   _slow_generator(), sec_instance, window_seconds=0.5)
@@ -908,8 +908,8 @@ class TestDeadMansSwitch:
             yield ('invoking long-running tool…', False)
             time.sleep(gap)          # endpoint silent during the "long tool call"
             sec_instance.conversation.append(
-                {'role': 'assistant', 'content': '[YES] safe'})
-            yield ('[YES] safe', False)
+                {'role': 'assistant', 'content': '{"verdict": "approve", "justification": "safe"}'})
+            yield ('{"verdict": "approve", "justification": "safe"}', False)
 
         self._run_check(handler, ap, 'test_rid_dm_toolcall',
                         _tool_call_generator(), sec_instance, window_seconds=window)
@@ -1028,7 +1028,7 @@ class TestSlotYieldBeforeSecurityCheck:
     """
 
     def _make_pool_with_fast_engine(self):
-        """Pool + engine mock that yields an immediate [YES] verdict."""
+        """Pool + engine mock that yields an immediate JSON approve verdict."""
         pool = _make_minimal_pool()
         app = _make_minimal_app()
 
@@ -1038,10 +1038,10 @@ class TestSlotYieldBeforeSecurityCheck:
         pool.get_template.return_value = template
 
         sec_instance_mock = MagicMock()
-        sec_instance_mock.conversation = [{'role': 'assistant', 'content': '[YES] Safe operation'}]
+        sec_instance_mock.conversation = [{'role': 'assistant', 'content': '{"verdict": "approve", "justification": "Safe operation"}'}]
 
         engine_instance = MagicMock()
-        engine_instance.run.return_value = iter([('[YES] Safe operation', False)])
+        engine_instance.run.return_value = iter([('{"verdict": "approve", "justification": "Safe operation"}', False)])
         engine_instance._create_system_agent.return_value = sec_instance_mock
         engine_instance._telemetry.return_value = None
         mock_engine_cls = MagicMock(return_value=engine_instance)
@@ -1167,11 +1167,11 @@ class TestLeakedLockRecoveryEndToEnd:
     """
 
     def _make_pool_with_fast_engine(self):
-        """Pool + engine mock that yields an immediate [YES] verdict (no stall).
+        """Pool + engine mock that yields an immediate JSON approve verdict (no stall).
 
         The verdict is parsed from sec_instance.conversation (via extract_instance_output),
         NOT directly from the engine.run() yield — so we populate conversation with the
-        [YES] text to mirror what a real engine.run() would append.
+        JSON verdict to mirror what a real engine.run() would append.
         """
         pool = _make_minimal_pool()
         app = _make_minimal_app()
@@ -1183,12 +1183,12 @@ class TestLeakedLockRecoveryEndToEnd:
 
         sec_instance_mock = MagicMock()
         # The real engine.run() appends the model's response to conversation. We seed it
-        # so extract_instance_output finds the [YES] verdict after the run loop completes.
-        sec_instance_mock.conversation = [{'role': 'assistant', 'content': '[YES] Safe operation'}]
+        # so extract_instance_output finds the JSON verdict after the run loop completes.
+        sec_instance_mock.conversation = [{'role': 'assistant', 'content': '{"verdict": "approve", "justification": "Safe operation"}'}]
 
         engine_instance = MagicMock()
         # Immediate single yield → loop runs once, then exhausts (no stall).
-        engine_instance.run.return_value = iter([('[YES] Safe operation', False)])
+        engine_instance.run.return_value = iter([('{"verdict": "approve", "justification": "Safe operation"}', False)])
         engine_instance._create_system_agent.return_value = sec_instance_mock
         engine_instance._telemetry.return_value = None
         mock_engine_cls = MagicMock(return_value=engine_instance)
@@ -1246,7 +1246,7 @@ class TestLeakedLockRecoveryEndToEnd:
                     warning_seconds=2400,
                 )
 
-        # The check ran to completion (no RuntimeError) and auto-approved the [YES] verdict.
+        # The check ran to completion (no RuntimeError) and auto-approved the JSON verdict.
         assert pool.operation_manager.user_approve.called, (
             'After recovering a leaked lock, the check should proceed and auto-approve'
         )

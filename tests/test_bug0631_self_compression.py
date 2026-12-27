@@ -22,6 +22,7 @@ tests fail without the toggle read or the patch target.
 from __future__ import annotations
 
 import dataclasses
+import json
 from unittest.mock import patch
 
 import pytest
@@ -36,7 +37,7 @@ from agent_cascade.compression.self_compressor import (
 from agent_cascade.compression.core import _self_compression_enabled, compress_context
 from agent_cascade.exceptions import FallbackCompressionRequired
 from agent_cascade.llm.schema import ASSISTANT, Message, SYSTEM, USER
-from agent_cascade.prompts.dna import COMPRESSION_END_MARKER, COMPRESSION_MARKER
+from agent_cascade.prompts.dna import COMPRESSION_MARKER
 from tests.conftest import MockAgentPool
 
 # Literal history delimiter embedded in COMPRESSION_PROMPT (not a named constant there).
@@ -115,10 +116,11 @@ class _FakeEngine:
 
 
 def _valid_assistant(body, caption=None):
-    """Assistant message text in the format _parse_compression_output accepts."""
+    """Assistant message text in the format _parse_compression_output accepts (JSON)."""
+    payload = {'summary': body}
     if caption is not None:
-        return _assistant(f'{body}{COMPRESSION_END_MARKER} CAPTION: {caption}')
-    return _assistant(f'{body}{COMPRESSION_END_MARKER}')
+        payload['caption'] = caption
+    return _assistant(json.dumps(payload))
 
 
 # ── 1. prefix-cache identity: the leading ephemeral prompt == the warm working view ────

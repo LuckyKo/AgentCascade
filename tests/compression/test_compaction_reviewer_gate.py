@@ -1,7 +1,7 @@
 """BUG_0309 — post-L2-compaction data-integrity validation gate tests.
 
 Covers the post-L2-compaction validation gate (run by a separate tool-less Compressor instance):
-- _parse_compaction_verdict (scalar [PASS]/[LOSS: ...] parsing, fail-open on ambiguity)
+- _parse_compaction_verdict (JSON verdict parsing, fail-open on ambiguity)
 - _validate_and_reconsolidate (bounded retry, best-so-far, fail-open on every error class)
 - _consolidate_markers integration (gate wired between Phase 2 and Phase 3; knob disables it)
 
@@ -28,18 +28,21 @@ from tests.compression.test_memory_consolidation import _build_history_with_mark
 
 
 class TestParseCompactionVerdict:
-    """Scalar [PASS]/[LOSS: items] parsing with the documented fallback ladder."""
+    """JSON {"is_pass", "missing_items"} parsing; fail-open to PASS on ambiguity."""
 
     @pytest.mark.parametrize('raw', [
-        '[PASS]',
-        '**[PASS]**',
-        'Reviewed. Nothing important lost.\n[PASS]',
-        '\n\n[PASS]\n',
-        "I think it's fine.",            # no token → ambiguous → PASS
-        'no verdict here at all',        # no token → PASS
-        '[LOSS:]',                       # malformed LOSS → ambiguous → PASS
-        '[LOSS',                         # truncated → ambiguous → PASS
-        'I considered [LOSS but decided it was fine',  # inline mention w/o bracket → PASS
+        '{"is_pass": true, "missing_items": []}',
+        '```json\n{"is_pass": true, "missing_items": []}\n```',
+        'Reviewed. Nothing important lost.\n{"is_pass": true, "missing_items": []}',
+        '\n\n{"is_pass": true, "missing_items": []}\n',
+        '{"is_pass": true}',  # missing_items defaults to []
+        "I think it's fine.",            # no JSON → ambiguous → PASS
+        'no verdict here at all',        # no JSON → PASS
+        '{"is_pass": "yes"}',            # wrong type → invalid → PASS
+        '{"missing_items": ["x"]}',      # missing is_pass → invalid → PASS
+        '[PASS]',                        # retired marker → ambiguous → PASS
+        '[LOSS: BUG_0309]',              # retired marker → ambiguous → PASS
+        'I considered [LOSS but decided it was fine',  # inline mention → PASS
     ])
     def test_pass_and_ambiguous_resolve_to_pass(self, raw):
         is_pass, items = _parse_compaction_verdict(raw)
@@ -47,40 +50,50 @@ class TestParseCompactionVerdict:
         assert items == []
 
     def test_simple_loss(self):
-        is_pass, items = _parse_compaction_verdict('[LOSS: BUG_0309, core.py:300]')
+        is_pass, items = _parse_compaction_verdict(
+            '{"is_pass": false, "missing_items": ["BUG_0309", "core.py:300"]}')
         assert is_pass is False
         assert items == ['BUG_0309', 'core.py:300']
 
-    def test_loss_markdown_bold(self):
-        is_pass, items = _parse_compaction_verdict('**[LOSS: open task, last_supervisor_task]**')
+    def test_loss_fenced_block(self):
+        is_pass, items = _parse_compaction_verdict(
+            '```json\n{"is_pass": false, "missing_items": ["open task", "last_supervisor_task"]}\n```')
         assert is_pass is False
         assert items == ['open task', 'last_supervisor_task']
 
-    def test_loss_single_line(self):
-        is_pass, items = _parse_compaction_verdict('[LOSS: BUG_0123]')
+    def test_loss_single_item(self):
+        is_pass, items = _parse_compaction_verdict(
+            '{"is_pass": false, "missing_items": ["BUG_0123"]}')
         assert is_pass is False and items == ['BUG_0123']
 
-    def test_loss_items_stripped_and_empty_dropped(self):
-        is_pass, items = _parse_compaction_verdict('[LOSS:  a ,  , b ]')
+    def test_loss_items_preserved_verbatim(self):
+        is_pass, items = _parse_compaction_verdict(
+            '{"is_pass": false, "missing_items": ["a", "b"]}')
         assert is_pass is False
         assert items == ['a', 'b']
 
     def test_loss_surrounded_by_prose(self):
-        raw = 'The summary dropped the carried task.\n[LOSS: carried task]\nDone.'
+        raw = 'The summary dropped the carried task.\n{"is_pass": false, "missing_items": ["carried task"]}\nDone.'
         is_pass, items = _parse_compaction_verdict(raw)
         assert is_pass is False
         assert items == ['carried task']
 
-    def test_last_occurrence_loss_wins(self):
-        # Verdict line is last; an earlier [PASS] mention must not win.
-        is_pass, items = _parse_compaction_verdict('[PASS] but then found one loss\n[LOSS: BUG_999]')
-        assert is_pass is False
-        assert items == ['BUG_999']
-
-    def test_last_occurrence_pass_wins(self):
-        is_pass, items = _parse_compaction_verdict('[LOSS: stale mention]\nfinal verdict [PASS]')
+    def test_multiple_bare_blocks_are_ambiguous_fail_open(self):
+        # Contract: return ONLY one JSON block. Two bare blocks span into
+        # invalid JSON for the greedy extractor → ambiguous → PASS (fail-open).
+        raw = ('{"is_pass": false, "missing_items": ["BUG_999"]}\n'
+               '{"is_pass": true, "missing_items": []}')
+        is_pass, items = _parse_compaction_verdict(raw)
         assert is_pass is True
         assert items == []
+
+    def test_last_fenced_block_wins(self):
+        # Fenced extraction takes the last fenced block.
+        raw = ('```json\n{"is_pass": true, "missing_items": []}\n```\n'
+               '```json\n{"is_pass": false, "missing_items": ["BUG_999"]}\n```')
+        is_pass, items = _parse_compaction_verdict(raw)
+        assert is_pass is False
+        assert items == ['BUG_999']
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -400,7 +413,7 @@ class TestReviewerUsesCompressorInstance:
     """
 
     @staticmethod
-    def _invoke(verdict='[PASS]', retries=2):
+    def _invoke(verdict='{"is_pass": true, "missing_items": []}', retries=2):
         from agent_cascade.compression import agent_invoker as ai
 
         captured = {}
@@ -447,12 +460,13 @@ class TestReviewerUsesCompressorInstance:
         _, captured, _, _, _ = self._invoke(retries=3)
         prompt = captured['create']['task']
         assert 'DATA-INTEGRITY REVIEWER' in prompt
-        assert '[PASS]' in prompt and '[LOSS:' in prompt
+        assert '"is_pass"' in prompt and '"missing_items"' in prompt
+        assert 'JSON block' in prompt
         assert 'best available summary is accepted' in prompt  # fail-open on exhaustion
         assert 'at most 3 extra attempts' in prompt  # non-default value proves the knob is substituted, not hardcoded
 
     def test_verdict_still_parsed_after_switch(self):
-        result, _, _, _, _ = self._invoke(verdict='[LOSS: BUG_0324, core.py:200]')
+        result, _, _, _, _ = self._invoke(verdict='{"is_pass": false, "missing_items": ["BUG_0324", "core.py:200"]}')  # noqa: E501
         assert result == (False, ['BUG_0324', 'core.py:200'])
 
     def test_infra_failure_raises_for_caller_fail_open(self):

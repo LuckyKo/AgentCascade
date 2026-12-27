@@ -22,7 +22,7 @@ from agent_cascade.compression.helpers import (_effective_review_retries,
 from agent_cascade.compression.result import CompressResult
 from agent_cascade.engine.helpers import _get_active_functions_from_template
 from agent_cascade.llm.schema import FUNCTION, USER, Message
-from agent_cascade.prompts.dna import (COMPRESSION_END_MARKER, COMPRESSION_MARKER, COMPRESSION_PROMPT)
+from agent_cascade.prompts.dna import (COMPRESSION_MARKER, COMPRESSION_PROMPT)
 from agent_cascade.runtime_state import state as _runtime_state
 from agent_cascade.settings import (CHARS_PER_TOKEN_ESTIMATE,
                                     COMPRESSION_MARKER_PILE_MIN_TOKENS,
@@ -832,7 +832,9 @@ def _consolidate_markers(
             total_attempts = CONSOLIDATION_MAX_RETRIES + 1
             for attempt in range(total_attempts):
                 attempt_warm = warm_session if attempt == 0 else None
-                attempt_preserve = None if attempt == 0 else [COMPRESSION_END_MARKER]
+                # JSON-only (BUG_0739): retries get no marker preserve item —
+                # the consolidation contract already demands one JSON block.
+                attempt_preserve = None
                 try:
                     summary, caption = invoke_consolidation_agent(
                         agent_pool=agent_pool,

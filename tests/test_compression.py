@@ -1497,11 +1497,10 @@ class TestCompressionRetryReuse:
         executed_instances = []
         rebuild_calls = []
 
-        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression'):
+        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression', want_caption=False, **_kw):
             executed_instances.append(comp_instance)
             # Simulate a bad response (missing end marker)
-            raise RuntimeError("Compression output missing end marker '--- END SUMMARY ---' — "
-                               'compressor may have hallucinated or continued the task')
+            raise RuntimeError('output missing JSON summary block — no valid JSON')
 
         def fake_rebuild_conversation(messages):
             rebuild_calls.append(list(messages))
@@ -1562,7 +1561,7 @@ class TestCompressionRetryReuse:
 
         executed_instances = []
 
-        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression'):
+        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression', want_caption=False, **_kw):
             executed_instances.append(comp_instance)
             raise RuntimeError('Compression Agent returned an empty summary')
 
@@ -1615,7 +1614,7 @@ class TestCompressionRetryReuse:
 
         executed_instances = []
 
-        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression'):
+        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression', want_caption=False, **_kw):
             executed_instances.append(comp_instance)
             raise RuntimeError('Compression agent timed out after 120s')
 
@@ -1666,7 +1665,7 @@ class TestCompressionRetryReuse:
 
         executed_instances = []
 
-        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression'):
+        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression', want_caption=False, **_kw):
             executed_instances.append(comp_instance)
             raise ValueError('Unexpected infrastructure error')
 
@@ -1762,12 +1761,11 @@ class TestCompressionRetryReuse:
         executed_instances = []
         call_count = [0]
 
-        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression'):
+        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression', want_caption=False, **_kw):
             executed_instances.append(comp_instance)
             call_count[0] += 1
             if call_count[0] == 1:
-                raise RuntimeError("Compression output missing end marker '--- END SUMMARY ---' — "
-                                   'compressor may have hallucinated or continued the task')
+                raise RuntimeError('output missing JSON summary block — no valid JSON')
             return ('## Objective\n- Good summary on second try', '')
 
         initial_conv = [
@@ -1841,9 +1839,8 @@ class TestCompressionRetryReuse:
         def fake_rebuild_conversation(messages):
             rebuild_args.append(messages)
 
-        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression'):
-            raise RuntimeError("Compression output missing end marker '--- END SUMMARY ---' — "
-                               'compressor may have hallucinated or continued the task')
+        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression', want_caption=False, **_kw):
+            raise RuntimeError('output missing JSON summary block — no valid JSON')
 
         mock_instance = MagicMock()
         mock_instance._compression_lock = MagicMock()
@@ -1892,10 +1889,9 @@ class TestCompressionRetryReuse:
 
         executed_instances = []
 
-        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression'):
+        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression', want_caption=False, **_kw):
             executed_instances.append(comp_instance)
-            raise RuntimeError("Compression output missing end marker '--- END SUMMARY ---' — "
-                               'compressor may have hallucinated or continued the task')
+            raise RuntimeError('output missing JSON summary block — no valid JSON')
 
         mock_instance = MagicMock()
         mock_instance._compression_lock = MagicMock()
@@ -2011,10 +2007,9 @@ class TestTerminatedCompressorRetryReset:
         # counter shared across workers), so capture the REAL key the invoker generates.
         captured = {}
 
-        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression'):
+        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression', want_caption=False, **_kw):
             captured.setdefault('key', comp_state_key)
-            raise RuntimeError("Compression output missing end marker '--- END SUMMARY ---' — "
-                               'compressor may have hallucinated or continued the task')
+            raise RuntimeError('output missing JSON summary block — no valid JSON')
 
         with patch('agent_cascade.execution_engine.ExecutionEngine') as mock_engine_cls:
             mock_engine = MagicMock()
@@ -2069,9 +2064,8 @@ class TestTerminatedCompressorRetryReset:
         inst.state = AgentState.IDLE
         inst.is_terminated = False
 
-        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression'):
-            raise RuntimeError("Compression output missing end marker '--- END SUMMARY ---' — "
-                               'compressor may have hallucinated or continued the task')
+        def fake_execute(agent_pool, engine, comp_instance, comp_state_key, caller_name, timeout_label='Compression', want_caption=False, **_kw):
+            raise RuntimeError('output missing JSON summary block — no valid JSON')
 
         with patch('agent_cascade.execution_engine.ExecutionEngine') as mock_engine_cls:
             mock_engine = MagicMock()

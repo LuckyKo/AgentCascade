@@ -105,7 +105,7 @@ APP_JS = AC_ROOT / 'web_ui' / 'app.js'
 # socket, no compression trigger. DO NOT raise to ~50 against current code — at that scale the
 # root agent's pre-LLM compression gate fires (seed + accumulated tool results cross the
 # threshold) and spawned Compressors FAIL on our mock's streaming+tool_call response (no
-# `--- END SUMMARY ---` marker). That is a real production bug cluster, not fixable from the
+# JSON `{"summary", "caption"}` block). That is a real production bug cluster, not fixable from the
 # test without editing production code. 15 turns already proves the full agent loop cycles many
 # times (LLM -> tool call -> tool result -> next turn).
 N_TURNS = int(_os.environ.get('FULLSTACK_E2E_N_TURNS', '10'))  # multi-turn loop depth (env-tunable)
@@ -133,7 +133,7 @@ AC_SERVER_PORT = int(_os.environ.get('FULLSTACK_E2E_PORT', '8123'))
 # When FULLSTACK_E2E_COMPRESSION=1 we deliberately LOWER the mock endpoint's
 # max_input_tokens + compression thresholds so the root agent's pre-LLM gate fires
 # mid-run, spawning a Compressor. The mock LLM now recognizes the compression prompt
-# and returns a valid `--- END SUMMARY ---` response (see do_POST), so the compressor
+# and returns a valid JSON `{"summary", "caption"}` response (see do_POST), so the compressor
 # SUCCEEDS and shrinks history. This lets us test whether residual E2E latency tracks
 # conversation-history size: if latency DROPS after each compression event, history
 # size is the driver; if it keeps growing even as conv_len resets, something else is.
@@ -252,11 +252,11 @@ class _MockLLMHandler(BaseHTTPRequestHandler):
         # ── COMPRESSION REQUEST BRANCH (experiment) ─────────────────────────────
         # The compression prompt starts with this exact prefix (COMPRESSION_PROMPT in
         # agent_cascade/prompts/dna.py). If ANY message in the request carries it, this
-        # is a Compressor call — NOT a normal reasoning/tool turn. We must return a short
-        # content-only summary that ENDS with the `--- END SUMMARY ---` marker on its own
-        # final line (COMPRESSION_END_MARKER), or the Compressor's output validation fails
-        # ("output missing end marker") and it retries/loops. No reasoning, no tool_calls:
-        # a bare content+finish=stop response completes the compressor's single-turn run
+        # is a Compressor call — NOT a normal reasoning/tool turn. We must return a
+        # JSON-only `{"summary": ..., "caption": ...}` block (BUG_0739, parsed by
+        # _parse_compression_output via CompressorOutput), or validation fails and
+        # the Compressor retries/loops. No reasoning, no tool_calls: a bare
+        # content+finish=stop response completes the compressor's single-turn run
         # cleanly so it can shrink the root agent's history.
         _COMP_PREFIX = 'Summarize the following conversation history.'
 
@@ -283,14 +283,11 @@ class _MockLLMHandler(BaseHTTPRequestHandler):
             with type(self)._lock:
                 type(self)._request_log.append(
                     {'seq': seq, 'n_msgs': len(msgs), 'last': '[COMPRESSION]', 'compression': True})
-            print(f"[mock-llm] seq={seq} COMPRESSION request (n_msgs={len(msgs)}) -> short summary + END SUMMARY")
-            # A short, non-empty summary body so _parse_compression_output does not raise
-            # "empty summary". Distinct per call so it is never mistaken for a loop.
-            chunk({'content': f"Summary of conversation: agent ran arithmetic probes across {len(msgs)} messages; "
-                              f"key facts retained, current state summarized. "})
+            print(f"[mock-llm] seq={seq} COMPRESSION request (n_msgs={len(msgs)}) -> JSON summary")
+            # A short, non-empty JSON summary so _parse_compression_output does not
+            # raise "empty summary". Distinct per call so it is never mistaken for a loop.
+            chunk({'content': json.dumps({'summary': f'Summary of conversation: agent ran arithmetic probes across {len(msgs)} messages; key facts retained, current state summarized.', 'caption': ''})})
             time.sleep(CHUNK_SLEEP)
-            # Marker MUST be on its own final line (rfind-based validation).
-            chunk({'content': '\n--- END SUMMARY ---'})
             chunk({}, finish='stop')
             sse_raw = b'data: [DONE]\n\n'
             self.wfile.write(sse_raw)
@@ -475,7 +472,7 @@ def fullstack_server(mock_llm_server, tmp_path_factory):
 
     # Baseline: huge limit so the seed never trips compression (streaming-only focus).
     # Experiment: small limit so the root agent's pre-LLM gate fires mid-run and a
-    # Compressor spawns (the mock now returns a valid END SUMMARY, so it succeeds).
+    # Compressor spawns (the mock now returns a valid JSON summary, so it succeeds).
     _max_input_tokens = (COMP_EXPERIMENT_MAX_INPUT_TOKENS if COMPRESSION_EXPERIMENT
                          else 1_000_000)
     llm_cfg = {
@@ -1452,7 +1449,7 @@ def test_fullstack_streaming(fullstack_server):
         # goal is to observe E2E latency BEFORE vs AFTER compression, so we only require that
         # compression actually fired and at least one normal turn completed.
         assert _n_compression >= 1, (
-            'Compression experiment: the Compressor never fired — no END SUMMARY served. '
+            'Compression experiment: the Compressor never fired — no JSON summary served. '
             'Increase FULLSTACK_E2E_N_TURNS or lower FULLSTACK_E2E_COMP_FORCE_PCT.'
         )
         # ── EXPERIMENT RESULT: latency vs conversation history size ───────────────

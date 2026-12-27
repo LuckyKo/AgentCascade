@@ -48,6 +48,14 @@ class FakeSkillManager:
         return []
 
 
+def _deny(**fields):
+    """Build a DENY JSON advisor output (BUG_0739 wire format)."""
+    import json
+    payload = {'verdict': 'deny', 'reason': 'trivial', 'recommended_skills': []}
+    payload.update(fields)
+    return json.dumps(payload)
+
+
 def _parse(lines: str, skills=('docker-best-practices',)) -> SkillAdvisorResult:
     return parse_advisor_output(lines, FakeSkillManager(skills))
 
@@ -55,11 +63,10 @@ def _parse(lines: str, skills=('docker-best-practices',)) -> SkillAdvisorResult:
 # ── Parsing the structured suggestion ────────────────────────────────────────
 
 def test_deny_parses_action_hint_and_retry_task():
-    out = ('[SKILLS] none\n'
-           '[NOTES] none\n'
-           '[SUGGESTION] handle_directly — Run grep + read_file yourself; no delegation needed\n'
-           '[RETRY_TASK] none\n'
-           '[VERDICT] DENY — task is trivially handleable by the parent')
+    out = _deny(reason='task is trivially handleable by the parent',
+                suggestion_action='handle_directly',
+                suggestion_hint='Run grep + read_file yourself; no delegation needed',
+                retry_task='')
     r = _parse(out)
 
     assert r.verdict == 'deny'
@@ -69,66 +76,68 @@ def test_deny_parses_action_hint_and_retry_task():
 
 
 def test_deny_parses_a_paste_ready_retry_task():
-    out = ('[SUGGESTION] rephrase — the task is too vague to delegate\n'
-           '[RETRY_TASK] Audit every docker-compose file under config/ for unpinned image tags and\n'
-           'produce a table of file → service → tag.\n'
-           '[VERDICT] DENY — insufficient scope')
+    out = _deny(suggestion_action='rephrase',
+                suggestion_hint='the task is too vague to delegate',
+                retry_task=('Audit every docker-compose file under config/ for unpinned image tags and '
+                            'produce a table of file → service → tag.'))
     r = _parse(out)
 
     assert r.suggestion_action == 'rephrase'
-    # Newlines from a wrapped advisor response collapse into ONE paste-ready line.
     assert r.retry_task == ('Audit every docker-compose file under config/ for unpinned image tags and '
                             'produce a table of file → service → tag.')
 
 
-@pytest.mark.parametrize('line,expected_action,expected_hint', [
-    ('[SUGGESTION] add_context: Include the failing test name', 'add_context', 'Include the failing test name'),
-    ('[SUGGESTION] `split_task` | parse first, delegate the report', 'split_task', 'parse first, delegate the report'),
-    ('[SUGGESTION] handle-directly - do it yourself', 'handle_directly', 'do it yourself'),
-    ('[SUGGESTION] HANDLE_DIRECTLY', 'handle_directly', ''),
+@pytest.mark.parametrize('action,hint,expected_action', [
+    ('add_context', 'Include the failing test name', 'add_context'),
+    ('`split_task`', 'parse first, delegate the report', 'split_task'),
+    ('handle-directly', 'do it yourself', 'handle_directly'),
+    ('HANDLE_DIRECTLY', '', 'handle_directly'),
 ])
-def test_suggestion_separator_and_case_tolerance(line, expected_action, expected_hint):
-    r = _parse(f'{line}\n[VERDICT] DENY — trivial')
+def test_action_case_and_spelling_tolerance(action, hint, expected_action):
+    r = _parse(_deny(suggestion_action=action, suggestion_hint=hint))
     assert r.suggestion_action == expected_action
-    assert r.suggestion_hint == expected_hint
+    assert r.suggestion_hint == hint
 
 
 def test_unknown_action_degrades_to_unspecified_but_keeps_the_hint():
     """An unrecognized token must not swallow the prose: the hint still reaches the caller."""
-    r = _parse('[SUGGESTION] maybe_delegate — try a bigger task\n[VERDICT] DENY — trivial')
+    r = _parse(_deny(suggestion_action='maybe_delegate', suggestion_hint='try a bigger task'))
     assert r.suggestion_action == 'unspecified'
     assert r.suggestion_hint == 'try a bigger task'
 
 
 def test_explicit_none_action_means_do_not_retry():
-    r = _parse('[SUGGESTION] none\n[VERDICT] DENY — redundant duplication of work in progress')
+    r = _parse(_deny(suggestion_action='none'))
     assert r.suggestion_action == 'none'
     assert r.suggestion_hint == ''
     assert 'Do not retry this delegation.' in format_denial_message(r)
 
 
-def test_missing_suggestion_markers_leave_fields_empty():
-    r = _parse('[SKILLS] none\n[VERDICT] DENY — trivial')
+def test_missing_suggestion_fields_leave_fields_empty():
+    r = _parse(_deny())
     assert r.suggestion_action == ''
     assert r.suggestion_hint == ''
     assert r.retry_task == ''
 
 
-def test_approve_ignores_suggestion_markers():
+def test_approve_ignores_suggestion_fields():
     """A suggestion only means something on DENY; APPROVE must not surface one."""
-    r = _parse('[SKILLS] docker-best-practices\n'
-               '[SUGGESTION] handle_directly — nonsense on approve\n'
-               '[RETRY_TASK] nonsense\n'
-               '[VERDICT] APPROVE — fine')
+    import json
+    out = json.dumps({'verdict': 'approve', 'reason': 'fine',
+                      'recommended_skills': ['docker-best-practices'],
+                      'suggestion_action': 'handle_directly',
+                      'suggestion_hint': 'nonsense on approve',
+                      'retry_task': 'nonsense'})
+    r = _parse(out)
     assert r.verdict == 'approve'
     assert r.suggestion_action == ''
+    assert r.suggestion_hint == ''
     assert r.retry_task == ''
 
 
-def test_retry_task_none_variants_are_empty():
-    for value in ('none', 'NONE', 'n/a', '-'):
-        r = _parse(f'[SUGGESTION] rephrase — x\n[RETRY_TASK] {value}\n[VERDICT] DENY — x')
-        assert r.retry_task == '', value
+def test_retry_task_empty_string_means_no_retry():
+    r = _parse(_deny(suggestion_action='rephrase', retry_task=''))
+    assert r.retry_task == ''
 
 
 def test_action_vocabulary_is_the_documented_one():
@@ -138,9 +147,10 @@ def test_action_vocabulary_is_the_documented_one():
 # ── The caller-facing denial payload ─────────────────────────────────────────
 
 def test_denial_payload_is_machine_actionable_and_keeps_the_leading_token():
-    r = _parse('[SUGGESTION] add_context — include the target file and expected output\n'
-               '[RETRY_TASK] Review engine/tool_execution.py for unbound locals and report each site.\n'
-               '[VERDICT] DENY — context is too thin to delegate')
+    r = _parse(_deny(reason='context is too thin to delegate',
+                     suggestion_action='add_context',
+                     suggestion_hint='include the target file and expected output',
+                     retry_task='Review engine/tool_execution.py for unbound locals and report each site.'))
     content = format_denial_message(r)
     lines = content.split('\n')
 
@@ -174,7 +184,8 @@ def test_denial_payload_never_looks_like_a_system_error():
 def test_advisor_prompt_requests_the_new_markers_and_vocabulary():
     prompt = build_skill_advisor_prompt(FakeSkillManager(), 'Do x', 'ctx', 'coder', 'Maine')
 
-    assert '[SUGGESTION]' in prompt
-    assert '[RETRY_TASK]' in prompt
+    assert '"suggestion_action"' in prompt
+    assert '"suggestion_hint"' in prompt
+    assert '"retry_task"' in prompt
     for action in SUGGESTION_ACTIONS:
         assert action in prompt

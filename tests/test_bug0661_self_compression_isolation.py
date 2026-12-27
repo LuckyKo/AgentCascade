@@ -24,7 +24,7 @@ from agent_cascade.engine.llm_call import _LLMCallState
 from agent_cascade.exceptions import CharacterRunDetected, FallbackCompressionRequired
 from agent_cascade.execution_engine import ExecutionEngine
 from agent_cascade.llm.schema import ASSISTANT, Message, SYSTEM, USER
-from agent_cascade.prompts.dna import COMPRESSION_END_MARKER
+import json
 from tests.phase8_stream_helpers import make_stream_engine
 
 
@@ -124,7 +124,7 @@ def test_fcr_through_real_retry_path_propagates_without_pool_mutation():
 def test_ephemeral_engine_call_suppresses_streaming_ui_and_restores_state():
     inst = _Instance(_view())
     engine = _make_real_engine(inst)
-    structured = f'## Objective\n- compact summary{COMPRESSION_END_MARKER}'
+    structured = json.dumps({'summary': '## Objective\n- compact summary'})
     summary_msg = Message(role=ASSISTANT, content=structured)
 
     def _execute(*args, **kwargs):
@@ -155,7 +155,7 @@ def test_ephemeral_direct_call_never_writes_streaming_responses():
     inst = _Instance(_view())
     engine = _make_real_engine(inst)
     engine._execute_llm_call = lambda *a, **k: iter([[
-        Message(role=ASSISTANT, content=f'body{COMPRESSION_END_MARKER}')]])
+        Message(role=ASSISTANT, content=json.dumps({'summary': 'body'}))]])
     spy = MagicMock()
     engine._update_streaming_responses = spy
     out = list(engine._execute_llm_call_with_retry(
@@ -207,7 +207,7 @@ def _stream_gate_twin(flag_set):
     inst = _Instance(_view())
     engine = _make_real_engine(inst)
     engine._execute_llm_call = lambda *a, **k: iter([
-        [Message(role=ASSISTANT, content=f'body{COMPRESSION_END_MARKER}')]])
+        [Message(role=ASSISTANT, content=json.dumps({'summary': 'body'}))]])
     spy = MagicMock()
     engine._update_streaming_responses = spy
     engine._is_terminal_stop = lambda _: False
@@ -300,7 +300,7 @@ def test_subturn_none_tick_forwards_streaming_broadcast():
         # Simulate the engine yielding a UI tick (partial already written under the lock by the
         # relaxed gate), then a valid end-marked summary.
         yield None
-        yield Message(role=ASSISTANT, content=f'## Objective\n- compact summary{COMPRESSION_END_MARKER}')
+        yield Message(role=ASSISTANT, content=json.dumps({'summary': '## Objective\n- compact summary'}))
 
     engine._call_llm_with_injection = _injection_gen
     with patch('agent_cascade.compression.self_compressor.broadcast_stream_update', _fake_broadcast):
@@ -340,7 +340,7 @@ def test_subturn_none_tick_throttle_is_per_call_fresh_locals():
     def _injection_gen(_engine_inst, _msgs, **kw):
         yield None
         yield None
-        yield Message(role=ASSISTANT, content=f'## Objective\n- compact summary{COMPRESSION_END_MARKER}')
+        yield Message(role=ASSISTANT, content=json.dumps({'summary': '## Objective\n- compact summary'}))
 
     engine._call_llm_with_injection = _injection_gen
     with patch('agent_cascade.compression.self_compressor.broadcast_stream_update', _fake_broadcast):

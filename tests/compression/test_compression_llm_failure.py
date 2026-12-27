@@ -12,7 +12,6 @@ from unittest.mock import MagicMock
 from agent_cascade.compression.agent_invoker import _execute_compressor_and_extract_summary
 from agent_cascade.compression.core import truncate_context_for_fallback
 from agent_cascade.llm.schema import Message
-from agent_cascade.prompts.dna import COMPRESSION_END_MARKER
 from tests.conftest import MockAgentPool
 
 
@@ -82,8 +81,8 @@ class TestF1_SystemErrorAssistanceMessageSkipped:
         assert 'not retryable' in err_msg
 
     def test_valid_summary_still_harvested(self):
-        """A valid assistant summary (with end marker) is still harvested correctly."""
-        content = f"This is a valid summary of the conversation.\n{COMPRESSION_END_MARKER}"
+        """A valid JSON compressor output is still harvested correctly (BUG_0739)."""
+        content = '{"summary": "This is a valid summary of the conversation.", "caption": ""}'
         comp_instance = self._make_comp_instance(content)
         engine = self._mock_engine()
         pool = self._mock_pool()
@@ -227,7 +226,7 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
         comp_instance = MagicMock()
         comp_instance.rebuild_conversation = MagicMock()
         side_effect = [
-            RuntimeError('missing end marker'),
+            RuntimeError('output missing JSON summary block'),
             ('## Objective\n- This is the recovered summary.', ''),
         ]
 
@@ -249,7 +248,7 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
         comp_instance.rebuild_conversation = MagicMock()
 
         def _always_fail(*a, **k):
-            raise RuntimeError('missing end marker')
+            raise RuntimeError('output missing JSON summary block')
 
         with pytest.raises(RuntimeError) as exc_info:
             self._run(router=router, comp_instance=comp_instance,
@@ -323,7 +322,7 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
         comp_instance.rebuild_conversation = MagicMock()
 
         def _always_fail(*a, **k):
-            raise RuntimeError('missing end marker')
+            raise RuntimeError('output missing JSON summary block')
 
         with pytest.raises(RuntimeError) as exc_info:
             self._run(router=router, comp_instance=comp_instance,
@@ -347,7 +346,7 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
                 f'{ENDPOINT_FAILOVER_ACTIVE_LABEL} m1@http://a') in notices[1]
         for text in notices:
             assert ENDPOINT_FAILOVER_WARNING_PREFIX in text
-            assert 'missing end marker' in text    # the soft-miss reason is carried
+            assert 'missing json' in text.lower()    # the soft-miss reason is carried
             # Health hint points at a block that never shows this switch — must be omitted.
             assert ENDPOINT_FAILOVER_HEALTH_HINT not in text
 
@@ -360,7 +359,7 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
         comp_instance.rebuild_conversation = MagicMock()
 
         side_effect = [
-            RuntimeError('missing end marker'),
+            RuntimeError('output missing JSON summary block'),
             ('## Objective\n- This is the recovered summary.', ''),
         ]
 
@@ -385,7 +384,7 @@ class TestF2b_SameEndpointRetryBeforeAdvance:
         comp_instance.rebuild_conversation = MagicMock()
 
         def _always_fail(*a, **k):
-            raise RuntimeError('missing end marker')
+            raise RuntimeError('output missing JSON summary block')
 
         with pytest.raises(RuntimeError) as exc_info:
             self._run(router=router, comp_instance=comp_instance,

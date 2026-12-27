@@ -483,7 +483,7 @@ class TestInvokerCompressionWiring:
 # ── 5. Reviewer warm wiring (Phase 2) ────────────────────────────────────────
 
 
-def _call_reviewer(pool, *, enabled, warm_result=None, exec_side_effect=None, exec_return=('[PASS]', '')):
+def _call_reviewer(pool, *, enabled, warm_result=None, exec_side_effect=None, exec_return=('{"is_pass": true, "missing_items": []}', '')):
     with patch.object(agent_invoker, 'COMPRESSOR_REUSE_ENABLED', enabled), \
             patch.object(agent_invoker, '_ensure_compressor_loaded'), \
             patch('agent_cascade.execution_engine.ExecutionEngine'), \
@@ -514,7 +514,7 @@ class TestInvokerReviewerWiring:
         warm._generate_cfg_override = {'disabled_tools': []}  # stale: tools enabled
         result, acq, cfg, x, rel = _call_reviewer(
             pool, enabled=True, warm_result=(warm, True, 'CompressorReviewer_warm'))
-        assert result == (True, [])               # [PASS] parsed normally
+        assert result == (True, [])               # JSON is_pass verdict parsed normally
         assert acq.call_args.args[2] == 'CompressorReviewer_warm'   # distinct warm name
         cfg.assert_called_once()                   # tool-less config re-applied after reset
         assert x.call_args.args[2] is warm
@@ -530,7 +530,7 @@ class TestInvokerReviewerWiring:
                 patch('agent_cascade.execution_engine.ExecutionEngine') as EE, \
                 patch.object(agent_invoker, '_configure_reviewer_instance'), \
                 patch.object(agent_invoker, '_execute_compressor_and_extract_summary',
-                             return_value=('[PASS]', '')) as x:
+                             return_value=('{"is_pass": true, "missing_items": []}', '')) as x:
             result = agent_invoker.invoke_compaction_reviewer(pool, 'IN', 'OUT', 'Maine')
         assert result == (True, [])
         EE.return_value._acquire_reusable_system_agent.assert_not_called()

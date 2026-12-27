@@ -25,8 +25,7 @@ from agent_cascade.compression.helpers import (_parse_marker_timestamps, build_c
                                                build_marker_message, extract_summary_from_marker,
                                                select_markers_for_consolidation)
 from agent_cascade.llm.schema import SYSTEM, USER, Message
-from agent_cascade.prompts.dna import (COMPRESSION_BASELINE_TEMPLATE, COMPRESSION_END_MARKER,
-                                       COMPRESSION_MARKER)
+from agent_cascade.prompts.dna import COMPRESSION_BASELINE_TEMPLATE, COMPRESSION_MARKER
 
 # ── Helper factories ────────────────────────────────────────────────────────
 
@@ -1787,8 +1786,7 @@ class TestConsolidationBoundedRetry:
                  patch('agent_cascade.compression.core.COMPRESSION_REVIEWER_ENABLED', False), \
                  patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
                 mock_invoke.side_effect = [
-                    RuntimeError('Consolidation failed: output missing end marker '
-                                 "'--- END SUMMARY ---' — compressor may have hallucinated"),
+                    RuntimeError('Consolidation failed: output missing JSON summary block'),
                     ('Consolidated summary', 'caption'),
                 ]
                 result = _consolidate_markers(mock_pool, 'TestAgent')
@@ -1801,7 +1799,7 @@ class TestConsolidationBoundedRetry:
         """2. Every attempt raises → return False, no exception propagates, pool untouched."""
         from agent_cascade.compression.core import _consolidate_markers
 
-        err = RuntimeError("Consolidation failed: output missing end marker '--- END SUMMARY ---'")
+        err = RuntimeError('Consolidation failed: output missing JSON summary block')
         with _consolidation_mock_env() as (mock_pool, mock_inst):
             with patch('agent_cascade.compression.core.CONSOLIDATION_MAX_RETRIES', 2), \
                  patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
@@ -1826,7 +1824,7 @@ class TestConsolidationBoundedRetry:
                        return_value=fake_session), \
                  patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
                 mock_invoke.side_effect = [
-                    RuntimeError("Consolidation failed: output missing end marker '--- END SUMMARY ---'"),
+                    RuntimeError('Consolidation failed: output missing JSON summary block'),
                     ('Consolidated summary', 'caption'),
                 ]
                 result = _consolidate_markers(mock_pool, 'TestAgent')
@@ -1836,8 +1834,9 @@ class TestConsolidationBoundedRetry:
                 # Attempt 0: byte-identical (no preserve_items) + reuse the warm session.
                 assert first.kwargs['preserve_items'] is None
                 assert first.kwargs['warm_session'] is fake_session
-                # Retry: fresh spawn (warm_session dropped) + tightened end-marker reminder.
-                assert second.kwargs['preserve_items'] == [COMPRESSION_END_MARKER]
+                # Retry: fresh spawn (warm_session dropped); JSON-only — no marker
+                # preserve item (BUG_0739).
+                assert second.kwargs['preserve_items'] is None
                 assert second.kwargs['warm_session'] is None
                 # Warm claim released exactly once by the outer finally (no leak).
                 fake_session.release.assert_called_once()
@@ -1875,7 +1874,7 @@ class TestConsolidationBoundedRetry:
                        return_value=('Consolidated summary', 'caption')) as mock_gate, \
                  patch('agent_cascade.compression.agent_invoker.invoke_consolidation_agent') as mock_invoke:
                 mock_invoke.side_effect = [
-                    RuntimeError("Consolidation failed: output missing end marker '--- END SUMMARY ---'"),
+                    RuntimeError('Consolidation failed: output missing JSON summary block'),
                     ('Consolidated summary', 'caption'),
                 ]
                 result = _consolidate_markers(mock_pool, 'TestAgent')

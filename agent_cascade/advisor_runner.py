@@ -21,10 +21,16 @@ from typing import Optional
 # taken by ExecutionEngine._acquire_reusable_system_agent and released in this runner's finally.
 import agent_cascade.security_reuse as security_reuse
 
-# Pre-compiled: matches a [VERDICT] line in the advisor's structured output.
-# Used for early-exit so the engine stops as soon as the verdict is produced,
-# preventing the LLM from continuing to execute tool calls after its answer.
-_VERDICT_RE = re.compile(r'\[VERDICT\]\s*(APPROVE|DENY)', re.IGNORECASE)
+# JSON-only early-exit (BUG_0739): matches a "verdict": "approve"|"deny"|"ambiguous"
+# field inside a JSON object, so the engine stops as soon as the verdict is
+# produced, preventing tool calls after the answer. The leading `{` requirement
+# keeps prose mentions of the word verdict from firing it.
+_JSON_VERDICT_RE = re.compile(
+    r'\{[^}]*?"verdict"\s*:\s*"(?:approve|deny|ambiguous)"', re.IGNORECASE | re.DOTALL)
+
+
+def _has_json_verdict(text: str) -> bool:
+    return bool(text) and _JSON_VERDICT_RE.search(text) is not None
 
 # Fraction of holder_dms_window_s the advisor's INITIAL slot acquire may consume. The
 # parent's last_activity is frozen while the advisor blocks on the shared endpoint slot on
@@ -293,16 +299,16 @@ def run_lightweight_advisor(
                 except Exception:
                     pass  # non-critical — never break the advisor over UI bookkeeping
 
-                # Early-exit: stop as soon as the verdict is present in the last
-                # assistant message. Prevents the LLM from continuing to execute
-                # tool calls after it has already produced its structured answer.
+                # Early-exit: stop as soon as a JSON verdict field is present in
+                # the last assistant message. Prevents the LLM from continuing to
+                # execute tool calls after it has already produced its answer.
                 _conv = instance.conversation
                 if _conv:
                     _last = _conv[-1]
-                    if getattr(_last, 'role', '') == 'assistant' and _VERDICT_RE.search(
+                    if getattr(_last, 'role', '') == 'assistant' and _has_json_verdict(
                             getattr(_last, 'content', '') or ''):
                         logger.debug(
-                            "[ADVISOR] Verdict detected in output — stopping early for '%s'",
+                            "[ADVISOR] JSON verdict detected — stopping early for '%s'",
                             effective_name,
                         )
                         break

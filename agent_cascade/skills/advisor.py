@@ -23,7 +23,10 @@ import uuid
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from agent_cascade.settings import SKILL_ADVISOR_MAX_CANDIDATES  # POLISH rev122 #2: single top-level import
+from agent_cascade.settings import SKILL_ADVISOR_MAX_CANDIDATES
+
+
+# BUG_0739: advisor output is JSON-only (SkillAdvisorOutput); no flag, no marker fallback.
 
 
 @dataclass
@@ -64,16 +67,7 @@ _ACTION_NEXT_STEP = {
 # Fallback used when the advisor gave no usable suggestion (old wording preserved).
 _DEFAULT_NEXT_STEP = 'Consider handling this task yourself or rephrasing with more specific context.'
 
-# ── Marker regexes (case-insensitive, whitespace-tolerant) ───────────────────
-# Each marker is matched at the start of a line; the payload runs to end-of-line.
-_RE_SKILLS = re.compile(r'^\s*\[SKILLS\]\s*(.*)$', re.IGNORECASE | re.MULTILINE)
-_RE_NOTES = re.compile(r'^\s*\[NOTES\]\s*(.*)$', re.IGNORECASE | re.MULTILINE)
-_RE_VERDICT = re.compile(r'^\s*\[VERDICT\]\s*(.*)$', re.IGNORECASE | re.MULTILINE)
-_RE_SUGGESTION = re.compile(r'^\s*\[SUGGESTION\]\s*(.*)$', re.IGNORECASE | re.MULTILINE)
-_RE_RETRY_TASK = re.compile(r'^\s*\[RETRY_TASK\]\s*(.*?)(?=\n\s*\[[A-Z_]+\]|\Z)',
-                            re.IGNORECASE | re.MULTILINE | re.DOTALL)
-
-# The meta-skill that is always injected by the engine — never recommended here.
+# BUG_0739: marker regexes removed — advisor output is JSON only.
 _SELF_AUGMENTATION = 'self-augmentation'
 
 # Pre-filter focus threshold: a match set smaller than this FRACTION of the corpus is
@@ -176,7 +170,7 @@ def build_skill_advisor_prompt(
             entries.sort(key=lambda e: e[0])  # keep rating order within the filtered subset
             overflow_note = (
                 f"Note: {total - len(entries)} additional skills exist but were filtered "
-                f"for relevance. If none of the above seem applicable, say [SKILLS] none.\n"
+                f"for relevance. If none of the above seem applicable, use an empty recommended_skills list.\n"
             )
         elif total > SKILL_ADVISOR_MAX_CANDIDATES:
             # Broad match (or no matches): fall back to a deterministic first-N-by-name
@@ -184,7 +178,7 @@ def build_skill_advisor_prompt(
             entries = _name_slice_fallback(entries, SKILL_ADVISOR_MAX_CANDIDATES)
             overflow_note = (
                 f"Note: {total - len(entries)} additional skills exist but were filtered "
-                f"for relevance. If none of the above seem applicable, say [SKILLS] none.\n"
+                f"for relevance. If none of the above seem applicable, use an empty recommended_skills list.\n"
             )
     except Exception as e:  # noqa: BLE001 — filter is an optimization; never block the advisor
         logger.warning('[SKILL-ADVISOR] skill pre-filter failed (using name-slice fallback): %s', e)
@@ -207,7 +201,7 @@ def build_skill_advisor_prompt(
     def _esc(text: str) -> str:
         return text.replace('{', '{{').replace('}', '}}')
 
-    return SKILL_ADVISOR_PROMPT.format(
+    _prompt = SKILL_ADVISOR_PROMPT.format(
         skills_metadata=skills_metadata,
         overflow_note=overflow_note,
         task_text=_esc(task_text or '(no task text provided)'),
@@ -215,86 +209,51 @@ def build_skill_advisor_prompt(
         agent_class=agent_class,
         caller_name=caller_name or 'unknown',
     )
+    return _prompt
 
 
 def parse_advisor_output(
     output_text: str,
     skill_manager,
 ) -> SkillAdvisorResult:
-    """Parse the advisor's ``[SKILLS]`` / ``[NOTES]`` / ``[VERDICT]`` markers.
+    """Parse the advisor's JSON output (BUG_0739, JSON only).
 
-    - Skill names are validated against the registry (unknowns skipped).
-    - A missing/invalid ``[VERDICT]`` yields ``verdict="ambiguous"``.
-    - An APPROVE with no parseable skills/notes returns empty lists (caller falls back).
+    Validates ``{"verdict", "reason", "recommended_skills", "task_notes",
+    "suggestion_action", "suggestion_hint", "retry_task"}`` against
+    ``SkillAdvisorOutput``. Unparseable / unknown verdict → ``ambiguous``
+    (caller falls back to keyword matching). Skill names are validated
+    against the advisor surface (unknowns skipped, case-insensitive
+    canonical). Suggestion fields are DENY-only.
     """
     if not output_text:
         return SkillAdvisorResult(verdict='ambiguous', reason='empty advisor output')
-
-    # ── [VERDICT] — determines approve/deny; malformed → ambiguous ──────────
-    verdict_match = _RE_VERDICT.search(output_text)
-    if verdict_match is None:
-        return SkillAdvisorResult(verdict='ambiguous', reason='no [VERDICT] marker found')
-
-    verdict_line = verdict_match.group(1).strip()
-    verdict_line.upper()
-    # Split off the reason after the APPROVE/DENY keyword (tolerates "—", "-", ":").
-    m = re.match(r'^(APPROVE|DENY)\b\s*[-–—:]?\s*(.*)$', verdict_line, re.IGNORECASE)
-    if m is None:
-        # Verdict line present but not recognizable as APPROVE/DENY.
-        return SkillAdvisorResult(verdict='ambiguous', reason=f"unrecognized verdict: {verdict_line[:120]}")
-
-    verdict = 'deny' if m.group(1).upper() == 'DENY' else 'approve'
-    reason = (m.group(2) or '').strip()
-
-    # ── [SKILLS] — validate names against the advisor surface, skip unknowns ─────
+    from agent_cascade.tools.contracts import SkillAdvisorOutput, validate_response
+    _valid, _err, _data = validate_response(output_text, SkillAdvisorOutput)
+    if not _valid:
+        return SkillAdvisorResult(verdict='ambiguous', reason=f'invalid JSON advisor output: {_err}')
+    verdict = str(_data.verdict).strip().lower()
+    if verdict not in ('approve', 'deny', 'ambiguous'):
+        verdict = 'ambiguous'
+    known_names = set(skill_manager.get_advisor_candidate_names()) if skill_manager else set()
     recommended: List[str] = []
-    skills_match = _RE_SKILLS.search(output_text)
-    if skills_match is not None:
-        raw = skills_match.group(1).strip()
-        # "none" (case-insensitive) or empty → no recommendations.
-        if raw and raw.lower() != 'none':
-            # Same widened surface the prompt was built from (BUG_0408), so a cache-evicted
-            # skill the advisor legitimately picked is accepted here; env/operator-disabled
-            # and known-bad names (excluded from the surface) are still rejected.
-            known_names = set(skill_manager.get_advisor_candidate_names()) if skill_manager else set()
-            for part in re.split(r'[,;]', raw):
-                name = part.strip().strip('`"\'')
-                if not name or name.lower() == _SELF_AUGMENTATION:
-                    continue
-                # Validate against registry (case-insensitive match, keep canonical name).
-                canonical = _resolve_known_skill(name, known_names)
-                if canonical is not None and canonical not in recommended:
-                    recommended.append(canonical)
-
-    # ── [NOTES] — task improvement text ─────────────────────────────────────
-    notes = ''
-    notes_match = _RE_NOTES.search(output_text)
-    if notes_match is not None:
-        candidate = notes_match.group(1).strip()
-        if candidate and candidate.lower() != 'none':
-            notes = candidate
-
-    # ── [SUGGESTION] / [RETRY_TASK] — next step (DENY only, BUG_0058) ───────
-    # Only meaningful on a denial: an APPROVE that emits them is ignored rather than
-    # surfacing a suggestion the caller has no reason to act on.
-    suggestion_action = ''
-    suggestion_hint = ''
-    retry_task = ''
-    if verdict == 'deny':
-        suggestion_action, suggestion_hint = _parse_suggestion(output_text)
-        retry_task = _parse_retry_task(output_text)
-
+    for _s in (_data.recommended_skills or []):
+        name = str(_s).strip().strip('`"\'')
+        if not name or name.lower() == _SELF_AUGMENTATION:
+            continue
+        canonical = _resolve_known_skill(name, known_names)
+        if canonical is not None and canonical not in recommended:
+            recommended.append(canonical)
+    is_deny = verdict == 'deny'
     return SkillAdvisorResult(
         verdict=verdict,
-        reason=reason,
+        reason=_data.reason or '',
         recommended_skills=recommended,
-        task_notes=notes,
-        suggestion_action=suggestion_action,
-        suggestion_hint=suggestion_hint,
-        retry_task=retry_task,
+        task_notes=_data.task_notes or '',
+        suggestion_action=(_normalize_suggestion_action(_data.suggestion_action)
+                           if is_deny and _data.suggestion_action else ''),
+        suggestion_hint=(_data.suggestion_hint or '') if is_deny else '',
+        retry_task=(_data.retry_task or '') if is_deny else '',
     )
-
-
 def _normalize_suggestion_action(raw: str) -> str:
     """Map the advisor's action token onto SUGGESTION_ACTIONS (else 'unspecified').
 
@@ -304,45 +263,6 @@ def _normalize_suggestion_action(raw: str) -> str:
     """
     token = raw.strip().strip('`"\'*').lower().replace('-', '_')
     return token if token in SUGGESTION_ACTIONS else 'unspecified'
-
-
-def _parse_suggestion(output_text: str) -> tuple[str, str]:
-    """Return ``(action, hint)`` from the optional ``[SUGGESTION]`` line.
-
-    Accepts ``action — hint`` (any of em dash / hyphen / colon / pipe), ``action: hint``,
-    or a bare action. ``[SUGGESTION] none`` is an explicit "no suggestion"; a missing line
-    yields ('', ''), which the formatter renders as 'unspecified'.
-    """
-    match = _RE_SUGGESTION.search(output_text)
-    if match is None:
-        return '', ''
-    payload = match.group(1).strip()
-    if not payload:
-        return 'none', ''
-
-    # First word-ish token is the action. Accept common separators (em dash / en dash /
-    # colon / pipe) or plain whitespace, and allow `handle-directly` spelling.
-    match = re.match(r'^\s*[`"\'*]*([A-Za-z_][A-Za-z_\-]*)[`"\'*]*\s*(?:[—–:|]\s*)?(.*)$', payload)
-    if match is None:
-        return 'unspecified', payload.lstrip('—–-:|').strip()
-    action = _normalize_suggestion_action(match.group(1))
-    hint = (match.group(2) or '').strip().lstrip('—–-:|').strip()
-    return action, hint
-
-
-def _parse_retry_task(output_text: str) -> str:
-    """Return the optional ``[RETRY_TASK]`` payload, or '' when absent/none.
-
-    Whitespace (including newlines from a wrapped advisor response) is collapsed so the
-    value stays a single paste-ready task line.
-    """
-    match = _RE_RETRY_TASK.search(output_text)
-    if match is None:
-        return ''
-    value = ' '.join(match.group(1).split())
-    if not value or value.lower() in ('none', 'n/a', '-'):
-        return ''
-    return value
 
 
 def format_denial_message(result: SkillAdvisorResult) -> str:

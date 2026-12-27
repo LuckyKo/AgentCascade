@@ -99,7 +99,7 @@ def guard(monkeypatch):
     never reaches the `try:` block, so it is 0 on a cache hit).
     """
     counters = {'run': 0, 'engine_constructed': 0}
-    verdict_text = '[YES] safe [END]'
+    verdict_text = '{"verdict": "approve", "justification": "safe"}'
 
     class _FakeEngine:
         def __init__(self, pool):
@@ -169,11 +169,11 @@ def test_second_identical_call_served_from_cache(_fresh_cache, guard):
 
 
 def test_denied_verdict_is_cached(_fresh_cache, guard, monkeypatch):
-    """A repeated [NO] must be served from the cache too (no re-review)."""
+    """A repeated deny must be served from the cache too (no re-review)."""
     pool = _FakePool()
     ap = _make_ap('op_cache_no', 'rm -rf /var/data')
-    verdict = '[NO] unsafe: deletes outside workspace [END]'
-    # Verdict extraction is plumbing — point it at the [NO] text.
+    verdict = '{"verdict": "deny", "justification": "unsafe: deletes outside workspace"}'
+    # Verdict extraction is plumbing — point it at the deny JSON text.
     monkeypatch.setattr('agent_cascade.compression.helpers.extract_instance_output',
                         lambda conv, key: verdict)
     # Re-install the engine so its generator yields the [NO] verdict.

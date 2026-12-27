@@ -644,7 +644,17 @@ class AgentLifecycleManager:
         else:
             context_text = caller_prefix
 
-        task_text = f'Context: {context_text}{max_turns_info}\n\nTask: {task_text}\n\nPlease help with this task.'
+        # BUG_0739: explicit expected-output schema for call_agent-side contracts.
+        # Enforced only where a contract exists (expect/output given); dormant
+        # otherwise — no `output` arg keeps the message byte-identical.
+        _output = args.get('output')
+        _output_section = ''
+        if _output:
+            import json as _json
+            _output_text = _output if isinstance(_output, str) else _json.dumps(_output, indent=2)
+            if _output_text.strip():
+                _output_section = f'\n\nOutput: {_output_text}'
+        task_text = f'Context: {context_text}{max_turns_info}\n\nTask: {task_text}{_output_section}\n\nPlease help with this task.'
 
         # Fallback for empty message (match main AC branch behavior)
         if not task_text.strip():

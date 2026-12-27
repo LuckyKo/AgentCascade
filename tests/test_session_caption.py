@@ -26,7 +26,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent_cascade.compression.agent_invoker import _parse_compression_output
-from agent_cascade.prompts.dna import COMPRESSION_END_MARKER
 
 # ────────────────────────────────────────────────────────────────────────────
 # 1. Compression parse/strip (the delicate part)
@@ -34,114 +33,55 @@ from agent_cascade.prompts.dna import COMPRESSION_END_MARKER
 
 
 class TestParseCompressionOutput:
-    """_parse_compression_output() must split summary + caption safely."""
+    """_parse_compression_output() must split summary + caption via the JSON contract."""
 
     def test_caption_present(self):
-        """A well-formed CAPTION line after the marker is parsed out cleanly."""
-        raw = f"Did X, then Y.{COMPRESSION_END_MARKER} CAPTION: Debugging the parser"
-        summary, caption = _parse_compression_output(raw)
+        """A JSON caption field is parsed out cleanly, never into the summary body."""
+        summary, caption = _parse_compression_output(
+            json.dumps({'summary': 'Did X, then Y.', 'caption': 'Debugging the parser'}))
         assert summary == 'Did X, then Y.'
         assert caption == 'Debugging the parser'
 
     def test_caption_absent_backward_compat(self):
-        """Old output with no CAPTION still validates and yields caption=''."""
-        raw = f"Some summary text.{COMPRESSION_END_MARKER}"
-        summary, caption = _parse_compression_output(raw)
+        """JSON without a caption field still validates and yields caption=''."""
+        summary, caption = _parse_compression_output(
+            json.dumps({'summary': 'Some summary text.'}))
         assert summary == 'Some summary text.'
         assert caption == ''
 
-    def test_caption_absent_trailing_whitespace(self):
-        """Trailing whitespace after the marker (no caption) is tolerated."""
-        raw = f"Summary here.{COMPRESSION_END_MARKER}   \n"
-        summary, caption = _parse_compression_output(raw)
-        assert summary == 'Summary here.'
-        assert caption == ''
-
-    def test_empty_summary_with_marker_raises(self):
-        """Nothing before the marker → 'empty summary' (retryable) error."""
+    def test_empty_summary_raises(self):
+        """Empty summary → 'empty summary' (retryable) error."""
         with pytest.raises(RuntimeError) as exc:
-            _parse_compression_output(f"{COMPRESSION_END_MARKER} CAPTION: Something")
+            _parse_compression_output(json.dumps({'summary': '   ', 'caption': 'Something'}))
         assert 'empty summary' in str(exc.value).lower()
 
-    def test_missing_marker_raises(self):
-        """No end marker at all → 'missing end marker' (retryable) error."""
+    def test_missing_json_raises(self):
+        """No JSON block at all → 'missing json' (retryable) error."""
         with pytest.raises(RuntimeError) as exc:
-            _parse_compression_output('just some text without a marker')
-        assert 'missing end marker' in str(exc.value).lower()
+            _parse_compression_output('just some text without a JSON block')
+        assert 'missing json' in str(exc.value).lower()
 
-    def test_malformed_trailing_text(self):
-        """Stray non-CAPTION text after the marker → warn + caption='', never leaked."""
-        raw = f"Body text.{COMPRESSION_END_MARKER} some stray trailing note"
-        summary, caption = _parse_compression_output(raw)
-        assert summary == 'Body text.'
-        assert caption == ''
-
-    def test_caption_containing_marker(self):
-        """Edge: a marker string appearing in the tail must NOT leak into the summary
-        body. When the model emits a spurious second marker (e.g. inside a caption), the
-        parser falls back to the FIRST marker as the boundary so the returned body is
-        guaranteed marker-free — the critical invariant for model-context safety."""
-        raw = f"Real body.{COMPRESSION_END_MARKER} CAPTION: saw {COMPRESSION_END_MARKER} again"
-        summary, caption = _parse_compression_output(raw)
-        # The hard invariant: no end marker may survive in the returned summary body.
-        assert COMPRESSION_END_MARKER not in summary
-        # The caption text must never leak into the summary body either.
-        assert 'saw' not in summary
-        # With the first-marker fallback, the real body is recovered and the (malformed)
-        # tail after it yields no usable caption.
-        assert summary == 'Real body.'
-
-    def test_multiline_caption_rejected(self):
-        """A multi-line tail is malformed: caption='' and the second line never
-        leaks into the summary body."""
-        raw = f"Body.{COMPRESSION_END_MARKER} CAPTION: first line\nsecond line leaked?"
-        summary, caption = _parse_compression_output(raw)
-        assert summary == 'Body.'
-        assert caption == ''
-        # The stray second line must NOT appear in the summary body.
-        assert 'second line' not in summary
-
-    def test_summary_body_never_contains_marker_or_caption(self):
+    def test_caption_field_never_leaks_into_summary(self):
         """Hard invariant: the returned summary body is clean for model context."""
-        raw = f"Clean summary.{COMPRESSION_END_MARKER} CAPTION: A session caption"
-        summary, caption = _parse_compression_output(raw)
-        assert COMPRESSION_END_MARKER not in summary
+        summary, caption = _parse_compression_output(
+            json.dumps({'summary': 'Clean summary.', 'caption': 'A session caption'}))
         assert 'CAPTION:' not in summary
         assert 'A session caption' not in summary
+        assert caption == 'A session caption'
 
-    def test_body_echoed_marker_is_recovered(self):
-        """BUG_0635: a marker echoed INSIDE the narrative body (with more narrative after
-        it) must NOT truncate the summary. The parser recovers the full body (up to the last,
-        true marker) and neutralizes the inline marker copies, so the body is complete AND
-        marker-free. On the legacy code this truncated at the FIRST marker and lost the text
-        after the inline quote."""
-        narrative_after = 'Then the retry succeeded and the parser was verified end to end.'
-        raw = (
-            f"Summary start. The earlier attempt failed with text \"{COMPRESSION_END_MARKER}\" "
-            f"embedded here. {narrative_after}{COMPRESSION_END_MARKER} CAPTION: recovered body"
-        )
-        summary, caption = _parse_compression_output(raw)
-        # The post-quote narrative must survive (NOT truncated at the inline marker).
-        assert narrative_after in summary
-        # The inline marker copy is neutralized, so the body stays marker-free.
-        assert COMPRESSION_END_MARKER not in summary
-        assert '[END SUMMARY]' in summary
-        assert caption == 'recovered body'
+    def test_want_caption_empty_caption_raises(self):
+        """want_caption=True (applied caption) with an empty caption is a retryable miss."""
+        with pytest.raises(RuntimeError) as exc:
+            _parse_compression_output(
+                json.dumps({'summary': 'Body.', 'caption': ''}), want_caption=True)
+        assert 'missing json caption' in str(exc.value).lower()
 
-    def test_error_string_quoted_case(self):
-        """BUG_0635 real-world shape: the body quotes a parser error string that itself
-        contains the marker text (``output missing end marker '--- END SUMMARY ---'``).
-        The narrative after the quote must be recovered, not truncated."""
-        narrative_after = 'I then produced this clean summary of the session.'
-        raw = (
-            f"The previous attempt raised: output missing end marker "
-            f"'{COMPRESSION_END_MARKER}'. {narrative_after}{COMPRESSION_END_MARKER}"
-        )
+    def test_fenced_json_accepted(self):
+        """A fenced ```json block validates the same as bare JSON."""
+        raw = '```json\n{"summary": "Fenced body.", "caption": "fenced"}\n```'
         summary, caption = _parse_compression_output(raw)
-        assert narrative_after in summary
-        assert COMPRESSION_END_MARKER not in summary
-        assert '[END SUMMARY]' in summary
-        assert caption == ''
+        assert summary == 'Fenced body.'
+        assert caption == 'fenced'
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -363,7 +303,7 @@ class TestCompressContextCaptionIntegration:
             marker_content = result.marker_message.content
             assert 'Clean summary body' in marker_content
             assert 'My session caption' not in marker_content
-            assert COMPRESSION_END_MARKER not in marker_content
+            assert '--- END SUMMARY ---' not in marker_content
             # The parsed caption was threaded into the real logger's metadata (first-wins).
             assert real_logger.data['metadata']['caption'] == 'My session caption'
 

@@ -19,7 +19,7 @@ from agent_cascade.compression.helpers import _effective_review_retries, _is_tra
 from agent_cascade.compression.forensics import compress_phase
 from agent_cascade.exceptions import AgentTerminatedError
 from agent_cascade.llm.schema import ASSISTANT, USER, Message
-from agent_cascade.prompts.dna import (COMPACTION_REVIEWER_PROMPT, COMPRESSION_END_MARKER, COMPRESSION_PROMPT,
+from agent_cascade.prompts.dna import (COMPACTION_REVIEWER_PROMPT, COMPRESSION_PROMPT,
                                        COMPRESSION_TEMPLATE_NUDGE,
                                        CONSOLIDATION_PRESERVE_ITEMS_INSTRUCTION, CONSOLIDATION_PROMPT,
                                        compression_summary_template_and_rules,
@@ -27,6 +27,7 @@ from agent_cascade.prompts.dna import (COMPACTION_REVIEWER_PROMPT, COMPRESSION_E
 from agent_cascade.settings import (COMPACTION_REVIEWER_MAX_TURNS, COMPRESSION_AGENT_TIMEOUT, COMPRESSION_MAX_RETRIES,
                                     COMPRESSOR_AGENT_MAX_TURNS, COMPRESSOR_REUSE_ENABLED,
                                     COMPRESSOR_REVIEWER_WARM_NAME, COMPRESSOR_WARM_NAME)
+from agent_cascade.tools.contracts import CompactionReviewOutput
 # Shared slot-yield helper (three-path yield + pool-holder diagnostic), deduplicated
 # from security_handler.py. Depends only on stdlib+logging — no circular import.
 from agent_cascade.slot_yield_utils import yield_caller_slot
@@ -39,6 +40,7 @@ from agent_cascade.utils.utils import (_format_tool_calls_for_text, _msg_field_o
 # Lazy import of ExecutionEngine to break circular dependency chain:
 # execution_engine.py → compression/handler.py → core.py → agent_invoker.py (→ ExecutionEngine would loop back)
 logger = _AppLoggerProxy()
+
 
 # Module-level counter for generating unique Compressor instance names.
 # Each compression operation gets a fresh instance name so the logger cache key
@@ -61,126 +63,31 @@ _SUMMARY_PREFIXES = [
     'in summary,', "here's a summary", '**summary**:',
 ]
 
-# Regex for the optional caption that rides on the SAME line right after the end marker:
-#   --- END SUMMARY --- CAPTION: <one short sentence>
-# `CAPTION:` is anchored to the start of the tail (after only whitespace), so stray text
-# before it is treated as malformed. `[^\n]*` captures a single line only — any trailing
-# newline would fail the `\s*$` anchor and be flagged malformed.
-_CAPTION_TAIL_RE = re.compile(r'^\s*CAPTION:\s*(?P<caption>[^\n]*)\s*$')
-
-# Reviewer verdict item list: ``[LOSS: itemA, itemB, ...]``. Non-greedy up to the first ``]`` so a
-# stray bracket inside an item label cannot swallow the rest of the line. Used by
-# _parse_compaction_verdict; the leading ``[LOSS`` is matched case-insensitively.
-_REVIEWER_LOSS_RE = re.compile(r'\[LOSS:\s*(?P<items>[^\]]*)\]', re.IGNORECASE)
+# BUG_0739: compaction reviewer is JSON-only (see _parse_compaction_verdict).
 
 
-def _parse_compression_output(raw: str) -> Tuple[str, str]:
-    """Split raw compressor output into (summary_body, caption).
+def _parse_compression_output(raw: str, want_caption: bool = False) -> Tuple[str, str]:
+    """Parse compressor output — JSON only (BUG_0739).
 
-    The compressor is instructed to terminate its summary with the end marker
-    ``COMPRESSION_END_MARKER`` and, on the SAME line right after it, an optional
-    one-line caption of the form `` CAPTION: <text>``. This helper parses that tail
-    out so the caption can be stored in metadata WITHOUT leaking into the summary
-    body (which is what goes back into model context).
+    Validates ``{"summary": ..., "caption": ...}`` against ``CompressorOutput``.
+    The caption is a field, so it can never leak into the summary body that goes
+    back into model context. Invalid JSON raises RuntimeError (retryable via
+    ``_is_transient_compression_miss``); an empty summary is a hard failure.
+    When ``want_caption`` is applied, a missing/empty caption is likewise a
+    retryable failure — summary AND caption are both required.
 
-    Rules:
-      - The summary body is everything BEFORE the LAST occurrence of the end marker,
-        stripped. Safe whether or not a caption was present.
-      - An empty summary body (nothing before the marker) raises RuntimeError so the
-        existing retry/validation path still fires.
-      - A missing end marker raises RuntimeError (same as the old ``endswith`` check).
-      - If the body still contains the marker (the model echoed it), the two echo shapes
-        are discriminated by the text between the FIRST (inline) and LAST (true) marker:
-          * inline marker in the CAPTION tail -> truncate at the first marker, dropping the
-            malformed tail (legacy behavior; keeps the body marker-free).
-          * inline marker inside the narrative body (BUG_0635, e.g. the summary quotes a
-            prior failure whose text contained the marker) -> recover the FULL body up to the
-            LAST marker and neutralize inline marker copies to ``[END SUMMARY]``, so the body
-            is complete AND marker-free (never truncate legitimate post-quote narrative).
-      - The tail after the (final) marker:
-          * `` CAPTION: <text>``  -> caption = <text>.strip() (single line; multi-line
-            input is rejected and treated as malformed, never leaked into the body).
-          * empty/whitespace-only -> caption = "" (backward compatible with old output).
-          * anything else (stray text) -> warning + caption = "" (never leaks into body).
-
-    Returns:
-        (summary_body, caption) where both are stripped strings.
-
-    Raises:
-        RuntimeError: If the end marker is missing or the summary body is empty.
+    Returns ``(summary_body, caption)``, both stripped strings.
     """
-    raw_stripped = raw.strip()
-    marker_idx = raw_stripped.rfind(COMPRESSION_END_MARKER)
-    if marker_idx == -1:
-        raise RuntimeError(
-            f"output missing end marker '{COMPRESSION_END_MARKER}' — "
-            f"compressor may have hallucinated or continued the task"
-        )
-
-    summary_body = raw_stripped[:marker_idx].strip()
-    # Defensive fallback: if the LAST marker leaves another copy of the marker in the body,
-    # the model echoed the marker string. This happens in TWO distinct shapes that must be
-    # discriminated, because the correct action is the OPPOSITE for each (BUG_0635):
-    #   (1) Caption-tail echo — the inline marker sits in the CAPTION tail, i.e. AFTER the
-    #       real terminator. Truncate at the first marker so the (malformed) caption tail with
-    #       its echoed marker is dropped, never leaked into the body.
-    #   (2) Body-echo — the inline marker is INSIDE the narrative body (e.g. the summary quotes
-    #       a prior failure whose text was "output missing end marker '--- END SUMMARY ---'"),
-    #       and there is MORE narrative after it. Here truncating at the first marker DISCARDS
-    #       legitimate content. Recover the full body (up to the LAST marker) and neutralize the
-    #       inline marker occurrences so the stored body is complete and free of marker text.
-    # Note: the caption-tail vs body-echo split is a heuristic (CAPTION: is a one-line prefix),
-    # so a body-echo whose post-quote narrative begins with "CAPTION:" still routes to the
-    # legacy truncate-at-first. Rare; not worth a smarter splitter.
-    # The discriminator: the text between the first (inline) marker and the last (true) marker.
-    # If it is exactly a well-formed ``CAPTION:`` tail -> shape (1); otherwise -> shape (2).
-    # The normal single-marker case never enters this block, so it is byte-for-byte unaffected.
-    if COMPRESSION_END_MARKER in summary_body:
-        first_idx = raw_stripped.find(COMPRESSION_END_MARKER)
-        mid = raw_stripped[first_idx + len(COMPRESSION_END_MARKER):marker_idx]
-        mid_stripped = mid.strip()
-        is_caption_tail = _CAPTION_TAIL_RE.match(mid_stripped) is not None
-        if is_caption_tail:
-            # (1) Caption-tail echo: legacy truncate-at-first-marker behavior. INERT for
-            #     tests/test_session_caption.py::test_caption_containing_marker (it matches here).
-            alt_body = raw_stripped[:first_idx].strip()
-            if alt_body and COMPRESSION_END_MARKER not in alt_body:
-                marker_idx = first_idx
-                summary_body = alt_body
-        else:
-            # (2) Body-echo (BUG_0635): recover the full body up to the LAST marker (the true
-            #     boundary) and neutralize inline marker copies. marker_idx stays at the last
-            #     marker, so tail/caption parsing below is unchanged.
-            full_body = raw_stripped[:marker_idx]
-            summary_body = full_body.replace(COMPRESSION_END_MARKER, '[END SUMMARY]').strip()
-            logger.warning(
-                f"[COMPRESSION-RECOVER] summary body contained an echoed end marker; "
-                f"recovered {len(mid)} chars (neutralized inline marker) "
-                f"instead of truncating (BUG_0635)"
-            )
-
-    # Safety net: guarantee the stored body is marker-free even in the degenerate case where the
-    # inline marker sits at position 0 (empty alt_body -> no re-anchor above). No-op otherwise.
-    if COMPRESSION_END_MARKER in summary_body:
-        summary_body = summary_body.replace(COMPRESSION_END_MARKER, '[END SUMMARY]')
-
+    from agent_cascade.tools.contracts import CompressorOutput, validate_response
+    _valid, _err, _data = validate_response(raw or '', CompressorOutput)
+    if not _valid:
+        raise RuntimeError(f"output missing JSON summary block — {_err}")
+    summary_body = (_data.summary or '').strip()
     if not summary_body:
         raise RuntimeError('Agent returned an empty summary')
-
-    tail = raw_stripped[marker_idx + len(COMPRESSION_END_MARKER):]
-    m = _CAPTION_TAIL_RE.match(tail)
-    if m is not None:
-        caption = m.group('caption').strip()
-    elif tail.strip():
-        # Non-empty trailing text that is not a well-formed CAPTION: line.
-        logger.warning(
-            f"Malformed caption after end marker (ignored, not leaked into summary): "
-            f"'{tail.strip()[:80]}'"
-        )
-        caption = ''
-    else:
-        caption = ''
-
+    caption = (_data.caption or '').strip()
+    if want_caption and not caption:
+        raise RuntimeError('output missing JSON caption — caption required when applied')
     return summary_body, caption
 
 
@@ -206,55 +113,22 @@ def _summary_has_consolidation_template_heading(text: str) -> bool:
 
 
 def _parse_compaction_verdict(raw: str) -> tuple[bool, list[str]]:
-    """Parse the compaction reviewer's [PASS] / [LOSS: items] verdict.
+    """Parse the compaction reviewer's verdict — JSON only (BUG_0739).
 
-    Mirrors the multi-fallback discipline of security_handler._parse_verdict: it normalizes
-    thinking blocks and the [END] token, strips markdown bold, then picks the verdict token that
-    appears LAST in the text (the reviewer is instructed to put the verdict on its final line).
+    A valid ``{"is_pass": bool, "missing_items": [...]}`` block maps directly.
+    Ambiguous / unparseable input resolves to PASS (fail-open): a reviewer that
+    cannot decide must never trigger a retry-storm or block compaction.
 
-    The caller passes the reviewer's summary body — the COMPRESSION_END_MARKER is already stripped
-    upstream — so this parser only looks at the verdict tokens.
-
-    Ambiguous / unparseable input resolves to PASS (fail-open): a reviewer that cannot decide must
-    never trigger a retry-storm or block compaction. A ``[LOSS`` token with no parseable bracketed
-    item list is likewise treated as ambiguous → PASS.
-
-    Returns:
-        (is_pass, missing_items) where missing_items is a list of short item labels, empty on PASS.
+    Returns ``(is_pass, missing_items)``; missing_items empty on PASS.
     """
-    text = raw or ''
-    # Defensive: the shipped caller (_execute_compressor_and_extract_summary) already strips thinking blocks and [END]; re-striping here keeps the parser correct if a future raw-text caller feeds it unprocessed model output.
-    # Strip thinking blocks before parsing (same guards as _parse_verdict).
     try:
-        if '<think' in text.lower() or '<thought' in text.lower():
-            text = _THINK_BLOCK_RE.sub('', text)
-        if '[think' in text.lower() or '[thought' in text.lower():
-            text = _THINK_BLOCK_BRACKET_RE.sub('', text)
-    except Exception as e:  # Defensive: a parser failure must never escalate to a compaction failure.
-        logger.debug(f"Thinking-block stripping in compaction verdict failed (non-critical): {e}")
-
-    text = re.sub(r'\s*\[END\]\s*', ' ', text, flags=re.IGNORECASE)
-    text = _MARKDOWN_BOLD_RE.sub('', text)  # **[LOSS: a, b]** -> [LOSS: a, b]
-
-    upper = text.upper()
-    pass_pos = upper.rfind('[PASS')
-    loss_pos = upper.rfind('[LOSS')
-
-    if loss_pos > pass_pos and loss_pos != -1:
-        m = _REVIEWER_LOSS_RE.search(text, loss_pos)
-        if m is not None:
-            items = [it.strip() for it in m.group('items').split(',') if it.strip()]
-            if items:
-                return False, items
-        # A [LOSS token that carries no bracketed item list is ambiguous — fail-open to PASS.
-        logger.debug(f"Malformed [LOSS] verdict (no parseable item list) — treating as PASS: {text[loss_pos:loss_pos + 80]!r}")
-        return True, []
-
-    if pass_pos != -1:
-        return True, []
-
-    # No verdict token at all → ambiguous → PASS (fail-open).
-    logger.debug('Compaction reviewer produced no recognizable verdict token — treating as PASS (fail-open)')
+        from agent_cascade.tools.contracts import CompactionReviewOutput, validate_response
+        _valid, _err, _data = validate_response(raw or '', CompactionReviewOutput)
+        if _valid:
+            return bool(_data.is_pass), [str(i) for i in (_data.missing_items or [])]
+    except Exception as _e:  # Defensive: a parser failure must never escalate to a compaction failure.
+        logger.debug(f"JSON compaction verdict parse failed: {_e}")
+    logger.debug('Compaction reviewer produced no valid JSON verdict — treating as PASS (fail-open)')
     return True, []
 
 
@@ -431,6 +305,8 @@ def _execute_compressor_and_extract_summary(
     caller_name: str,
     timeout_label: str = 'Compression',
     agent_class: str = 'Compressor',
+    contract_schema=None,
+    want_caption: bool = False,
 ) -> Tuple[str, str]:
     """Execute compressor via engine.run() with slot bypass and extract summary.
 
@@ -448,8 +324,9 @@ def _execute_compressor_and_extract_summary(
             Run mechanics are identical.
 
     Returns:
-        A 2-tuple ``(summary, caption)`` — summary with thinking blocks and end marker
-        stripped (safe for model context), plus the optional same-line caption.
+        A 2-tuple ``(summary, caption)`` — summary from the JSON ``summary`` field with
+        thinking blocks stripped (safe for model context), plus the optional JSON
+        ``caption`` field ("" if absent).
 
     Raises:
         RuntimeError: If execution fails, times out, or returns invalid output.
@@ -607,7 +484,7 @@ def _execute_compressor_and_extract_summary(
     # BUG_0203 (F1): skip engine error strings that the Compressor commits as its own
     # assistant message (a failed LLM turn surfaces "[SYSTEM ERROR: …]" as the last
     # committed message). Feeding those to _parse_compression_output
-    # mis-classifies the failure as retryable (a "missing end marker" / "empty summary"
+    # mis-classifies the failure as retryable (a "missing json" / "empty summary"
     # format error) and re-sends the same oversized payload every round.
     # ([RETRYING] messages are transient — yielded to the UI but not committed to
     # history — so they never appear in the conversation and need no skip clause.)
@@ -654,13 +531,15 @@ def _execute_compressor_and_extract_summary(
                 f"message); not retryable on the same endpoint")
         raise RuntimeError(f"{timeout_label} Agent returned an empty summary")
 
-    # Parse + strip the end marker (and optional same-line caption) in one pass.
-    # This ensures compressor didn't hallucinate or continue agentic task, and that the
-    # caption — which must NEVER appear in the <context_summary> body sent back to the
-    # model — is captured separately for metadata storage. Raises RuntimeError on a
-    # missing marker / empty summary so the retry path still fires.
-    summary_body, caption = _parse_compression_output(summary)
+    if contract_schema is not None:
+        # Non-summary schemas (CompactionReviewOutput): return raw text for the
+        # consumer-side JSON parse. CompressorOutput goes through the same
+        # _parse_compression_output below (summary + caption when applied).
+        if 'summary' not in getattr(contract_schema, '__dataclass_fields__', {}):
+            return summary, ''
 
+    # Parse the JSON summary/caption block in one pass.
+    summary_body, caption = _parse_compression_output(summary, want_caption=want_caption)
     return summary_body, caption
 
 
@@ -672,6 +551,7 @@ def _maybe_nudge_compressor_for_template(
     caller_name: str,
     fallback_summary: str,
     fallback_caption: str,
+    want_caption: bool = False,
 ) -> Tuple[str, str]:
     """One-shot template nudge retry on the same Compressor instance (BUG_0706).
 
@@ -687,7 +567,7 @@ def _maybe_nudge_compressor_for_template(
         comp_instance.append_message(Message(role=USER, content=COMPRESSION_TEMPLATE_NUDGE))
         return _execute_compressor_and_extract_summary(
             agent_pool, engine, comp_instance, comp_state_key, caller_name,
-            timeout_label='Compression',
+            timeout_label='Compression', want_caption=want_caption,
         )
     except AgentTerminatedError:
         raise
@@ -722,7 +602,7 @@ def _maybe_nudge_compressor_for_consolidation_template(
         comp_instance.append_message(Message(role=USER, content=COMPRESSION_TEMPLATE_NUDGE))
         return _execute_compressor_and_extract_summary(
             agent_pool, engine, comp_instance, comp_state_key, caller_name,
-            timeout_label='Consolidation',
+            timeout_label='Consolidation', want_caption=True,
         )
     except AgentTerminatedError:
         raise
@@ -862,7 +742,7 @@ def invoke_compression_agent(
     Uses engine.run() via _create_system_agent() for full AgentInstance lifecycle
     (state tracking, WebUI visibility, API points).
 
-    On retryable validation failures (missing end marker / empty summary), reuses
+    On retryable validation failures (missing json / empty summary), reuses
     the SAME compressor instance and resends the original prompt by resetting the
     conversation back to [system_msg, task_msg]. This avoids spawning a new agent
     instance per attempt while still giving the LLM a clean slate.
@@ -877,9 +757,9 @@ def invoke_compression_agent(
 
     Returns:
         A 2-tuple ``(summary, caption)`` where ``summary`` is the cleaned summary body
-        (thinking blocks stripped, end marker removed — safe to put back into model
-        context) and ``caption`` is the optional one-line session caption parsed from
-        the same line after the end marker ("" if absent/malformed).
+        from the JSON ``summary`` field (thinking blocks stripped — safe to put back
+        into model context) and ``caption`` is the optional one-line session caption
+        from the JSON ``caption`` field ("" if absent).
 
         When ``keep_warm_session`` is True AND the warm fixed-name instance actually served
         the request, returns a 3-tuple ``(summary, caption, session)`` where ``session`` is
@@ -998,12 +878,12 @@ def invoke_compression_agent(
                 try:
                     summary, caption = _execute_compressor_and_extract_summary(
                         agent_pool, engine, comp_instance, comp_state_key, caller_name,
-                        timeout_label='Compression',
+                        timeout_label='Compression', want_caption=want_caption,
                     )
                     if not _summary_has_template_heading(summary):
                         summary, caption = _maybe_nudge_compressor_for_template(
                             agent_pool, engine, comp_instance, comp_state_key, caller_name,
-                            summary, caption,
+                            summary, caption, want_caption=want_caption,
                         )
                     # Warm-session hand-off: when keep_warm_session was requested AND the warm
                     # fixed-name instance (not the fresh per-op fallback) served the request, return
@@ -1251,7 +1131,7 @@ def invoke_consolidation_agent(
 
         summary, caption = _execute_compressor_and_extract_summary(
             agent_pool, engine, comp_instance, comp_state_key, caller_name,
-            timeout_label='Consolidation',
+            timeout_label='Consolidation', want_caption=True,
         )
         if not _summary_has_consolidation_template_heading(summary):
             summary, caption = _maybe_nudge_compressor_for_consolidation_template(
@@ -1362,13 +1242,13 @@ def invoke_compaction_reviewer(
     reuse_name = COMPRESSOR_REVIEWER_WARM_NAME if COMPRESSOR_REUSE_ENABLED else None
     rid = uuid.uuid4().hex
 
-    from agent_cascade.prompts.dna import END_MARKER_INSTRUCTION
-    end_instruction = ' ' + END_MARKER_INSTRUCTION  # marker only, no caption for the review
+    # JSON-only reviewer (BUG_0739): no end-marker instruction; the executor returns
+    # raw text for the non-summary CompactionReviewOutput schema.
     review_prompt = COMPACTION_REVIEWER_PROMPT.format(
         incoming_summaries=incoming_summaries.strip(),
         outgoing_summary=outgoing_summary.strip(),
         max_retries=_effective_review_retries(agent_pool),
-        end_instruction=end_instruction,
+        end_instruction='',
     )
 
     try:
@@ -1388,8 +1268,10 @@ def invoke_compaction_reviewer(
             agent_pool, engine, rv_instance, reviewer_key, caller_name,
             timeout_label='Compaction review',
             agent_class='Compressor',
+            contract_schema=CompactionReviewOutput,
         )
-
+        # JSON-only parse; unparseable -> PASS (fail-open). Launch/infra
+        # failures above raise RuntimeError via the except below.
         return _parse_compaction_verdict(verdict_text)
 
     except Exception as e:

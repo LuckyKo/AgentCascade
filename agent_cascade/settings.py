@@ -512,8 +512,8 @@ SECURITY_APPROVAL_CACHE_ENABLED: bool = os.getenv('AGENT_CASCADE_SECURITY_APPROV
 # TTL (seconds) a cached verdict stays authoritative before the guard re-reviews it.
 # This is a staleness bound, NOT a disable toggle — the kill-switch is
 # AGENT_CASCADE_SECURITY_APPROVAL_CACHE above. A single LLM verdict governs all
-# repeats of a signature for this window, so a fluke verdict (unlucky [NO] on a
-# safe command, [YES] on a borderline one) is amplified across repeats; the TTL
+# repeats of a signature for this window, so a fluke verdict (unlucky deny on a
+# safe command, approve on a borderline one) is amplified across repeats; the TTL
 # is the bound on that exposure.
 SECURITY_APPROVAL_CACHE_TTL_SECONDS: float = float(os.getenv(
     'AGENT_CASCADE_SECURITY_APPROVAL_CACHE_TTL', 300))
@@ -819,6 +819,8 @@ CONSOLIDATION_MAX_RETRIES: int = int(os.getenv('AGENT_CASCADE_CONSOLIDATION_MAX_
 COMPRESSION_REVIEWER_ENABLED: bool = os.getenv('AGENT_CASCADE_COMPRESSION_REVIEWER_ENABLED',
                                                'true').lower() in ('1', 'true', 'yes',
                                                    'on')  # Run the compaction-reviewer gate on each L2 consolidation hop (default ON)
+# BUG_0739 (hard cut): system-call output contracts are JSON-only, always on.
+# SYSTEM_OUTPUT_CONTRACTS_ENABLED flag removed.
 COMPRESSION_REVIEW_MAX_RETRIES: int = int(
     os.getenv('AGENT_CASCADE_COMPRESSION_REVIEW_MAX_RETRIES',
               2))  # Extra consolidation attempts on a LOSS verdict (re-pays 2 LLM calls each; small bound on purpose)

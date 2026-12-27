@@ -369,12 +369,11 @@ class TestInvokerGeneratorCloseOnStop:
         summary extraction still works end-to-end."""
         pool = self._make_mock_pool(stopped=False)
         fake_inst = _FakeCompressorInstance('Compressor_9003')
-        marker = '--- END SUMMARY ---'
 
         def fake_run(comp_instance):
             comp_instance._transition(AgentState.RUNNING)
             try:
-                msg = Message(role='assistant', content=f"Compressed context notes.\n{marker}")
+                msg = Message(role='assistant', content='{"summary": "Compressed context notes.", "caption": ""}')
                 # Mimic _process_response(): final message lands in conversation.
                 comp_instance.append_message(msg)
                 yield ([msg], False)

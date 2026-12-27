@@ -231,7 +231,7 @@ class WarmCompressorSession:
                 return None
             return _execute_compressor_and_extract_summary(
                 self.agent_pool, self.engine, self.instance, self.actual_name, self.caller_name,
-                timeout_label='Consolidation')
+                timeout_label='Consolidation', want_caption=True)
         except Exception as e:  # noqa: BLE001 — warm path is best-effort; degrade, never escalate
             logger.warning('[COMPRESSOR_REUSE] warm refine failed for %s: %s — degrading to fresh respawn',
                            self.actual_name, e)

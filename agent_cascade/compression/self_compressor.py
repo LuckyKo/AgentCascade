@@ -209,7 +209,7 @@ def summarize_self_compression(
         for attempt in range(1, max_attempts + 1):
             raw = _drive_turn(ephemeral, f'ephemeral turn {attempt}')
             try:
-                parsed = _parse_compression_output(raw)
+                parsed = _parse_compression_output(raw, want_caption=want_caption)
             except RuntimeError as e:  # retryable format failure (missing marker) → keep N-turn budget
                 last_error = f'ephemeral turn {attempt} invalid summary: {e}'
                 continue
@@ -229,7 +229,7 @@ def summarize_self_compression(
                     f"[SELF-COMP] template nudge retry failed ({e}) — keeping freeform summary")
                 return parsed
             try:
-                nudged_parsed = _parse_compression_output(nudged_raw)
+                nudged_parsed = _parse_compression_output(nudged_raw, want_caption=want_caption)
             except RuntimeError as e:
                 logger.warning(
                     f"[SELF-COMP] template nudge retry invalid summary ({e}) — "

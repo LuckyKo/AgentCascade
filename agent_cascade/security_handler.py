@@ -359,84 +359,6 @@ def _get_session_extra_roots(agent_pool: Any) -> Optional[Any]:
         return None
 
 
-def _reason_body(text: str, justification: str) -> str:
-    """Full caller-visible reject reason from a security-advisor answer (BUG_0719).
-
-    ``_parse_verdict`` reads only the marker line, so an advisor that emits a short
-    header followed by the actual reasons::
-
-        [NO] Two issues:
-        1. nested quoting in cmd.exe
-        2. writes outside workspace [END]
-
-    reaches the caller as the bare header ``'Two issues:'``. This helper widens exactly
-    that case WITHOUT modifying ``_parse_verdict`` (its exact-equality pins stay intact),
-    and is used ONLY on the reject path — approvals keep using ``justification`` verbatim.
-
-    Contract:
-    - Widening is *header-based*: the marker line's justification must be a bare marker
-      (empty) or a short header ending with ``':'`` AND be followed by further non-empty
-      lines. Any normal single-line verdict is returned UNCHANGED, so the pinned reason
-      tests and the single-line approval-side contract stay byte-identical.
-    - The body is the already marker-stripped ``justification`` plus the following
-      non-empty lines, so for a normal single-verdict answer the ``[NO]``/``[YES]`` token
-      never leaks into it (degenerate multi-marker text is outside the prompt contract;
-      ``_parse_verdict``'s last-wins heuristic governs the verdict there regardless).
-    - The trigger keys on the verdict marker, so text carrying no marker — e.g. the
-      approval cache replaying its own widened reason — passes through unchanged
-      (replay-idempotent). A bare marker with nothing after it returns ``''`` so the
-      caller's ``or <generic>`` fallback lands on the generic literal.
-    - Any internal error falls back to ``justification``.
-    """
-    try:
-        if not text:
-            return justification
-        from agent_cascade.utils.thinking_block import (_JUSTIFICATION_PREFIX_RE, _MARKDOWN_BOLD_RE,
-                                                        _THINK_BLOCK_BRACKET_RE, _THINK_BLOCK_RE)
-
-        # Mirror _parse_verdict's cleaning so the line structure aligns with its verdict line.
-        cleaned = text
-        if '<think' in cleaned.lower() or '<thought' in cleaned.lower():
-            cleaned = _THINK_BLOCK_RE.sub('', cleaned)
-        if '[think' in cleaned.lower() or '[thought' in cleaned.lower():
-            cleaned = _THINK_BLOCK_BRACKET_RE.sub('', cleaned).strip()
-        cleaned = re.sub(r'\s*\[END\]\s*', ' ', cleaned, flags=re.IGNORECASE).strip()
-
-        lines = [l.strip() for l in cleaned.split('\n') if l.strip()]
-        if not lines:
-            return justification
-
-        # Locate the verdict-marker line using the same token match _parse_verdict uses.
-        marker_idx = None
-        for i, ln in enumerate(lines):
-            line_upper = _MARKDOWN_BOLD_RE.sub('', ln).strip().upper()
-            if line_upper.startswith('[YES]') or line_upper.startswith('[NO]'):
-                marker_idx = i
-                break
-        if marker_idx is None:
-            # Fallback 2 shape: marker embedded mid-line.
-            for i, ln in enumerate(lines):
-                line_upper = _MARKDOWN_BOLD_RE.sub('', ln).strip().upper()
-                if '[YES]' in line_upper or '[NO]' in line_upper:
-                    marker_idx = i
-                    break
-        if marker_idx is None:
-            return justification  # no marker (e.g. cache replay): pass through unchanged
-
-        following = lines[marker_idx + 1:]
-
-        # Widen only when the marker line is a bare header that expects a list below it.
-        header = re.sub(r'\[YES\]', '', lines[marker_idx], count=1, flags=re.IGNORECASE)
-        header = re.sub(r'\[NO\]', '', header, count=1, flags=re.IGNORECASE).strip()
-        header = _JUSTIFICATION_PREFIX_RE.sub('', header).strip()
-        if not (following and (header == '' or header.endswith(':'))):
-            return justification
-
-        if justification:
-            return '\n'.join([justification] + following)
-        return '\n'.join(following)
-    except Exception:
-        return justification
 
 
 class SecurityAdvisorHandler:
@@ -446,7 +368,7 @@ class SecurityAdvisorHandler:
       1. Build prompt from approval data + workspace info
       2. Create unique Security agent instance (keyed by request_id)
       3. Run ExecutionEngine with streaming updates via broadcast helper
-      4. Parse [YES]/[NO] verdict using multiple fallback strategies
+      4. Parse JSON verdict (approve/deny) from the JSON verdict regex / contract
       5. Auto-approve or auto-reject based on verdict
       6. Clean up instance state
 
@@ -655,7 +577,7 @@ class SecurityAdvisorHandler:
         within-TTL cached verdict is returned WITHOUT running the LLM guard.
         This path acquires no prompt/execution lock, engine, agent, or slot —
         it returns before any of that, so there is nothing to unwind. Only
-        clear [YES]/[NO] verdicts are ever cached (ambiguous/timeout are not),
+        clear approve/deny JSON verdicts are ever cached (ambiguous/timeout are not),
         so the guard stays authoritative for anything the cache does not know.
 
         Returns True if a cache hit handled the request (caller should return),
@@ -1108,12 +1030,13 @@ class SecurityAdvisorHandler:
                             self.agent_pool.instance_state[sec_state_key]['message_count'] = len(
                                 sec_instance.conversation)
 
-                    # Early termination: [END] token signals the model considers its
-                    # response complete. Break the collection loop so we don't burn
-                    # turns on post-verdict tool calls (e.g. calculate(1)).
-                    # Optional token — models that don't emit it run to max_turns as before.
+                    # Early termination: a committed JSON verdict (approve/deny)
+                    # signals the model considers its response complete. Break the
+                    # collection loop so we don't burn turns on post-verdict tool
+                    # calls (e.g. calculate(1)). Models that don't emit a JSON
+                    # verdict run to max_turns as before.
                     if self._signals_completion(sec_turn_output, sec_is_streaming_tick):
-                        logger.debug(f"[SECURITY] [END] token detected in turn {_sec_tick_num} — breaking collection loop (request {rid})")
+                        logger.debug(f"[SECURITY] JSON verdict detected in turn {_sec_tick_num} — breaking collection loop (request {rid})")
                         break
 
             except Exception as e:
@@ -1197,14 +1120,10 @@ class SecurityAdvisorHandler:
             # ambiguous results and dead-man's-switch timeouts are deliberately
             # NOT stored, so the guard re-reviews those.
             if (is_yes or is_no) and not sec_timeout_reached and SECURITY_APPROVAL_CACHE_ENABLED:
-                # BUG_0719: for NO verdicts cache the widened reject body so a cached replay
-                # does not re-truncate the caller-visible reason; YES keeps justification
-                # verbatim (approval-side text stays single-line).
-                cache_reason = justification
-                if is_no:
-                    cache_reason = _reason_body(parsing_response, justification) or justification
+                # JSON-only (BUG_0739): the justification field is the complete
+                # reason; cache it verbatim for both verdicts.
                 _get_security_approval_cache(self.app_state).put(
-                    _security_approval_signature(ap), is_yes, cache_reason)
+                    _security_approval_signature(ap), is_yes, justification)
 
             # ── Handle result: timeout / verdict / ambiguous ───────────────
             loop = _get_ws_loop(self.agent_pool)
@@ -1351,26 +1270,23 @@ class SecurityAdvisorHandler:
         """Thin wrapper delegating to the shared slot_yield_utils.describe_pool_holders."""
         return describe_pool_holders(self.agent_pool, caller_agent)
 
-    # ── [END] terminal token detection ─────────────────────────────────────
+    # ── JSON verdict terminal detection ────────────────────────────────────
     @staticmethod
     def _signals_completion(turn_output, is_streaming_tick: bool) -> bool:
-        """True if this engine yield carries the optional [END] terminal token.
+        """True if this engine yield carries a committed JSON verdict.
 
-        Two guards keep this both effective and backward compatible:
+        JSON only (BUG_0739): the security prompt demands a
+        ``{"verdict": "approve"|"deny", "justification": ...}`` block, so the
+        early-break keys on that field instead of the retired [YES]/[NO] + [END]
+        markers. Two guards are preserved from the marker version:
           * Streaming yields are ignored. A streaming tick carries *uncommitted*
-            partial text; breaking there abandons run() before Phase 4 (engine/core.py)
-            commits the assistant message, so the verdict would never reach
-            instance.conversation and the check would degrade to ambiguous/reject.
-          * Only assistant content is scanned, and the verdict token and [END] must appear
-            on the SAME line, as the prompt contract specifies ("append [END] on the same
-            line"). Scanning every message for two independent substrings would let a
-            tool-result containing a literal "[END]" (e.g. grep output that echoes the
-            security prompt, or a JSONL log line from a previous check that already ends
-            with "[END]") pair up with an unrelated "[YES]" and break the loop before
-            the real verdict exists.
-
-        Returns False for any yield without a same-line, assistant-authored verdict+[END]
-        pair.
+            partial text; breaking there abandons run() before Phase 4
+            (engine/core.py) commits the assistant message, so the verdict
+            would never reach instance.conversation and the check would
+            degrade to ambiguous/reject.
+          * Only assistant content is scanned — a tool result echoing a prior
+            check's JSON verdict (the advisor reads the supervisor log) must
+            not trip the break before the model has decided.
         """
         if is_streaming_tick:
             return False
@@ -1378,115 +1294,41 @@ class SecurityAdvisorHandler:
         from agent_cascade.llm.schema import ASSISTANT
         from agent_cascade.utils.utils import msg_field
 
-        # Join real message content (not repr): str() of a message list escapes newlines
-        # as the two-character sequence "\n", which would defeat the same-line check below.
-        # Only assistant text can carry the token — without the role filter, a tool result
-        # echoing a prior "[YES] ... [END]" line (the advisor is pointed at the supervisor
-        # log precisely so it can read past checks, and JSONL renders such a line as one
-        # physical line) would trip the break before the model has decided.
         msgs = turn_output if isinstance(turn_output, (list, tuple)) else [turn_output]
         text = '\n'.join(c for m in msgs
                          if msg_field(m, 'role', '') == ASSISTANT
                          and isinstance(c := msg_field(m, 'content', ''), str))
-        return re.search(r'(?m)^\[(YES|NO)\][^\n]*\[END\]', text, re.IGNORECASE) is not None
+        # Require a `{` before the verdict field so prose mentions of
+        # "verdict" in reasoning do not fire the break.
+        return re.search(r'\{[^}]*?"verdict"\s*:\s*"(?:approve|deny)"', text,
+                         re.IGNORECASE | re.DOTALL) is not None
 
     # ── Verdict parsing (multiple fallback strategies) ────────────────────
     def _parse_verdict(self, text: str) -> tuple[bool, bool, str]:
-        """Parse the security advisor response for [YES]/[NO] verdict.
+        """Parse the security advisor response.
 
-        Uses multiple fallback strategies to handle various LLM output formats:
-          1. Check last non-empty line for [YES]/[NO] prefix (primary)
-          2. Fallback: single-word responses (YES/SAFE, NO/UNSAFE)
-          3. Fallback: find the LAST occurrence of [YES]/[NO] in text
+        JSON only (BUG_0739): a valid ``{"verdict": "approve"|"deny",
+        "justification": ...}`` block maps directly; any other verdict value or
+        unparseable output is ambiguous (no-cache, never auto-applied).
 
         Returns:
             (is_yes, is_no, justification) tuple.
         """
         from agent_cascade.log import logger
-        from agent_cascade.utils.thinking_block import (_JUSTIFICATION_PREFIX_RE, _MARKDOWN_BOLD_RE,
-                                                        _THINK_BLOCK_BRACKET_RE, _THINK_BLOCK_RE)
-
-        # Clean thinking blocks before parsing
-        clean_text = text
         try:
-            if '<think' in clean_text.lower() or '<thought' in clean_text.lower():
-                clean_text = _THINK_BLOCK_RE.sub('', clean_text)
-            if '[think' in clean_text.lower() or '[thought' in clean_text.lower():
-                clean_text = _THINK_BLOCK_BRACKET_RE.sub('', clean_text).strip()
-        except Exception as e:
-            logger.debug(f"Thinking block stripping failed (non-critical): {e}")
-
-        # Strip optional [END] terminal token (case-insensitive, with optional surrounding whitespace).
-        # The token signals the model considered its response complete; it carries no semantic
-        # content and must not interfere with verdict extraction.
-        # NOTE: the strip is global, so a model that writes "[END]" mid-justification has that
-        # literal removed too. Accepted trade-off: the prompt only ever suggests it as a trailing
-        # token on the verdict line, and models that never emit it are unaffected.
-        clean_text = re.sub(r'\s*\[END\]\s*', ' ', clean_text, flags=re.IGNORECASE).strip()
-
-        is_yes = False
-        is_no = False
-        justification = ''
-
-        try:
-            # ── Strategy 1: Check last non-empty line ─────────────────────
-            lines = [l.strip() for l in clean_text.split('\n') if l.strip()]
-            last_line = lines[-1] if lines else ''
-
-            # Remove markdown bolding (e.g. **[YES]** → [YES])
-            last_line_clean = _MARKDOWN_BOLD_RE.sub('', last_line).strip()
-            last_line_upper = last_line_clean.upper()
-
-            is_yes = last_line_upper.startswith('[YES]')
-            is_no = last_line_upper.startswith('[NO]')
-
-            if is_yes:
-                justification = last_line_clean[5:].strip()
-            elif is_no:
-                justification = last_line_clean[4:].strip()
-
-            # Strip "Reason:", "Justification:", etc.
-            if is_yes or is_no:
-                justification = _JUSTIFICATION_PREFIX_RE.sub('', justification).strip()
-
-            # ── Fallback 1: Single-word responses ────────────────────────
-            if not is_yes and not is_no and len(lines) == 1:
-                if last_line_upper == 'YES' or last_line_upper == 'SAFE':
-                    is_yes = True
-                    justification = last_line
-                elif last_line_upper == 'NO' or last_line_upper == 'UNSAFE':
-                    is_no = True
-                    justification = last_line
-
-            # ── Fallback 2: Find LAST [YES]/[NO] in text ─────────────────
-            if not is_yes and not is_no:
-                upper_text = clean_text.upper()
-                yes_pos = upper_text.rfind('[YES]')
-                no_pos = upper_text.rfind('[NO]')
-                if yes_pos > no_pos:
-                    is_yes = True
-                elif no_pos > yes_pos:
-                    is_no = True
-
-                if is_yes or is_no:
-                    # line_upper drives the case-insensitive [YES]/[NO] match; line_orig
-                    # preserves original casing so the reason isn't rendered in ALL CAPS.
-                    for line in lines:
-                        line_orig = _MARKDOWN_BOLD_RE.sub('', line).strip()
-                        line_upper = line_orig.upper()
-                        if (is_yes and '[YES]' in line_upper) or (is_no and '[NO]' in line_upper):
-                            just_text = re.sub(r'\[YES\]', '', line_orig, count=1, flags=re.IGNORECASE)
-                            just_text = re.sub(r'\[NO\]', '', just_text, count=1, flags=re.IGNORECASE).strip()
-                            justification = _JUSTIFICATION_PREFIX_RE.sub('', just_text).strip()
-                            break
-
-        except Exception as e:
-            logger.error(f"Error extracting security verdict: {e}")
-            is_yes = False
-            is_no = False
-            justification = ''
-
-        return is_yes, is_no, justification
+            from agent_cascade.tools.contracts import SecurityGuardOutput, validate_response
+            _valid, _err, _data = validate_response(text, SecurityGuardOutput)
+            if _valid:
+                _v = str(_data.verdict).strip().lower()
+                if _v == 'approve':
+                    return True, False, _data.justification or ''
+                if _v == 'deny':
+                    return False, True, _data.justification or ''
+                return False, False, _data.justification or ''
+        except Exception as _e:
+            logger.debug(f"JSON security verdict parse failed: {_e}")
+        # No valid JSON verdict -> ambiguous (no-cache, never auto-applied).
+        return False, False, ''
 
     # ── Result handling (timeout / auto-apply / notify) ───────────────────
     def _handle_result(
@@ -1613,11 +1455,9 @@ class SecurityAdvisorHandler:
                 self.agent_pool.operation_manager.user_approve(rid, reason=justification)
             else:
                 logger.info(f"[SECURITY] Automatic Rejection for {rid} with reason: {justification[:50]}...")
-                # BUG_0719: widen a multi-issue reason so the caller sees every line, not
-                # just the header. Falls back to justification, then the generic literal
-                # (a bare marker yields '' from _reason_body). Log line keeps [:50] (log-only).
-                reject_msg = _reason_body(parsing_response, justification) \
-                    or justification or 'The security advisor flagged this operation as unsafe.'
+                # JSON-only (BUG_0739): the justification field is the complete
+                # reason; fall back to the generic literal when empty.
+                reject_msg = justification or 'The security advisor flagged this operation as unsafe.'
                 self.agent_pool.operation_manager.user_reject(rid, reject_msg)
 
             # Broadcast updated approvals list to UI after auto-apply
@@ -1644,7 +1484,7 @@ class SecurityAdvisorHandler:
         parsing_response: str,
         loop,
     ) -> None:
-        """Handle ambiguous verdict (no clear [YES]/[NO] found)."""
+        """Handle ambiguous verdict (no definitive approve/deny found)."""
         from agent_cascade.log import logger
 
         if auto_apply:
@@ -1652,7 +1492,7 @@ class SecurityAdvisorHandler:
             logger.info(f"[SECURITY] Automatic Rejection for {rid} (Ambiguous/Invalid Format)")
             reject_msg = (
                 'The security advisor provided an ambiguous response '
-                'without a clear [YES] or [NO] verdict. Please try a different method or provide a clearer justification.'
+                'without a definitive approve/deny verdict. Please try a different method or provide a clearer justification.'
             )
             self.agent_pool.operation_manager.user_reject(rid, reject_msg)
 

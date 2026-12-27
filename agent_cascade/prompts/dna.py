@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.21.0'
+DNA_VERSION: str = '1.22.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -191,27 +191,36 @@ FUZZY_LOOP_FEEDBACK_MESSAGES: List[str] = [
 
 # --- Memory Compression ---
 COMPRESSION_MARKER = '--- CONTEXT COMPRESSED'
-COMPRESSION_END_MARKER = '--- END SUMMARY ---'  # Marker compressor must append; validated on output
 
-# End-marker instruction (ALWAYS appended — required for output validation).
+# Output contract (BUG_0739: JSON only, no end marker). Appended at every compressor
+# site via {end_instruction}; the JSON "caption" field replaces the old tail caption,
+# so it can never leak into the summary body.
 END_MARKER_INSTRUCTION = (
-    f"End your output with the marker `{COMPRESSION_END_MARKER}` on its own final line, it's required to validate the summary."
+    ' Return ONLY a JSON block (fenced ```json or bare) with exactly these fields:\n'
+    '```json\n'
+    '{"summary": "...", "caption": "..."}\n'
+    '```\n'
+    '- summary: the complete summary using the template headings above inside the string '
+    '(escape newlines as \\n). An empty summary is a failure.\n'
+    '- caption: one short phrase, ≤120 chars, describing the session\'s topic '
+    '(empty string if not applicable).\n'
+    'Return nothing after the JSON block.'
 )
 
-# Optional caption instruction (only included on first compression when no caption exists yet).
+# When a caption is applied (want_caption), the JSON "caption" field is REQUIRED
+# and must be non-empty; the parser rejects an empty one. Appended only at sites
+# that request a caption.
 CAPTION_INSTRUCTION = (
-    f" On the same line as the marker (no newline), append `CAPTION: <one short phrase, ≤120 chars>` "
-    f"describing the session's topic.")
+    ' The "caption" field is REQUIRED and must be non-empty: one short phrase, ≤120 chars, '
+    'describing the session\'s topic.')
 
-# BUG_0439 L2 caption instruction: same tail-caption contract as L1, but scoped to THIS
-# consolidated segment's topic. Deliberately distinct from CAPTION_INSTRUCTION ("the session's
-# topic"): every L2 belongs to the same session, so reusing the L1 wording makes the LLM emit the
-# same caption every hop and gut the session-spine ToC. Appended to the L2 end_instruction
-# (agent_invoker._build_consolidation_prompt) so the LLM emits `CAPTION: <text>` after the end
-# marker; the existing tail-caption parser (_CAPTION_TAIL_RE) extracts it. L1 is untouched.
+# BUG_0439: L2 caption is the same JSON "caption" field, scoped to THIS consolidated
+# segment's topic (every L2 belongs to the same session, so session-scoped wording
+# would emit the same caption every hop and gut the session-spine ToC). Always
+# applied on L2, hence always required.
 L2_CAPTION_INSTRUCTION = (
-    f" On the same line as the marker (no newline), append `CAPTION: <one short phrase, ≤120 chars>` "
-    f"describing this consolidated segment's topic.")
+    ' The "caption" field is REQUIRED and must be non-empty: one short phrase, ≤120 chars, '
+    'describing this consolidated segment\'s topic.')
 
 # BUG_0439: single source for the L2 consolidation end-instruction, so the fresh-respawn
 # (agent_invoker._build_consolidation_prompt) and warm-refine (compressor_reuse.refine) sites
@@ -410,14 +419,16 @@ COMPACTION_REVIEWER_PROMPT = (
     'supervisor instruction, key decisions and architectural choices, bug-ticket numbers / file paths /\n'
     'file:line references / instance names, explicit user instructions and constraints, temporal anchors\n'
     '(dates/timestamps) that anchor later work, and task outcomes a later turn would need.\n\n'
-    'Output contract (strict): end with exactly ONE final verdict line on its own line, and nothing\n'
-    'after it except the required end marker:\n'
-    '  `[PASS]` — nothing important was lost.\n'
-    '  `[LOSS: itemA, itemB, ...]` — short comma-separated labels for each genuinely lost item.\n'
-    'No preamble, no summary of your own, no meta-commentary. A [LOSS] verdict pins the named items\n'
+    'Output contract (strict): return ONLY a JSON block (fenced ```json or bare) with exactly these fields:\n'
+    '```json\n'
+    '{{"is_pass": true, "missing_items": []}}\n'
+    '```\n'
+    '- is_pass: true when nothing important was lost, false when genuinely important items were lost.\n'
+    '- missing_items: short labels for each genuinely lost item (empty list when is_pass is true).\n'
+    'No preamble, no summary of your own, no meta-commentary. A false verdict pins the named items\n'
     'verbatim into a bounded re-consolidation retry (at most {max_retries} extra attempts). Retries are\n'
     'bounded: if loss persists the best available summary is accepted and compaction continues\n'
-    '(advisory fail-open). When in doubt whether something is genuinely important, prefer [PASS].'
+    '(advisory fail-open). When in doubt whether something is genuinely important, prefer is_pass=true.'
     '{end_instruction}')
 
 # --- Security Advisor ---
@@ -490,10 +501,13 @@ SECURITY_ADVISOR_PROMPT = (
     '### Decision format\n'
     '- Provide a brief justification.\n'
     '- If rejecting, provide the safest acceptable alternative.\n\n'
-    'CRITICAL: Once you have made a decision, the final output MUST be formatted as one of the following:\n'
-    '[YES] Reason: ...\n'
-    '[NO] Reason: ...\n'
-    'After your [YES]/[NO] line, append [END] on the same line to signal your response is complete. Do NOT make any further tool calls after [END].')
+    'CRITICAL: Once you have made a decision, return ONLY a JSON block (fenced ```json or bare) with exactly these fields:\n'
+    '```json\n'
+    '{{"verdict": "approve", "justification": "..."}}\n'
+    '```\n'
+    '- verdict: "approve" or "deny" only. Anything else is treated as ambiguous and is never auto-applied.\n'
+    '- justification: brief reason; if rejecting, include the safest acceptable alternative. Multi-line reasons are fine — keep the whole reason in this field.\n'
+    'Return nothing after the JSON block. Do NOT make any further tool calls after the JSON block.')
 
 # --- Skill Advisor (AUTO Skill Helper — Advanced mode) ---
 SKILL_ADVISOR_PROMPT = (
@@ -510,20 +524,19 @@ SKILL_ADVISOR_PROMPT = (
     '## MOST RELEVANT SKILLS (ordered by quality rating, highest first; unrated skills last):\n'
     'Ratings are advisory signals only — relevance to the task still decides which skills to pick.\n'
     '{skills_metadata}\n{overflow_note}\n'
-    '## RESPOND IN EXACTLY THIS FORMAT (text only, max one paragraph each entry):\n'
-    '[SKILLS] skill1, skill2, ...   (or [SKILLS] none)\n'
-    '[NOTES] <additional task notes or "none">\n'
-    '[SUGGESTION] <action> — <one-line hint>   (DENY only; action must be one of: '
-    'handle_directly, rephrase, add_context, split_task, none)\n'
-    '[RETRY_TASK] <a self-contained task that WOULD be accepted, or "none">   (DENY only)\n'
-    '[VERDICT] APPROVE — <reason>\n'
-    'OR\n'
-    '[VERDICT] DENY — <reason>\n'
-    'When you DENY, pick the action that unblocks the caller: handle_directly (the parent should just do it), '
+    '## RESPOND WITH ONLY A JSON BLOCK (fenced ```json or bare) with exactly these fields:\n'
+    '```json\n'
+    '{{"verdict": "approve", "reason": "...", "recommended_skills": [], "task_notes": "", "suggestion_action": "", "suggestion_hint": "", "retry_task": ""}}\n'
+    '```\n'
+    '- verdict: "approve", "deny", or "ambiguous" only.\n'
+    '- reason: brief reason for the verdict.\n'
+    '- recommended_skills: up to 3 skill names from the list above (empty list for none; never recommend self-augmentation).\n'
+    '- task_notes: additional task notes or context for the sub-agent (empty string for none).\n'
+    '- suggestion_action, suggestion_hint, retry_task: DENY only — suggestion_action must be one of handle_directly, rephrase, add_context, split_task, none; retry_task is a self-contained task that WOULD be accepted (empty string when none). Omit/empty all three on approve.\n'
+    'When you deny, pick the action that unblocks the caller: handle_directly (the parent should just do it), '
     'rephrase (a sharper task would pass), add_context (the task is fine but needs specifics), or split_task '
-    '(part is trivial, part is delegable). Put a concrete, ready-to-paste replacement task in [RETRY_TASK] '
-    'whenever a revised delegation could pass; otherwise write "none". Omit both lines on APPROVE.\n'
-    'After your [VERDICT] line, append [END] on the same line to signal your response is complete. Do NOT make any further tool calls after [END].')
+    '(part is trivial, part is delegable). Put a concrete, ready-to-paste replacement task in retry_task '
+    'whenever a revised delegation could pass; otherwise use an empty string. Return nothing after the JSON block. Do NOT make any further tool calls after the JSON block.')
 
 # --- AFK Admin-mode nudge (api_server._afk_admin_nudge) ---
 # The Admin is a session-continuing call_agent child of the root; this prompt is its `task`.
@@ -626,8 +639,8 @@ AFK_ADMIN_PROMPT = (
     '- Choose it from the ladder above.\n'
     '- Even when everything is complete it must be a concrete next action (walk down to '
     'tier 8 free research) — never "stand by" / "nothing to do".\n'
-    'Only the [TASK]…[END] block is posted to {root_name}; everything before it (your '
-    'analysis, reasoning, findings) is not.\n'
+    'Only the [TASK]…[END] block is machine-extracted and posted to {root_name}; everything before it (your '
+    'analysis, reasoning, findings) is not. Keep the [TASK]…[END] block as the only machine-extracted part of your final message.\n'
 )
 
 # --- Auto-Skill Reflection (extended-turns phase) ---
@@ -1201,7 +1214,7 @@ TOOL_METADATA = {
                 'minimum':
                     1,
                 'description':
-                    'Optional turn limit for the sub-agent. Defaults to the caller\'s limit.'
+                    'Optional turn limit for the sub-agent. Defaults to the user selected effort level. Use only if a tighter limit is necessary.'
             },
             'token_budget': {
                 'type':

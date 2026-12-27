@@ -41,6 +41,35 @@ class ResearcherOutput:
     findings: list = field(default_factory=list)
 
 
+@dataclass
+class SecurityGuardOutput:
+    verdict: str  # REQUIRED: 'approve' | 'deny' (consumer normalizes; anything else = ambiguous)
+    justification: str = ''
+
+
+@dataclass
+class SkillAdvisorOutput:
+    verdict: str  # REQUIRED: 'approve' | 'deny' | 'ambiguous'
+    reason: str = ''
+    recommended_skills: list = field(default_factory=list)
+    task_notes: str = ''
+    suggestion_action: str = ''
+    suggestion_hint: str = ''
+    retry_task: str = ''
+
+
+@dataclass
+class CompressorOutput:
+    summary: str  # REQUIRED (empty summary is a hard failure, mirroring the marker parser)
+    caption: str = ''
+
+
+@dataclass
+class CompactionReviewOutput:
+    is_pass: bool  # REQUIRED
+    missing_items: list = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class AgentContract:
     """What a given agent class is expected to return / be given.
@@ -72,6 +101,30 @@ CONTRACTS: dict[str, AgentContract] = {
         agent_class='researcher',
         required_task_fields=('task',),
         output_schema=ResearcherOutput,
+        payload_keys=(),
+    ),
+    'security': AgentContract(
+        agent_class='security',
+        required_task_fields=('task',),
+        output_schema=SecurityGuardOutput,
+        payload_keys=(),
+    ),
+    'skill_advisor': AgentContract(
+        agent_class='skill_advisor',
+        required_task_fields=('task',),
+        output_schema=SkillAdvisorOutput,
+        payload_keys=(),
+    ),
+    'compressor': AgentContract(
+        agent_class='compressor',
+        required_task_fields=('task',),
+        output_schema=CompressorOutput,
+        payload_keys=(),
+    ),
+    'compaction_reviewer': AgentContract(
+        agent_class='compaction_reviewer',
+        required_task_fields=('task',),
+        output_schema=CompactionReviewOutput,
         payload_keys=(),
     ),
 }
@@ -130,7 +183,9 @@ def validate_response(response_text: str, schema: Type) -> Tuple[bool, str, Any]
     # PEP 563 makes fld.type a string; resolve real types for isinstance checks.
     hints = get_type_hints(schema)
 
-    missing = [name for name, fld in fields.items() if name not in data and fld.default is dataclasses.MISSING]
+    missing = [name for name, fld in fields.items()
+               if name not in data and fld.default is dataclasses.MISSING
+               and fld.default_factory is dataclasses.MISSING]
     if missing:
         return False, f"missing required fields: {', '.join(sorted(missing))}", None
 
@@ -151,7 +206,7 @@ def schema_fields_text(schema: Type) -> str:
     parts = []
     for name, fld in fields.items():
         ftype = hints.get(name, fld.type)
-        required = fld.default is dataclasses.MISSING
+        required = fld.default is dataclasses.MISSING and fld.default_factory is dataclasses.MISSING
         parts.append(f"{name}: {getattr(ftype, '__name__', ftype)}{'' if required else ' (optional)'}")
     return ', '.join(parts) or '(no fields)'
 
