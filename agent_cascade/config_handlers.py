@@ -19,7 +19,7 @@ from agent_cascade.settings import (CI_MIN_EXECUTION_TIMEOUT, CI_MIN_STALE_CONTA
                                     CANDIDATE_GATE_SETTINGS, clamp_candidate_setting,
                                     normalize_candidate_expiry_policy,
                                     format_skill_always_protected)
-from agent_cascade.settings_registry import (
+from agent_cascade.settings_registry import (  # noqa: F401  (documented re-exports — see note below)
     EXPORT_IMPORT_ALLOWLIST, EXTRA_PERSIST_KEYS, LLM_CFG_KEYS, LLM_CFG_PERSIST_KEYS, POOL_SETTINGS_KEYS,
 )
 
@@ -728,13 +728,6 @@ def _handle_wild_read_truncation_chars(ui_cfg: dict, agent_pool: Optional[Any], 
 
 
 # ── Memory-hint feature handlers (plan §7) ────────────────────────────────────
-@register_config_handler('memory_hint_enabled')
-def _handle_memory_hint_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle the memory-hint feature kill switch (default OFF)."""
-    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        agent_pool.llm_cfg['memory_hint_enabled'] = bool(ui_cfg.get('memory_hint_enabled', False))
-
-
 @register_config_handler('memory_hint_threshold')
 def _handle_memory_hint_threshold(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Override floor for the adaptive hint gate (clamped to [0, 1]).
@@ -783,18 +776,6 @@ def _handle_memory_hint_cooldown_seconds(ui_cfg: dict, agent_pool: Optional[Any]
         except (TypeError, ValueError):
             val = 600.0
         agent_pool.llm_cfg['memory_hint_cooldown_seconds'] = min(max(0.0, val), 86400.0)
-
-
-@register_config_handler('memory_hint_skill_suggestions')
-def _handle_memory_hint_skill_suggestions(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Master sub-toggle for skill suggestions within memory hints (default ON).
-
-    A sub-toggle under ``memory_hint_enabled``: when memory hints are off this is
-    moot; when on, the user can independently disable just the skill part. The
-    manager reads it live each cycle via _settings() — no other wiring needed.
-    """
-    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        agent_pool.llm_cfg['memory_hint_skill_suggestions'] = bool(ui_cfg.get('memory_hint_skill_suggestions', True))
 
 
 @register_config_handler('memory_hint_skill_threshold')
@@ -860,32 +841,6 @@ def _handle_memory_hint_skill_relevance_band(ui_cfg: dict, agent_pool: Optional[
         except (TypeError, ValueError):
             val = 0.5
         agent_pool.llm_cfg['memory_hint_skill_relevance_band'] = max(0.0, min(1.0, val))
-
-
-# ── Skill invalidation handlers (adaptive count-cap, plan §7) ───────────────
-@register_config_handler('skill_auto_invalidate_enabled')
-def _handle_skill_auto_invalidate_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle the startup adaptive count-cap rebalance pass (default ON)."""
-    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        agent_pool.llm_cfg['skill_auto_invalidate_enabled'] = bool(ui_cfg.get('skill_auto_invalidate_enabled', True))
-
-
-# ── Task-aware skill cache handlers (active-skill working set, plan §2) ──────
-# Read live from agent_pool.llm_cfg by SkillManager._cache_enabled() /
-# _cache_commit_enabled() (skills/manager.py), so a flip needs no restart. The UI
-# "Skill Cache" master toggle writes both keys together (full mode = both True).
-@register_config_handler('skill_cache_active_enabled')
-def _handle_skill_cache_active_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle the task-aware skill cache machinery (default ON = cache active)."""
-    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        agent_pool.llm_cfg['skill_cache_active_enabled'] = bool(ui_cfg.get('skill_cache_active_enabled', True))
-
-
-@register_config_handler('skill_cache_commit_enabled')
-def _handle_skill_cache_commit_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle whether the skill cache applies its decisions vs shadow-logs (default ON)."""
-    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        agent_pool.llm_cfg['skill_cache_commit_enabled'] = bool(ui_cfg.get('skill_cache_commit_enabled', True))
 
 
 @register_config_handler('skill_always_protected')
@@ -1001,41 +956,57 @@ def _set_llm_cfg_int(ui_cfg: dict, agent_pool: Optional[Any], key: str, default:
         agent_pool.llm_cfg[key] = int(ui_cfg.get(key, default))
 
 
-@register_config_handler('grep_char_limit')
-def _handle_grep_char_limit(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Update grep output character limit (-1 = unlimited)."""
-    _set_llm_cfg_int(ui_cfg, agent_pool, 'grep_char_limit', -1)
+# Char-limit INT cluster + llm_cfg BOOL toggles: every member had the identical shape
+# (guard on llm_cfg, coerce, default fallback), differing only in key / default /
+# coercion, so they now share a primitive + factory exactly like
+# _make_skill_score_handler / _make_candidate_handler above. The per-key __name__ is
+# preserved so the handler surface is unchanged; only CONFIG_HANDLERS[key] dict entries
+# are produced, same as the hand-written handlers.
+def _make_llm_cfg_int_handler(key: str, default: int) -> Callable:
+    """Build the config handler for one llm_cfg INT setting (e.g. the char limits)."""
+    def _handler(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+        _set_llm_cfg_int(ui_cfg, agent_pool, key, default)
+    _handler.__name__ = f'_handle_{key}'
+    return _handler
 
 
-@register_config_handler('grep_spillover')
-def _handle_grep_spillover(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle grep spillover to logs."""
+def _set_llm_cfg_bool(ui_cfg: dict, agent_pool: Optional[Any], key: str, default: bool) -> None:
+    """Set agent_pool.llm_cfg[key] to bool(ui_cfg.get(key, default)), guarding on llm_cfg.
+
+    Behavior-identical to the six per-handler bool one-liners it replaced. Kept separate
+    from _set_llm_cfg_int because ``bool`` and ``int`` are different coercion semantics;
+    overloading one primitive with a coerce flag would be a semantics-surface change.
+    """
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        agent_pool.llm_cfg['grep_spillover'] = bool(ui_cfg.get('grep_spillover', True))
+        agent_pool.llm_cfg[key] = bool(ui_cfg.get(key, default))
 
 
-@register_config_handler('shell_char_limit')
-def _handle_shell_char_limit(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Update shell_cmd output character limit (-1 = unlimited)."""
-    _set_llm_cfg_int(ui_cfg, agent_pool, 'shell_char_limit', -1)
+def _make_llm_cfg_bool_handler(key: str, default: bool) -> Callable:
+    """Build the config handler for one llm_cfg BOOL toggle."""
+    def _handler(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+        _set_llm_cfg_bool(ui_cfg, agent_pool, key, default)
+    _handler.__name__ = f'_handle_{key}'
+    return _handler
 
 
-@register_config_handler('code_char_limit')
-def _handle_code_char_limit(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Update code_interpreter output character limit (-1 = unlimited)."""
-    _set_llm_cfg_int(ui_cfg, agent_pool, 'code_char_limit', -1)
+for _key, _default in (
+        ('grep_char_limit', -1),
+        ('shell_char_limit', -1),
+        ('code_char_limit', -1),
+        ('list_dir_char_limit', -1),
+        ('read_file_max_chars', 4000)):
+    register_config_handler(_key)(_make_llm_cfg_int_handler(_key, _default))
 
-
-@register_config_handler('list_dir_char_limit')
-def _handle_list_dir_char_limit(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Update list_dir output character limit (-1 = unlimited)."""
-    _set_llm_cfg_int(ui_cfg, agent_pool, 'list_dir_char_limit', -1)
-
-
-@register_config_handler('read_file_max_chars')
-def _handle_read_file_max_chars(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Update read_file no-limit char default (4000; -1/0 disables)."""
-    _set_llm_cfg_int(ui_cfg, agent_pool, 'read_file_max_chars', 4000)
+for _key, _default in (
+        ('memory_hint_enabled', False),
+        # Sub-toggle of memory_hint_enabled (skill suggestions within memory hints).
+        ('memory_hint_skill_suggestions', True),
+        ('skill_auto_invalidate_enabled', True),
+        # UI Skill Cache master toggle writes both keys together.
+        ('skill_cache_active_enabled', True),
+        ('skill_cache_commit_enabled', True),
+        ('grep_spillover', True)):
+    register_config_handler(_key)(_make_llm_cfg_bool_handler(_key, _default))
 
 
 @register_config_handler('max_images_for_llm')
