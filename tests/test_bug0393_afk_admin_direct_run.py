@@ -383,3 +383,96 @@ def test_run_child_core_extract_task_contaminated_conv_bug0722():
             engine=engine, pool=MagicMock(), agent_class='admin', instance_name='AFK_Admin',
             args={}, caller_name='Maine', child_depth=1, extract_task=True)
     assert result == 'Fix BUG_0716: current task.'
+
+
+# ── AFK_Admin child KV save on the direct-return path ────────────────────────
+# The AFK_Admin is dispatched by direct run_child_core (api_server), which
+# bypasses the call_agent tool's child-state save; without this the child's
+# _state_label stays None and the next AFK window cannot restore KV.
+
+class _AfkPoolWithChild(_AfkPool):
+    """Pool double that mirrors the production instance graph: the root and the
+    AFK_Admin child are DIFFERENT objects, so a save assertion against
+    pool.child has discriminating power (the plain _AfkPool returns the same
+    instance for every name)."""
+
+    def __init__(self, afk_mode: str = 'admin'):
+        super().__init__(afk_mode)
+        self.child = _AfkInstance()
+        self.child.instance_name = 'AFK_Admin'
+
+    def get_instance(self, name):
+        return self.child if name == 'AFK_Admin' else self._instance
+
+
+def test_afk_admin_run_success_saves_child_state(monkeypatch):
+    """Successful direct run -> save_instance_state called with the CHILD
+    instance (not the root), with the default set_label=True (which arms the
+    next-window restore)."""
+    pool = _AfkPoolWithChild()
+    saved = []
+
+    def fake_save(inst, set_label=True):
+        saved.append((inst, set_label))
+        return True
+
+    def spy(*, engine, pool, **kwargs):
+        pool._dispatch_fired = True
+        return 'Rebalance the fleet'
+
+    monkeypatch.setattr('agent_cascade.child_runner.run_child_core', spy)
+    monkeypatch.setattr('agent_cascade.state_ops.save_instance_state', fake_save)
+
+    calls = _drive_dispatch(monkeypatch, pool)
+
+    assert saved == [(pool.child, True)], f'save witness: {saved!r}'
+    text = _enqueue_text(calls[0][1])
+    assert text.strip().startswith('Context: This is a message from AFK_Admin.')
+
+
+def test_raising_child_save_does_not_break_return(monkeypatch):
+    """A save that raises must be swallowed log-and-continue: the wrapped-task
+    text (NOT the basic-nudge fallback) is still posted. The nudge fallback
+    only appears if the save exception escaped into the outer dispatch except."""
+    pool = _AfkPoolWithChild()
+
+    def boom(inst, set_label=True):
+        raise RuntimeError('save transport dead')
+
+    def spy(*, engine, pool, **kwargs):
+        pool._dispatch_fired = True
+        return 'Recover the stalled pipeline'
+
+    monkeypatch.setattr('agent_cascade.child_runner.run_child_core', spy)
+    monkeypatch.setattr('agent_cascade.state_ops.save_instance_state', boom)
+
+    calls = _drive_dispatch(monkeypatch, pool)
+    text = _enqueue_text(calls[0][1])
+
+    assert text.strip().startswith('Context: This is a message from AFK_Admin.')
+    assert 'Recover the stalled pipeline' in text
+    assert text.strip() != 'AFK basic nudge text'
+
+
+def test_missing_child_instance_skips_save_without_breaking(monkeypatch):
+    """Dismissed child (get_instance returns None) -> no save, return path intact."""
+    pool = _AfkPoolWithChild()
+    pool.child = None
+    saved = []
+
+    def fake_save(inst, set_label=True):
+        saved.append(inst)
+        return True
+
+    def spy(*, engine, pool, **kwargs):
+        pool._dispatch_fired = True
+        return 'Review open tickets'
+
+    monkeypatch.setattr('agent_cascade.child_runner.run_child_core', spy)
+    monkeypatch.setattr('agent_cascade.state_ops.save_instance_state', fake_save)
+
+    calls = _drive_dispatch(monkeypatch, pool)
+
+    assert saved == []
+    text = _enqueue_text(calls[0][1])
+    assert 'Review open tickets' in text

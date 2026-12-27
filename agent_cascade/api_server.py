@@ -3331,6 +3331,20 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                         prefix='Agent',
                         extract_task=True,
                     )
+                    # Save child's state so its KV can be restored on the next AFK
+                    # window (state save/restore flow step 4; mirrors the call_agent
+                    # tool's save in tool_dispatcher — this direct run_child_core
+                    # dispatch bypasses it, and engine.run() saves nothing on normal
+                    # exit). Best-effort: a save failure must never alter the nudge
+                    # path below.
+                    try:
+                        from agent_cascade.state_ops import save_instance_state
+                        child_inst = agent_pool.get_instance(AFK_ADMIN_INSTANCE_NAME)
+                        if child_inst:
+                            save_instance_state(child_inst)
+                    except Exception as e:
+                        logger.warning('[AFK-ADMIN] child state save failed for %s: %s',
+                                       AFK_ADMIN_INSTANCE_NAME, e)
                     candidate = (result or '').strip()
                     if not candidate:
                         text = afk_idle_nudge_text(getattr(agent_pool, 'operation_manager', None))
