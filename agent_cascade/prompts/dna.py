@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.18.0'
+DNA_VERSION: str = '1.19.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -599,7 +599,7 @@ AFK_ADMIN_PROMPT = (
     '## Guardrails (what you may NOT instruct autonomously)\n'
     '- Major / architectural changes that are NEW (not yet started) require USER '
     'approval: in an AFK window do NOT instruct {root_name} to implement one — record it '
-    'as a recommendation for the user in a suggestions box folder and follow up with feasibility research. '
+    'as a recommendation for the user in the suggestions box folder at N:\\work\\WD\\AgentWorkspace\\logs\\admin_suggestion_box\\ (create the folder if it is absent) and follow up with feasibility research. '
     'Don\'t let too many suggestions pile up; assign further investigation to the proposed items and promote/dismiss them accordingly.\n'
     '- That guardrail covers INITIATING new major work only. It does NOT cover '
     'CONTINUING an already-approved, in-progress task: if a major task is already '

@@ -152,6 +152,13 @@ _KNOWN_DNA_PAIRS = {
     # (dict) edits = PROMPT_HASH-INVISIBLE (documented case, e.g. 1.13.0 opt-in-param bump).
     # MINOR bump (additive tool-interface change, per the 1.13.0 precedent).
     ('1.18.0', 'c4694083d8dc11e1'): 'BUG_0702 tool_search names-mode schema (hash-invisible dict; hash unchanged)',
+    # 1.19.0: BOX_RELOC — AFK_ADMIN_PROMPT Guardrails tier names the canonical suggestion-box
+    # absolute path (N:\work\WD\AgentWorkspace\logs\admin_suggestion_box\, create-if-absent)
+    # after the box moved from the workspace root into logs/. Additive instruction text in an
+    # uppercase str constant -> PROMPT_HASH-INVISIBLE no; it CHANGES the hash:
+    # c4694083d8dc11e1 -> a272d716afe151c0. Opening words 'You are the fleet overseer' and the
+    # [TASK]/[END] output contract preserved (test_bug0393 startswith pin intact).
+    ('1.19.0', 'a272d716afe151c0'): 'BOX_RELOC AFK_ADMIN_PROMPT names canonical logs/admin_suggestion_box path',
 }
 
 
