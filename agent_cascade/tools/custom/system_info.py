@@ -137,6 +137,41 @@ class SystemInfo(BaseTool):
             lines.append(f"  cost: ${cost:.6f}")
         return '\n'.join(lines)
 
+    def _lookup_durable_total_loads(self):
+        """BUG_0734: read the durable per-skill ``total_loads`` once per telemetry dump.
+
+        Returns ``(durable_map, durable_src)`` where ``durable_map`` is
+        ``{skill_name: total_loads}`` from ``skill_manager.get_metrics()`` and
+        ``durable_src`` is the ledger provenance dict (or ``None``).
+
+        Guarded so the labeling is strictly additive: a missing manager, a bare
+        ``MagicMock`` pool whose ``get_metrics()`` auto-attribute is not a real
+        ``dict``, or any read error yields ``({}, None)`` — which the renderer
+        treats as "no ledger", falling back to byte-identical pre-fix output. The
+        manager is never touched while holding ``_telemetry_lock``.
+        """
+        skill_manager = getattr(self.agent_pool, 'skill_manager', None)
+        if skill_manager is None:
+            return {}, None
+        try:
+            metrics = skill_manager.get_metrics()
+            if not isinstance(metrics, dict):   # bare MagicMock auto-attr -> no ledger
+                return {}, None
+            durable_map = {
+                name: (entry.get('total_loads', 0) if isinstance(entry, dict) else 0)
+                for name, entry in metrics.items()
+            }
+        except Exception:   # noqa: BLE001 - no durable map -> plain pre-fix output
+            return {}, None
+        try:
+            src = skill_manager.metrics_source()
+            durable_src = src if (
+                isinstance(src, dict) and isinstance(src.get('path'), str)
+            ) else None
+        except Exception:   # noqa: BLE001 - provenance optional; keep valid durable_map
+            durable_src = None
+        return durable_map, durable_src
+
     def _render_telemetry_dump(self) -> str:
         """Render a live, human-readable dump of the current session telemetry.
 
@@ -264,10 +299,21 @@ class SystemInfo(BaseTool):
                                  f"tool_acc={acc_str}")
 
             # ── Skill usage ── (get_skill_usage_summary returns a list of
-            # {skill, loads, agent_classes, top_mode}, sorted by loads desc)
+            # {skill, loads, agent_classes, top_mode}, sorted by loads desc).
+            # BUG_0734: `loads` is a telemetry-SESSION counter, NOT a lifetime total —
+            # readers mis-read `loads=2` as the durable ledger's `total_loads`. Label
+            # both scopes in the header and cross-reference durable `total_loads`
+            # (read once per dump via _lookup_durable_total_loads). The extra wording
+            # is emitted ONLY when a real ledger is present, so stubbed / no-manager
+            # dumps stay byte-identical to the pre-fix form.
             if skills:
+                durable_map, durable_src = self._lookup_durable_total_loads()
                 lines.append('')
-                lines.append('Skill usage:')
+                if durable_map:
+                    lines.append('Skill usage (loads = this telemetry session; '
+                                 'total_loads = durable ledger):')
+                else:
+                    lines.append('Skill usage:')
                 for s in skills:
                     name = s.get('skill', '?')
                     loads = s.get('loads', '')
@@ -275,7 +321,12 @@ class SystemInfo(BaseTool):
                     classes = s.get('agent_classes') or []
                     cls_str = f" [{', '.join(classes)}]" if classes else ''
                     mode_str = f" top_mode={top_mode}" if top_mode else ''
-                    lines.append(f"  {name}: loads={loads}{cls_str}{mode_str}")
+                    durable_str = (f" total_loads={durable_map[name]}"
+                                   if name in durable_map else '')
+                    lines.append(f"  {name}: loads={loads}{durable_str}{cls_str}{mode_str}")
+                if durable_src is not None:
+                    lines.append(f"  (durable ledger: {durable_src.get('path')}  "
+                                 f"mtime={durable_src.get('mtime')})")
 
             # BUG_0263: "Most-missed hinted skills" — aggregates the per-instance hint
             # ledger (_skill_hint_counts) against what was actually loaded
