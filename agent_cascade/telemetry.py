@@ -931,6 +931,7 @@ class TelemetryCollector:
                 'tool_calls_by_name': defaultdict(int),
                 'tool_failures_by_name': defaultdict(int),
             }
+        return self._config_stats.get(fingerprint)
 
     def _ensure_cache_stats(self, cache_key: str):
         """Ensure the per-endpoint cache-attribution bucket exists for *cache_key*.
