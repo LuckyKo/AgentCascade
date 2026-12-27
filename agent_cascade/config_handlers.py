@@ -308,25 +308,6 @@ def _handle_default_load_skill_mode(ui_cfg: dict, agent_pool: Optional[Any], age
                     sm.invalidate_cache()  # force rediscovery on next scan
 
 
-@register_config_handler('auto_skill_enabled')
-def _handle_auto_skill_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle auto-skill generation/proposal on/off."""
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        agent_pool.settings.auto_skill_enabled = bool(ui_cfg.get('auto_skill_enabled', True))
-
-
-@register_config_handler('user_message_log_enabled')
-def _handle_user_message_log_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle the Agent-Messages JSONL audit trail on/off (t154).
-
-    Pure settings gate — no runtime side effect. The writer reads this flag on
-    every call via getattr(..., 'user_message_log_enabled', True), so it takes
-    effect immediately for subsequent messages. Default ON.
-    """
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        agent_pool.settings.user_message_log_enabled = bool(ui_cfg.get('user_message_log_enabled', True))
-
-
 @register_config_handler('telegram_bridge_enabled')
 def _handle_telegram_bridge_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Toggle the AC-owned Telegram bridge in-process daemon thread on/off.
@@ -411,13 +392,6 @@ def _handle_loop_max_chars(ui_cfg: dict, agent_pool: Optional[Any], agents: list
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
         val = int(ui_cfg.get('loop_max_chars', 40960))
         agent_pool.settings.loop_max_chars = max(1000, min(100000, val))
-
-
-@register_config_handler('loop_char_run_enabled')
-def _handle_loop_char_run_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle character run detection."""
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        agent_pool.settings.loop_char_run_enabled = bool(ui_cfg.get('loop_char_run_enabled', True))
 
 
 @register_config_handler('loop_char_run_limit')
@@ -536,13 +510,6 @@ def _handle_cli_agent_models(ui_cfg: dict, agent_pool: Optional[Any], agents: li
             agent_pool.settings.cli_agent_models = {k: str(x) for k, x in v.items() if isinstance(x, str)}
 
 
-@register_config_handler('cli_agent_paths_ro')
-def _handle_cli_agent_paths_ro(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Master read-only toggle for mounting inherited extra-paths into the CLI container."""
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        agent_pool.settings.cli_agent_paths_ro = bool(ui_cfg.get('cli_agent_paths_ro', False))
-
-
 @register_config_handler('cli_agent_agy_auth_volume')
 def _handle_cli_agent_agy_auth_volume(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Set the Docker volume backing agy's OAuth credential store. '' / '0' = no volume mounted."""
@@ -617,25 +584,6 @@ def _handle_max_turns(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> 
         agent_pool.settings.max_turns = max(1, val)
 
 
-@register_config_handler('soft_turn_limit')
-def _handle_soft_turn_limit(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle soft turn-limit mode (warn past max_turns instead of hard-stopping)."""
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        agent_pool.settings.soft_turn_limit = bool(ui_cfg.get('soft_turn_limit', False))
-
-
-@register_config_handler('untrusted_tool_output_wrapper')
-def _handle_untrusted_tool_output_wrapper(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle the trust-boundary wrapper for untrusted tool output (OWASP LLM01).
-
-    Writes the persisted per-pool setting only; engine/turn_setup.py mirrors it into
-    the runtime settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER global at each turn, so the
-    change takes effect on the next turn without a restart.
-    """
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        agent_pool.settings.untrusted_tool_output_wrapper = bool(ui_cfg.get('untrusted_tool_output_wrapper', False))
-
-
 @register_config_handler('token_budget')
 def _handle_token_budget(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Set the pool-default token budget (generated tokens). 0 = disabled (default OFF)."""
@@ -657,42 +605,6 @@ def _handle_max_auto_rollbacks(ui_cfg: dict, agent_pool: Optional[Any], agents: 
         else:
             # Clamp all other values to [0, 10]
             agent_pool.settings.max_auto_rollbacks = max(0, min(val, 10))
-
-
-@register_config_handler('auto_rollback_on_loop')
-def _handle_auto_rollback_on_loop(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle automatic rollback on detected loops."""
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        agent_pool.settings.auto_rollback_on_loop = bool(ui_cfg.get('auto_rollback_on_loop', True))
-
-
-@register_config_handler('loop_exact_rollback_enabled')
-def _handle_loop_exact_rollback_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Tier 1 (exact matcher): run and roll back on exact hits (default True)."""
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        agent_pool.settings.loop_exact_rollback_enabled = bool(ui_cfg.get('loop_exact_rollback_enabled', True))
-
-
-@register_config_handler('loop_fuzzy_warning_enabled')
-def _handle_loop_fuzzy_warning_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Tier 2 (fuzzy matcher): run and inject the advisory warning (default True)."""
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        agent_pool.settings.loop_fuzzy_warning_enabled = bool(ui_cfg.get('loop_fuzzy_warning_enabled', True))
-
-
-@register_config_handler('tool_loop_fuzzy_rollback_enabled')
-def _handle_tool_loop_fuzzy_rollback_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Tier 2 escalation toggle: full rollback when a fuzzy loop persists FUZZY_ESCALATION_TURNS after the warning (default False)."""
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        agent_pool.settings.tool_loop_fuzzy_rollback_enabled = bool(
-            ui_cfg.get('tool_loop_fuzzy_rollback_enabled', False))
-
-
-@register_config_handler('tool_loop_detection_enabled')
-def _handle_tool_loop_detection_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """DEPRECATED (2026-08): legacy KILL SWITCH for the fuzzy tier only — can disable Tier 2 but never enable it on its own."""
-    if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        agent_pool.settings.tool_loop_detection_enabled = bool(ui_cfg.get('tool_loop_detection_enabled', True))
 
 
 @register_config_handler('tool_result_max_chars')
@@ -1007,6 +919,63 @@ for _key, _default in (
         ('skill_cache_commit_enabled', True),
         ('grep_spillover', True)):
     register_config_handler(_key)(_make_llm_cfg_bool_handler(_key, _default))
+
+
+def _set_settings_bool(ui_cfg: dict, agent_pool: Optional[Any], key: str, default: bool) -> None:
+    """Set agent_pool.settings.<key> to bool(ui_cfg.get(key, default)), guarding on settings.
+
+    The shared shape of the plain PoolSettings bool toggles: PoolSettings is a plain
+    @dataclass with no __setattr__/properties, so the attribute name equals the config
+    key. Act only when the pool exposes ``settings``, coerce with ``bool()``, and fall
+    back to ``default`` when the key is absent. Behavior-identical to the per-handler
+    one-liners it replaced.
+    """
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        setattr(agent_pool.settings, key, bool(ui_cfg.get(key, default)))
+
+
+def _make_settings_bool_handler(key: str, default: bool) -> Callable:
+    """Build the config handler for one plain PoolSettings bool toggle."""
+    def _handler(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+        _set_settings_bool(ui_cfg, agent_pool, key, default)
+    _handler.__name__ = f'_handle_{key}'
+    return _handler
+
+
+# Plain PoolSettings bool toggles: every member is the identical shape (guard on
+# settings, bool() coerce, default fallback, attribute name == key), differing only in
+# key / default, so they now share a primitive + factory exactly like the llm_cfg
+# family above. The per-key __name__ is preserved so the handler surface is unchanged;
+# only CONFIG_HANDLERS[key] dict entries are produced, same as the hand-written handlers.
+for _key, _default in (
+        ('auto_skill_enabled', True),
+        # Pure settings gate — the Agent-Messages JSONL audit-trail writer reads the
+        # flag on every call via getattr(..., 'user_message_log_enabled', True), so it
+        # takes effect immediately for subsequent messages. Default ON.
+        ('user_message_log_enabled', True),
+        ('loop_char_run_enabled', True),
+        ('cli_agent_paths_ro', False),
+        ('soft_turn_limit', False),
+        # Writes the persisted per-pool setting only; engine/turn_setup.py mirrors it
+        # into the runtime settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER global at each turn,
+        # so the change takes effect on the next turn without a restart (OWASP LLM01).
+        ('untrusted_tool_output_wrapper', False),
+        ('auto_rollback_on_loop', True),
+        ('loop_exact_rollback_enabled', True),
+        ('loop_fuzzy_warning_enabled', True),
+        # DEPRECATED (2026-08): legacy KILL SWITCH for the fuzzy tier only — can
+        # disable Tier 2 but never enable it on its own.
+        ('tool_loop_detection_enabled', True),
+        # Tier 2 escalation toggle: full rollback when a fuzzy loop persists
+        # FUZZY_ESCALATION_TURNS after the warning (default False).
+        ('tool_loop_fuzzy_rollback_enabled', False)):
+    register_config_handler(_key)(_make_settings_bool_handler(_key, _default))
+
+# test_cli_agent_auto_setup imports and calls _handle_cli_agent_paths_ro by name, but
+# the factory loop only populates CONFIG_HANDLERS and creates no module-level symbol,
+# so alias the one test-facing name to keep that import working (same object, not a
+# duplicate handler).
+_handle_cli_agent_paths_ro = CONFIG_HANDLERS['cli_agent_paths_ro']
 
 
 @register_config_handler('max_images_for_llm')
