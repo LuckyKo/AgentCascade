@@ -111,7 +111,7 @@ class TestWiringSeams:
 
 
 class TestHandler:
-    """Unit test for _handle_untrusted_tool_output_wrapper — live mutation, no restart."""
+    """Unit test for the factory-generated handler for config key 'untrusted_tool_output_wrapper' — live mutation, no restart."""
 
     def _pool(self, initial):
         return SimpleNamespace(settings=SimpleNamespace(**{KEY: initial}))
@@ -133,8 +133,8 @@ class TestHandler:
         assert isinstance(pool.settings.untrusted_tool_output_wrapper, bool)
 
     def test_handler_defaults_missing_key_off(self):
-        """Mirrors _handle_soft_turn_limit (.get with False default): a missing key is a
-        no-op, not a KeyError. This toggle is default-OFF, so the safe default is False."""
+        """Mirrors the factory-generated 'soft_turn_limit' handler (.get with False default):
+        a missing key is a no-op, not a KeyError. This toggle is default-OFF, so the safe default is False."""
         pool = self._pool(True)
         CONFIG_HANDLERS[KEY]({}, pool, [])
         assert pool.settings.untrusted_tool_output_wrapper is False
