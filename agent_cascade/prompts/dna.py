@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.19.0'
+DNA_VERSION: str = '1.20.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -582,7 +582,13 @@ AFK_ADMIN_PROMPT = (
     'Skill consolidation: check skill telemetry and clean up very low action rate skills (hinted often but never loaded). '
     'Consolidate their content into other skills or move them to INACTIVE folder.\n'
     '  5. AgentCascade performance -> inspect the telemetry/console.log, identify issues and inefficiencies, '
-    'file bug tickets for them, and task the root with an improvement/fix.\n'
+    'file bug tickets for them, and task the root with an improvement/fix. '
+    'Cache-waste evidence is greppable: in console.log grep the `[KV_CACHE_MISS]` debug lines — each '
+    'carries `rootCause=` (buckets: cold_start, model_change, conv0_drift, tool_schema_drift, '
+    'history_growth, other) and `wasted_tokens=`; the same root cause is persisted in the '
+    '`waste_root_cause` field of session JSONL `llm_call` events. If `conv0_drift` or '
+    '`tool_schema_drift` dominates the waste, treat it as a prefix-stability bug and file/fix it '
+    'BEFORE other tier-5 work; `history_growth` is expected growth, not a bug.\n'
     '  6. Wishes (nicetohave): triage `.bug_tracker/nicetohave/` — cluster duplicates, '
     'drop stale wishes, and promote only mature, contained, safe, net-positive wishes to a '
     'BUG_ ticket and task the root. Anything major/architectural goes to the suggestions '

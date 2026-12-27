@@ -159,6 +159,10 @@ _KNOWN_DNA_PAIRS = {
     # c4694083d8dc11e1 -> a272d716afe151c0. Opening words 'You are the fleet overseer' and the
     # [TASK]/[END] output contract preserved (test_bug0393 startswith pin intact).
     ('1.19.0', 'a272d716afe151c0'): 'BOX_RELOC AFK_ADMIN_PROMPT names canonical logs/admin_suggestion_box path',
+    # 1.20.0: AFK_ADMIN_PROMPT tier 5 names greppable cache-waste evidence
+    # (`[KV_CACHE_MISS]` rootCause buckets / wasted_tokens, JSONL waste_root_cause)
+    # and prefix-stability triage (conv0_drift/tool_schema_drift first; history_growth expected).
+    ('1.20.0', '418ef5fc58745bdf'): 'AFK_ADMIN_PROMPT tier 5: greppable cache-waste evidence + prefix-stability triage',
 }
 
 
