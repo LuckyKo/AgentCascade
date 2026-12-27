@@ -5,7 +5,7 @@ Unifies the duplicated execution paths from tool_dispatcher.py, agent_pool.py,
 and api_integration.py (root agent recovery).
 """
 
-import re
+import json
 import time
 from typing import Optional
 
@@ -47,60 +47,56 @@ class ChildAgentInterruptedBySwap(Exception):
     pass
 
 
-# AFK Admin [TASK]…[END] block parser. The AFK Admin prompt requires the final message to
-# end with a [TASK]…[END] block; the dispatch extracts only that block and posts it to the
-# root as a normal call_agent task. When no block is present, the whole final message is
-# used as the task (the Admin skipped the block).
-_AFK_TASK_BLOCK_RE = re.compile(r'\[TASK\]\s*(.*?)\s*\[END\]', re.DOTALL)
-# BUG_0722: anchor on LINE-INITIAL [TASK] only (string start or just after a newline, with
-# optional leading indent). Real block openers sit on a fresh line, whereas prose quotes
-# ('...was tier-3: **"[TASK] Fix X"**') and in-content mentions are mid-line, so they are
-# never selected as the re-anchor point.
-_AFK_TASK_START_RE = re.compile(r'(?:^|(?<=\n))\s*\[TASK\]')
+# AFK Admin JSON task-block parser. The AFK Admin prompt requires the final message to
+# end with a JSON block ({"task": ...}); the dispatch extracts only that block's task
+# field and posts it to the root as a normal call_agent task. When no valid block is
+# present, the whole final message is used as the task (the Admin skipped the block).
+# Fenced ```json and bare {...} blocks are both accepted.
+def _find_task_json(output: str) -> Optional[str]:
+    """Return the stripped ``task`` of the LAST valid JSON task block in *output*.
+
+    Scans every ``{`` with ``JSONDecoder.raw_decode`` (fenced or bare), so unclosed /
+    imbalanced prose JSON fails to parse and is ignored (BUG_0722 analogue), and a
+    prose mention of the format earlier in the message never hijacks the result:
+    only a parseable JSON object with a non-empty string ``task`` field counts, and
+    the last such block wins. Returns None when no valid task block is present.
+    """
+    if not output:
+        return None
+    decoder = json.JSONDecoder()
+    result = None
+    for idx, ch in enumerate(output):
+        if ch != '{':
+            continue
+        try:
+            parsed, _end = decoder.raw_decode(output, idx)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            task = parsed.get('task')
+            if isinstance(task, str) and task.strip():
+                result = task.strip()
+    return result
 
 
 def _extract_task_block(output: str) -> str:
-    """Extract the [TASK]…[END] block from an AFK Admin output.
+    """Extract the JSON task block from an AFK Admin output.
 
-    Returns the task text (the content between the markers, stripped). When no valid
-    [TASK]…[END] block is present, falls back to the whole output (stripped) so the
-    dispatch still posts a usable task. Empty output returns ''.
-
-    Uses the LAST [TASK]…[END] block: the prompt contract requires the block to be the
-    final element of the message, so any earlier *closed* ``[TASK]…[END]`` mention in the
-    Admin's prose (e.g. when it describes the format) is a false positive that findall
-    skips over. A CLOSED prose mention is harmless; an UNCLOSED one — a ``[TASK]`` token
-    quoted in prose with no matching ``[END]`` — hijacks the lazy match and swallows the
-    report + the real opener. That case (BUG_0722) is detected and re-anchored below.
+    Returns the stripped ``task`` field of the last valid JSON task block. When no
+    valid block is present, falls back to the whole output (stripped) so the dispatch
+    still posts a usable task. Empty output returns ''.
     """
     if not output:
         return ''
-    matches = _AFK_TASK_BLOCK_RE.findall(output)
-    if matches:
-        candidate = matches[-1].strip()
-        # BUG_0722: an UNCLOSED prose [TASK] (the recall-first quote of the prior
-        # dispatch) hijacks the lazy match and swallows the whole report + the real
-        # opener. Discriminator: marker imbalance AND the raw match is itself a
-        # multi-paragraph report blob. Re-anchor to the LAST LINE-INITIAL [TASK]
-        # (real block openers sit on a fresh line; prose quotes and in-content
-        # mentions are mid-line) and take up to its [END]. Both extra conditions are
-        # required: the paragraph gate keeps the guard inert on E773-shaped input
-        # (imbalanced yet a correct single-paragraph task) and on
-        # test_extract_task_block_content_mentions_marker.
-        if ('[TASK]' in candidate and output.count('[TASK]') > output.count('[END]')
-                and '\n\n' in candidate):
-            starts = [m.end() for m in _AFK_TASK_START_RE.finditer(output)]
-            if starts:
-                tail = output[starts[-1]:]
-                nxt = tail.find('[END]')
-                candidate = (tail[:nxt] if nxt != -1 else tail).strip()
-        return candidate
-    # No [TASK]…[END] block: the Admin skipped the block, or the block lives in a
+    task = _find_task_json(output)
+    if task is not None:
+        return task
+    # No valid JSON task block: the Admin skipped the block, or the block lives in a
     # different message than the one extracted (root-cause candidate A).
     # Log the (truncated) output for offline diagnosis, then fall back to the whole
     # message so the dispatch still posts a usable task.
     logger.warning(
-        '[AFK-ADMIN] _extract_task_block: no [TASK] block in extracted text; '
+        '[AFK-ADMIN] no JSON task block in extracted text; '
         'whole-message fallback (possible BUG_0406 candidate-A). output=%.200r',
         output)
     return output.strip()
@@ -601,7 +597,7 @@ def run_child_core(
 
     if extract_task:
         # AFK Admin path: the Admin's final message is normally the block-bearing one
-        # (the prompt contract requires the [TASK]…[END] block to be the last element).
+        # (the prompt contract requires the JSON task block to be the last element).
         # conv is guaranteed non-empty here (run_child_core returns early above when conv
         # is empty), so conv[-1] is safe. Do NOT use extract_instance_output's general
         # backwards-search fallback, which can pick an earlier message WITHOUT the block
@@ -609,18 +605,19 @@ def run_child_core(
         #
         # BUG_0462: an auto-skill reflection EXTENDS the run, so conv[-1] is then
         # reflection history, not the Admin's task-bearing message — a trailing
-        # reflection silently displaced the [TASK]. The task message is the
+        # reflection silently displaced the task. The task message is the
         # pre-reflection snapshot captured at trigger time, which is set for THIS run
         # only (reset at every run start). Prefer it on a clean (non-dirty) run: a
-        # reflection can legitimately echo the "[TASK]…[END]" format, so testing
+        # reflection can legitimately echo the JSON task format, so testing
         # conv[-1] for a block would still mistake the reflection for the task. On a
         # dirty (last-turn tool-call) stop the snapshot may be a mid-run progress note,
-        # so use it only when it actually carries a block; otherwise keep conv[-1].
+        # so use it only when it actually carries a JSON task block; otherwise keep
+        # conv[-1].
         last_text = extract_text_from_message(conv[-1], add_upload_info=False).strip()
         snap = getattr(inst, '_auto_skill_task_output', None)
         dirty = getattr(inst, '_auto_skill_dirty_stop', False)
         if isinstance(snap, str) and snap.strip():
-            if _AFK_TASK_BLOCK_RE.search(snap) or not dirty:
+            if _find_task_json(snap) is not None or not dirty:
                 last_text = snap.strip()
         return _extract_task_block(last_text)
     # BUG_0691: carry the child's resolved JSONL path so the parent can reload it without a

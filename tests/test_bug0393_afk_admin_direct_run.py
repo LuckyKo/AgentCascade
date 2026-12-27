@@ -175,7 +175,7 @@ def test_failure_posts_basic_nudge_fallback(monkeypatch):
 
 
 def test_no_block_result_posted_verbatim_as_wrapped_task(monkeypatch):
-    """A non-empty result with no [TASK]…[END] block is posted verbatim as the task
+    """A non-empty result with no JSON task block is posted verbatim as the task
     (the whole message), wrapped in the call_agent task frame — NOT a nudge.
     (This exercises the dispatch-wrap layer; the parser's no-block fallback itself is
     covered by test_extract_task_block_unit.)"""
@@ -272,41 +272,42 @@ def test_is_generating_recheck_gates_enqueue(monkeypatch):
 
 
 def test_extract_task_block_unit():
-    """_extract_task_block: extracts the LAST [TASK]…[END] block; falls back to the whole
-    message when no block; returns '' for empty input."""
+    """_extract_task_block: extracts the LAST valid JSON task block; falls back to
+    the whole message when no valid block; returns '' for empty input."""
     from agent_cascade.child_runner import _extract_task_block
 
-    # block present -> extracts the task
-    assert _extract_task_block('analysis\n[TASK] Fix bug BUG_0389 [END]') == 'Fix bug BUG_0389'
-    # multi-line task inside the block
-    assert _extract_task_block('[TASK]\nRun the full suite\n[END]') == 'Run the full suite'
+    # bare block present -> extracts the task
+    assert _extract_task_block('analysis\n{"task": "Fix bug BUG_0389"}') == 'Fix bug BUG_0389'
+    # fenced ```json block
+    assert _extract_task_block(
+        'analysis\n```json\n{"task": "Run the full suite"}\n```') == 'Run the full suite'
+    # multi-line bare JSON
+    assert _extract_task_block('{\n  "task": "Run the full suite"\n}') == 'Run the full suite'
     # no block -> whole message
     assert _extract_task_block('Just a plain message.') == 'Just a plain message.'
     # empty -> ''
     assert _extract_task_block('') == ''
-    # LAST block wins (the real task is always the final element of the message)
-    assert _extract_task_block('[TASK] a [END] x [TASK] b [END]') == 'b'
-    # false-positive prose: literal [TASK]…[END] mentions in the prose are ignored; the
-    # real task block (the last one) wins. This is the exact bug where the Admin's prose
-    # described the format and the old first-match grabbed a bare '…'.
+    # LAST valid block wins (the real task is always the final element of the message)
+    assert _extract_task_block('{"task": "a"} x {"task": "b"}') == 'b'
+    # JSON objects without a non-empty string task field are ignored
+    assert _extract_task_block('{"other": 1} {"task": "Real task"}') == 'Real task'
+    assert _extract_task_block('{"task": ""} {"task": 42} plain') == '{"task": ""} {"task": 42} plain'
+    # false-positive prose: JSON-format mentions in the prose are superseded by the
+    # real (last) task block; a first-match would grab the example.
     assert _extract_task_block(
-        'I emitted a [TASK]…[END] block. Then more prose [TASK]…[END] again. '
-        '[TASK] Close out the loose ends [END]'
+        'I emitted a {"task": "example"} block. Then more prose {"task": "another example"} again. '
+        '{"task": "Close out the loose ends"}'
     ) == 'Close out the loose ends'
 
 
 def test_extract_task_block_content_mentions_marker():
-    """A [TASK]…[END] block whose CONTENT mentions [TASK] is extracted correctly as
-    block-only: the lazy regex isolates the block and preserves the content verbatim
-    (including the [TASK] mention). This is the edge case a naive '[TASK] in candidate'
-    leak detector would false-positive on — a correctly-extracted task can legitimately
-    contain [TASK]."""
+    """A JSON task block whose CONTENT mentions the JSON format is extracted
+    correctly as block-only, preserving the task text verbatim (including braces
+    inside the string value)."""
     from agent_cascade.child_runner import _extract_task_block
 
-    # the block's content mentions [TASK]; the lazy regex isolates the block and
-    # preserves the content verbatim (the [TASK] mention is part of the task text)
-    out = _extract_task_block('[TASK] Follow the [TASK]...[END] format [END]')
-    assert out == 'Follow the [TASK]...'
+    out = _extract_task_block('{"task": "Follow the {\\"task\\": ...} format"}')
+    assert out == 'Follow the {"task": ...} format'
     # a no-block message falls back to the whole message (the safety net)
     assert _extract_task_block('no markers here') == 'no markers here'
 
@@ -322,7 +323,7 @@ def test_run_child_core_extract_task_parses_last_message_only_bug0406():
 
     conv = [
         {'role': 'assistant', 'content': 'ladder-walk analysis, no task block here'},
-        {'role': 'assistant', 'content': 'Net: task done\n\n[TASK] Complete BUG_0404 Phase 2 [END]'},
+        {'role': 'assistant', 'content': 'Net: task done\n\n{"task": "Complete BUG_0404 Phase 2"}'},
     ]
     engine = MagicMock()
     engine._create_and_run_agent.return_value = (MagicMock(), conv)
@@ -342,39 +343,34 @@ def test_run_child_core_extract_task_parses_last_message_only_bug0406():
 
 
 def test_extract_task_block_unclosed_prose_task_bug0722():
-    """BUG_0722 discriminator: an UNCLOSED prose ``[TASK]`` (the Admin quoting the
-    prior dispatch) hijacks the lazy ``[TASK]…[END]`` match and swallows the whole
-    report + the real opener. The guard re-anchors to the last LINE-INITIAL ``[TASK]``
-    so the posted task equals the CURRENT block's content. Pre-fix this returns a
-    multi-paragraph blob starting with the PRIOR ticket's recall line (non-vacuous)."""
+    """BUG_0722 JSON analogue: an UNCLOSED prose JSON task (the Admin quoting the
+    prior dispatch) must not swallow the report + the real final block. Unclosed
+    JSON fails to parse, so the LAST VALID task JSON wins."""
     from agent_cascade.child_runner import _extract_task_block
-    out = ('recall: my last dispatch was "[TASK] Fix BUG_0715 (prev)."** I am not re-issuing it.\n\n'
-           'analysis paragraph one\n\nanalysis paragraph two\n\n[TASK] Fix BUG_0716: build the helper. [END]')
+    out = ('recall: my last dispatch was {"task": "Fix BUG_0715 (prev)."** I am not re-issuing it.\n\n'
+           'analysis paragraph one\n\nanalysis paragraph two\n\n{"task": "Fix BUG_0716: build the helper."}')
     assert _extract_task_block(out) == 'Fix BUG_0716: build the helper.'
 
 
 def test_extract_task_block_imbalanced_single_line_task_inert_bug0722():
-    """BUG_0722 inert control: E773-shaped input — marker IMBALANCE (2/1) and an inner
-    ``[TASK]`` mention — but a SINGLE-PARAGRAPH task. The paragraph gate must keep the
-    re-anchor guard INERT here; this is the counterexample that refuted the count-only
-    draft. A regression here would shred the correct task into a tail fragment."""
+    """BUG_0722 inert control: an unclosed prose JSON mention before a single valid
+    task block must leave the correct task intact (invalid JSON is ignored, not
+    treated as a swallow-everything opener)."""
     from agent_cascade.child_runner import _extract_task_block
-    out = ('lead-in prose\n\n[TASK] File a ticket mentioning the [TASK] block format '
-           'and move to fixed/. [END]')
-    assert _extract_task_block(out) == 'File a ticket mentioning the [TASK] block format and move to fixed/.'
+    out = ('lead-in prose {"task": "previous, unclosed\n\n'
+           '{"task": "File a ticket mentioning the JSON block format and move to fixed/."}')
+    assert _extract_task_block(out) == 'File a ticket mentioning the JSON block format and move to fixed/.'
 
 
 def test_run_child_core_extract_task_contaminated_conv_bug0722():
-    """BUG_0722 end-to-end: drive a contaminated ``conv[-1]`` through the real
+    """BUG_0722 end-to-end (JSON): drive a contaminated ``conv[-1]`` through the real
     ``extract_task`` branch (mirrors the bug0406 index-sensitivity test). The posted
-    task is the CURRENT block's content, not the blob the naive lazy regex yields.
-    This exercises ``_extract_task_block`` inside ``run_child_core``; the guard fires
-    (imbalance + multi-paragraph) and re-anchors to the real block opener."""
+    task is the CURRENT valid JSON block, not the unclosed prose JSON quote."""
     from unittest.mock import MagicMock, patch
     from agent_cascade import child_runner
     conv = [{'role': 'assistant',
-             'content': ('was tier-3: "[TASK] Fix BUG_0715 (prev)."** not re-issuing.\n\n'
-                         'analysis body\n\n[TASK] Fix BUG_0716: current task. [END]')}]
+             'content': ('was tier-3: {"task": "Fix BUG_0715 (prev)."** not re-issuing.\n\n'
+                         'analysis body\n\n{"task": "Fix BUG_0716: current task."}')}]
     engine = MagicMock()
     engine._create_and_run_agent.return_value = (MagicMock(), conv)
     with patch.object(child_runner, '_check_status', return_value=(False, False)), \

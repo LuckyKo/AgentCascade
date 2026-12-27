@@ -176,6 +176,10 @@ _KNOWN_DNA_PAIRS = {
     # 1.22.0 (review fix): COMPRESSION_END_MARKER constant deleted from dna.py
     # (JSON-only; no production callers remained) — hash changes, version same.
     ('1.22.0', 'd3d265f04ab639c1'): 'BUG_0739 review fix: COMPRESSION_END_MARKER removed',
+    # 1.23.0: AFK_ADMIN_PROMPT output contract migrated from [TASK]...[END] marker
+    # to a JSON {"task": ...} block (fenced or bare); child_runner extracts the last
+    # valid JSON task block. Uppercase str constant -> PROMPT_HASH changed.
+    ('1.23.0', '90aa554bb8bf38de'): 'AFK_Admin output contract: [TASK] marker -> JSON {"task"} block (braces escaped for .format)',
 }
 
 

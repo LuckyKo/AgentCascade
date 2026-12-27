@@ -1,8 +1,8 @@
-"""BUG_0462 — AFK `[TASK]` block must survive a trailing skill reflection.
+"""BUG_0462 — AFK JSON task block must survive a trailing skill reflection.
 
 The AFK Admin's direct-run dispatch (`run_child_core(..., extract_task=True)`) used to
 parse only `conv[-1]`. When the run extended into an auto-skill reflection, `conv[-1]`
-was reflection history, so the `[TASK]…[END]` block was replaced by the reflection and
+was reflection history, so the JSON task block was replaced by the reflection and
 the assigned work was silently dropped. The fix prefers the pre-reflection snapshot
 (`instance._auto_skill_task_output`) whenever it is set for the current run.
 
@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 from agent_cascade import child_runner
 
-TASK_MSG = 'Analysis complete.\n\n[TASK] Fix BUG_0460 (module-logger sweep) [END]'
+TASK_MSG = 'Analysis complete.\n\n{"task": "Fix BUG_0460 (module-logger sweep)"}'
 REFLECTION_MSG = 'SKILL REFLECTION: I learned to sweep module loggers in one pass.'
 
 
@@ -52,15 +52,15 @@ def test_task_block_survives_trailing_reflection():
 
 
 def test_reflection_echoing_task_format_does_not_shadow_task():
-    """A reflection that mentions the [TASK]...[END] format must not be mistaken for it.
+    """A reflection that mentions the JSON task format must not be mistaken for it.
 
     This is why the fix prefers the snapshot unconditionally instead of testing
-    conv[-1] for a block: the literal format mention would match the block regex.
+    conv[-1] for a block: the literal format mention would match a task-block scan.
     """
     conv = [
         {'role': 'assistant', 'content': TASK_MSG},
         {'role': 'user', 'content': 'Reflect.'},
-        {'role': 'assistant', 'content': 'I used the [TASK] ... [END] contract.'},
+        {'role': 'assistant', 'content': 'I used the {"task": "example"} contract.'},
     ]
     assert _run(conv, _inst(snapshot=TASK_MSG)) == 'Fix BUG_0460 (module-logger sweep)'
 
@@ -104,7 +104,7 @@ def test_normal_run_block_in_final_message_unchanged():
     """No reflection: conv[-1] is the block-bearing message (BUG_0406 contract)."""
     conv = [
         {'role': 'assistant', 'content': 'earlier analysis, no block'},
-        {'role': 'assistant', 'content': 'Net: done\n\n[TASK] Complete BUG_0404 Phase 2 [END]'},
+        {'role': 'assistant', 'content': 'Net: done\n\n{"task": "Complete BUG_0404 Phase 2"}'},
     ]
     assert _run(conv, _inst(snapshot=None)) == 'Complete BUG_0404 Phase 2'
 

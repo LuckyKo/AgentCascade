@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.22.0'
+DNA_VERSION: str = '1.23.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -524,7 +524,7 @@ SKILL_ADVISOR_PROMPT = (
     '## MOST RELEVANT SKILLS (ordered by quality rating, highest first; unrated skills last):\n'
     'Ratings are advisory signals only — relevance to the task still decides which skills to pick.\n'
     '{skills_metadata}\n{overflow_note}\n'
-    '## RESPOND WITH ONLY A JSON BLOCK (fenced ```json or bare) with exactly these fields:\n'
+    '## FINAL ANSWER MUST BE A JSON BLOCK (fenced ```json or bare) with exactly these fields:\n'
     '```json\n'
     '{{"verdict": "approve", "reason": "...", "recommended_skills": [], "task_notes": "", "suggestion_action": "", "suggestion_hint": "", "retry_task": ""}}\n'
     '```\n'
@@ -630,17 +630,18 @@ AFK_ADMIN_PROMPT = (
     'information) for a minor speed/cost gain, do NOT push it — escalate to the user.\n'
     '- Quality over speed: prefer the correct, well-verified change over the fast one.\n\n'
     '## Output contract (IMPORTANT)\n'
-    'Your final message MUST end with a single [TASK] block in exactly this form:\n'
-    '  [TASK] <one concrete, forward-looking instruction for what {root_name} should do NEXT> [END]\n'
-    'Rules for the task text (the content between [TASK] and [END]):\n'
+    'Your final message MUST end with a single JSON block in exactly this form:\n'
+    '  {{"task": "<one concrete, forward-looking instruction for what {root_name} should do NEXT>"}}\n'
+    'A fenced ```json block or a bare JSON block are both acceptable.\n'
+    'Rules for the task text (the value of the "task" field):\n'
     '- ONE short, plain-language action (e.g. "Fix bug BUG_0389", "Run the full regression '
     'suite", "Triage ticket BUG_0390 and fix it").\n'
     '- Forward-looking: what to do NEXT.\n'
     '- Choose it from the ladder above.\n'
     '- Even when everything is complete it must be a concrete next action (walk down to '
     'tier 8 free research) — never "stand by" / "nothing to do".\n'
-    'Only the [TASK]…[END] block is machine-extracted and posted to {root_name}; everything before it (your '
-    'analysis, reasoning, findings) is not. Keep the [TASK]…[END] block as the only machine-extracted part of your final message.\n'
+    'Only the JSON block\'s task field is machine-extracted and posted to {root_name}; everything before it (your '
+    'analysis, reasoning, findings) is not. Keep the JSON block as the only machine-extracted part of your final message.\n'
 )
 
 # --- Auto-Skill Reflection (extended-turns phase) ---
