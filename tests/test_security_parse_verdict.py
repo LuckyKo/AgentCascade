@@ -155,3 +155,22 @@ def test_signals_completion_ignores_tool_result_log_echo():
         {'role': 'assistant', 'content': '{"verdict": "deny", "justification": "deletes a critical file"}'},
     ]
     assert h._signals_completion(both, False) is True
+
+
+def test_signals_completion_quoted_template_does_not_fire():
+    """An intermediate reasoning turn quoting the prompt's JSON template
+    (placeholder justification) must NOT break the loop as an approval."""
+    h = _handler()
+    quoted = [{'role': 'assistant',
+               'content': 'The contract asks for:\n```json\n{"verdict": "approve", "justification": "..."}\n```\nChecking the file first.'}]
+    assert h._signals_completion(quoted, False) is False
+
+
+def test_signals_completion_prose_then_final_block_fires():
+    """Analysis before the final JSON block is allowed (FINAL-ANSWER contract):
+    the last fenced block with a real justification trips the break."""
+    h = _handler()
+    final = [{'role': 'assistant',
+              'content': 'Reasoning: scoped, reversible, in-workspace.\n```json\n'
+                         '{"verdict": "approve", "justification": "Scoped edit inside the workspace."}\n```'}]
+    assert h._signals_completion(final, False) is True

@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.23.0'
+DNA_VERSION: str = '1.24.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -419,13 +419,14 @@ COMPACTION_REVIEWER_PROMPT = (
     'supervisor instruction, key decisions and architectural choices, bug-ticket numbers / file paths /\n'
     'file:line references / instance names, explicit user instructions and constraints, temporal anchors\n'
     '(dates/timestamps) that anchor later work, and task outcomes a later turn would need.\n\n'
-    'Output contract (strict): return ONLY a JSON block (fenced ```json or bare) with exactly these fields:\n'
+    '## FINAL ANSWER MUST BE A JSON BLOCK (fenced ```json or bare) with exactly these fields:\n'
     '```json\n'
     '{{"is_pass": true, "missing_items": []}}\n'
     '```\n'
     '- is_pass: true when nothing important was lost, false when genuinely important items were lost.\n'
     '- missing_items: short labels for each genuinely lost item (empty list when is_pass is true).\n'
-    'No preamble, no summary of your own, no meta-commentary. A false verdict pins the named items\n'
+    'Analysis/reasoning before the JSON block is allowed; the JSON block must be the last thing in your final message. '
+    'No summary of your own, no meta-commentary. Return nothing after the JSON block. A false verdict pins the named items\n'
     'verbatim into a bounded re-consolidation retry (at most {max_retries} extra attempts). Retries are\n'
     'bounded: if loss persists the best available summary is accepted and compaction continues\n'
     '(advisory fail-open). When in doubt whether something is genuinely important, prefer is_pass=true.'
@@ -501,12 +502,13 @@ SECURITY_ADVISOR_PROMPT = (
     '### Decision format\n'
     '- Provide a brief justification.\n'
     '- If rejecting, provide the safest acceptable alternative.\n\n'
-    'CRITICAL: Once you have made a decision, return ONLY a JSON block (fenced ```json or bare) with exactly these fields:\n'
+    '## FINAL ANSWER MUST BE A JSON BLOCK (fenced ```json or bare) with exactly these fields:\n'
     '```json\n'
     '{{"verdict": "approve", "justification": "..."}}\n'
     '```\n'
     '- verdict: "approve" or "deny" only. Anything else is treated as ambiguous and is never auto-applied.\n'
     '- justification: brief reason; if rejecting, include the safest acceptable alternative. Multi-line reasons are fine — keep the whole reason in this field.\n'
+    'Investigate and reason before the JSON block if needed; the JSON block must be the last thing in your final message. '
     'Return nothing after the JSON block. Do NOT make any further tool calls after the JSON block.')
 
 # --- Skill Advisor (AUTO Skill Helper — Advanced mode) ---

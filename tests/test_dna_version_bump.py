@@ -180,6 +180,10 @@ _KNOWN_DNA_PAIRS = {
     # to a JSON {"task": ...} block (fenced or bare); child_runner extracts the last
     # valid JSON task block. Uppercase str constant -> PROMPT_HASH changed.
     ('1.23.0', '90aa554bb8bf38de'): 'AFK_Admin output contract: [TASK] marker -> JSON {"task"} block (braces escaped for .format)',
+    # 1.24.0: SECURITY_ADVISOR_PROMPT + COMPACTION_REVIEWER_PROMPT ONLY -> FINAL ANSWER
+    # (analysis allowed before last JSON block; parsers take last fenced block).
+    # Compressor family stays ONLY (one-turn). Skill/AFK already FINAL.
+    ('1.24.0', 'c0ca9f53409ffb5f'): 'Security + compaction reviewer: ONLY -> FINAL ANSWER JSON contract',
 }
 
 

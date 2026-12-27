@@ -1287,21 +1287,39 @@ class SecurityAdvisorHandler:
           * Only assistant content is scanned — a tool result echoing a prior
             check's JSON verdict (the advisor reads the supervisor log) must
             not trip the break before the model has decided.
+          * Only the LAST JSON block counts, and only when it carries a real
+            justification — an intermediate reasoning turn quoting the prompt's
+            ``{"verdict": "approve", "justification": "..."}`` template must
+            not break the loop and fail-open as an approval (FINAL-ANSWER
+            contract allows analysis before the verdict block).
         """
         if is_streaming_tick:
             return False
 
+        import json as _json
+
         from agent_cascade.llm.schema import ASSISTANT
+        from agent_cascade.tools.contracts import _extract_json_block
         from agent_cascade.utils.utils import msg_field
 
         msgs = turn_output if isinstance(turn_output, (list, tuple)) else [turn_output]
         text = '\n'.join(c for m in msgs
                          if msg_field(m, 'role', '') == ASSISTANT
                          and isinstance(c := msg_field(m, 'content', ''), str))
-        # Require a `{` before the verdict field so prose mentions of
-        # "verdict" in reasoning do not fire the break.
-        return re.search(r'\{[^}]*?"verdict"\s*:\s*"(?:approve|deny)"', text,
-                         re.IGNORECASE | re.DOTALL) is not None
+        raw = _extract_json_block(text)
+        if raw is None:
+            return False
+        try:
+            data = _json.loads(raw)
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        fields = {str(k).lower(): v for k, v in data.items()}
+        if str(fields.get('verdict', '')).strip().lower() not in ('approve', 'deny'):
+            return False
+        justification = fields.get('justification')
+        return isinstance(justification, str) and bool(justification.strip()) and justification.strip() != '...'
 
     # ── Verdict parsing (multiple fallback strategies) ────────────────────
     def _parse_verdict(self, text: str) -> tuple[bool, bool, str]:
