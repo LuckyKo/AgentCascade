@@ -1020,6 +1020,326 @@ def _edit_validate_indentation_consistency(content: str, file_path: str) -> list
     return warnings
 
 
+def _append_ending_from_ref(text: str, ref_line: str) -> str:
+    """Append ref_line's line-ending to `text` only when `text` is non-empty and
+    already lacks a trailing newline. Uses the three-way `elif` chain with NO bare
+    `else` so a `ref_line` without a recognized ending leaves `text` unchanged.
+    Each call site keeps its own outer gate
+    (preserve_trailing's `_trailing_start` guard; Phase 3's `has_trailing_newline`)
+    — only the ending-detection cascade is centralized here."""
+    if text and not text.endswith(('\n', '\r')):
+        if ref_line.endswith('\r\n'):
+            return text + '\r\n'
+        elif ref_line.endswith('\n'):
+            return text + '\n'
+        elif ref_line.endswith('\r'):
+            return text + '\r'
+    return text
+
+
+def _heur_index_lines(file_lines, old_content):
+    """Map the whitespace-normalized, non-blank lines of the file and old_content.
+    Returns (file_line_info, old_line_info). file_lines is a keepends split already
+    computed by the caller (it is reused downstream), so it is passed in rather than
+    re-split."""
+    # Map normalized (whitespace-stripped, non-blank) lines of the raw file
+    file_line_info = []
+    for idx, line in enumerate(file_lines):
+        norm = ''.join(line.split())
+        if norm:
+            file_line_info.append((idx, norm))
+
+    old_line_info = []
+    for line in old_content.splitlines(keepends=True):
+        norm = ''.join(line.split())
+        if norm:
+            old_line_info.append(norm)
+    return file_line_info, old_line_info
+
+
+def _heur_find_matches(file_line_info, old_line_info, path, threshold):
+    """Seed heuristic candidate start positions (≤20-occurrence cap per norm), score
+    each with a difflib size-window ratio search, and filter by threshold. Returns the
+    list of above-threshold matches, or an error string when there are >100 candidates,
+    no match, or multiple matches (all strings propagated verbatim by the caller)."""
+    file_line_map = {}
+    for list_idx, (_orig_idx, norm) in enumerate(file_line_info):
+        if norm not in file_line_map:
+            file_line_map[norm] = []
+        file_line_map[norm].append(list_idx)
+
+    candidates = set()
+    n_old_non_empty = len(old_line_info)
+    n_file_non_empty = len(file_line_info)
+
+    for old_idx, norm in enumerate(old_line_info):
+        if norm and norm in file_line_map:
+            if len(file_line_map[norm]) <= 20:
+                for list_idx in file_line_map[norm]:
+                    start_list_idx = list_idx - old_idx
+                    if 0 <= start_list_idx <= n_file_non_empty - n_old_non_empty:
+                        candidates.add(start_list_idx)
+
+    if len(candidates) > 100:
+        return f"ERROR: Heuristic match found {len(candidates)} candidates in {path} — add more unique context to narrow down"
+
+    norm_old_joined = ''.join(old_line_info)
+    matches = []
+
+    for start_list_idx in candidates:
+        best_ratio = 0.0
+        best_match_info = None
+
+        for size in range(max(1, n_old_non_empty - 2),
+                          min(n_file_non_empty - start_list_idx + 1, n_old_non_empty + 3)):
+            candidate_slice = file_line_info[start_list_idx:start_list_idx + size]
+            candidate_norms = [item[1] for item in candidate_slice]
+            norm_candidate_joined = ''.join(candidate_norms)
+
+            ratio = difflib.SequenceMatcher(None, norm_old_joined, norm_candidate_joined).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_match_info = {
+                    'start_list_idx': start_list_idx,
+                    'end_list_idx': start_list_idx + size,
+                    'ratio': ratio
+                }
+
+        if best_match_info and best_ratio >= threshold:
+            matches.append(best_match_info)
+
+    if len(matches) == 0:
+        return f"ERROR: Heuristic match not found in {path} (threshold={threshold:.0%}) — add more context or try exact mode"
+    if len(matches) > 1:
+        return f"ERROR: Heuristic match found {len(matches)} times in {path} above threshold — add more unique context to narrow down"
+    return matches
+
+
+def _heur_absorb_tail(new_content, file_lines, file_line_info, unique_match, orig_end_idx):
+    """BUG_0168 word-boundary tail absorption (+ BUG_0260 absorbed suffix). Pure:
+    returns (orig_end_idx, _pre_absorb_end, absorbed_tail, absorbed_suffix).
+    _pre_absorb_end is the ORIGINAL orig_end_idx — Phase 2's _indent_anchor must read
+    the PRE-absorption end, not the post-absorb value."""
+    _pre_absorb_end = orig_end_idx  # Save for indent anchor (Phase 2 regression guard)
+    absorbed_tail = False
+    absorbed_suffix = ''
+    _new_lines = new_content.splitlines(keepends=True)
+    _last_new_line = next((l for l in reversed(_new_lines) if l.strip()), '')
+    if _last_new_line:
+        _last_stripped = _last_new_line.lstrip().rstrip('\r\n')
+        _next_list_idx = unique_match['end_list_idx']
+        if _next_list_idx < len(file_line_info) and len(_last_stripped) >= 5:
+            _next_orig_idx = file_line_info[_next_list_idx][0]
+            _next_stripped = file_lines[_next_orig_idx].lstrip()
+            if _next_stripped.startswith(_last_stripped):
+                _plen = len(_last_stripped)
+                _next_body = _next_stripped.rstrip('\r\n')
+                if _plen == len(_next_body):
+                    # Exact match (modulo line ending) → absorb
+                    orig_end_idx = _next_orig_idx
+                    absorbed_tail = True
+                elif _plen < len(_next_body):
+                    # Proper prefix: require word boundary at the junction
+                    _junction_char = _next_stripped[_plen]
+                    if not (_junction_char.isalnum() or _junction_char == '_'):
+                        orig_end_idx = _next_orig_idx
+                        absorbed_tail = True
+                        # BUG_0260: the absorbed line continues past the
+                        # replacement tail; that suffix is dropped, so keep it for
+                        # the success message (visibility, not a behavior change).
+                        absorbed_suffix = _next_body[_plen:]
+    return orig_end_idx, _pre_absorb_end, absorbed_tail, absorbed_suffix
+
+
+def _heur_preserve_trailing(new_content, file_lines, orig_start_idx, orig_end_idx,
+                            actual_old_content, exact_end_line,
+                            absorbed_tail, absorbed_suffix):
+    """BUG_0186: shorten the deletion span when new_content covers fewer non-blank
+    lines than the matched block, so uncovered trailing lines (e.g. a function's
+    parameter list) survive the edit — UNLESS every non-blank new_content line is
+    already present in the matched region (intentional deletion). Returns
+    (new_content, actual_old_content, exact_end_line, absorbed_tail,
+    absorbed_suffix)."""
+    _n_new_nb = sum(1 for l in new_content.splitlines() if l.strip())
+    _n_old_nb = sum(1 for l in file_lines[orig_start_idx:orig_end_idx + 1] if l.strip())
+    if _n_new_nb < _n_old_nb:
+        _trailing_start = orig_end_idx + 1  # default: no trailing lines
+        _nb = 0
+        for _i in range(orig_start_idx, orig_end_idx + 1):
+            if file_lines[_i].strip():
+                _nb += 1
+                if _nb == _n_new_nb:
+                    _trailing_start = _i + 1
+                    break
+        if _trailing_start <= orig_end_idx:
+            # Deletion-aware guard: if every non-blank line in new_content
+            # is already present in the full matched region, the edit is an
+            # intentional deletion — don't resurrect the trailing lines.
+            # Compare whitespace-normalized content (file_lines use keepends,
+            # new_content.splitlines() does not).
+            _norm = lambda s: ''.join(s.split())
+            _matched_norm = {_norm(l) for l in file_lines[orig_start_idx:orig_end_idx + 1] if l.strip()}
+            _new_nb = [l for l in new_content.splitlines() if l.strip()]
+            if all(_norm(l) in _matched_norm for l in _new_nb):
+                # Intentional deletion — leave the trailing lines to be
+                # removed by the full-span replacement.
+                pass
+            else:
+                # Ensure new_content ends with a newline so it doesn't glue
+                # to the first preserved tail line.
+                new_content = _append_ending_from_ref(
+                    new_content, file_lines[_trailing_start - 1])
+                # Shorten the deletion span — the trailing lines survive
+                # because they are excluded from actual_old_content.
+                actual_old_content = ''.join(file_lines[orig_start_idx:_trailing_start])
+                exact_end_line = _trailing_start
+                # BUG_0260: if the absorbed line is inside the surviving tail,
+                # the absorption was cancelled by this preservation path. Clear
+                # the flag so the message does not claim a line was absorbed.
+                if absorbed_tail and _trailing_start <= orig_end_idx:
+                    absorbed_tail = False
+                    absorbed_suffix = ''
+    return new_content, actual_old_content, exact_end_line, absorbed_tail, absorbed_suffix
+
+
+def _heur_reanchor_adjusted(new_content_lines, indent_offset, indent_char,
+                           file_lines, orig_start_idx, orig_end_idx,
+                           actual_old_content, exact_end_line,
+                           absorbed_tail, absorbed_suffix):
+    """Uniform re-indent of new_content against the file block's base indent, then
+    BUG_0186 trailing-line preservation. new_content_lines MUST be the caller's
+    pre-mutation new_content_lines split — do NOT re-split here. Returns
+    (new_content, actual_old_content, exact_end_line, absorbed_tail, absorbed_suffix)."""
+    adjusted_lines = []
+    for line in new_content_lines:
+        own_ws = line[:len(line) - len(line.lstrip())]
+        base_width = _edit_get_indent_width(own_ws) + indent_offset
+        body = line.lstrip()
+        if not body:
+            # Blank/whitespace-only line: lstrip() strips the newline too (it is
+            # leading whitespace), which would drop the line. Recover it so a truly
+            # empty line stays empty instead of being flattened away. The slice
+            # keeps the original ending (\n or \r\n); 'or' covers lines with no ending.
+            body = line[len(own_ws.rstrip(' \t')):] or '\n'
+        adjusted_lines.append(_edit_render_indent(base_width, indent_char) + body)
+
+    new_content = ''.join(adjusted_lines)
+    return _heur_preserve_trailing(new_content, file_lines, orig_start_idx, orig_end_idx,
+                                   actual_old_content, exact_end_line,
+                                   absorbed_tail, absorbed_suffix)
+
+
+def _heur_reanchor_sibling(new_content, actual_old_content, file_block_lines, absorbed_tail):
+    """BUG_0069 shallow-sibling append: keep the matched block at its real file indent
+    and append the trailing (sibling) lines verbatim. When absorbed_tail is True, exclude
+    the absorbed line (located by identity via the last non-blank line) to avoid
+    duplication. Returns new_content (absorbed_tail is never reassigned here)."""
+    # If the matched block is the file's last line with no trailing newline,
+    # actual_old_content lacks one, so insert a separator to avoid gluing the
+    # sibling onto that line.
+    _sep = '' if actual_old_content.endswith(('\n', '\r')) else '\n'
+    _ncl = new_content.splitlines(keepends=True)
+    # BUG_0168: when absorbed_tail is True, the absorbed line is already in
+    # actual_old_content (retained at its original file position). Siblings
+    # are the lines between the matched block and the absorbed line; they
+    # are appended after the block. Exclude the absorbed line to avoid
+    # duplication. Find it by identity (last non-blank line) so a trailing
+    # blank line in new_content cannot re-introduce the duplicate.
+    _block_lines = len(file_block_lines)
+    if absorbed_tail:
+        _absorbed_pos = len(_ncl) - 1
+        while _absorbed_pos >= 0 and not _ncl[_absorbed_pos].strip():
+            _absorbed_pos -= 1
+        new_content = actual_old_content + _sep + ''.join(_ncl[_block_lines:_absorbed_pos])
+    else:
+        new_content = actual_old_content + _sep + ''.join(_ncl[_block_lines:])
+    return new_content
+
+
+def _exact_normalized_fallback(old_content, file_content, path):
+    """BUG_0186/BUG_0231 exact-match normalized fallback tier: when the raw count is
+    zero, retry after tab→4-space normalization and then a unicode char-map retry, then
+    line-snap-reconstruct the raw span. Returns an error string (propagate verbatim) or a
+    dict {count, actual_old_content, match_start_pos, match_end_pos, exact_start_line,
+    exact_end_line, norm_kind, normalized_fallback}. _TAB_W stays branch-local (value 4);
+    norm_kind's two set-sites (unicode / tab/space) are preserved."""
+    # BUG_0186: tab/space normalization fallback — the caller may have
+    # transcribed read_file output with spaces where the file uses tabs
+    # (or vice versa). Normalize both sides (tab → 4 spaces) and retry.
+    _TAB_W = 4
+    norm_old = old_content.replace('\t', ' ' * _TAB_W)
+    norm_file = file_content.replace('\t', ' ' * _TAB_W)
+    norm_count = norm_file.count(norm_old)
+
+    if norm_count == 0:
+        # Second stage: the tab-only stage missed, so retry after mapping
+        # common typographic punctuation (smart quotes / en-em dashes /
+        # ellipsis / nbsp variants) to ASCII on top of the already-tab-
+        # normalized strings. This only widens WHERE a span can be found;
+        # the file's raw bytes are still what get replaced.
+        norm_old = _edit_normalize_for_match(norm_old)
+        norm_file = _edit_normalize_for_match(norm_file)
+        norm_count = norm_file.count(norm_old)
+
+        if norm_count == 0:
+            # BUG_0231: locate the nearest candidate region instead of
+            # comparing old_content line 1 against file line 1.
+            _hint = _describe_exact_miss(old_content, file_content, _TAB_W)
+            return (f"ERROR: Pattern not found in {path} (exact) — {_hint}. "
+                    f"Try heuristic match_mode or include more context lines")
+        norm_kind = 'unicode'
+    else:
+        norm_kind = 'tab/space'
+
+    # Normalized match found — extract the raw (tab-indented) file content
+    # so the replacement operates on the file's actual bytes.
+    count = norm_count
+    norm_start = norm_file.index(norm_old)
+    # Mid-line guard: if the match starts mid-line in the normalized file,
+    # the line-snapping approach would over-capture (include the line's
+    # prefix). Reject it and suggest a safer match mode.
+    if norm_start > 0 and norm_file[norm_start - 1] != '\n':
+        return (f"ERROR: Pattern not found in {path} (exact) — the "
+                f"{norm_kind}-normalized match starts mid-line, which is "
+                f"ambiguous. Try heuristic match_mode, or include the "
+                f"full line in old_content.")
+    _sl = norm_file[:norm_start].count('\n')
+    norm_end = norm_start + len(norm_old)
+    # End-of-match guard: if the match ends mid-line in the normalized
+    # file, the line-snapping reconstruction would over-capture the
+    # line's suffix. Reject it. Skipped when norm_old ends with a
+    # newline — the match ends at a line boundary by definition.
+    if (not norm_old.endswith(('\n', '\r'))
+            and norm_end < len(norm_file)
+            and norm_file[norm_end] not in ('\n', '\r')):
+        return (f"ERROR: Pattern not found in {path} (exact) — the "
+                f"{norm_kind}-normalized match ends mid-line, which is "
+                f"ambiguous. Try heuristic match_mode, or include the "
+                f"full line in old_content.")
+    _el = (norm_file[:norm_end - 1].count('\n')
+           if norm_old.endswith(('\n', '\r'))
+           else norm_file[:norm_end].count('\n'))
+    _raw_lines = file_content.splitlines(keepends=True)
+    actual_old_content = ''.join(_raw_lines[_sl:_el + 1])
+    # If old_content has no trailing newline, the line-snapping
+    # reconstruction may include the file's trailing newline, which
+    # would cause the replacement to glue to the next line.
+    if not old_content.endswith(('\n', '\r')) and actual_old_content.endswith(('\n', '\r')):
+        actual_old_content = actual_old_content.rstrip('\r\n')
+    match_start_pos = file_content.index(actual_old_content)
+    match_end_pos = match_start_pos + len(actual_old_content)
+    return {
+        'count': count,
+        'actual_old_content': actual_old_content,
+        'match_start_pos': match_start_pos,
+        'match_end_pos': match_end_pos,
+        'exact_start_line': _sl + 1,
+        'exact_end_line': _el + 1,
+        'norm_kind': norm_kind,
+        'normalized_fallback': True,
+    }
+
+
 # ─── edit match result (computed by _edit_compute_match, consumed by edit_file) ───────
 
 @dataclass
@@ -2511,74 +2831,19 @@ class FileOpsMixin:
             count = file_content.count(old_content)
             _normalized_fallback = False
             if count == 0:
-                # BUG_0186: tab/space normalization fallback — the caller may have
-                # transcribed read_file output with spaces where the file uses tabs
-                # (or vice versa). Normalize both sides (tab → 4 spaces) and retry.
-                _TAB_W = 4
-                norm_old = old_content.replace('\t', ' ' * _TAB_W)
-                norm_file = file_content.replace('\t', ' ' * _TAB_W)
-                norm_count = norm_file.count(norm_old)
-
-                if norm_count == 0:
-                    # Second stage: the tab-only stage missed, so retry after mapping
-                    # common typographic punctuation (smart quotes / en-em dashes /
-                    # ellipsis / nbsp variants) to ASCII on top of the already-tab-
-                    # normalized strings. This only widens WHERE a span can be found;
-                    # the file's raw bytes are still what get replaced.
-                    norm_old = _edit_normalize_for_match(norm_old)
-                    norm_file = _edit_normalize_for_match(norm_file)
-                    norm_count = norm_file.count(norm_old)
-
-                    if norm_count == 0:
-                        # BUG_0231: locate the nearest candidate region instead of
-                        # comparing old_content line 1 against file line 1.
-                        _hint = _describe_exact_miss(old_content, file_content, _TAB_W)
-                        return (f"ERROR: Pattern not found in {path} (exact) — {_hint}. "
-                                f"Try heuristic match_mode or include more context lines")
-                    norm_kind = 'unicode'
-                else:
-                    norm_kind = 'tab/space'
-
-                # Normalized match found — extract the raw (tab-indented) file content
-                # so the replacement operates on the file's actual bytes.
-                _normalized_fallback = True
-                count = norm_count
-                norm_start = norm_file.index(norm_old)
-                # Mid-line guard: if the match starts mid-line in the normalized file,
-                # the line-snapping approach would over-capture (include the line's
-                # prefix). Reject it and suggest a safer match mode.
-                if norm_start > 0 and norm_file[norm_start - 1] != '\n':
-                    return (f"ERROR: Pattern not found in {path} (exact) — the "
-                            f"{norm_kind}-normalized match starts mid-line, which is "
-                            f"ambiguous. Try heuristic match_mode, or include the "
-                            f"full line in old_content.")
-                _sl = norm_file[:norm_start].count('\n')
-                norm_end = norm_start + len(norm_old)
-                # End-of-match guard: if the match ends mid-line in the normalized
-                # file, the line-snapping reconstruction would over-capture the
-                # line's suffix. Reject it. Skipped when norm_old ends with a
-                # newline — the match ends at a line boundary by definition.
-                if (not norm_old.endswith(('\n', '\r'))
-                        and norm_end < len(norm_file)
-                        and norm_file[norm_end] not in ('\n', '\r')):
-                    return (f"ERROR: Pattern not found in {path} (exact) — the "
-                            f"{norm_kind}-normalized match ends mid-line, which is "
-                            f"ambiguous. Try heuristic match_mode, or include the "
-                            f"full line in old_content.")
-                _el = (norm_file[:norm_end - 1].count('\n')
-                       if norm_old.endswith(('\n', '\r'))
-                       else norm_file[:norm_end].count('\n'))
-                _raw_lines = file_content.splitlines(keepends=True)
-                actual_old_content = ''.join(_raw_lines[_sl:_el + 1])
-                # If old_content has no trailing newline, the line-snapping
-                # reconstruction may include the file's trailing newline, which
-                # would cause the replacement to glue to the next line.
-                if not old_content.endswith(('\n', '\r')) and actual_old_content.endswith(('\n', '\r')):
-                    actual_old_content = actual_old_content.rstrip('\r\n')
-                match_start_pos = file_content.index(actual_old_content)
-                match_end_pos = match_start_pos + len(actual_old_content)
-                exact_start_line = _sl + 1
-                exact_end_line = _el + 1
+                # Normalized fallback tier (BUG_0186/BUG_0231); errors propagate
+                # verbatim. norm_kind's two set-sites and _TAB_W=4 live in the helper.
+                _fb = _exact_normalized_fallback(old_content, file_content, path)
+                if isinstance(_fb, str):
+                    return _fb
+                count = _fb['count']
+                actual_old_content = _fb['actual_old_content']
+                match_start_pos = _fb['match_start_pos']
+                match_end_pos = _fb['match_end_pos']
+                exact_start_line = _fb['exact_start_line']
+                exact_end_line = _fb['exact_end_line']
+                norm_kind = _fb['norm_kind']
+                _normalized_fallback = _fb['normalized_fallback']
             else:
                 # Raw match — existing position computation
                 match_start_pos = file_content.index(old_content)
@@ -2628,114 +2893,25 @@ class FileOpsMixin:
         elif match_mode in ('heuristic', 'heuristic_agnostic'):
             file_lines = file_content.splitlines(keepends=True)
 
-            # Map normalized (whitespace-stripped, non-blank) lines of the raw file
-            file_line_info = []
-            for idx, line in enumerate(file_lines):
-                norm = ''.join(line.split())
-                if norm:
-                    file_line_info.append((idx, norm))
-
-            old_line_info = []
-            for line in old_content.splitlines(keepends=True):
-                norm = ''.join(line.split())
-                if norm:
-                    old_line_info.append(norm)
+            file_line_info, old_line_info = _heur_index_lines(file_lines, old_content)
 
             if not old_line_info:
                 return "ERROR: The 'old_content' contains only whitespace. Heuristic match mode requires at least some non-whitespace content to match."
 
-            file_line_map = {}
-            for list_idx, (_orig_idx, norm) in enumerate(file_line_info):
-                if norm not in file_line_map:
-                    file_line_map[norm] = []
-                file_line_map[norm].append(list_idx)
-
-            candidates = set()
-            n_old_non_empty = len(old_line_info)
-            n_file_non_empty = len(file_line_info)
-
-            for old_idx, norm in enumerate(old_line_info):
-                if norm and norm in file_line_map:
-                    if len(file_line_map[norm]) <= 20:
-                        for list_idx in file_line_map[norm]:
-                            start_list_idx = list_idx - old_idx
-                            if 0 <= start_list_idx <= n_file_non_empty - n_old_non_empty:
-                                candidates.add(start_list_idx)
-
-            if len(candidates) > 100:
-                return f"ERROR: Heuristic match found {len(candidates)} candidates in {path} — add more unique context to narrow down"
-
-            norm_old_joined = ''.join(old_line_info)
-            threshold = DEFAULT_HEURISTIC_MATCH_THRESHOLD
-            matches = []
-
-            for start_list_idx in candidates:
-                best_ratio = 0.0
-                best_match_info = None
-
-                for size in range(max(1, n_old_non_empty - 2),
-                                  min(n_file_non_empty - start_list_idx + 1, n_old_non_empty + 3)):
-                    candidate_slice = file_line_info[start_list_idx:start_list_idx + size]
-                    candidate_norms = [item[1] for item in candidate_slice]
-                    norm_candidate_joined = ''.join(candidate_norms)
-
-                    ratio = difflib.SequenceMatcher(None, norm_old_joined, norm_candidate_joined).ratio()
-                    if ratio > best_ratio:
-                        best_ratio = ratio
-                        best_match_info = {
-                            'start_list_idx': start_list_idx,
-                            'end_list_idx': start_list_idx + size,
-                            'ratio': ratio
-                        }
-
-                if best_match_info and best_ratio >= threshold:
-                    matches.append(best_match_info)
-
-            if len(matches) == 0:
-                return f"ERROR: Heuristic match not found in {path} (threshold={threshold:.0%}) — add more context or try exact mode"
-            if len(matches) > 1:
-                return f"ERROR: Heuristic match found {len(matches)} times in {path} above threshold — add more unique context to narrow down"
+            matches = _heur_find_matches(file_line_info, old_line_info, path,
+                                         DEFAULT_HEURISTIC_MATCH_THRESHOLD)
+            if isinstance(matches, str):
+                return matches
 
             unique_match = matches[0]
             orig_start_idx = file_line_info[unique_match['start_list_idx']][0]
             orig_end_idx = file_line_info[unique_match['end_list_idx'] - 1][0]
 
-            # BUG_0168: If new_content's last non-blank line is a prefix of the next
-            # non-blank file line (ending at a word boundary), extend the span to absorb
-            # it. This prevents duplicate/residue lines when the replacement tail overlaps
-            # the following line (e.g. new_content ends with "from 129 columns." and the
-            # next file line is "from 129 columns. So micro 512 ...").
-            #
-            # Word-boundary guard: the prefix must end where the next line has a
-            # non-identifier character (space, punctuation), so that distinct names that
-            # merely share a prefix (e.g. "data_source_primary" vs
-            # "data_source_primary_extended_field") are NOT absorbed.
-            _pre_absorb_end = orig_end_idx  # Save for indent anchor (Phase 2 regression guard)
-            _new_lines = new_content.splitlines(keepends=True)
-            _last_new_line = next((l for l in reversed(_new_lines) if l.strip()), '')
-            if _last_new_line:
-                _last_stripped = _last_new_line.lstrip().rstrip('\r\n')
-                _next_list_idx = unique_match['end_list_idx']
-                if _next_list_idx < len(file_line_info) and len(_last_stripped) >= 5:
-                    _next_orig_idx = file_line_info[_next_list_idx][0]
-                    _next_stripped = file_lines[_next_orig_idx].lstrip()
-                    if _next_stripped.startswith(_last_stripped):
-                        _plen = len(_last_stripped)
-                        _next_body = _next_stripped.rstrip('\r\n')
-                        if _plen == len(_next_body):
-                            # Exact match (modulo line ending) → absorb
-                            orig_end_idx = _next_orig_idx
-                            absorbed_tail = True
-                        elif _plen < len(_next_body):
-                            # Proper prefix: require word boundary at the junction
-                            _junction_char = _next_stripped[_plen]
-                            if not (_junction_char.isalnum() or _junction_char == '_'):
-                                orig_end_idx = _next_orig_idx
-                                absorbed_tail = True
-                                # BUG_0260: the absorbed line continues past the
-                                # replacement tail; that suffix is dropped, so keep it for
-                                # the success message (visibility, not a behavior change).
-                                absorbed_suffix = _next_body[_plen:]
+            # BUG_0168: word-boundary tail absorption (BUG_0260 keeps the dropped
+            # suffix for the success message). _heur_absorb_tail returns the PRE-
+            # absorption end separately so Phase 2's indent anchor stays pre-absorb.
+            orig_end_idx, _pre_absorb_end, absorbed_tail, absorbed_suffix = _heur_absorb_tail(
+                new_content, file_lines, file_line_info, unique_match, orig_end_idx)
 
             # Store line range for response construction (1-based)
             exact_start_line = orig_start_idx + 1
@@ -2796,90 +2972,17 @@ class FileOpsMixin:
                                                              file_block_lines))
 
             if _sibling_append:
-                # Keep the matched block at its real file indent and append the trailing
-                # (sibling) lines exactly as the caller wrote them. If the matched block is the
-                # file's last line with no trailing newline, actual_old_content lacks one, so
-                # insert a separator to avoid gluing the sibling onto that line.
-                _ncl = new_content.splitlines(keepends=True)
-                _sep = '' if actual_old_content.endswith(('\n', '\r')) else '\n'
-                # BUG_0168: when absorbed_tail is True, the absorbed line is already in
-                # actual_old_content (retained at its original file position). Siblings
-                # are the lines between the matched block and the absorbed line; they
-                # are appended after the block. Exclude the absorbed line to avoid
-                # duplication. Find it by identity (last non-blank line) so a trailing
-                # blank line in new_content cannot re-introduce the duplicate.
-                _block_lines = len(file_block_lines)
-                if absorbed_tail:
-                    _absorbed_pos = len(_ncl) - 1
-                    while _absorbed_pos >= 0 and not _ncl[_absorbed_pos].strip():
-                        _absorbed_pos -= 1
-                    new_content = actual_old_content + _sep + ''.join(_ncl[_block_lines:_absorbed_pos])
-                else:
-                    new_content = actual_old_content + _sep + ''.join(_ncl[_block_lines:])
+                new_content = _heur_reanchor_sibling(
+                    new_content, actual_old_content, file_block_lines, absorbed_tail)
             else:
-                adjusted_lines = []
-                for line in new_content_lines:
-                    own_ws = line[:len(line) - len(line.lstrip())]
-                    base_width = _edit_get_indent_width(own_ws) + indent_offset
-                    body = line.lstrip()
-                    if not body:
-                        # Blank/whitespace-only line: lstrip() strips the newline too (it is
-                        # leading whitespace), which would drop the line. Recover it so a truly
-                        # empty line stays empty instead of being flattened away. The slice
-                        # keeps the original ending (\n or \r\n); 'or' covers lines with no ending.
-                        body = line[len(own_ws.rstrip(' \t')):] or '\n'
-                    adjusted_lines.append(_edit_render_indent(base_width, indent_char) + body)
-
-                new_content = ''.join(adjusted_lines)
-                # BUG_0186: preserve trailing lines when new_content is shorter than the
-                # matched region. If the replacement covers fewer non-blank lines than
-                # the matched block, shorten the deletion span so the uncovered trailing
-                # lines (e.g. a function's parameter list) survive the edit.
-                _n_new_nb = sum(1 for l in new_content.splitlines() if l.strip())
-                _n_old_nb = sum(1 for l in file_lines[orig_start_idx:orig_end_idx + 1] if l.strip())
-                if _n_new_nb < _n_old_nb:
-                    _trailing_start = orig_end_idx + 1  # default: no trailing lines
-                    _nb = 0
-                    for _i in range(orig_start_idx, orig_end_idx + 1):
-                        if file_lines[_i].strip():
-                            _nb += 1
-                            if _nb == _n_new_nb:
-                                _trailing_start = _i + 1
-                                break
-                    if _trailing_start <= orig_end_idx:
-                        # Deletion-aware guard: if every non-blank line in new_content
-                        # is already present in the full matched region, the edit is an
-                        # intentional deletion — don't resurrect the trailing lines.
-                        # Compare whitespace-normalized content (file_lines use keepends,
-                        # new_content.splitlines() does not).
-                        _norm = lambda s: ''.join(s.split())
-                        _matched_norm = {_norm(l) for l in file_lines[orig_start_idx:orig_end_idx + 1] if l.strip()}
-                        _new_nb = [l for l in new_content.splitlines() if l.strip()]
-                        if all(_norm(l) in _matched_norm for l in _new_nb):
-                            # Intentional deletion — leave the trailing lines to be
-                            # removed by the full-span replacement.
-                            pass
-                        else:
-                            # Ensure new_content ends with a newline so it doesn't glue
-                            # to the first preserved tail line.
-                            if new_content and not new_content.endswith(('\n', '\r')):
-                                _last_covered = file_lines[_trailing_start - 1]
-                                if _last_covered.endswith('\r\n'):
-                                    new_content += '\r\n'
-                                elif _last_covered.endswith('\n'):
-                                    new_content += '\n'
-                                elif _last_covered.endswith('\r'):
-                                    new_content += '\r'
-                            # Shorten the deletion span — the trailing lines survive
-                            # because they are excluded from actual_old_content.
-                            actual_old_content = ''.join(file_lines[orig_start_idx:_trailing_start])
-                            exact_end_line = _trailing_start
-                            # BUG_0260: if the absorbed line is inside the surviving tail,
-                            # the absorption was cancelled by this preservation path. Clear
-                            # the flag so the message does not claim a line was absorbed.
-                            if absorbed_tail and _trailing_start <= orig_end_idx:
-                                absorbed_tail = False
-                                absorbed_suffix = ''
+                new_content, actual_old_content, exact_end_line, absorbed_tail, absorbed_suffix = \
+                    _heur_reanchor_adjusted(
+                        new_content_lines, indent_offset, indent_char,
+                        file_lines, orig_start_idx, orig_end_idx,
+                        actual_old_content=actual_old_content,
+                        exact_end_line=exact_end_line,
+                        absorbed_tail=absorbed_tail,
+                        absorbed_suffix=absorbed_suffix)
 
             # Phase 3 — Validation: increment-based indentation anomaly detection
             indent_warnings = _edit_validate_indentation_consistency(new_content, path)
@@ -2891,14 +2994,7 @@ class FileOpsMixin:
 
             has_trailing_newline = last_matched_line.endswith('\n') or last_matched_line.endswith('\r')
             if has_trailing_newline:
-                if new_content and not (new_content.endswith('\n') or new_content.endswith('\r')):
-                    if last_matched_line.endswith('\r\n'):
-                        ending = '\r\n'
-                    elif last_matched_line.endswith('\n'):
-                        ending = '\n'
-                    else:
-                        ending = '\r'
-                    new_content = new_content + ending
+                new_content = _append_ending_from_ref(new_content, last_matched_line)
             start_pos = file_content.index(actual_old_content)
         else:
             return f"ERROR: Invalid match_mode '{match_mode}'."
