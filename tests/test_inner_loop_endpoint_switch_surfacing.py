@@ -191,12 +191,9 @@ class TestInnerLoopEndpointSwitchSurfacing:
 
     # ── never-break-the-loop posture ──
 
-    def test_surfacing_never_breaks_loop(self, monkeypatch):
+    def test_surfacing_never_breaks_loop(self, spy_tool_warning):
         """Even if queueing raises, the cursor advances and the handler returns cleanly."""
-        import agent_cascade.operation_manager.path_security as path_security_mod
-
-        monkeypatch.setattr(path_security_mod, '_queue_tool_warning',
-                            MagicMock(side_effect=RuntimeError('queue boom')))
+        spy_tool_warning.side_effect = RuntimeError('queue boom')
         router = MagicMock()
         _wire_rotating_chain(router, [
             {'model': 'm1', 'api_base': 'http://a'},
