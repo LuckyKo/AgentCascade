@@ -343,6 +343,7 @@ NON_LLM_KEYS: tuple[str, ...] = (
     'skill_score_nmin',
     'skill_fair_window_turns',
     'skill_max_evictions_per_pass',
+    'skill_rebalance_min_interval',
 
     # Endpoint-identifying keys (exclude to let agents use their own API Router config)
     'model',
