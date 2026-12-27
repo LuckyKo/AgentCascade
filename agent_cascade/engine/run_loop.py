@@ -16,7 +16,7 @@ from enum import Enum, auto
 from typing import Iterator, List, Optional, Tuple, Union
 
 from agent_cascade.agent_instance import AgentInstance, AgentState
-from agent_cascade.engine.helpers import SleepAction
+from agent_cascade.engine.helpers import SleepAction, _inner_loop_endpoint_head
 from agent_cascade.engine.telegram_stream import _tg_push_final
 from agent_cascade.exceptions import (AgentTerminatedError, CharacterRunDetected, ContextWindowExceeded,
                                       MaxTokenExceeded)
@@ -45,30 +45,8 @@ class _RunAction(Enum):
     BREAK_LOOP = auto()
 
 
-def _inner_loop_endpoint_head(router, agent_type: str, inst_name: str) -> Optional[str]:
-    """Label the head of the instance's current endpoint chain as ``model@api_base``.
-
-    Moves no cursor and commits no endpoint state (the router briefly takes its internal
-    lock and may update its own log-dedup set), so calling this BEFORE
-    ``advance_instance_endpoint`` yields the endpoint that just produced the loop, and
-    calling it AFTER yields the one now selected for the next retry. Returns None on any
-    failure (empty or unresolvable chain config, router without the method) so the caller
-    can fall back to generic notice text — a surfacing helper must never break an LLM retry.
-
-    BUG_0698 (BUG_0664-F2): generalization of compression's ``_compressor_endpoint_head``,
-    parametrized by ``agent_type`` because the inner loop advances the AGENT's own cursor
-    (resolved from ``instance.agent_class``), not a helper's state key.
-    """
-    try:
-        cfg = router.get_endpoint_chain(agent_type, instance_name=inst_name)[0]
-        return (
-            f"{cfg.get('model', 'unknown')}@"
-            f"{cfg.get('api_base') or cfg.get('model_server', 'unknown')}")
-    except Exception as _head_exc:  # noqa: BLE001 — notice-only helper, never raise
-        logger.debug(
-            f"[INNER_LOOP] endpoint-chain head unresolved for '{inst_name}': {_head_exc}")
-        return None
-
+# _inner_loop_endpoint_head lives in engine/helpers.py (hoisted BUG_0741 polish)
+# and is imported above, so both RunLoopMixin and LLMCallMixin share one copy.
 
 def _notify_inner_loop_endpoint_switch(pool, instance: 'AgentInstance',
                                        from_ep: Optional[str], to_ep: Optional[str],

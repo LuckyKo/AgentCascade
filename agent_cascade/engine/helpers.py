@@ -43,6 +43,33 @@ MAX_TEXT_LENGTH_FOR_REGEX = 1_000_000  # Threshold to skip expensive regex ops
 _SKILL_MSG_PREFIX = '## Loaded Skill: '
 
 
+def _inner_loop_endpoint_head(router, agent_type: str, inst_name: str) -> Optional[str]:
+    """Label the head of the instance's current endpoint chain as ``model@api_base``.
+
+    Moves no cursor and commits no endpoint state (the router briefly takes its internal
+    lock and may update its own log-dedup set), so calling this BEFORE
+    ``advance_instance_endpoint`` yields the endpoint that just produced the loop, and
+    calling it AFTER yields the one now selected for the next retry. Returns None on any
+    failure (empty or unresolvable chain config, router without the method) so the caller
+    can fall back to generic notice text — a surfacing helper must never break an LLM retry.
+
+    BUG_0698 (BUG_0664-F2): generalization of compression's ``_compressor_endpoint_head``,
+    parametrized by ``agent_type`` because the inner loop advances the AGENT's own cursor
+    (resolved from ``instance.agent_class``), not a helper's state key. Hoisted from
+    ``run_loop.py`` (BUG_0741 polish) so ``llm_call.py`` can reuse it without a
+    mixin-to-mixin import; ``run_loop`` re-imports it from here.
+    """
+    try:
+        cfg = router.get_endpoint_chain(agent_type, instance_name=inst_name)[0]
+        return (
+            f"{cfg.get('model', 'unknown')}@"
+            f"{cfg.get('api_base') or cfg.get('model_server', 'unknown')}")
+    except Exception as _head_exc:  # noqa: BLE001 — notice-only helper, never raise
+        logger.debug(
+            f"[INNER_LOOP] endpoint-chain head unresolved for '{inst_name}': {_head_exc}")
+        return None
+
+
 def rederive_loaded_skill_names(messages) -> List[str]:
     """Return the deduped, order-preserved names of skills already injected as USER messages.
 
