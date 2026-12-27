@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.20.0'
+DNA_VERSION: str = '1.21.0'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -1233,13 +1233,6 @@ TOOL_METADATA = {
                 'description':
                     'Skill names to load, "AUTO" (match from task/context), "NONE", or omit (same as '
                     '"NONE"). Pass a real JSON array, not a stringified one. Discover skills with scan_skills.'
-            },
-            'expect': {
-                'type':
-                    'string',
-                'description':
-                    'Optional agent class whose output contract validates the sub-agent\'s final response; '
-                    'one bounded re-prompt on failure. Omit for free text.'
             },
         },
         'required': ['instance_name', 'task'],

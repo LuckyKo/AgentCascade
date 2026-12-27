@@ -163,6 +163,11 @@ _KNOWN_DNA_PAIRS = {
     # (`[KV_CACHE_MISS]` rootCause buckets / wasted_tokens, JSONL waste_root_cause)
     # and prefix-stability triage (conv0_drift/tool_schema_drift first; history_growth expected).
     ('1.20.0', '418ef5fc58745bdf'): 'AFK_ADMIN_PROMPT tier 5: greppable cache-waste evidence + prefix-stability triage',
+    # 1.21.0: BUG_0738 — removed the `expect` parameter entry from the
+    # call_agent TOOL_METADATA schema (dormant contracts.py/tool_dispatcher
+    # runtime untouched). TOOL_METADATA (dict) is hash-invisible, so
+    # PROMPT_HASH is UNCHANGED from 1.20.0.
+    ('1.21.0', '418ef5fc58745bdf'): 'BUG_0738 call_agent: remove expect schema param (hash-invisible dict; hash unchanged)',
 }
 
 
