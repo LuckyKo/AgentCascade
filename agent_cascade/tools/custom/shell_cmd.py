@@ -397,6 +397,13 @@ class ShellCmd(BaseTool):
         return (mode == 'auto' and timeout is not None
                 and threshold is not None and threshold > 0 and timeout > threshold)
 
+    @staticmethod
+    def _control_command_guard(command: str) -> Optional[str]:
+        """Return the error if a control command is used without a tool_id, else None."""
+        if command in ShellMixin._CONTROL_COMMANDS or command.startswith(ShellMixin._CONTROL_HEARTBEAT_PREFIX):
+            return f"[shell_cmd] Control command '{command}' requires a tool_id. Launch a shell first, then use the returned tool_id."
+        return None
+
     def _resolve_auto_async_threshold(self) -> int:
         """Read the auto-async timeout threshold (seconds) from LIVE pool settings.
 
@@ -548,8 +555,9 @@ class ShellCmd(BaseTool):
         # ── Async mode: launch new background shell ────────────────
         if run_async:
             # Validate control commands aren't used without tool_id
-            if command in ShellMixin._CONTROL_COMMANDS or command.startswith(ShellMixin._CONTROL_HEARTBEAT_PREFIX):
-                return f"[shell_cmd] Control command '{command}' requires a tool_id. Launch a shell first, then use the returned tool_id."
+            err = self._control_command_guard(command)
+            if err:
+                return err
             return self._launch_async(
                 agent_name=agent_name,
                 command=command,
@@ -563,8 +571,9 @@ class ShellCmd(BaseTool):
         # ── Sync mode (default): blocking execution ────────────────
         # Mirror the async-branch guard: a control command without tool_id must not
         # fall through to real shell execution (e.g. `__kill` would run as a literal).
-        if command in ShellMixin._CONTROL_COMMANDS or command.startswith(ShellMixin._CONTROL_HEARTBEAT_PREFIX):
-            return f"[shell_cmd] Control command '{command}' requires a tool_id. Launch a shell first, then use the returned tool_id."
+        err = self._control_command_guard(command)
+        if err:
+            return err
         # Parallel-batch guard KV hints (plan kv-batch-guard-shellcmd §3.2.3): the dispatch loop
         # tells us whether this call is the FIRST / LAST guard-needing shell_cmd in the batch, so
         # the Security advisor can SKIP the save (non-first) and DEFER the restore (non-last) and
