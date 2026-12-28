@@ -273,7 +273,6 @@ class ShellCmd(BaseTool):
             'execution_mode': {
                 'type': ['string', 'null'],
                 'enum': ['auto', 'sync', 'async', 'safe', None],
-                'default': 'auto',
                 'description': TOOL_METADATA['shell_cmd']['parameters']['execution_mode']
             },
             'heartbeat_interval': {
