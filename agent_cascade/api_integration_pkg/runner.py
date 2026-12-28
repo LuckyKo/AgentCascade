@@ -241,7 +241,7 @@ def create_main_agent_instance(
         # BUG_0568: carry a bespoke root's caller-authored base into line-1 metadata so it
         # round-trips through SessionFile.from_metadata and re-stashes on restore. None for a
         # template-derived root (the logger default already holds the key).
-        log_inst = pool.get_logger(instance_name, 'orchestrator', base_metadata={
+        log_inst = pool.get_logger(instance_name, agent_class or 'orchestrator', base_metadata={
             'supervisor': 'User',
             'parent_instance': None,
             'bespoke_base_override': getattr(instance, '_bespoke_base_override', None),
