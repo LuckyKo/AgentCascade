@@ -172,3 +172,10 @@ config/agent-cascade-settings-*.json
 
 # Chatterbox-TTS-Server local config (dominated by runtime ui_state, not shared)
 /config.yaml
+
+# BUG_0737 Hypothesis volatile caches only — the configured examples DB
+# (.hypothesis/bug0737_transforms/) stays tracked as a regression guard.
+# (hypothesis 6.179 writes constants/ + tmp/ + unicode_data/; there is no caches/.)
+.hypothesis/constants/
+.hypothesis/tmp/
+.hypothesis/unicode_data/

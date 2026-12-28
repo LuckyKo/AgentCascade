@@ -17,6 +17,7 @@ eval_type_backport         # Type evaluation backport
 # ── Web Server (API) ────────────────────────────────────────
 fastapi                    # ASGI web framework for API server
 httpx==0.28.1              # Pinned: stream read-timeout behavior verified against this version (BUG_0026)
+hypothesis                 # property-based tests (tests/test_property_transforms.py, BUG_0737)
 
 # ── JSON Handling ───────────────────────────────────────────
 json5                      # Lenient JSON parsing
