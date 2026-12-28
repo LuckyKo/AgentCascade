@@ -153,6 +153,9 @@ tmp_ac_iso/
 # git filter-branch / filter-repo scratch dir (accidentally committed; do not track)
 .git-rewrite/
 
+# Repo-root scratch dir (local investigation repros, e.g. BUG_0746 stdin A/B — keep locally, do not track)
+_scratch/
+
 # Model cache (large local downloads)
 model_cache/
 
