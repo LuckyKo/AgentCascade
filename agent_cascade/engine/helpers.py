@@ -43,20 +43,17 @@ MAX_TEXT_LENGTH_FOR_REGEX = 1_000_000  # Threshold to skip expensive regex ops
 _SKILL_MSG_PREFIX = '## Loaded Skill: '
 
 
-def _preferred_endpoint_id_for(instance, pool=None) -> Optional[str]:
+def _preferred_endpoint_id_for(instance) -> Optional[str]:
     """Read-only preferred endpoint id from the last ``llm_router.decide`` call.
 
     Returns the ``instance._preferred_endpoint_id`` memo written at the decide site
     (``llm_call.py``) — the exact ``tier.endpoint_id`` passed to
     ``call_with_fallback``. Re-deriving it from settings + ``routed_tier`` would
     diverge in score-strong / vision / token-fit / disabled branches, so never
-    re-derive and never call ``decide`` here (it can arm sticky state). ``pool`` is
-    accepted for call-site symmetry but unused. None on any failure.
+    re-derive and never call ``decide`` here (it can arm sticky state). None when
+    the memo is unset.
     """
-    try:
-        return getattr(instance, '_preferred_endpoint_id', None) or None
-    except Exception:  # noqa: BLE001 — label-only resolver, never raise
-        return None
+    return getattr(instance, '_preferred_endpoint_id', None) or None
 
 
 def _endpoint_cfg_label(cfg: dict) -> str:

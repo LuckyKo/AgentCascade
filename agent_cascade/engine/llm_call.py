@@ -1328,7 +1328,7 @@ class LLMCallMixin:
             _router = getattr(self.pool, 'api_router', None)
             if _router is not None:  # router-less llm.chat path (test-only): no chain to fail over
                 _agent_type = getattr(instance, 'agent_class', '') or 'generalist'
-                _preferred_ep_id = _preferred_endpoint_id_for(instance, self.pool)
+                _preferred_ep_id = _preferred_endpoint_id_for(instance)
                 _from_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name, _preferred_ep_id)  # BEFORE rotation
                 try:
                     new_pos = _router.advance_instance_endpoint(inst_name)

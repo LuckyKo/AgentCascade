@@ -1662,7 +1662,7 @@ class RunLoopMixin:
         if isinstance(e, (MaxTokenExceeded, ContextWindowExceeded)) or _reason.startswith('character run'):
             _agent_type = getattr(instance, 'agent_class', '') or 'generalist'
             _router = self.pool.api_router
-            _preferred_ep_id = _preferred_endpoint_id_for(instance, self.pool)
+            _preferred_ep_id = _preferred_endpoint_id_for(instance)
             _from_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name, _preferred_ep_id)  # BEFORE rotation
             new_pos = _router.advance_instance_endpoint(inst_name)
             logger.warning(f"[INNER_LOOP] Endpoint cursor advanced for '{inst_name}' "
