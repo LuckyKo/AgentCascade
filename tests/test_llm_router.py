@@ -271,6 +271,40 @@ def test_E7_unknown_preferred_endpoint_chain_unchanged(router):
         router_mod.SANITY_PROBE_ENABLED = orig
 
 
+# ── BUG_0743: cursor > 0 (failover advance) suppresses the preferred prepend ─
+
+def test_E7_cursor_advance_suppresses_preferred_prepend(router):
+    """After advance_instance_endpoint, the rotated chain heads the retry instead
+    of the pinned preferred endpoint; cursor 0 still prepends."""
+    import agent_cascade.api_router_pkg.router as router_mod
+    orig = router_mod.SANITY_PROBE_ENABLED
+    router_mod.SANITY_PROBE_ENABLED = False
+    try:
+        _add_endpoint(router, 'pe', 'http://pe-api', model='pe-model', max_retries=0)
+        _add_endpoint(router, 'a', 'http://a-api', model='model-a', max_retries=0)
+        _add_endpoint(router, 'b', 'http://b-api', model='model-b', max_retries=0)
+        router.set_agent_priorities('coder', ['ep_a', 'ep_b'])
+        called = []
+
+        def call_fn(cfg, *a, **k):
+            called.append(cfg['api_base'])
+            return 'ok'
+
+        router.call_with_fallback('coder', call_fn, preferred_endpoint_id='ep_pe',
+                                  agent_instance_name='inst-0743')
+        assert called[0] == 'http://pe-api'  # cursor 0: prepend active
+
+        called.clear()
+        assert router.advance_instance_endpoint('inst-0743') == 1
+        router.call_with_fallback('coder', call_fn, preferred_endpoint_id='ep_pe',
+                                  agent_instance_name='inst-0743')
+        # Rotated chain (cursor 1 → head is ep_b) heads the retry, not the preferred.
+        assert called[0] == 'http://b-api'
+        assert called[0] != 'http://pe-api'
+    finally:
+        router_mod.SANITY_PROBE_ENABLED = orig
+
+
 # ── E8: tool-arg rejection catch site arms sticky (real dispatch), gated on flag ─
 
 def _dispatch_and_read_sticky(tiered_enabled: bool):
