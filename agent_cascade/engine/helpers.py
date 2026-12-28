@@ -43,7 +43,29 @@ MAX_TEXT_LENGTH_FOR_REGEX = 1_000_000  # Threshold to skip expensive regex ops
 _SKILL_MSG_PREFIX = '## Loaded Skill: '
 
 
-def _inner_loop_endpoint_head(router, agent_type: str, inst_name: str) -> Optional[str]:
+def _preferred_endpoint_id_for(instance, pool=None) -> Optional[str]:
+    """Read-only preferred endpoint id from the last ``llm_router.decide`` call.
+
+    Returns the ``instance._preferred_endpoint_id`` memo written at the decide site
+    (``llm_call.py``) — the exact ``tier.endpoint_id`` passed to
+    ``call_with_fallback``. Re-deriving it from settings + ``routed_tier`` would
+    diverge in score-strong / vision / token-fit / disabled branches, so never
+    re-derive and never call ``decide`` here (it can arm sticky state). ``pool`` is
+    accepted for call-site symmetry but unused. None on any failure.
+    """
+    try:
+        return getattr(instance, '_preferred_endpoint_id', None) or None
+    except Exception:  # noqa: BLE001 — label-only resolver, never raise
+        return None
+
+
+def _endpoint_cfg_label(cfg: dict) -> str:
+    return (f"{cfg.get('model', 'unknown')}@"
+            f"{cfg.get('api_base') or cfg.get('model_server', 'unknown')}")
+
+
+def _inner_loop_endpoint_head(router, agent_type: str, inst_name: str,
+                              preferred_endpoint_id: Optional[str] = None) -> Optional[str]:
     """Label the head of the instance's current endpoint chain as ``model@api_base``.
 
     Moves no cursor and commits no endpoint state (the router briefly takes its internal
@@ -58,12 +80,25 @@ def _inner_loop_endpoint_head(router, agent_type: str, inst_name: str) -> Option
     (resolved from ``instance.agent_class``), not a helper's state key. Hoisted from
     ``run_loop.py`` (BUG_0741 polish) so ``llm_call.py`` can reuse it without a
     mixin-to-mixin import; ``run_loop`` re-imports it from here.
+
+    BUG_0743 residual: when ``preferred_endpoint_id`` is set and the instance cursor is
+    0, ``call_with_fallback`` prepends that endpoint over the rotated chain, so the
+    preferred endpoint's ``model@api_base`` is the head actually used. Mirror the gate
+    in ``router.py``: cursor > 0 (prepend suppressed) or no preferred id → rotated
+    chain head as before (default-off byte-identical).
     """
     try:
-        cfg = router.get_endpoint_chain(agent_type, instance_name=inst_name)[0]
-        return (
-            f"{cfg.get('model', 'unknown')}@"
-            f"{cfg.get('api_base') or cfg.get('model_server', 'unknown')}")
+        if (preferred_endpoint_id and hasattr(router, '_lock')
+                and hasattr(router, '_instance_endpoint_position')):
+            with router._lock:
+                _cursor = router._instance_endpoint_position.get(inst_name, 0)
+            if _cursor <= 0:
+                _pe = router.get_endpoint(preferred_endpoint_id)
+                if _pe is not None:
+                    return _endpoint_cfg_label(_pe.to_llm_cfg())
+                # Unknown id → router.py falls back to the resolved chain unchanged.
+        return _endpoint_cfg_label(
+            router.get_endpoint_chain(agent_type, instance_name=inst_name)[0])
     except Exception as _head_exc:  # noqa: BLE001 — notice-only helper, never raise
         logger.debug(
             f"[INNER_LOOP] endpoint-chain head unresolved for '{inst_name}': {_head_exc}")

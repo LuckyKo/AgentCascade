@@ -304,6 +304,12 @@ class AgentInstance:
     # user retry); cleared by compression or lifecycle reuse. None = not sticky (decide
     # scores normally). Default None → feature inert until llm_router escalates it.
     routed_tier: Optional[str] = None
+    # BUG_0743 residual: the preferred endpoint id from the most recent
+    # llm_router.decide() call (written at the decide site in llm_call.py).
+    # Label-only memo so _inner_loop_endpoint_head can name the endpoint actually
+    # prepended without re-running decide (which can arm sticky state).
+    # Cleared alongside routed_tier at compression / lifecycle resets.
+    _preferred_endpoint_id: Optional[str] = None
     # Cost/token-budget Slice 2 runtime state: set by run_loop only when token_budget > 0.
     # Declared as fields so AgentInstance's __slots__ accepts them (slotted dataclass);
     # default OFF → turns-mode path is byte-identical when token_budget == 0.

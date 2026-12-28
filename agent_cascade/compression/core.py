@@ -1007,6 +1007,7 @@ def _consolidate_markers(
             # BUG_0503: compression clears the tiered-routing sticky flag — a consolidated
             # context is a fresh start, the session may return to the weak tier.
             target_inst.routed_tier = None
+            target_inst._preferred_endpoint_id = None  # BUG_0743 residual memo, with sticky
 
             if settings.LOG_CHAPTERS_ENABLED:
                 # BUG_0472 P2–P6: turn this consolidation into a chapter boundary — seal the

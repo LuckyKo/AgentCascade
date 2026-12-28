@@ -1046,6 +1046,7 @@ class AgentLifecycleManager:
             # Tiered routing (BUG_0503): a fresh/rotated child always starts unsticky —
             # the sticky flag is per-session and must never leak across dispatches.
             instance.routed_tier = None
+            instance._preferred_endpoint_id = None  # BUG_0743 residual memo, with sticky
 
             target_template = self.pool.get_template(agent_class)
             if not target_template or not getattr(target_template, 'llm', None):

@@ -20,6 +20,7 @@ Harness modeled on ``tests/compression/test_compression_llm_failure.py:280-414``
 lazily-imported ``_queue_tool_warning``; model cursor rotation with a mock router).
 """
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -102,6 +103,38 @@ class TestInnerLoopEndpointSwitchSurfacing:
         # Unlike the compressor switch, the health hint IS present (Endpoint Health shows this).
         assert ENDPOINT_FAILOVER_HEALTH_HINT in notice
         assert '(failovers this run: 1)' in notice
+
+    def test_preferred_memo_names_from_endpoint(self, spy_tool_warning):
+        """BUG_0743 residual wiring: the decide memo must reach _from_ep, so a
+        pinned preferred endpoint (cursor 0) is named, not the rotated head."""
+        router = MagicMock()
+        router._lock = threading.Lock()
+        router._instance_endpoint_position = {}
+        router.get_endpoint = MagicMock(return_value=SimpleNamespace(
+            to_llm_cfg=lambda: {'model': 'pe-model', 'api_base': 'http://pe'}))
+        _wire_rotating_chain(router, [
+            {'model': 'm1', 'api_base': 'http://a'},
+            {'model': 'm2', 'api_base': 'http://b'},
+        ])
+
+        # Wrap the chain-rotating advance so the real cursor dict also moves
+        # (the helper's cursor>0 gate), keeping _to on the rotated head.
+        _orig_advance = router.advance_instance_endpoint
+
+        def _advance(*a, **k):
+            router._instance_endpoint_position['test-agent'] = 1
+            return _orig_advance(*a, **k)
+
+        router.advance_instance_endpoint = MagicMock(side_effect=_advance)
+        engine = _make_engine(router)
+        instance = _make_instance(_preferred_endpoint_id='ep_pe')
+
+        engine._handle_inner_loop_detection(instance, MaxTokenExceeded('max'),
+                                            retry_count=0, loop_retry_count=0, _max_attempts=5)
+
+        notice = spy_tool_warning.call_args.args[2]
+        assert (f'{ENDPOINT_FAILOVER_FAILED_LABEL} pe-model@http://pe -> '
+                f'{ENDPOINT_FAILOVER_ACTIVE_LABEL} m2@http://b') in notice
 
     def test_character_run_carries_detection_reason(self, spy_tool_warning):
         """The detection reason is surfaced in the notice (self-documents the switch)."""

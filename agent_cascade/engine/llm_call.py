@@ -60,7 +60,8 @@ from agent_cascade.engine.compression_exec import (FALLBACK_COMPRESSION_MAX_ROUN
                                                    FALLBACK_COMPRESSION_MIN_SLICE_FRACTION)
 from agent_cascade.engine.helpers import (_get_active_functions_from_template,
                                           _inner_loop_endpoint_head,
-                                          _make_token_count_callback, _make_usage_callback)
+                                          _make_token_count_callback, _make_usage_callback,
+                                          _preferred_endpoint_id_for)
 
 # ── Loop-recovery fallback compression ───────────────────────────────────────
 #: Max compression fraction for the last-resort forced compression fired when the
@@ -1327,11 +1328,12 @@ class LLMCallMixin:
             _router = getattr(self.pool, 'api_router', None)
             if _router is not None:  # router-less llm.chat path (test-only): no chain to fail over
                 _agent_type = getattr(instance, 'agent_class', '') or 'generalist'
-                _from_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name)  # BEFORE rotation
+                _preferred_ep_id = _preferred_endpoint_id_for(instance, self.pool)
+                _from_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name, _preferred_ep_id)  # BEFORE rotation
                 try:
                     new_pos = _router.advance_instance_endpoint(inst_name)
                     _midstream_advanced = True
-                    _to_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name)  # AFTER rotation
+                    _to_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name, _preferred_ep_id)  # AFTER rotation
                     logger.warning(f"[MIDSTREAM_FAILOVER] {inst_name}: mid-stream error advanced endpoint cursor "
                                    f"to position {new_pos} ({_from_ep or 'unknown'} -> {_to_ep or 'unknown'}); "
                                    f"next attempt uses a different endpoint")
@@ -1906,6 +1908,9 @@ class LLMCallMixin:
             # (instance.routed_tier) is written by llm_router / escalation sites.
             from agent_cascade import llm_router
             tier = llm_router.decide(instance, messages, self.pool)
+            # BUG_0743 residual: memoize the actual decision for label-only
+            # _inner_loop_endpoint_head reads; never re-derive / re-run decide.
+            instance._preferred_endpoint_id = tier.endpoint_id
 
             # Dynamic endpoint selection based on agent's actual token
             # requirements

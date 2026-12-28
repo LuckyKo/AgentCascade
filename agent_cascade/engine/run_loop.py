@@ -16,7 +16,7 @@ from enum import Enum, auto
 from typing import Iterator, List, Optional, Tuple, Union
 
 from agent_cascade.agent_instance import AgentInstance, AgentState
-from agent_cascade.engine.helpers import SleepAction, _inner_loop_endpoint_head
+from agent_cascade.engine.helpers import SleepAction, _inner_loop_endpoint_head, _preferred_endpoint_id_for
 from agent_cascade.engine.telegram_stream import _tg_push_final
 from agent_cascade.exceptions import (AgentTerminatedError, CharacterRunDetected, ContextWindowExceeded,
                                       MaxTokenExceeded)
@@ -1662,12 +1662,13 @@ class RunLoopMixin:
         if isinstance(e, (MaxTokenExceeded, ContextWindowExceeded)) or _reason.startswith('character run'):
             _agent_type = getattr(instance, 'agent_class', '') or 'generalist'
             _router = self.pool.api_router
-            _from_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name)  # BEFORE rotation
+            _preferred_ep_id = _preferred_endpoint_id_for(instance, self.pool)
+            _from_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name, _preferred_ep_id)  # BEFORE rotation
             new_pos = _router.advance_instance_endpoint(inst_name)
             logger.warning(f"[INNER_LOOP] Endpoint cursor advanced for '{inst_name}' "
                            f"to position {new_pos} (detection: {_reason}). "
                            f"Next retry will use a different endpoint.")
-            _to_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name)  # AFTER rotation
+            _to_ep = _inner_loop_endpoint_head(_router, _agent_type, inst_name, _preferred_ep_id)  # AFTER rotation
             # Surface the switch to the agent (never raises; no router lock held here). Reuses
             # the telemetry reason (detection_reason or str(e)) so the notice is meaningful even
             # when e carries no detection_reason (e.g. a bare MaxTokenExceeded).

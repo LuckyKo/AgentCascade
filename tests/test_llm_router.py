@@ -36,12 +36,13 @@ def _pool(**overrides):
     return SimpleNamespace(settings=SimpleNamespace(**settings), api_router=None)
 
 
-def _instance(agent_class='Compressor', routed_tier=None, auto_effort_score=None):
+def _instance(agent_class='Compressor', routed_tier=None, auto_effort_score=None, **extra):
     return SimpleNamespace(
         agent_class=agent_class,
         routed_tier=routed_tier,
         auto_effort_score=auto_effort_score,
         effort_level_override=None,
+        **extra,
     )
 
 
@@ -304,6 +305,43 @@ def test_E7_cursor_advance_suppresses_preferred_prepend(router):
     finally:
         router_mod.SANITY_PROBE_ENABLED = orig
 
+
+def test_E7_inner_loop_head_names_preferred_at_cursor0_then_rotated(router):
+    """BUG_0743 residual observability: _inner_loop_endpoint_head must name the
+    preferred endpoint actually used at cursor 0, then the rotated head after
+    advance_instance_endpoint (prepend suppressed); no preferred id → unchanged."""
+    from agent_cascade.engine.helpers import _inner_loop_endpoint_head, _preferred_endpoint_id_for
+
+    _add_endpoint(router, 'pe', 'http://pe-api', model='pe-model', max_retries=0)
+    _add_endpoint(router, 'a', 'http://a-api', model='model-a', max_retries=0)
+    _add_endpoint(router, 'b', 'http://b-api', model='model-b', max_retries=0)
+    router.set_agent_priorities('coder', ['ep_a', 'ep_b'])
+
+    # Resolver reads the decide memo verbatim (exact tier.endpoint_id, incl. score-strong
+    # and endpoint_id=None branches); unset memo → None, never re-derived.
+    assert _preferred_endpoint_id_for(_instance(_preferred_endpoint_id='ep_pe')) == 'ep_pe'
+    assert _preferred_endpoint_id_for(_instance()) is None
+    assert _preferred_endpoint_id_for(_instance(_preferred_endpoint_id=None)) is None
+
+    # Default-off byte-identity: no preferred id → rotated chain head at cursor 0.
+    assert _inner_loop_endpoint_head(router, 'coder', 'inst-0743-res') == 'model-a@http://a-api'
+    # Unknown preferred id → router.py falls back to the resolved chain unchanged.
+    assert _inner_loop_endpoint_head(router, 'coder', 'inst-0743-res',
+                                     preferred_endpoint_id='ep_nope') == 'model-a@http://a-api'
+    # Pinned preferred endpoint at cursor 0 → preferred model@api_base, not rotated head.
+    assert _inner_loop_endpoint_head(router, 'coder', 'inst-0743-res',
+                                     preferred_endpoint_id='ep_pe') == 'pe-model@http://pe-api'
+    assert router.advance_instance_endpoint('inst-0743-res') == 1
+    # Cursor > 0 → prepend suppressed → rotated head (ep_b) for both forms.
+    assert _inner_loop_endpoint_head(router, 'coder', 'inst-0743-res',
+                                     preferred_endpoint_id='ep_pe') == 'model-b@http://b-api'
+    assert _inner_loop_endpoint_head(router, 'coder', 'inst-0743-res') == 'model-b@http://b-api'
+    # Never raise: unresolvable chain → None.
+    def _boom(*a, **k):
+        raise RuntimeError('chain boom')
+
+    assert _inner_loop_endpoint_head(
+        SimpleNamespace(get_endpoint_chain=_boom), 'coder', 'inst-0743-res') is None
 
 # ── E8: tool-arg rejection catch site arms sticky (real dispatch), gated on flag ─
 
