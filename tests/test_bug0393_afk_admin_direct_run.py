@@ -402,9 +402,9 @@ class _AfkPoolWithChild(_AfkPool):
 
 
 def test_afk_admin_run_success_saves_child_state(monkeypatch):
-    """Successful direct run -> save_instance_state called with the CHILD
-    instance (not the root), with the default set_label=True (which arms the
-    next-window restore)."""
+    """Successful direct run -> save_instance_state called with the root
+    (BUG_0742, before dispatch) then the CHILD, each with the default
+    set_label=True (which arms the next-window restore)."""
     pool = _AfkPoolWithChild()
     saved = []
 
@@ -421,7 +421,7 @@ def test_afk_admin_run_success_saves_child_state(monkeypatch):
 
     calls = _drive_dispatch(monkeypatch, pool)
 
-    assert saved == [(pool.child, True)], f'save witness: {saved!r}'
+    assert saved == [(pool._instance, True), (pool.child, True)], f'save witness: {saved!r}'
     text = _enqueue_text(calls[0][1])
     assert text.strip().startswith('Context: This is a message from AFK_Admin.')
 
@@ -457,7 +457,7 @@ def test_missing_child_instance_skips_save_without_breaking(monkeypatch):
     saved = []
 
     def fake_save(inst, set_label=True):
-        saved.append(inst)
+        saved.append((inst, set_label))
         return True
 
     def spy(*, engine, pool, **kwargs):
@@ -469,6 +469,140 @@ def test_missing_child_instance_skips_save_without_breaking(monkeypatch):
 
     calls = _drive_dispatch(monkeypatch, pool)
 
-    assert saved == []
+    # Child dismissed -> no child save; the BUG_0742 root save still fires.
+    assert saved == [(pool._instance, True)], f'save witness: {saved!r}'
     text = _enqueue_text(calls[0][1])
     assert 'Review open tickets' in text
+
+
+# ── BUG_0742: root KV save before child dispatch ─────────────────────────────
+# The root is idle/off-turn, so no sleep/wake idle save fires; without a
+# pre-dispatch save its _state_label stays None and the next turn reprocesses.
+
+def test_afk_admin_saves_root_state_before_child(monkeypatch):
+    """Root save fires with the ROOT instance, set_label=True, BEFORE
+    run_child_core (save-while-resident, before the child evicts the slot)."""
+    pool = _AfkPoolWithChild()
+    events = []
+
+    def fake_save(inst, set_label=True):
+        events.append(('save', inst, set_label))
+        return True
+
+    def spy(*, engine, pool, **kwargs):
+        pool._dispatch_fired = True
+        events.append(('dispatch',))
+        return 'Rebalance the fleet'
+
+    monkeypatch.setattr('agent_cascade.child_runner.run_child_core', spy)
+    monkeypatch.setattr('agent_cascade.state_ops.save_instance_state', fake_save)
+
+    calls = _drive_dispatch(monkeypatch, pool)
+
+    assert events == [('save', pool._instance, True),
+                      ('dispatch',),
+                      ('save', pool.child, True)], f'events: {events!r}'
+    text = _enqueue_text(calls[0][1])
+    assert text.strip().startswith('Context: This is a message from AFK_Admin.')
+    assert 'Rebalance the fleet' in text
+
+
+def test_raising_root_save_does_not_break_child_dispatch(monkeypatch):
+    """A raising root save must be swallowed by its OWN try/except: the child
+    still runs and the wrapped task (not the basic nudge) is posted."""
+    pool = _AfkPoolWithChild()
+    dispatched = []
+
+    def boom(inst, set_label=True):
+        if inst is pool._instance:
+            raise RuntimeError('root save transport dead')
+        return True
+
+    def spy(*, engine, pool, **kwargs):
+        pool._dispatch_fired = True
+        dispatched.append(True)
+        return 'Recover the stalled pipeline'
+
+    monkeypatch.setattr('agent_cascade.child_runner.run_child_core', spy)
+    monkeypatch.setattr('agent_cascade.state_ops.save_instance_state', boom)
+
+    calls = _drive_dispatch(monkeypatch, pool)
+
+    assert dispatched, 'run_child_core was not called after raising root save'
+    text = _enqueue_text(calls[0][1])
+    assert text.strip().startswith('Context: This is a message from AFK_Admin.')
+    assert 'Recover the stalled pipeline' in text
+    assert text.strip() != 'AFK basic nudge text'
+
+
+def test_missing_root_instance_skips_save_but_still_dispatches(monkeypatch):
+    """Root dismissed only during the save window -> no root save, but the
+    child still runs and the wrapped task posts.
+
+    Time-windowed get_instance (per-thread call count): the first thread to
+    ask is the tick thread (pre-dispatch gate, always real); in the dispatch
+    daemon thread the 1st root lookup is _afk_admin_build_prompt and the 2nd
+    is the root save, so only that 2nd lookup returns None. A permanently-None
+    pool._instance would fail the pre/post-run gates vacuously instead."""
+    pool = _AfkPoolWithChild()
+    root_name = pool._instance.instance_name
+    orig_get_instance = pool.get_instance
+    first_thread = []
+    per_thread_root_calls = {}
+
+    def windowed_get_instance(name):
+        if first_thread and threading.current_thread() is first_thread[0]:
+            return orig_get_instance(name)
+        if not first_thread:
+            first_thread.append(threading.current_thread())
+        if name == root_name:
+            ident = threading.get_ident()
+            per_thread_root_calls[ident] = per_thread_root_calls.get(ident, 0) + 1
+            if per_thread_root_calls[ident] == 2:
+                return None  # dismissed at the save site only
+        return orig_get_instance(name)
+
+    pool.get_instance = windowed_get_instance
+
+    saved = []
+    dispatched = []
+
+    def fake_save(inst, set_label=True):
+        saved.append((inst, set_label))
+        return True
+
+    def spy(*, engine, pool, **kwargs):
+        pool._dispatch_fired = True
+        dispatched.append(True)
+        return 'Review open tickets'
+
+    monkeypatch.setattr('agent_cascade.child_runner.run_child_core', spy)
+    monkeypatch.setattr('agent_cascade.state_ops.save_instance_state', fake_save)
+
+    calls = _drive_dispatch(monkeypatch, pool)
+
+    assert dispatched, 'run_child_core was not called'
+    assert saved == [(pool.child, True)], f'save witness: {saved!r}'
+    text = _enqueue_text(calls[0][1])
+    assert 'Review open tickets' in text
+
+
+def test_afk_admin_saves_exactly_once_per_instance(monkeypatch):
+    """Both present -> exactly one save per instance, root first then child."""
+    pool = _AfkPoolWithChild()
+    saved = []
+
+    def fake_save(inst, set_label=True):
+        saved.append((inst, set_label))
+        return True
+
+    def spy(*, engine, pool, **kwargs):
+        pool._dispatch_fired = True
+        return 'Rebalance the fleet'
+
+    monkeypatch.setattr('agent_cascade.child_runner.run_child_core', spy)
+    monkeypatch.setattr('agent_cascade.state_ops.save_instance_state', fake_save)
+
+    _drive_dispatch(monkeypatch, pool)
+
+    assert saved == [(pool._instance, True), (pool.child, True)], f'save witness: {saved!r}'

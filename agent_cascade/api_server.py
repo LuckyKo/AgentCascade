@@ -3303,6 +3303,18 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         Owns the _afk_admin_in_flight_ts lease (a self-expiring dispatch debounce) spanning
         the whole run. On any failure the deterministic basic-nudge text is posted instead.
         """
+        def _afk_admin_save_state(pool, name):
+            # Best-effort KV save (default set_label=True arms next-turn restore).
+            # Swallow-and-continue: a save failure must never alter the nudge path.
+            # Guarded by get_instance so a dismissed instance is never saved.
+            try:
+                from agent_cascade.state_ops import save_instance_state
+                inst = pool.get_instance(name)
+                if inst:
+                    save_instance_state(inst)
+            except Exception as e:
+                logger.warning('[AFK-ADMIN] state save failed for %s: %s', name, e)
+
         agent_pool._afk_admin_in_flight_ts = time.monotonic()
         enqueued = False
         try:
@@ -3318,6 +3330,14 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     from agent_cascade.engine.core import ExecutionEngine
                     from agent_cascade.child_runner import run_child_core
                     from agent_cascade.settings import AFK_ADMIN_INSTANCE_NAME
+
+                    # Save the root's KV while it is still resident, BEFORE the
+                    # child dispatch evicts it (root is idle/off-turn here, so no
+                    # sleep/wake idle save fires). Own try/except inside the
+                    # helper: a bare save raise here would hit the else-branch
+                    # except below and post the basic nudge without running
+                    # the child. No save on the afk_prompt-is-None path above.
+                    _afk_admin_save_state(agent_pool, instance_name)
 
                     engine = ExecutionEngine(agent_pool)  # R1: fresh engine per dispatch
                     engine._is_advisor_run = True          # R2: exempt from run-generation supersede
@@ -3337,14 +3357,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                     # dispatch bypasses it, and engine.run() saves nothing on normal
                     # exit). Best-effort: a save failure must never alter the nudge
                     # path below.
-                    try:
-                        from agent_cascade.state_ops import save_instance_state
-                        child_inst = agent_pool.get_instance(AFK_ADMIN_INSTANCE_NAME)
-                        if child_inst:
-                            save_instance_state(child_inst)
-                    except Exception as e:
-                        logger.warning('[AFK-ADMIN] child state save failed for %s: %s',
-                                       AFK_ADMIN_INSTANCE_NAME, e)
+                    _afk_admin_save_state(agent_pool, AFK_ADMIN_INSTANCE_NAME)
                     candidate = (result or '').strip()
                     if not candidate:
                         text = afk_idle_nudge_text(getattr(agent_pool, 'operation_manager', None))
