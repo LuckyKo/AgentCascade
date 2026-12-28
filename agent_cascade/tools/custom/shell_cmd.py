@@ -404,6 +404,33 @@ class ShellCmd(BaseTool):
             return f"[shell_cmd] Control command '{command}' requires a tool_id. Launch a shell first, then use the returned tool_id."
         return None
 
+    def _truncate_early_output(self, early_output, llm_cfg, agent_name, context_label) -> Optional[str]:
+        """Join early output, truncating via spillover when a base_dir is available.
+
+        Returns None when early_output is falsy; otherwise returns the joined
+        (possibly truncated) text — including an empty string, which callers
+        must distinguish from None via `is not None`.
+        """
+        if not early_output:
+            return None
+        output_text = '\n'.join(early_output)
+        try:
+            base_dir = self.agent_pool.operation_manager.base_dir if self.agent_pool and hasattr(
+                self.agent_pool, 'operation_manager') else None
+            if base_dir:
+                char_limit = llm_cfg.get('shell_char_limit', 2048) if isinstance(llm_cfg, dict) else 2048
+                output_text = truncate_with_spillover(
+                    output_text,
+                    char_limit,
+                    instance_name=agent_name,
+                    tool_name='shell_cmd',
+                    base_dir=base_dir,
+                    operation_mode='mid',
+                )
+        except Exception as e:
+            logger.debug(f"[shell_cmd] truncate_with_spillover failed in {context_label} for {agent_name}: {e}")
+        return output_text
+
     def _resolve_auto_async_threshold(self) -> int:
         """Read the auto-async timeout threshold (seconds) from LIVE pool settings.
 
@@ -1132,25 +1159,9 @@ class ShellCmd(BaseTool):
                       f"{strip_note}"
                       f"Completed in {elapsed:.1f} s ({status}).\n")
             # Append early output if available (truncate if large)
-            if early_output:
-                output_text = '\n'.join(early_output)
-                try:
-                    base_dir = self.agent_pool.operation_manager.base_dir if self.agent_pool and hasattr(
-                        self.agent_pool, 'operation_manager') else None
-                    if base_dir:
-                        char_limit = llm_cfg.get('shell_char_limit', 2048) if isinstance(llm_cfg, dict) else 2048
-                        output_text = truncate_with_spillover(
-                            output_text,
-                            char_limit,
-                            instance_name=agent_name,
-                            tool_name='shell_cmd',
-                            base_dir=base_dir,
-                            operation_mode='mid',
-                        )
-                except Exception as e:
-                    logger.debug(
-                        f"[shell_cmd] truncate_with_spillover failed in early completion for {agent_name}: {e}")
-                result += f"\nOutput:\n{output_text}"
+            truncated = self._truncate_early_output(early_output, llm_cfg, agent_name, 'early completion')
+            if truncated is not None:
+                result += f"\nOutput:\n{truncated}"
             return result
 
         # Case 2 & 3: Still running — return launched message, with early output appended if available
@@ -1179,24 +1190,9 @@ class ShellCmd(BaseTool):
             f"  - any other text → send as stdin input to the running command")
 
         # Append early output if available (Case 2, truncate if large)
-        if early_output:
-            output_text = '\n'.join(early_output)
-            try:
-                base_dir = self.agent_pool.operation_manager.base_dir if self.agent_pool and hasattr(
-                    self.agent_pool, 'operation_manager') else None
-                if base_dir:
-                    char_limit = llm_cfg.get('shell_char_limit', 2048) if isinstance(llm_cfg, dict) else 2048
-                    output_text = truncate_with_spillover(
-                        output_text,
-                        char_limit,
-                        instance_name=agent_name,
-                        tool_name='shell_cmd',
-                        base_dir=base_dir,
-                        operation_mode='mid',
-                    )
-            except Exception as e:
-                logger.debug(f"[shell_cmd] truncate_with_spillover failed in launched msg for {agent_name}: {e}")
-            launched_msg += f"\n\nInitial output:\n{output_text}"
+        truncated = self._truncate_early_output(early_output, llm_cfg, agent_name, 'launched msg')
+        if truncated is not None:
+            launched_msg += f"\n\nInitial output:\n{truncated}"
 
         return launched_msg
 
