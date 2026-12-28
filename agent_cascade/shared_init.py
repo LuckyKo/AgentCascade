@@ -398,7 +398,8 @@ def initialize_infrastructure(project_root: Path, llm_cfg):
     operation_mgr = create_operation_manager(workspace_dir)
     boot_timing.mark('operation_manager')
 
-    agents_path = str(project_root / 'agents')
+    from agent_cascade.settings import resolve_agents_dir
+    agents_path = str(resolve_agents_dir(fallback=project_root))  # C1: AGENT_CASCADE_AGENTS_DIR
     agent_pool = create_agent_pool(llm_cfg, agents_path, workspace_dir, operation_mgr)
     configure_and_start_pool(agent_pool, idle_timeout, system_agent_idle_timeout, idle_check_interval)
     boot_timing.mark('pool_start')

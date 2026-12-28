@@ -173,6 +173,30 @@ def register_standard_tools(agent, agent_pool, agent_name: str):
                 instance.agent_name = agent_name
             agent.function_map[name] = instance
 
+    # GGE bridge tool (Phase 4 tweak 3): only when a bridge is configured. Loaded from
+    # GGE_SCENE_TOOL_PATH (the GGE-side gge_ac/tools/gge_scene.py) so AC core stays
+    # GGE-agnostic; the @register_tool decorator registers it in TOOL_REGISTRY.
+    # Executing point: after the AVAILABLE_TOOLS loop above, not a declaration.
+    import os as _os
+    if _os.getenv('GGE_BRIDGE_URL'):
+        _scene_path = _os.getenv('GGE_SCENE_TOOL_PATH')
+        if _scene_path:
+            try:
+                import importlib.util as _ilu
+                _spec = _ilu.spec_from_file_location('gge_scene_tool', _scene_path)
+                _mod = _ilu.module_from_spec(_spec)
+                _spec.loader.exec_module(_mod)
+                from agent_cascade.tools.base import TOOL_REGISTRY
+                _cls = TOOL_REGISTRY.get('gge_scene') or getattr(_mod, 'GgeSceneTool', None)
+                if _cls is not None:
+                    agent.function_map['gge_scene'] = _cls()
+                else:
+                    logger.warning('gge_scene: no GgeSceneTool registered from %s', _scene_path)
+            except Exception as e:  # noqa: BLE001
+                logger.warning('gge_scene registration failed (%s): %s', _scene_path, e)
+        else:
+            logger.debug('GGE_BRIDGE_URL set but GGE_SCENE_TOOL_PATH unset — gge_scene skipped')
+
     # ── User approval system notice ──
     agent.system_message += user_approval_system_notice
 

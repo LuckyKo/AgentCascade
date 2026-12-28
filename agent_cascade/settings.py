@@ -608,6 +608,24 @@ def resolve_config_dir(fallback: 'str | Path | None' = None) -> Path:
     return Path(__file__).resolve().parent.parent / 'config'
 
 
+def resolve_agents_dir(fallback: 'str | Path | None' = None) -> Path:
+    """Resolve the agents (souls) directory. ``AGENT_CASCADE_AGENTS_DIR`` wins (C1);
+    unset -> ``<fallback>/agents`` or ``<project root>/agents`` (unchanged default)."""
+    env_val = os.getenv('AGENT_CASCADE_AGENTS_DIR')
+    if env_val:
+        return Path(env_val).expanduser()
+    if fallback is not None:
+        return Path(fallback) / 'agents'
+    return Path(__file__).resolve().parent.parent / 'agents'
+
+
+def resolve_shared_skills_dir() -> 'Path | None':
+    """Resolve ``AGENT_CASCADE_SHARED_SKILLS_DIR`` (C1). Returns None when unset so
+    SkillManager keeps its CWD-relative ``agents/global/*`` defaults byte-identically."""
+    env_val = os.getenv('AGENT_CASCADE_SHARED_SKILLS_DIR')
+    return Path(env_val).expanduser() if env_val else None
+
+
 def _resolve_default_workspace() -> str:
     """Resolve DEFAULT_WORKSPACE at import time.
 

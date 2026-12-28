@@ -648,14 +648,26 @@ def prepare_cli_agent_run(*, adapter: RuntimeAdapter = None, harness: str = None
     # (D) Inherited extra-paths read-only mounts, gated by cli_agent_paths_ro (default OFF).
     # Only real dirs are mounted; RO only — the external CLI is untrusted. `is True` so a
     # MagicMock settings does not spuriously enter the mount-building path.
+    # Scoped mode (AGENT_CASCADE_CLI_AGENT_SCOPED_ROOT=runs/<id>, set by GGE): RW mounts
+    # must live inside the scoped root (never AC root / parent runs/), and RO mounts are
+    # taken from extra_work_folders_ro unconditionally but must not be an ancestor of the
+    # scoped root (that would leak parent runs/). Unset -> behavior above, byte-identical.
     _extra_ro: list[dict] = []
-    if getattr(_settings, 'cli_agent_paths_ro', False) is True:
+    _scoped_root = os.getenv('AGENT_CASCADE_CLI_AGENT_SCOPED_ROOT')
+    if _scoped_root:
+        _scoped = os.path.realpath(_scoped_root)
+        for _rw in [workspace, *(extra_paths or [])]:
+            if os.path.realpath(_rw) != _scoped and not os.path.realpath(_rw).startswith(_scoped + os.sep):
+                raise ValueError(f'call_cli_agent RW path outside scoped root {_scoped}: {_rw}')
+    if getattr(_settings, 'cli_agent_paths_ro', False) is True or _scoped_root:
         from agent_cascade.tools.code_interpreter import EXTRA_RO_MOUNT_PREFIX, _normalize_path_for_docker
         _om = getattr(pool, 'operation_manager', None)
         _ro_roots = getattr(_om, 'extra_work_folders_ro', None)
         if isinstance(_ro_roots, (list, tuple)):
             for _i, _p in enumerate(sorted(str(x) for x in _ro_roots)):
                 _real = os.path.realpath(_p)
+                if _scoped_root and (_real == _scoped or _scoped.startswith(_real + os.sep) or _real == os.path.dirname(_scoped)):
+                    continue  # ancestor of runs/<id> (e.g. parent runs/ or AC root) — never RO-mount
                 if os.path.isdir(_real):
                     _extra_ro.append({'host': _normalize_path_for_docker(_real),
                                       'container': f'{EXTRA_RO_MOUNT_PREFIX}{_i}'})

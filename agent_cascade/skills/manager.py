@@ -426,6 +426,15 @@ class SkillManager:
         # Metrics infrastructure (batched activation tracking)
         self._metrics_file = Path(_os.getenv('AGENT_CASCADE_SKILLS_METRICS_FILE')
                                   or _DEFAULT_METRICS_FILE)
+        # C1: AGENT_CASCADE_SHARED_SKILLS_DIR redirects all write roots under one shared dir
+        # (<dir>/skills, <dir>/candidates, <dir>/pending-skills). Unset -> attributes stay
+        # unset and every getattr() fallback below keeps the agents/global/* defaults.
+        from agent_cascade.settings import resolve_shared_skills_dir
+        _shared = resolve_shared_skills_dir()
+        if _shared is not None:
+            self._production_skills_dir = _shared / 'skills'
+            self._candidates_dir = _shared / 'candidates'
+            self._pending_dir = _shared / 'pending-skills'
         self._metrics: Dict[str, Dict[str, Any]] = {}  # skill_name -> {total_loads, by_version}
         self._metrics_lock = threading.Lock()
         self._pending_flush_count = 0  # tracks buffered increments
@@ -3252,6 +3261,66 @@ class SkillManager:
             existing.discard(name)  # upgrade exclusion — mirror register's validate_skill path
         return validate_skill(skill_content, name, existing, validation_task, check_injection=True)
 
+    def _check_skill_firewall(self, skill_content: str):
+        """Story firewall (Phase 4 tweak 5). Mirrors GGE ``bridge.validator.check_skill_hygiene``.
+
+        Canon source, in order: instance ``_skill_canon_checker`` callable (tests/embedders),
+        then ``AGENT_CASCADE_SKILL_CANON_FILE`` (JSON), then ``AGENT_CASCADE_SKILL_CANON_JSON``
+        (inline JSON). Fail-open ONLY when no source is configured at all; a configured-but-
+        unreadable/invalid source fails closed. Every decision is logged.
+        Returns (allowed, errors).
+        """
+        import re as _re
+        checker = getattr(self, '_skill_canon_checker', None)
+        canon = None
+        source_name = 'none'
+        if callable(checker):
+            source_name = 'checker'
+        else:
+            canon_file = _os.getenv('AGENT_CASCADE_SKILL_CANON_FILE')
+            canon_json = _os.getenv('AGENT_CASCADE_SKILL_CANON_JSON')
+            if canon_file:
+                source_name = f'file:{canon_file}'
+                try:
+                    canon = _json.loads(Path(canon_file).read_text(encoding='utf-8'))
+                except Exception as e:  # noqa: BLE001
+                    logger.warning('[FIREWALL] canon file unreadable (%s) — failing closed: %s', canon_file, e)
+                    return False, [f'Story firewall: canon source unreadable: {canon_file}']
+            elif canon_json:
+                source_name = 'env:AGENT_CASCADE_SKILL_CANON_JSON'
+                try:
+                    canon = _json.loads(canon_json)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning('[FIREWALL] canon JSON invalid — failing closed: %s', e)
+                    return False, ['Story firewall: canon JSON invalid']
+            else:
+                logger.info('[FIREWALL] no canon source configured — fail-open (allowed)')
+                return True, []
+        if callable(checker):
+            try:
+                hits = list(checker(skill_content))
+            except Exception as e:  # noqa: BLE001 — a broken checker must fail closed, not open
+                logger.warning('[FIREWALL] canon checker raised — failing closed: %s', e)
+                return False, [f'Story firewall: canon checker error: {e}']
+        else:
+            if not isinstance(canon, dict):
+                logger.warning('[FIREWALL] canon not a JSON object — failing closed')
+                return False, ['Story firewall: canon is not a JSON object']
+            terms = []
+            for key in ('places', 'items', 'factions'):
+                for val in canon.get(key, []) or []:
+                    if isinstance(val, str) and len(val.strip()) >= 3:
+                        terms.append(val.strip())
+            for ch in canon.get('characters', []) or []:
+                if isinstance(ch, dict) and isinstance(ch.get('name'), str) and len(ch['name'].strip()) >= 3:
+                    terms.append(ch['name'].strip())
+            hits = [t for t in terms if _re.search(rf'\b{_re.escape(t)}\b', skill_content, flags=_re.IGNORECASE)]
+        if hits:
+            logger.info('[FIREWALL] rejected via %s: canon term(s) %s', source_name, hits)
+            return False, [f"Story firewall: canon term(s) in proposed skill: {', '.join(hits)}"]
+        logger.info('[FIREWALL] allowed via %s', source_name)
+        return True, []
+
     def register_skill_from_content(
         self,
         skill_content: str,
@@ -3274,6 +3343,12 @@ class SkillManager:
             Tuple of (success, error_messages).
         """
         logger.info('[SKILLS] Registering skill from content (source=%s)', source)
+
+        # Story firewall: before ANY disk write, so a canon-contaminated proposal
+        # never reaches pending/candidate/production stores.
+        _fw_ok, _fw_errors = self._check_skill_firewall(skill_content)
+        if not _fw_ok:
+            return False, _fw_errors
 
         skill_id = uuid.uuid4().hex
         # Overridable pending root (mirrors _candidates_dir / _production_skills_dir): tests point

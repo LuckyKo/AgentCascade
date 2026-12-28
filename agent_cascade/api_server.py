@@ -4611,9 +4611,10 @@ if __name__ == '__main__':
         raise SystemExit(1)
 
     try:
+        from agent_cascade.settings import resolve_agents_dir
         agent_pool = AgentPool(
             llm_cfg=initial_llm_cfg,
-            agents_dir=str(PROJECT_ROOT / 'agents'),
+            agents_dir=str(resolve_agents_dir(fallback=PROJECT_ROOT)),  # C1: AGENT_CASCADE_AGENTS_DIR
             workspace_dir=args.workspace,
             operation_manager=operation_mgr,
         )
