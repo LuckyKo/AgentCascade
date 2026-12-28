@@ -1347,6 +1347,29 @@ class AsyncShellTracker:
             AsyncShellTracker._kill_viewer_now(viewer)
 
     # ────────────────────────────────────────────────────────────────
+    @staticmethod
+    def _query_windows_processes_csv(ps_cmd: str) -> Optional[str]:
+        """Run a ``Get-CimInstance Win32_Process ... ConvertTo-Csv`` query; return stdout or ``None``.
+
+        Shared by the four Windows process-table queries below. Returns ``None``
+        on a non-zero exit (debug-logged) or empty output; exceptions propagate
+        to the caller, whose ``try``/``except`` owns its fallback and log line.
+        Callers keep their own CSV parsing (positional vs header-based) and
+        per-method filtering/sorting/ctime handling.
+        """
+        result = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd],
+                                capture_output=True,
+                                text=True,
+                                timeout=10)
+        if result.returncode != 0:
+            logger.debug(
+                f"[AsyncShell] PowerShell CIM query failed (rc={result.returncode}): "
+                f"{(getattr(result, 'stderr', '') or '').strip()}")
+            return None
+        if not result.stdout.strip():
+            return None
+        return result.stdout
+
     def _get_windows_descendant_pids(self, parent_pid: int,
                                      exclude_pids: Optional[Iterable[int]] = None) -> List[int]:
         """Get all descendant PIDs of a process on Windows using WMI via PowerShell.
@@ -1366,23 +1389,16 @@ class AsyncShellTracker:
         """
         try:
             # Query all processes with their PPIDs using PowerShell/CIM
-            ps_cmd = ('Get-CimInstance Win32_Process | '
-                      'Select-Object ProcessId, ParentProcessId | '
-                      'ConvertTo-Csv -NoTypeInformation')
-            result = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd],
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=10)
-            if result.returncode != 0:
-                logger.debug(
-                    f"[AsyncShell] PowerShell CIM query failed (rc={result.returncode}): {result.stderr.strip()}")
-                return []
-            if not result.stdout.strip():
+            stdout = self._query_windows_processes_csv(
+                'Get-CimInstance Win32_Process | '
+                'Select-Object ProcessId, ParentProcessId | '
+                'ConvertTo-Csv -NoTypeInformation')
+            if stdout is None:
                 return []
 
             # Build PPID -> [child_pids] mapping from output
             ppid_to_children: Dict[int, List[int]] = {}
-            reader = csv.reader(io.StringIO(result.stdout))
+            reader = csv.reader(io.StringIO(stdout))
             next(reader, None)  # Skip header row
             for row in reader:
                 if len(row) < 2:
@@ -1462,17 +1478,14 @@ class AsyncShellTracker:
         mocked-by-tests behavior must not shift.
         """
         try:
-            ps_cmd = ('Get-CimInstance Win32_Process | '
-                      'Select-Object ProcessId, ParentProcessId | '
-                      'ConvertTo-Csv -NoTypeInformation')
-            result = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd],
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=10)
-            if result.returncode != 0 or not result.stdout.strip():
+            stdout = self._query_windows_processes_csv(
+                'Get-CimInstance Win32_Process | '
+                'Select-Object ProcessId, ParentProcessId | '
+                'ConvertTo-Csv -NoTypeInformation')
+            if stdout is None:
                 return {}
             ppid_map: Dict[int, int] = {}
-            reader = csv.reader(io.StringIO(result.stdout))
+            reader = csv.reader(io.StringIO(stdout))
             next(reader, None)  # Skip header row
             for row in reader:
                 if len(row) < 2:
@@ -1586,14 +1599,13 @@ class AsyncShellTracker:
         if not ON_WINDOWS:
             return {}
         try:
-            ps_cmd = ('Get-CimInstance Win32_Process | '
-                      'Select-Object ProcessId, ParentProcessId, CreationDate, Name | '
-                      'ConvertTo-Csv -NoTypeInformation')
-            result = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd],
-                                    capture_output=True, text=True, timeout=10)
-            if result.returncode != 0 or not result.stdout.strip():
+            stdout = self._query_windows_processes_csv(
+                'Get-CimInstance Win32_Process | '
+                'Select-Object ProcessId, ParentProcessId, CreationDate, Name | '
+                'ConvertTo-Csv -NoTypeInformation')
+            if stdout is None:
                 return {}
-            ppid_to_children = self._parse_pid_csv_rows(result.stdout, require_parent=True)
+            ppid_to_children = self._parse_pid_csv_rows(stdout, require_parent=True)
             descendants: Dict[int, Tuple[str, str]] = {}
             visited = {parent_pid}
             to_visit = [parent_pid]
@@ -1626,15 +1638,14 @@ class AsyncShellTracker:
         try:
             # WQL has no literal IN (...) value list (BUG_0665): OR-join the equalities.
             filter_expr = ' OR '.join(f'ProcessId={p}' for p in pids)
-            ps_cmd = (f'Get-CimInstance Win32_Process -Filter "{filter_expr}" | '
-                      'Select-Object ProcessId, CreationDate, Name | ConvertTo-Csv -NoTypeInformation')
-            result = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd],
-                                    capture_output=True, text=True, timeout=10)
-            if result.returncode != 0 or not result.stdout.strip():
+            stdout = self._query_windows_processes_csv(
+                f'Get-CimInstance Win32_Process -Filter "{filter_expr}" | '
+                'Select-Object ProcessId, CreationDate, Name | ConvertTo-Csv -NoTypeInformation')
+            if stdout is None:
                 return {}
             # require_parent=False: the ProcessId IS the grouping key for this per-PID
             # snapshot (no closure walk needed here).
-            grouped = self._parse_pid_csv_rows(result.stdout, require_parent=False)
+            grouped = self._parse_pid_csv_rows(stdout, require_parent=False)
             return {pid: val for pid_vals in grouped.values() for pid, val in pid_vals}
         except Exception as e:
             logger.debug(f"[AsyncShell] Failed to get PID/ctime for {pids}: {e}")
