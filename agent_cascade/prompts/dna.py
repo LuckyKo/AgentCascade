@@ -935,9 +935,9 @@ TOOL_METADATA = {
             'path':
                 'Directory to search in, absolute or relative to the workspace root (default: ".").',
             'include':
-                'File glob pattern to include (e.g. "*.py", "*.md"). Default: "*".',
+                'File-name-only glob pattern to include (e.g. "*.py", "*.md"). Default: "*".',
             'exclude':
-                'File glob pattern to exclude (e.g. "*_test.py", "docs/*"). Default: "".',
+                'File-name-only glob pattern to exclude (e.g. "*_test.py", "*.md"). Default: "".',
             'ignore_vcs':
                 'When True (default), honor .gitignore/.ignore/.rgignore and skip VCS/build '
                 'directories. False searches everything, including gitignored files.',
