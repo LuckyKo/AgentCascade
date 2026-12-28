@@ -22,8 +22,8 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from agent_cascade.async_shell_pkg import constants
 # Bare-name timing constants (never patched by tests). KILL_WAIT_TIMEOUT is deliberately
 # NOT imported here — it is read via `constants.KILL_WAIT_TIMEOUT` so test patches take effect.
-from agent_cascade.async_shell_pkg.constants import LAUNCH_POLL_INTERVAL  # noqa: F401
-from agent_cascade.async_shell_pkg.constants import (DRAIN_THREAD_FLUSH_DELAY, PROCESS_KILL_SETTLE_DELAY,
+from agent_cascade.async_shell_pkg.constants import (DRAIN_THREAD_FLUSH_DELAY, LAUNCH_POLL_INTERVAL,
+                                                     PROCESS_KILL_SETTLE_DELAY,
                                                      SPAWN_PUBLISH_TIMEOUT, VIEWER_EXIT_WAIT_TIMEOUT)
 from agent_cascade.async_shell_pkg.task import AsyncShellTask, _elapsed_for_task
 from agent_cascade.async_shell_pkg.windows import ON_WINDOWS, _send_windows_ctrl_c
@@ -776,7 +776,6 @@ class AsyncShellTracker:
             # Add -NoProfile to PowerShell commands to suppress profile.ps1 loading errors.
             if original_command.strip().lower().startswith('powershell'):
                 # Insert -NoProfile after powershell executable name (handles paths like C:\...\powershell.exe)
-                import re
                 command = re.sub(
                     r'^(powershell(?:\.exe)?\s+)(?!.*-NoProfile)',
                     r'\1-NoProfile ',
@@ -888,7 +887,7 @@ class AsyncShellTracker:
                     with task._lock:
                         task.tracked_pids.update(captured)
             except Exception as e:
-                logger.debug(f"[AsyncShell] Early PID capture failed for {agent_name} "
+                logger.warning(f"[AsyncShell] Early PID capture failed for {agent_name} "
                              f"tool_id={tool_id}: {e}")
 
         logger.debug(f"[AsyncShell] Launched tool_id={tool_id} for {agent_name}, "
@@ -947,8 +946,6 @@ class AsyncShellTracker:
         with task._lock:
             task._drain_t_out = t_out
             task._drain_t_err = t_err
-            task._stdout_lock = stdout_lock
-            task._stderr_lock = stderr_lock
 
         return task
 
@@ -2180,7 +2177,7 @@ class AsyncShellTracker:
             try:
                 self._pool.enqueue_message(agent_name, text)
             except Exception as e:
-                logger.debug(f"[AsyncShell] Enqueue failed for {agent_name}: {e}")
+                logger.warning(f"[AsyncShell] Enqueue failed for {agent_name}: {e}")
 
     # ────────────────────────────────────────────────────────────────
     def send_input(self, agent_name: str, tool_id: int, input_text: str) -> Optional[str]:

@@ -106,12 +106,15 @@ def drain_pipe_lines(pipe, target_list: list, lock: threading.Lock) -> None:
     fires until the process exits.
 
     Used by the async shell tracker where output is consumed line-by-line for heartbeat
-    tracking. The lock ensures thread-safe access when the polling loop reads concurrently.
+    tracking. Discipline: drain threads append to target_list under the per-pipe lock
+    (protecting only the drain-thread side); readers snapshot the list (e.g.
+    ``list(target_list)``) under ``task._lock``, relying on GIL-atomic ``list.append``
+    for the append itself — the per-pipe lock is not consulted by readers.
 
     Args:
         pipe: TextIO pipe (stdout or stderr) to read from.
         target_list: List to extend with drained lines.
-        lock: Threading lock for synchronized list access.
+        lock: Per-pipe lock guarding drain-thread appends only.
     """
     try:
         while True:

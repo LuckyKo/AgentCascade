@@ -246,8 +246,6 @@ class CliAgentTracker(AsyncShellTracker):
         with task._lock:
             task._drain_t_out = t_out
             task._drain_t_err = t_err
-            task._stdout_lock = stdout_lock
-            task._stderr_lock = stderr_lock
 
         return task
 
