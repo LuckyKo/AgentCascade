@@ -80,6 +80,8 @@ logs/
 config/api_endpoints.json
 config/api_endpoints.json.bak
 config/api_endpoints.zip
+# Per-instance endpoint configs written by AC at runtime (e.g. GGE runs)
+config/api_endpoints_*.json
 config/secrets.json
 
 # Investigation probe configs (local scratch, e.g. BUG_0310 endpoint probes — not shared)
