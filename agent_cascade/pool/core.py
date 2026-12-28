@@ -172,12 +172,9 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         else:
             from agent_cascade.api_router import APIRouter
 
-            # API config lives in the project root config/ dir, not workspace.
-            # This file lives in pool/ (one level deeper than the original
-            # agent_pool.py), so it needs an extra .parent to reach project root.
-            project_root = Path(__file__).resolve().parent.parent.parent
-            config_dir = str(project_root / 'config')
-            self.api_router = APIRouter(default_llm_cfg=llm_cfg, config_dir=config_dir)
+            # config_dir=None defers to APIRouter's settings.resolve_config_dir():
+            # honors AGENT_CASCADE_CONFIG_DIR, else the project-root config/ dir.
+            self.api_router = APIRouter(default_llm_cfg=llm_cfg, config_dir=None)
             # Back-reference so api_router can check terminated_instances during retries
             self.api_router._pool = self
         boot_timing.mark('api_router')
