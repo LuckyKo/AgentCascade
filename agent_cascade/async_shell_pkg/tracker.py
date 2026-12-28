@@ -807,6 +807,13 @@ class AsyncShellTracker:
 
         def _do_spawn():
             try:
+                # BUG_0746: these three pipes become the command process's stdio. When the
+                # command itself spawns a child (e.g. a pytest E2E suite launching a python
+                # grandchild), that grandchild can deterministically stall before executing
+                # any bytecode — root cause not diagnosed (needs handle-level trace). The
+                # verified workaround is to run such suites with execution_mode=sync, which
+                # uses ShellMixin's sync Popen (operation_manager/shell.py) — note it passes
+                # no stdin=PIPE, the only spawn-arg difference from this path.
                 p = subprocess.Popen(
                     command,
                     cwd=str(cwd) if cwd else None,
