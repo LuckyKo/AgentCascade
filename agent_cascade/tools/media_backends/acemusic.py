@@ -206,11 +206,11 @@ class AcemusicBackend(MediaBackend):
         # ── Merge values: config block < explicit overrides (presence-gated). ──
         merged: dict = {}
         for key in _FLAG_KEYS:
-            if key in block:
+            if key in block and block[key] not in ('', None):
                 merged[key] = block[key]
         if isinstance(req.overrides, dict):
             for key in _FLAG_KEYS:
-                if key in req.overrides:
+                if key in req.overrides and req.overrides[key] not in ('', None):
                     merged[key] = req.overrides[key]
 
         # ── Format: block < overrides, backend default mp3. The CLI's own
