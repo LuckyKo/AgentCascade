@@ -132,6 +132,13 @@ def commit_state(repo, dna, registry, e2e, extra_files=None):
     return _git(repo, 'rev-parse', 'HEAD').stdout.decode('utf-8').strip()
 
 
+def write_worktree(repo, dna):
+    """Write dna.py UNCOMMITTED (the WORKTREE rev2 source); no git add/commit."""
+    path = repo / Path(*DNA_REL.split('/'))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(dna, encoding='utf-8')
+
+
 def run_helper(*extra, rev1, rev2, repo):
     argv = [sys.executable, str(SCRIPT), rev1, rev2, '--repo', str(repo), *extra]
     return subprocess.run(
@@ -363,6 +370,72 @@ def test_top_level_pin_also_works(repo):
     )
     proc = run_helper(rev1=rev1, rev2=rev1, repo=repo)
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+# ── case 7: WORKTREE sentinel for rev2 (BUG_0748, WISH_0023) ──────────────
+
+def test_worktree_hash_invisible_edit_exit_0(repo):
+    """Uncommitted TOOL_METADATA (dict) edit: hash intact, exit 0.
+
+    Non-vacuity: TOOL_METADATA appears only in the uncommitted file, so
+    JSON ``symbols.added`` proves the worktree source was read (a committed
+    REV2 would not contain it). Old code would ``git show WORKTREE:...``
+    and exit 2.
+    """
+    dna1 = dna_source()
+    v1, h1 = native_meta(dna1)
+    rev1 = commit_state(repo, dna1, registry_source({(v1, h1): 'v1'}), e2e_source())
+    write_worktree(repo, dna1 + "\nTOOL_METADATA = {'alpha': 'hash-invisible text'}\n")
+    proc = run_helper('--json', rev1=rev1, rev2='WORKTREE', repo=repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data['rev2']['rev'] == 'WORKTREE'
+    assert data['rev1']['recomputed_hash'] == data['rev2']['recomputed_hash'] == h1
+    assert data['reconciliation']['hash_delta'] is False
+    assert data['symbols']['added'] == ['TOOL_METADATA']
+    assert data['verdict'] == 'PIN_HASH_INTACT'
+
+
+def test_worktree_hash_visible_edit_exit_1(repo):
+    """Uncommitted prompt-string edit: hash drifts, exit 1 (BUMP REQUIRED).
+
+    Non-vacuity/red-on-old-code: old code ran ``git show WORKTREE:...``,
+    which fails (unknown revision) -> exit 2, not 1; and the JSON hash
+    assertions below would fail against the committed source alone.
+    """
+    dna1 = dna_source()
+    v1, h1 = native_meta(dna1)
+    rev1 = commit_state(repo, dna1, registry_source({(v1, h1): 'v1'}), e2e_source())
+    dna_dirty = dna_source(compression_body='Body NEW uncommitted wording')
+    v2, h2 = native_meta(dna_dirty)
+    assert v2 == v1 and h2 != h1  # hash moves, version does not
+    write_worktree(repo, dna_dirty)
+    proc = run_helper('--json', rev1=rev1, rev2='WORKTREE', repo=repo)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data['rev2']['recomputed_hash'] == h2 != h1
+    assert data['reconciliation']['hash_delta'] is True
+    assert 'BUMP REQUIRED: PROMPT_HASH changed but DNA_VERSION did not' in data['problems']
+    assert data['verdict'] == 'BUMP_REQUIRED'
+
+
+def test_worktree_rev1_exit_2(repo):
+    dna1 = dna_source()
+    v1, h1 = native_meta(dna1)
+    rev1 = commit_state(repo, dna1, registry_source({(v1, h1): 'v1'}), e2e_source())
+    proc = run_helper(rev1='WORKTREE', rev2=rev1, repo=repo)
+    assert proc.returncode == 2
+    assert 'WORKTREE' in proc.stderr
+
+
+def test_worktree_missing_file_exit_2(repo):
+    dna1 = dna_source()
+    v1, h1 = native_meta(dna1)
+    rev1 = commit_state(repo, dna1, registry_source({(v1, h1): 'v1'}), e2e_source())
+    (repo / Path(*DNA_REL.split('/'))).unlink()  # committed, but absent on disk
+    proc = run_helper(rev1=rev1, rev2='WORKTREE', repo=repo)
+    assert proc.returncode == 2
+    assert 'worktree' in proc.stderr.lower() and DNA_REL in proc.stderr
 
 
 # ── live smoke: real BUG_0713 pair (skipif when pair absent) ──────────────

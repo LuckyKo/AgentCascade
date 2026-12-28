@@ -13,7 +13,9 @@ Read-only, stdlib-only helper that execs two git revisions of
 
 Every source is read via ``git show REV:PATH`` — never the mutable working
 tree — so results are reproducible from committed blobs (mid-edit trees and
-pre-amend drafts are not). The two test files are AST-parsed, never imported
+pre-amend drafts are not), with one exception: the exact, case-sensitive
+``WORKTREE`` sentinel for REV2 (see below), which reads the on-disk file.
+The two test files are AST-parsed, never imported
 (``test_dna_version_bump.py`` imports the LIVE dna module).
 
 Exit codes
@@ -30,13 +32,26 @@ Exit codes
 Usage
 -----
     python scripts/compare_prompt_constants.py REV1 REV2 [options]
+    python scripts/compare_prompt_constants.py HEAD WORKTREE [options]
+
+``REV2`` may be the exact, case-sensitive sentinel ``WORKTREE``: REV2 is
+then the on-disk ``agent_cascade/prompts/dna.py`` under the repo root
+(uncommitted / dirty state included), not a git blob — the only way to ask
+"does my pending edit change PROMPT_HASH?" before committing. REV1 must
+still be a git revision; ``REV1=WORKTREE`` is an error (exit 2). The
+hash recompute vs native check and all other verdict rules apply to the
+worktree source exactly as to a committed revision. A missing/unreadable
+worktree file is an error (exit 2).
 
 On Windows cmd.exe note ``^`` is the escape char, so write ``REV~1`` (not
 ``REV^:``) for a parent revision; the helper itself passes argv lists to
 subprocess (no shell) and is unaffected.
 
 Trust assumption: the exec'd blob comes from the repository's own history
-(``git show``), i.e. trusted repo content, not arbitrary input.
+(``git show``), i.e. trusted repo content, not arbitrary input. The
+``WORKTREE`` exception is local, uncommitted content from the user's own
+working tree — trusted only in that sense, and never reproducible from
+committed history.
 """
 
 from __future__ import annotations
@@ -89,9 +104,24 @@ def repo_root(start=None):
     return run_git(['git', 'rev-parse', '--show-toplevel'], start or os.getcwd()).strip()
 
 
+WORKTREE_SENTINEL = 'WORKTREE'  # exact, case-sensitive; REV2 only
+
+
 def git_show(rev, path, repo):
     """Committed blob for ``rev:path`` — never the working tree."""
     return run_git(['git', 'show', f"{rev}:{path}"], repo)
+
+
+def worktree_source(path, repo):
+    """On-disk (uncommitted) file for the WORKTREE sentinel — REV2 only."""
+    full = os.path.join(repo, *path.split('/'))
+    try:
+        with open(full, encoding='utf-8') as fh:
+            return fh.read()
+    except OSError as exc:
+        raise HelperError(
+            f"worktree source {path} missing/unreadable in {repo}: {exc}"
+        ) from exc
 
 
 def load_namespace(src, rev, label):
@@ -448,8 +478,17 @@ def compare(args):
     rev1 = args.rev1.strip()
     rev2 = args.rev2.strip()
 
+    if rev1 == WORKTREE_SENTINEL:
+        raise HelperError(
+            "rev1='WORKTREE' is not a git revision; "
+            'WORKTREE is only valid as rev2'
+        )
     src1 = git_show(rev1, args.dna_path, repo)
-    src2 = git_show(rev2, args.dna_path, repo)
+    src2 = (
+        worktree_source(args.dna_path, repo)
+        if rev2 == WORKTREE_SENTINEL
+        else git_show(rev2, args.dna_path, repo)
+    )
     ns1 = load_namespace(src1, rev1, 'rev1')
     ns2 = load_namespace(src2, rev2, 'rev2')
 
@@ -538,11 +577,12 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog='compare_prompt_constants.py',
         description='Compare prompt constants between two revisions of dna.py '
-                    "(read-only; all sources via 'git show REV:PATH'). "
+                    "(read-only; sources via 'git show REV:PATH', except rev2=WORKTREE "
+                    'reads the on-disk file). '
                     'Windows cmd.exe users: use REV~1 notation (caret is the shell escape).',
     )
-    parser.add_argument('rev1', help='base revision (sha/tag)')
-    parser.add_argument('rev2', help='target revision (sha/tag)')
+    parser.add_argument('rev1', help='base revision (sha/tag; WORKTREE not allowed)')
+    parser.add_argument('rev2', help="target revision (sha/tag) or the exact sentinel 'WORKTREE' for the on-disk file")
     parser.add_argument('--repo', default=None,
                         help='repo root (default: git rev-parse --show-toplevel of cwd)')
     parser.add_argument('--dna-path', default=DEFAULT_DNA_PATH,
