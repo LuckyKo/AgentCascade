@@ -23,8 +23,8 @@ from agent_cascade.async_shell_pkg import constants
 # Bare-name timing constants (never patched by tests). KILL_WAIT_TIMEOUT is deliberately
 # NOT imported here — it is read via `constants.KILL_WAIT_TIMEOUT` so test patches take effect.
 from agent_cascade.async_shell_pkg.constants import (DRAIN_THREAD_FLUSH_DELAY, LAUNCH_POLL_INTERVAL,
-                                                     PROCESS_KILL_SETTLE_DELAY,
-                                                     SPAWN_PUBLISH_TIMEOUT, VIEWER_EXIT_WAIT_TIMEOUT)
+                                                     PROCESS_KILL_SETTLE_DELAY, SPAWN_PUBLISH_TIMEOUT,
+                                                     SPAWN_THREAD_JOIN_TIMEOUT, VIEWER_EXIT_WAIT_TIMEOUT)
 from agent_cascade.async_shell_pkg.task import AsyncShellTask, _elapsed_for_task
 from agent_cascade.async_shell_pkg.windows import ON_WINDOWS, _send_windows_ctrl_c
 from agent_cascade.log import logger
@@ -770,10 +770,9 @@ class AsyncShellTracker:
         env = build_shell_env()
 
         if ON_WINDOWS:
-            # Use shared UTF-8 config with console window popup for async shells
-            command, creationflags = configure_windows_utf8(command, create_new_console=task.console_window)
-
             # Add -NoProfile to PowerShell commands to suppress profile.ps1 loading errors.
+            # Transform from original_command first, then apply UTF-8 config once to the
+            # final command (the earlier configure result was discarded for PowerShell).
             if original_command.strip().lower().startswith('powershell'):
                 # Insert -NoProfile after powershell executable name (handles paths like C:\...\powershell.exe)
                 command = re.sub(
@@ -783,8 +782,8 @@ class AsyncShellTracker:
                     count=1,
                     flags=re.IGNORECASE,
                 )
-                # Re-apply UTF-8 config since we modified the command
-                command, creationflags = configure_windows_utf8(command, create_new_console=task.console_window)
+            # Use shared UTF-8 config with console window popup for async shells
+            command, creationflags = configure_windows_utf8(command, create_new_console=task.console_window)
 
         # ── Publish a placeholder IMMEDIATELY, Popen happens off-thread ──
         # subprocess.Popen with pipes can block for several seconds on this
@@ -959,7 +958,7 @@ class AsyncShellTracker:
         Each caller keeps its own branch-specific follow-up (abandon-log +
         ``RuntimeError`` on timeout; re-raise of the recorded error on failure).
         """
-        spawn_thread.join(timeout=5)
+        spawn_thread.join(timeout=SPAWN_THREAD_JOIN_TIMEOUT)
         orphan_proc = spawn_result.get('proc')
         if orphan_proc is not None:
             try:
@@ -969,8 +968,7 @@ class AsyncShellTracker:
                                f"for {agent_name} tool_id={tool_id}: {kill_err}")
 
     # ────────────────────────────────────────────────────────────────
-    def _poll_loop(self, agent_name: str, tool_id: int, proc: subprocess.Popen, task: 'AsyncShellTask',
-                   t_out: threading.Thread, t_err: threading.Thread) -> bool:
+    def _poll_loop(self, agent_name: str, tool_id: int, proc: subprocess.Popen, task: 'AsyncShellTask') -> bool:
         """Main heartbeat/timeout polling loop.
 
         Args:
@@ -978,8 +976,6 @@ class AsyncShellTracker:
             tool_id: Task identifier.
             proc: Popen handle for the running subprocess.
             task: AsyncShellTask being tracked.
-            t_out: Stdout drain thread.
-            t_err: Stderr drain thread.
 
         Returns:
             True if the process timed out, False otherwise.
@@ -1149,7 +1145,7 @@ class AsyncShellTracker:
                 t_out, t_err = task._drain_t_out, task._drain_t_err
 
             # ── Poll loop: start immediately to detect fast completions ───
-            timed_out = self._poll_loop(agent_name, tool_id, proc, task, t_out, t_err)
+            timed_out = self._poll_loop(agent_name, tool_id, proc, task)
 
             # If killed externally or timed out, kill process tree (main + viewer).
             # For normal completion, don't kill the viewer — let it finish naturally

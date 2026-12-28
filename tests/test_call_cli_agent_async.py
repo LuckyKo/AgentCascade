@@ -487,7 +487,7 @@ def test_stall_warn_only_does_not_kill(monkeypatch):
     feeder = threading.Thread(target=_finish_soon, daemon=True)
     feeder.start()
     with patch.object(tracker, '_kill_process_tree') as kill_tree:
-        timed_out = tracker._poll_loop('test_agent', 1, proc, task, None, None)
+        timed_out = tracker._poll_loop('test_agent', 1, proc, task)
         feeder.join(timeout=2)
 
     assert timed_out is False
@@ -515,7 +515,7 @@ def test_output_progress_resets_stall_clock(monkeypatch):
 
     feeder = threading.Thread(target=_feed_output, daemon=True)
     feeder.start()
-    timed_out = tracker._poll_loop('test_agent', 1, proc, task, None, None)
+    timed_out = tracker._poll_loop('test_agent', 1, proc, task)
     feeder.join(timeout=2)
 
     assert timed_out is False

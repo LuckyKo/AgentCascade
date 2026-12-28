@@ -11,3 +11,4 @@ LAUNCH_POLL_INTERVAL = 0.05        # Brief interval between launch completion ch
 VIEWER_EXIT_WAIT_TIMEOUT = 1.5     # Allow viewer to flush final output before force-killing on normal completion
 KILL_WAIT_TIMEOUT = 5.0            # Give tracking thread time to detect kill flag and terminate process
 SPAWN_PUBLISH_TIMEOUT = 15.0       # Max seconds to wait for the spawn thread (Popen) before giving up
+SPAWN_THREAD_JOIN_TIMEOUT = 5.0    # Brief join of the spawn thread when recovering an orphaned spawn

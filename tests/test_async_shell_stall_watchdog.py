@@ -108,7 +108,7 @@ def _drive_track_with_poll_result(tracker, task, *, timed_out=False, stall=False
     Returns the patched _deliver_completion mock so callers can assert on the DELIVERED payload
     (locking the close-branch -> header WIRING, not just a header-format call).
     """
-    def _fake_poll(agent_name, tool_id, p, t, tout, terr):
+    def _fake_poll(agent_name, tool_id, p, t):
         if stall:
             with t._lock:
                 t.stall_kill_requested = True
@@ -215,7 +215,7 @@ def test_poll_loop_wedge_sets_flag_never_kills():
          patch.object(tracker_mod, 'ASYNC_SHELL_STALL_WARN_FRACTION', 0.0), \
          patch.object(tracker_mod, 'HEARTBEAT_CHECK_INTERVAL', 0.01), \
          patch.object(tracker, '_kill_process_tree') as kill_tree:
-        timed_out = tracker._poll_loop('test_agent', 1, proc, task, None, None)
+        timed_out = tracker._poll_loop('test_agent', 1, proc, task)
 
     assert task.stall_kill_requested is True
     assert timed_out is False          # wedge close, NOT a timeout
@@ -240,7 +240,7 @@ def test_real_tree_killer_invoked_exactly_once_on_stall_branch():
             taskkill_calls.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, '', '')
 
-    def _fake_poll(agent_name, tool_id, p, t, tout, terr):
+    def _fake_poll(agent_name, tool_id, p, t):
         with t._lock:
             t.stall_kill_requested = True
             t.stall_seconds = 5.0
@@ -286,8 +286,7 @@ def test_real_silent_child_reaped_before_deadline():
             with task._lock:
                 proc = task.process
             task.launch_check_done.set()
-            timed_out = tracker._poll_loop('test_agent', 1, proc, task,
-                                           task._drain_t_out, task._drain_t_err)
+            timed_out = tracker._poll_loop('test_agent', 1, proc, task)
             elapsed = time.time() - start
             assert task.stall_kill_requested is True
             assert timed_out is False and elapsed < task.timeout
@@ -385,7 +384,7 @@ def _run_exempt_poll_loop(tracker, task, proc):
          patch.object(tracker_mod, 'ASYNC_SHELL_STALL_WARN_FRACTION', 0.0), \
          patch.object(tracker_mod, 'HEARTBEAT_CHECK_INTERVAL', 0.01), \
          patch.object(tracker, '_kill_process_tree') as kill_tree:
-        timed_out = tracker._poll_loop('test_agent', 1, proc, task, None, None)
+        timed_out = tracker._poll_loop('test_agent', 1, proc, task)
     return timed_out, kill_tree
 
 
