@@ -2375,6 +2375,38 @@ def install_auth_gate(app, *, sessions=None):
 
 
 
+def _resolve_root_session_name(config=None, *, env=None, load_fn=None):
+    """Root session name: AGENT_CASCADE_ROOT_NAME env > config > persisted file.
+
+    Unset env preserves the pre-existing config / load_session_name() chain.
+    """
+    if env is None:
+        env = os.environ.get('AGENT_CASCADE_ROOT_NAME')
+    if env:
+        return env
+    if (config or {}).get('session_name'):
+        return config['session_name']
+    if load_fn is None:
+        from agent_cascade.session_state_store import load_session_name
+        load_fn = load_session_name
+    return load_fn()
+
+
+def _root_mint_kwargs(sys_content, *, env=None):
+    """Kwargs for the boot root mint.
+
+    AGENT_CASCADE_ROOT_AGENT_CLASS set: pass agent_class and blank ONLY the
+    system_message_content argument so the funnel resolves that class's soul;
+    the caller keeps its own (non-empty) ``sys_content`` for the ``if sys_content:``
+    guard. Unset: byte-identical to the pre-existing call (default agent_class).
+    """
+    if env is None:
+        env = os.environ.get('AGENT_CASCADE_ROOT_AGENT_CLASS')
+    if env:
+        return {'system_message_content': '', 'agent_class': env}
+    return {'system_message_content': sys_content}
+
+
 def create_app(agents, agent_pool, config=None, auto_security=True):
     """
     Create the FastAPI application.
@@ -2626,16 +2658,13 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
     # ── Shared session state ──────────────────────────────────────────────
     # Active session name is server-wide persisted state (config/session_state.json)
-    # so it survives a restart. Precedence: explicit config arg > persisted file >
-    # default. An explicit config session_name is the most specific signal (and is what
-    # tests rely on); when no config arg is given, the persisted file provides the
+    # so it survives a restart. Precedence: AGENT_CASCADE_ROOT_NAME env >
+    # explicit config arg > persisted file > default. The env var is the most
+    # specific signal; an explicit config session_name wins over the persisted
+    # file (and is what tests rely on); when no config arg is given, the persisted file provides the
     # server-wide resume value and load_session_name() falls back to the
     # default ('Maine') when the file is absent.
-    from agent_cascade.session_state_store import load_session_name
-    if config.get('session_name'):
-        default_session_name = config['session_name']
-    else:
-        default_session_name = load_session_name()
+    default_session_name = _resolve_root_session_name(config)
     session: Dict[str, Any] = {
         'agent_index': 0,
         'session_name': default_session_name,
@@ -2746,7 +2775,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                         created = create_main_agent_instance(
                             pool=agent_pool,
                             instance_name=default_session_name,
-                            system_message_content=sys_content,
+                            **_root_mint_kwargs(sys_content),
                         )
                         if created is not None and getattr(created, 'instance_name', None):
                             session['session_name'] = created.instance_name
