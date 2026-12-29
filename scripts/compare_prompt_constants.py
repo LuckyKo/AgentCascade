@@ -162,8 +162,8 @@ def recompute_prompt_hash(ns):
         and name != 'PROMPT_HASH'
     ]
     try:
-        parts.append('AVAILABLE_TOOLS=' + ','.join(ns['AVAILABLE_TOOLS']))
-        parts.append('DEFERRED_TOOLS=' + ','.join(ns['DEFERRED_TOOLS']))
+        for key in ('AVAILABLE_TOOLS', 'DEFERRED_TOOLS'):
+            parts.append(key + '=' + ','.join(ns[key]))
     except (KeyError, TypeError) as exc:
         raise HelperError(f"hash fold (AVAILABLE_TOOLS/DEFERRED_TOOLS) failed: {exc}")
     return hashlib.sha256('\n'.join(sorted(parts)).encode('utf-8')).hexdigest()[:16]
@@ -222,6 +222,11 @@ def diff_constant(old, new, max_lines=MAX_DIFF_LINES):
     return lines
 
 
+def _first_line(value):
+    """First line of a (possibly empty) string value, else ''."""
+    return value.splitlines()[0] if value else ''
+
+
 def compare_constants(ns1, ns2):
     """changed/added/removed over the union of str module globals.
 
@@ -238,8 +243,8 @@ def compare_constants(ns1, ns2):
                 'hash_visible': name.isupper(),
                 'len_before': len(c1[name]),
                 'len_after': len(c2[name]),
-                'first_line_before': c1[name].splitlines()[0] if c1[name] else '',
-                'first_line_after': c2[name].splitlines()[0] if c2[name] else '',
+                'first_line_before': _first_line(c1[name]),
+                'first_line_after': _first_line(c2[name]),
                 'diff': diff_constant(c1[name], c2[name]),
             })
     def tag(names):
@@ -264,14 +269,13 @@ def check_prefix_pin(pin_literal, const_name, ns1, ns2):
         raise HelperError(
             f"pinned constant '{const_name}' not present in REV2 namespace"
         )
-    first1 = ns1[const_name].splitlines()[0] if const_name in ns1 and ns1[const_name] else ''
-    first2 = ns2[const_name].splitlines()[0] if ns2[const_name] else ''
+    first1 = _first_line(ns1[const_name]) if const_name in ns1 else ''
+    first2 = _first_line(ns2[const_name])
     survived = first1 == first2
     # Substring test against the constant: that is the real e2e consumer's
     # condition (`_COMP_PREFIX in msg`); a pin in the first line is implied.
     matches_pin = pin_literal in ns2[const_name]
     result = {
-        'pin_symbol': None,  # filled by caller
         'pin_literal': pin_literal,
         'first_line_rev1': first1,
         'first_line_rev2': first2,
@@ -417,12 +421,10 @@ def render_text(res):
         out.append(f"  first line before: {entry['first_line_before']!r}")
         out.append(f"  first line after : {entry['first_line_after']!r}")
         out.extend('  | ' + line for line in entry['diff'])
-    for entry in consts['added']:
-        vis = 'hash-visible' if entry['hash_visible'] else 'hash-invisible'
-        out.append(f"added   : {entry['name']} ({vis})")
-    for entry in consts['removed']:
-        vis = 'hash-visible' if entry['hash_visible'] else 'hash-invisible'
-        out.append(f"removed : {entry['name']} ({vis})")
+    for label, entries in (('added', consts['added']), ('removed', consts['removed'])):
+        for entry in entries:
+            vis = 'hash-visible' if entry['hash_visible'] else 'hash-invisible'
+            out.append(f"{label:<7} : {entry['name']} ({vis})")
 
     out.append('--- 2. e2e prefix pin ---')
     pin = res['pin']
