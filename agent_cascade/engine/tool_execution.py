@@ -25,7 +25,7 @@ from agent_cascade.operation_manager import clear_current_instance_name, set_cur
 from agent_cascade import settings as _ac_settings
 # TOOL_TERMINATED_TEXT only pulls agent_cascade.settings at module load (snapshot's
 # other imports are lazy), which the line above already loaded — no import cycle.
-from agent_cascade.snapshot import TOOL_TERMINATED_TEXT
+from agent_cascade.snapshot import TOOL_DETACHED_TEXT, TOOL_TERMINATED_TEXT
 from agent_cascade.settings import (DEFAULT_TOOL_RESULT_MAX_CHARS, DEFAULT_WILD_READ_TRUNCATION_CHARS,
                                     UNTRUSTED_TOOL_OUTPUT_TAG)
 from agent_cascade.tools.mcp_manager import MCPManager
@@ -803,7 +803,7 @@ class ToolExecMixin:
         # caller's post-dispatch path marks the remaining tools.
         if not terminate_active and self._consume_terminate_tools(inst_name):
             terminate_active = True
-            tool_result = TOOL_TERMINATED_TEXT.format(inst_name=inst_name)
+            tool_result = self._terminate_marker_text(inst_name)
             _tool_success = False
 
         return DispatchResult(
@@ -985,6 +985,29 @@ class ToolExecMixin:
             logger.debug(f'consume_terminate_tools failed for {inst_name}: {e}')
             return False
 
+    def _terminate_marker_text(self, inst_name) -> str:
+        """Choose the marker text for an aborted tool result: the DETACHED variant naming the
+        still-running PIDs when the user aborted with detach, else the terminated variant.
+
+        Peeks the pool's non-consuming ``terminate_tools_mode`` and, for detach, its
+        ``detached_process_pids`` — never consumes or clears either. Degrades to
+        ``TOOL_TERMINATED_TEXT`` (today's marker) when the pool predates the mode API (mock /
+        bare / legacy pools) or any peek raises, so the marker path can never break a turn.
+        When the detach record carries no PID (a pure sync blocking-I/O tool exposes no
+        handle), ``pid_list`` reads 'unknown' rather than a fabricated number."""
+        peek_mode = getattr(self.pool, 'terminate_tools_mode', None)
+        if peek_mode is None:
+            return TOOL_TERMINATED_TEXT.format(inst_name=inst_name)
+        try:
+            if peek_mode(inst_name) != 'detach':
+                return TOOL_TERMINATED_TEXT.format(inst_name=inst_name)
+            get_pids = getattr(self.pool, 'detached_process_pids', None)
+            pids = get_pids(inst_name) if get_pids is not None else []
+            pid_list = ', '.join(str(p) for p in pids) if pids else 'unknown'
+            return TOOL_DETACHED_TEXT.format(inst_name=inst_name, pid_list=pid_list)
+        except Exception:  # noqa: BLE001 — the marker path must never break a turn
+            return TOOL_TERMINATED_TEXT.format(inst_name=inst_name)
+
     def _terminate_remaining_tools(self, instance, inst_name, turn_output, response,
                                    executed_tools, closed_idx) -> int:
         """Emit a ``[TOOL TERMINATED]`` FUNCTION result for every tool call in
@@ -1034,7 +1057,7 @@ class ToolExecMixin:
         heuristic. Unifying would couple this new path to those proven-path policies for no
         behavioral gain, so the consistent FUNCTION shape is shared by convention instead.
         """
-        fn_content = TOOL_TERMINATED_TEXT.format(inst_name=inst_name)
+        fn_content = self._terminate_marker_text(inst_name)
         # Extract function_id with the same pattern as the orphan/primary-loop path.
         function_id = _function_id_of(out)
         # Build defensively: even if the first construction raises, retry with the same

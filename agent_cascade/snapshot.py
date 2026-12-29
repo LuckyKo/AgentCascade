@@ -1964,6 +1964,15 @@ KILLED_TOOL_RESULT_TEXT = 'Tool execution skipped: instance {inst_name} was halt
 #: unblocks the blocking call, but a kill failure never breaks this marker path.
 TOOL_TERMINATED_TEXT = '[TOOL TERMINATED] execution aborted by user request (instance {inst_name})'
 
+#: Sibling of ``TOOL_TERMINATED_TEXT`` substituted when the user aborts a tool batch with
+#: DETACH instead of Stop: the in-flight processes are deliberately left running, so the
+#: marker names the still-live PIDs (from the pool's detach record, never re-derived) and
+#: says so. ``pid_list`` is the human-readable comma list, or ``'unknown'`` when no PID is
+#: recorded (pure sync blocking-I/O tools expose no handle) — never fabricated. Same
+#: two-field/one-constant/both-sites contract as ``TOOL_TERMINATED_TEXT``.
+TOOL_DETACHED_TEXT = ('[TOOL DETACHED] execution left running at user request (instance {inst_name}); '
+                      'process still running, pid {pid_list}')
+
 
 def _sessions_dir(pool) -> Path:
     """The pool's root-session-file dir (``<log_dir>/sessions``)."""

@@ -313,6 +313,25 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
                                         set] = {}  # instance_name -> set(Popen handles)
         self._foreground_lock = threading.Lock()
 
+        # Creation-time fingerprints of the foreground handles above:
+        # instance_name -> {pid: (creation_time, name)}. Captured at spawn (the only moment
+        # identity is provable) ONLY when FOREGROUND_STOP_DETACH is ON, so an empty map means
+        # the feature is off and the Stop path is byte-identical to the legacy one. Keyed by
+        # PID (unique among live processes, self-verifying against proc.pid), never id(proc).
+        # Cleared in the same unregister as the handle. Same leaf lock guards it.
+        self._foreground_fingerprints: Dict[str, Dict[int, tuple]] = {}
+        # Processes explicitly DETACHED (left running at user request) rather than killed:
+        # instance_name -> [detach record dicts]. A record is plain JSON-safe
+        # {pid, creation_time, name, command, instance, turn_id, detached_at, agent} so a
+        # future crash-adopt reader needs no adapter. NOT cleared on unregister (the process
+        # is alive by design); cleared on instance dismissal. Same leaf lock guards it.
+        self._detached_processes: Dict[str, List[dict]] = {}
+        # Terminate-signal mode per instance: instance_name -> 'stop' | 'detach', written by
+        # request_terminate_tools alongside the signal. The engine's marker sites peek it (via
+        # terminate_tools_mode, non-consuming) to choose TOOL_TERMINATED_TEXT vs TOOL_DETACHED_TEXT.
+        # Overwritten on every request (never stale for a fresh consume); cleared on dismissal.
+        self._terminate_tools_mode: Dict[str, str] = {}
+
         self._instance_threads: Dict[str,
                                      threading.Thread] = {}  # instance_name -> execution thread (join on dismissal)
         self._instance_threads_lock = threading.Lock()  # guards _instance_threads access

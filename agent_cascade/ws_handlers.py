@@ -1943,26 +1943,56 @@ class WsMessageHandler:
         # also performs a best-effort subprocess tree-kill). The engine observes it and
         # substitutes [TOOL TERMINATED] markers; a foreground-kill failure inside it is
         # swallowed so the signal always stands.
-        await asyncio.to_thread(pool.request_terminate_tools, instance_name)
+        # detach is opt-in and flag-gated: with FOREGROUND_STOP_DETACH OFF a detach request is
+        # ignored (today's tree-kill path runs, frame text unchanged, no detach record/marker).
+        # When ON it leaves the foreground and background runners running and completes the turn
+        # with [TOOL DETACHED] markers. When the flag is OFF the call is byte-for-byte today's
+        # (no detach kwarg), so existing wiring tests hold.
+        detach = bool(data.get('detach')) and settings.FOREGROUND_STOP_DETACH
+        if detach:
+            await asyncio.to_thread(pool.request_terminate_tools, instance_name, True)
+        else:
+            await asyncio.to_thread(pool.request_terminate_tools, instance_name)
 
-        # Offload the (sleep-bounded) fire-and-forget kills off the event loop so the
-        # DRAIN_THREAD_FLUSH_DELAY sleep in kill_all does not stall the WS loop.
-        from agent_cascade.async_shell_pkg.kill import kill_instance_tools
-        killed_shell, killed_cli = await asyncio.to_thread(
-            kill_instance_tools, pool, instance_name,
-        )
-        total = killed_shell + killed_cli
-        logger.info(f"terminate_tools: abort requested for '{instance_name}' "
-                    f"({total} background runner(s) killed: {killed_shell} shell, {killed_cli} cli-agent)")
-        # UI-only feedback: push a transient INFO frame so the clicked-button result is
-        # visible now. This does NOT touch the instance conversation — per the corrected
-        # spec there is deliberately NO enqueue_message of a [SYSTEM] note.
-        await self.broadcast_fn({
-            WsEnvelope.TYPE: MsgType.INFO,
-            WsEnvelope.MESSAGE: (f"Terminate requested for '{instance_name}': {total} background "
-                                  f"tool(s) killed; the in-flight tool batch will be replaced with "
-                                  f"[TOOL TERMINATED] results."),
-        })
+        if detach:
+            # Detach kills NOTHING: request_terminate_tools already left the foreground
+            # handles running and recorded them, and we must NOT kill the background runners
+            # either or "detach" would still stop every async shell/CLI run. The PID list for
+            # the INFO frame comes from the detach record, never re-derived.
+            get_pids = getattr(pool, 'detached_process_pids', None)
+            try:
+                pids = get_pids(instance_name) if get_pids is not None else []
+            except Exception as e:  # noqa: BLE001 — UI-only feedback, never fatal
+                logger.debug(f"terminate_tools detach pid read failed for '{instance_name}': {e}")
+                pids = []
+            pid_note = ', '.join(str(p) for p in pids) if pids else 'unknown'
+            logger.info(f"terminate_tools: DETACH requested for '{instance_name}' "
+                        f"(foreground left running, pid {pid_note}; no background runner killed)")
+            await self.broadcast_fn({
+                WsEnvelope.TYPE: MsgType.INFO,
+                WsEnvelope.MESSAGE: (f"Detach requested for '{instance_name}': processes left running "
+                                     f"(pid {pid_note}); the in-flight tool batch will be replaced with "
+                                     f"[TOOL DETACHED] results."),
+            })
+        else:
+            # Offload the (sleep-bounded) fire-and-forget kills off the event loop so the
+            # DRAIN_THREAD_FLUSH_DELAY sleep in kill_all does not stall the WS loop.
+            from agent_cascade.async_shell_pkg.kill import kill_instance_tools
+            killed_shell, killed_cli = await asyncio.to_thread(
+                kill_instance_tools, pool, instance_name,
+            )
+            total = killed_shell + killed_cli
+            logger.info(f"terminate_tools: abort requested for '{instance_name}' "
+                        f"({total} background runner(s) killed: {killed_shell} shell, {killed_cli} cli-agent)")
+            # UI-only feedback: push a transient INFO frame so the clicked-button result is
+            # visible now. This does NOT touch the instance conversation — per the corrected
+            # spec there is deliberately NO enqueue_message of a [SYSTEM] note.
+            await self.broadcast_fn({
+                WsEnvelope.TYPE: MsgType.INFO,
+                WsEnvelope.MESSAGE: (f"Terminate requested for '{instance_name}': {total} background "
+                                     f"tool(s) killed; the in-flight tool batch will be replaced with "
+                                     f"[TOOL TERMINATED] results."),
+            })
         await self._broadcast()
 
     async def handle_retry(self, data: dict) -> None:

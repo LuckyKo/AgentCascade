@@ -1665,6 +1665,26 @@ WAIT_CMD_POLL_INTERVAL: float = 0.5  # Seconds between state polls inside the __
 # user pressed Stop (pool.stopped) or a newer run generation superseded it. 0 = off
 # (a sync command then always runs to its own timeout, even after Stop).
 SHELL_STOP_POLL_INTERVAL: float = float(os.getenv('AGENT_CASCADE_SHELL_STOP_POLL_INTERVAL', '0.5'))
+# Foreground Stop escalation + explicit Detach on turn interrupt (terminate-tools path only).
+# OFF (default) ⇒ request_terminate_tools uses today's immediate tree-kill; no creation-time
+# fingerprint is captured at spawn, no graceful signal is ever sent, no detach record is kept,
+# and the response marker text is unchanged — i.e. byte-identical to the pre-feature path.
+# ON ⇒ foreground handles are fingerprinted at spawn (one Get-CimInstance each, Windows only),
+# Stop escalates SIGINT -> forced tree-kill, and request_terminate_tools(detach=True) leaves the
+# blocking call running instead of killing it.
+FOREGROUND_STOP_DETACH: bool = os.getenv(
+    'AGENT_CASCADE_FOREGROUND_STOP_DETACH', '0'
+).strip().lower() in ('1', 'true')
+# Seconds to wait after a graceful SIGINT before escalating to the forced tree-kill.
+# 0 = no graceful phase (forced-only, i.e. today's behaviour) even when the flag is ON.
+FOREGROUND_KILL_GRACE_S: float = float(os.getenv('AGENT_CASCADE_FOREGROUND_KILL_GRACE_S', '3.0'))
+# Seconds between proc.poll() liveness re-checks inside the grace window.
+FOREGROUND_KILL_POLL_S: float = float(os.getenv('AGENT_CASCADE_FOREGROUND_KILL_POLL_S', '0.2'))
+# Per-instance wall-clock budget for the whole Stop escalation. Once breached, every remaining
+# handle skips the graceful phase and goes straight to the forced kill, so a turn never hangs on
+# the grace window. 0 disables the ceiling (never — a bounded budget is the point).
+FOREGROUND_KILL_HARD_CEILING_S: float = float(
+    os.getenv('AGENT_CASCADE_FOREGROUND_KILL_HARD_CEILING_S', '15.0'))
 
 # ── Skills system settings ────────────
 LOAD_SKILL_AUTO: str = 'AUTO'  # Auto-match relevant skills from task context
