@@ -55,6 +55,23 @@ def test_registers_tool_into_template_function_map(tmp_path):
     fake_mgr.initConfig.assert_called_once_with({'mcpServers': {'fake-server': {'enabled': True}}})
 
 
+def test_lazy_path_unwraps_mcpServers_before_init_lazy(tmp_path):
+    """Lazy boot must hand init_lazy the inner {server_name: config} map, not the
+    file's top-level {'mcpServers': {...}} wrapper (else 'mcpServers' is iterated
+    as a server name and _conn_config_and_hash raises KeyError 'command')."""
+    project_root = tmp_path
+    _write_config(project_root, {'mcpServers': {'gge': {'command': 'python', 'args': ['srv.py'], 'enabled': True}}})
+    pool = _make_pool()
+    fake_mgr = MagicMock()
+    fake_mgr.init_lazy.return_value = {'parked': 1, 'registered': 0, 'cold': []}
+    with patch('agent_cascade.tools.mcp_manager.MCPManager', return_value=fake_mgr), \
+         patch('agent_cascade.settings.MCP_LAZY_CONNECT', True):
+        initialize_mcp_servers(pool, project_root)
+    fake_mgr.init_lazy.assert_called_once()
+    inner = fake_mgr.init_lazy.call_args.args[0]
+    assert inner == {'gge': {'command': 'python', 'args': ['srv.py'], 'enabled': True}}
+
+
 def test_noop_when_config_file_missing(tmp_path):
     """No config file → handler must not be called and boot continues (no crash)."""
     pool = _make_pool()

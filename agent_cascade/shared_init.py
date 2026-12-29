@@ -456,7 +456,9 @@ def initialize_mcp_servers(agent_pool, project_root) -> None:
             # interrogated by a background one-shot daemon thread (if cold-interrogation is
             # enabled), OFF this phase. No mcp_handler needed on this path.
             with boot_timing.Phase('mcp_connect'):
-                result = MCPManager().init_lazy(mcp_servers, all_templates)
+                # init_lazy iterates the inner {server_name: config} map, not
+                # the file's top-level {'mcpServers': {...}} wrapper.
+                result = MCPManager().init_lazy(mcp_servers.get('mcpServers', {}), all_templates)
             logger.info('[INIT] MCP lazy: parked=%d stubs=%d cold=%d connected=0',
                         result['parked'], result['registered'], len(result['cold']))
             return
