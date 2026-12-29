@@ -585,7 +585,7 @@ RATE_LIMIT_SLOWROUTE_PER_MIN: int = int(os.getenv('AGENT_CASCADE_RATE_LIMIT_SLOW
 
 def resolve_config_dir(fallback: 'str | Path | None' = None) -> Path:
     """Resolve the project config directory that holds shared config files
-    (``mcp_servers.json``, ``media_gen/media_gen.json``, ``api_endpoints*.json``, ...).
+    (``mcp_servers.json``, ``pool_settings.json``, ``api_endpoints*.json``, ...).
 
     Priority:
     1. ``AGENT_CASCADE_CONFIG_DIR`` env var — per-run override that relocates the whole

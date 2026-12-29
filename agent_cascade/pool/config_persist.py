@@ -110,9 +110,22 @@ class ConfigPersistMixin:
                         if key in self.llm_cfg:
                             data[key] = self.llm_cfg[key]
 
-                # Atomic write (tmp + fsync + .bak + os.replace) so a reader never observes a
-                # partially written pool_settings.json.
-                atomic_write_json(self._pool_settings_path, data)
+                # Attach media_gen settings (top-level shared-store key) so this
+                # rebuild never drops them and a legacy media_gen.json migrates in.
+                from agent_cascade import media_gen_config
+                if isinstance(self._pool_settings_path, (str, Path)):
+                    with media_gen_config.pool_settings_lock():
+                        media_gen_cfg = media_gen_config.current_media_gen_for_save(
+                            self._pool_settings_path)
+                        if media_gen_cfg:
+                            data[media_gen_config.MEDIA_GEN_KEY] = media_gen_cfg
+                        else:
+                            data.pop(media_gen_config.MEDIA_GEN_KEY, None)
+                        # Atomic write (tmp + fsync + .bak + os.replace) so a reader never
+                        # observes a partially written pool_settings.json.
+                        atomic_write_json(self._pool_settings_path, data)
+                else:
+                    atomic_write_json(self._pool_settings_path, data)
                 # Bump the shared settings revision (single counter for all persist paths).
                 _runtime_state.bump_settings_revision()
         except Exception as e:
@@ -142,6 +155,13 @@ class ConfigPersistMixin:
         only valid settings. For disabled_tools, filters out references to tools
         that no longer exist in the registry.
         """
+        # Migrate legacy media_gen/media_gen.json into the shared pool_settings file
+        # on first load (also when pool_settings.json does not exist yet).
+        try:
+            from agent_cascade import media_gen_config
+            media_gen_config.ensure_legacy_migrated(self._pool_settings_path)
+        except Exception as e:
+            logger.debug(f"[PoolSettings] media_gen legacy migration skipped: {e}")
         if not self._pool_settings_path.exists():
             return
         try:
@@ -641,16 +661,18 @@ class ConfigPersistMixin:
         # which rebuilds its dict and would drop it). All other keys are preserved.
         # Best-effort: in tests with mocked api_router the path may not be a real Path object.
         try:
+            from agent_cascade import media_gen_config
             with self._settings_save_lock:
-                data = {}
-                if self._pool_settings_path.exists():
-                    try:
-                        with open(self._pool_settings_path, 'r', encoding='utf-8-sig') as f:
-                            data = json.load(f)
-                    except Exception:
-                        data = {}
-                data[_CLASS_DEFAULTS_MIGRATED] = True
-                atomic_write_json(self._pool_settings_path, data)
+                with media_gen_config.pool_settings_lock():
+                    data = {}
+                    if self._pool_settings_path.exists():
+                        try:
+                            with open(self._pool_settings_path, 'r', encoding='utf-8-sig') as f:
+                                data = json.load(f)
+                        except Exception:
+                            data = {}
+                    data[_CLASS_DEFAULTS_MIGRATED] = True
+                    atomic_write_json(self._pool_settings_path, data)
         except (OSError, TypeError, AttributeError):
             logger.debug('[MIGRATION] Could not persist sentinel to disk (non-Path or I/O error); '
                          'in-memory seeding still applied.')

@@ -9866,7 +9866,7 @@ function renderAgentApiAssignments() {
 }
 
 // ── Media Generation Settings (image/video/music/TTS; separate REST resource) ──
-// Config lives server-side at <AgentCascade_root>/config/media_gen/media_gen.json and is
+// Config lives server-side in the shared pool_settings.json ('media_gen' key) and is
 // read/written via /api/media_gen — independent of the localStorage settings blob.
 // (Supersedes the deprecated image_gen UI, which was removed.)
 

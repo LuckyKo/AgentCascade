@@ -2242,6 +2242,16 @@ class WsMessageHandler:
             if hasattr(self.agent_pool, 'settings'):
                 settings_data.update(self.agent_pool.settings.to_dict())
 
+            # media_gen settings live in the shared pool_settings store (top-level
+            # 'media_gen' key); include them even when the pool file has not been
+            # rewritten since the last media_gen save (and migrate a legacy
+            # media_gen/media_gen.json on the way).
+            try:
+                from agent_cascade import media_gen_config
+                settings_data['media_gen'] = media_gen_config.get_media_gen_config()
+            except Exception as e:
+                logger.debug(f'[export_settings] Failed to include media_gen settings: {e}')
+
             # Add complete effective disabled_tools for each agent template.
             # Use _ui_disabled_tools as instance_override (same as runtime resolution); after
             # Layer 3 removal the export reflects the effective disabled_tools from user config

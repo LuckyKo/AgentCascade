@@ -1521,16 +1521,14 @@ def build_jobs_router(agent_pool, send_queue_getter=None) -> 'APIRouter':
 def build_media_gen_router() -> 'APIRouter':
     """Build the media_gen config route family as a module-level APIRouter.
 
-    Pure move out of `create_app`. Depends only on module globals
-    (`_merge_media_gen_config`, `_list_backend_config_stems`,
-    `atomic_write_json`, plus `json`/`Path`/`open`/`logger`); the
-    `_media_gen_config_path` factory-local is recomputed here (same
-    expression — `__file__` is this same module). `Request` and
-    `JSONResponse` are `create_app` factory-locals, so they are lazily
-    imported. No `session` / `agent_pool` / event-loop / send-queue /
-    `broadcast` closure.
+    Depends on module-level `_merge_media_gen_config` /
+    `_list_backend_config_stems` plus the shared media_gen store
+    (`agent_cascade.media_gen_config`, which persists the settings inside
+    `pool_settings.json`). `Request` and `JSONResponse` are `create_app`
+    factory-locals, so they are lazily imported. No `session` / `agent_pool` /
+    event-loop / send-queue / `broadcast` closure.
 
-    Routes (behavior-identical to the removed inline definitions):
+    Routes:
       GET  /api/media_gen                  settings + read-only project_root
       POST /api/media_gen                  save settings (merge-preserve)
       GET  /api/media_gen/manifest         data-driven backend manifest
@@ -1543,10 +1541,6 @@ def build_media_gen_router() -> 'APIRouter':
 
     router = APIRouter()
 
-    # Config lives at <config dir>/media_gen/media_gen.json; the config dir honors the
-    # AGENT_CASCADE_CONFIG_DIR override, defaulting to the project config/ dir.
-    _media_gen_config_path = settings.resolve_config_dir() / 'media_gen' / 'media_gen.json'
-
     @router.get('/api/media_gen')
     async def get_media_gen_config():
         """Return the current media_gen settings (full object).
@@ -1555,20 +1549,23 @@ def build_media_gen_router() -> 'APIRouter':
         agent workspace — the two are different directories on a normal install). The
         UI seeds its workflow_dir / sdcpp config_dir / TTS config_dir fallbacks from
         this so a fresh install is portable instead of hardcoding one machine's layout.
-        The key is stripped on POST so it can never be persisted into media_gen.json.
+        The key is stripped on POST so it can never be persisted into the settings file.
         """
         from agent_cascade.tools.media_gen import _get_media_gen_config
         cfg = dict(_get_media_gen_config())
         # project_root is the AC install dir, computed independently of where
-        # media_gen.json lives (the config dir may be relocated via
+        # the settings file lives (the config dir may be relocated via
         # AGENT_CASCADE_CONFIG_DIR, so deriving it from the config path would go stale).
         cfg['project_root'] = str(Path(__file__).resolve().parent.parent)
         return cfg
 
     @router.post('/api/media_gen')
     async def save_media_gen_config(request: Request):
-        """Save media_gen settings. Must bust the config cache so the running
-        tool picks the new values up immediately (same contract as image_gen)."""
+        """Save media_gen settings into the shared pool_settings.json store.
+
+        Merge-preserves fields the UI does not render, then busts the config cache
+        so the running tool picks the new values up immediately.
+        """
         try:
             data = await request.json()
         except Exception:
@@ -1583,23 +1580,17 @@ def build_media_gen_router() -> 'APIRouter':
         # Each backend block must be an object; a non-dict would break the tool's
         # .get() calls at load time. Validation set is the data-driven manifest,
         # so a newly registered backend validates without touching this file.
-        from agent_cascade.tools.media_backends import manifest_ids
-        for block_key in manifest_ids():
-            if block_key in data and not isinstance(data[block_key], dict):
-                return JSONResponse(status_code=400, content={'message': f'Invalid {block_key} block'})
+        from agent_cascade import media_gen_config
+        error = media_gen_config.validate_media_gen_config(data)
+        if error:
+            return JSONResponse(status_code=400, content={'message': error})
 
         try:
-            _media_gen_config_path.parent.mkdir(parents=True, exist_ok=True)
             # Merge-preserve so fields the UI does not render survive the save
             # (see the pure module-level _merge_media_gen_config).
-            existing = {}
-            try:
-                with open(_media_gen_config_path, 'r', encoding='utf-8') as f:
-                    existing = json.load(f)
-            except (OSError, ValueError):
-                existing = {}
+            existing = media_gen_config.get_media_gen_config()
             merged = _merge_media_gen_config(existing, data)
-            atomic_write_json(_media_gen_config_path, merged, backup=False)
+            media_gen_config.save_media_gen_config(merged)
         except OSError as e:
             return JSONResponse(status_code=500, content={'message': f"Failed to write config: {e}"})
 

@@ -102,7 +102,7 @@ _POOL_KEYS: Tuple[str, ...] = (
 # ``EXTRA_PERSIST_KEYS``).
 _EXTRA_KEYS: Tuple[str, ...] = (
     'auto_load_skills', 'auto_security', 'compression_fraction', 'disabled_tools',
-    'enable_stack_swap', 'stack_restore_on_boot',
+    'enable_stack_swap', 'media_gen', 'stack_restore_on_boot',
 )
 
 # Disk-only keys written by ``_save_pool_settings()`` today but absent from the two
@@ -284,6 +284,9 @@ _SEED_DEFAULTS: Dict[str, Any] = {
     'session_name': DEFAULT_SESSION_NAME,
     # Extra top-level pool_settings.json keys.
     'disabled_tools': {},
+    # media_gen backend blocks/config (opaque nested object; stored in
+    # pool_settings.json and persisted through the shared media_gen store).
+    'media_gen': {},
     # Per-class always-load skills (dict[agent_class -> list[str]]). Collection default
     # is NOT auto-derived (default_factory fields are EXCLUDED from _POOL_FIELD_DEFAULTS),
     # so it must be seeded here or _make_specs() KeyErrors at import.
@@ -315,6 +318,8 @@ _DEFAULTS: Dict[str, Any] = {
 #: keys). Everything else derives from ``type(default)``.
 _PY_TYPES: Dict[str, Any] = {
     'disabled_tools': (dict, list),
+    # media_gen settings are one opaque nested object; validate as a dict only.
+    'media_gen': dict,
     # Per-class always-load skills: the live shape is dict[agent_class, list[str]].
     'auto_load_skills': dict,
     'work_access_folders_ro': list,
@@ -432,7 +437,13 @@ def _make_specs() -> Dict[str, SettingSpec]:
 
     # Extra keys: top-level pool_settings.json keys, save-trigger, broadcast.
     for key in _EXTRA_KEYS:
-        specs[key] = _spec(key, 'extra', handler=key, save_trigger=True)
+        spec = _spec(key, 'extra', handler=key, save_trigger=True)
+        if key == 'media_gen':
+            # Loaded by the UI via GET /api/media_gen (not the pool_settings
+            # snapshot): keep the large nested backend blocks out of every state
+            # broadcast and avoid reading it off PoolSettings.
+            spec = replace(spec, broadcast=False)
+        specs[key] = spec
 
     # Disk-only keys: persisted to pool_settings.json, NOT a save-trigger, broadcast.
     for key in _DISK_ONLY_KEYS:
@@ -582,7 +593,7 @@ def spec(key: str) -> SettingSpec:
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
 _POOL_SETTINGS_KEY_COUNT: int = 148
-_EXTRA_PERSIST_KEY_COUNT: int = 6
+_EXTRA_PERSIST_KEY_COUNT: int = 7
 
 
 def validate_registry() -> None:

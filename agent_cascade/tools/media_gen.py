@@ -91,9 +91,10 @@ from agent_cascade.log import _AppLoggerProxy
 logger = _AppLoggerProxy()
 
 # ── media_gen config cache ─────────────────────────────────────────────────────
-# The config lives at <AgentCascade_root>/config/media_gen/media_gen.json. Read
-# with a short TTL so a concurrent UI write can't tear the read; the REST handler
-# calls _invalidate_media_gen_config() to bust it immediately after saving.
+# media_gen settings live in the shared pool_settings.json under the top-level
+# 'media_gen' key (see agent_cascade.media_gen_config). Read with a short TTL so
+# a concurrent UI write can't tear the read; the store invalidates this cache
+# immediately after saving.
 
 _CONFIG_TTL = 30  # seconds — balance freshness vs. read frequency
 _config_cache: dict = {}
@@ -101,20 +102,22 @@ _config_lock = threading.Lock()
 
 
 def _media_gen_config_path() -> Path:
-    """Return the path to media_gen.json under the AgentCascade project root.
+    """Return the shared settings file that stores media_gen settings.
 
-    Returns the ``media_gen/media_gen.json`` file under the resolved config dir
-    (see :func:`agent_cascade.settings.resolve_config_dir`), which honors the
-    ``AGENT_CASCADE_CONFIG_DIR`` override and otherwise falls back to the project
-    ``config/`` dir.
+    Delegates to :func:`agent_cascade.media_gen_config.media_gen_config_path`
+    (the instance-scoped ``pool_settings.json`` under the resolved config dir,
+    honoring ``AGENT_CASCADE_CONFIG_DIR`` / the test config-dir redirect).
     """
-    return settings.resolve_config_dir() / 'media_gen' / 'media_gen.json'
+    from agent_cascade import media_gen_config
+    return media_gen_config.media_gen_config_path()
 
 
 def _get_media_gen_config() -> dict:
     """Read media_gen config with a 30s cache to avoid concurrent read/write races.
 
-    Returns an empty dict if the file is missing or malformed.
+    Reads the shared store (``pool_settings.json::media_gen`` with legacy
+    ``media_gen/media_gen.json`` fallback/migration). Returns an empty dict if
+    the config is missing or malformed.
     """
     global _config_cache
     now = time.time()
@@ -122,21 +125,27 @@ def _get_media_gen_config() -> dict:
         cached = {k: v for k, v in _config_cache.items() if k != '_ts'}
         if cached and now - _config_cache.get('_ts', 0) < _CONFIG_TTL:
             return cached
-        config_path = _media_gen_config_path()
-        try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
-                data = {}
-            _config_cache = {**data, '_ts': now}
-        except (FileNotFoundError, json.JSONDecodeError, OSError) as e:
-            logger.debug('media_gen config read failed (%s): %s', config_path, e)
+    # Read the shared store WITHOUT holding _config_lock: the store invalidates
+    # this cache (which takes _config_lock) while holding its own lock, so
+    # nesting the other way would deadlock across threads.
+    try:
+        from agent_cascade import media_gen_config
+        data = media_gen_config.get_media_gen_config()
+        if not isinstance(data, dict):
+            data = {}
+    except Exception as e:
+        logger.debug('media_gen config read failed: %s', e)
+        data = None
+    with _config_lock:
+        if data is None:
             _config_cache = {'_ts': now}
+            return {}
+        _config_cache = {**data, '_ts': now}
         return {k: v for k, v in _config_cache.items() if k != '_ts'}
 
 
 def _invalidate_media_gen_config() -> None:
-    """Bust the media_gen config cache (REST handler calls this after writing settings)."""
+    """Bust the media_gen config cache (called by the shared store after writes)."""
     global _config_cache
     with _config_lock:
         _config_cache = {}

@@ -51,16 +51,29 @@ def test_resolve_config_dir_fallback_used_when_env_unset():
 # ---- media_gen (2 sites) ---------------------------------------------------
 
 def test_media_gen_path_honors_env(tmp_path):
-    """C2: tools.media_gen._media_gen_config_path relocates under the config dir."""
+    """C2: media_gen settings live in the resolved config dir's pool_settings file."""
+    from agent_cascade.instance_id import instance_scoped_filename
     from agent_cascade.tools.media_gen import _media_gen_config_path
     cfg = tmp_path / 'cfg'
+    pool_name = instance_scoped_filename('pool_settings')
     with pytest.MonkeyPatch.context() as mp:
+        mp.delenv('AGENT_CASCADE_TEST_CONFIG_DIR', raising=False)
         mp.setenv('AGENT_CASCADE_CONFIG_DIR', str(cfg))
-        got = _media_gen_config_path()
-        assert got == cfg / 'media_gen' / 'media_gen.json'
+        assert _media_gen_config_path() == cfg / pool_name
         mp.delenv('AGENT_CASCADE_CONFIG_DIR', raising=False)
-        default = _media_gen_config_path()
-        assert default == Path(settings.__file__).resolve().parent.parent / 'config' / 'media_gen' / 'media_gen.json'
+        default = Path(settings.__file__).resolve().parent.parent / 'config' / pool_name
+        assert _media_gen_config_path() == default
+
+
+def test_media_gen_path_test_config_dir_wins(tmp_path):
+    """The test-only config-dir redirect wins over AGENT_CASCADE_CONFIG_DIR."""
+    from agent_cascade import media_gen_config
+    from agent_cascade.instance_id import instance_scoped_filename
+    test_dir = tmp_path / 'isolated'
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv('AGENT_CASCADE_TEST_CONFIG_DIR', str(test_dir))
+        mp.setenv('AGENT_CASCADE_CONFIG_DIR', str(tmp_path / 'prod'))
+        assert media_gen_config.pool_settings_path() == test_dir / instance_scoped_filename('pool_settings')
 
 
 def _closure_paths(fn, seen=None):
@@ -94,18 +107,33 @@ def _paths_under_routes(router, wanted_path):
 
 
 def test_api_server_media_gen_route_honors_env(tmp_path):
-    """C2: api_server's media_gen router resolves its config path via the resolver."""
+    """C2: api_server's media_gen router reads the shared store via the resolver."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from agent_cascade import media_gen_config
     from agent_cascade.api_server import build_media_gen_router
+    from agent_cascade.instance_id import instance_scoped_filename
+    from agent_cascade.tools.media_gen import _invalidate_media_gen_config
     cfg = tmp_path / 'cfg'
+    pool_name = instance_scoped_filename('pool_settings')
     with pytest.MonkeyPatch.context() as mp:
+        mp.delenv('AGENT_CASCADE_TEST_CONFIG_DIR', raising=False)
         mp.setenv('AGENT_CASCADE_CONFIG_DIR', str(cfg))
-        router = build_media_gen_router()
-        paths = _paths_under_routes(router, '/api/media_gen')
-        assert cfg / 'media_gen' / 'media_gen.json' in paths
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / pool_name).write_text(json.dumps({'media_gen': {'timeout': 321}}), encoding='utf-8')
+        _invalidate_media_gen_config()
+        try:
+            app = FastAPI()
+            app.include_router(build_media_gen_router())
+            with TestClient(app) as client:
+                resp = client.get('/api/media_gen')
+            assert resp.status_code == 200
+            assert resp.json()['timeout'] == 321
+        finally:
+            _invalidate_media_gen_config()
         mp.delenv('AGENT_CASCADE_CONFIG_DIR', raising=False)
-        router = build_media_gen_router()
-        default = Path(settings.__file__).resolve().parent.parent / 'config' / 'media_gen' / 'media_gen.json'
-        assert default in _paths_under_routes(router, '/api/media_gen')
+        default = Path(settings.__file__).resolve().parent.parent / 'config' / pool_name
+        assert media_gen_config.pool_settings_path() == default
 
 
 # ---- MCP (4 sites) ---------------------------------------------------------

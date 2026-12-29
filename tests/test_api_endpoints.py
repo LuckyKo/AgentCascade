@@ -3232,36 +3232,22 @@ class TestMediaGenProjectRoot:
 
     @pytest.fixture
     def _isolate_config(self):
-        """Back up + restore the real media_gen.json, serialized across xdist workers.
+        """No-op: media_gen settings are stored in the per-test isolated
+        ``pool_settings.json`` (via ``AGENT_CASCADE_TEST_CONFIG_DIR``), so tests
+        never touch the project's real config directory."""
+        yield
 
-        The config path is a closure local inside ``create_app`` (we can't redirect
-        it), so a POST reaches the real file. Same O_EXCL lock pattern as the
-        image_gen fixture above so parallel workers can't clobber each other.
-        """
-        lock_path = Path(tempfile.gettempdir()) / 'agentcascade_media_gen_cfg_test.lock'
-        deadline = time.time() + 15
-        while True:
-            try:
-                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-                os.close(fd)
-                break
-            except FileExistsError:
-                if time.time() > deadline:
-                    raise RuntimeError('could not acquire media_gen config test lock')
-                time.sleep(0.05)
-        real = PROJECT_ROOT / 'config' / 'media_gen' / 'media_gen.json'
-        original = real.read_text(encoding='utf-8') if real.exists() else None
-        try:
-            yield
-        finally:
-            if original is not None:
-                real.write_text(original, encoding='utf-8')
-            elif real.exists():
-                real.unlink()
-            try:
-                os.unlink(str(lock_path))
-            except OSError:
-                pass
+    @staticmethod
+    def _on_disk_media_gen():
+        from agent_cascade import media_gen_config
+        cfg_file = media_gen_config.pool_settings_path()
+        data = json.loads(cfg_file.read_text(encoding='utf-8')) if cfg_file.exists() else {}
+        return cfg_file, data.get('media_gen', {})
+
+    @staticmethod
+    def _save_media_gen(seed: dict):
+        from agent_cascade import media_gen_config
+        media_gen_config.save_media_gen_config(seed)
 
     def test_project_root_is_the_install_dir_not_the_workspace(self, client):
         cfg = client.get('/api/media_gen').json()
@@ -3287,15 +3273,15 @@ class TestMediaGenProjectRoot:
             assert (root / rel).is_dir(), f'{root / rel} must exist for the UI fallback to work'
 
     def test_project_root_is_never_persisted(self, client, _isolate_config):
-        """POST must strip project_root so it cannot leak into media_gen.json."""
+        """POST must strip project_root so it cannot leak into pool_settings.json."""
         resp = client.post('/api/media_gen', json={'timeout': 180, 'project_root': 'C:/evil'})
         assert resp.status_code == 200
         stored = client.get('/api/media_gen').json()
         # Still served (injected on read)...
         assert stored['project_root'] == str(PROJECT_ROOT)
         # ...but never written to disk by the POST that supplied it.
-        cfg_file = PROJECT_ROOT / 'config' / 'media_gen' / 'media_gen.json'
-        on_disk = json.loads(cfg_file.read_text(encoding='utf-8'))
+        cfg_file, on_disk = self._on_disk_media_gen()
+        assert cfg_file != PROJECT_ROOT / 'config' / 'media_gen' / 'media_gen.json'
         assert 'project_root' not in on_disk
         assert 'evil' not in json.dumps(on_disk)
 
@@ -3309,7 +3295,6 @@ class TestMediaGenProjectRoot:
         Nested keys inside a POSTED block (media_types ownership, backend-only
         keys) must survive too.
         """
-        cfg_file = PROJECT_ROOT / 'config' / 'media_gen' / 'media_gen.json'
         seed = {
             'timeout': 120,
             'comfyui': {'url': 'http://seed:1', 'workflow_dir': 'wd', 'output_dir': 'out',
@@ -3318,12 +3303,12 @@ class TestMediaGenProjectRoot:
             'kobold_tts': {'binary': 'seed-kobold'},
             'chatterbox': {'python': 'seed-python'},
         }
-        cfg_file.write_text(json.dumps(seed), encoding='utf-8')
+        self._save_media_gen(seed)
         try:
             resp = client.post('/api/media_gen',
                                json={'timeout': 150, 'comfyui': {'url': 'http://edited:2'}})
             assert resp.status_code == 200
-            on_disk = json.loads(cfg_file.read_text(encoding='utf-8'))
+            cfg_file, on_disk = self._on_disk_media_gen()
             for key in ('sdcpp', 'kobold_tts', 'chatterbox'):
                 assert on_disk[key] == seed[key], \
                     f'{key} block must survive a POST that omits it entirely'
@@ -3340,12 +3325,11 @@ class TestMediaGenProjectRoot:
 
     def test_post_preserves_unknown_top_level_blocks(self, client, _isolate_config):
         """T2: a top-level key with no manifest entry (future backend) survives."""
-        cfg_file = PROJECT_ROOT / 'config' / 'media_gen' / 'media_gen.json'
         seed = {'timeout': 100, 'yue2': {'style': 'orchestral'}, 'comfyui': {'url': 'http://c:1'}}
-        cfg_file.write_text(json.dumps(seed), encoding='utf-8')
+        self._save_media_gen(seed)
         resp = client.post('/api/media_gen', json={'timeout': 111})
         assert resp.status_code == 200
-        on_disk = json.loads(cfg_file.read_text(encoding='utf-8'))
+        _, on_disk = self._on_disk_media_gen()
         assert on_disk['yue2'] == {'style': 'orchestral'}
 
     # ── BUG_0093 close-out: spec Test A / Test B (reports/BUG_0093_VERIFICATION_SPEC.md) ─
@@ -3362,7 +3346,6 @@ class TestMediaGenProjectRoot:
         posted ``comfyui`` block carries an unrendered key (``output_dir``) that the
         inner merge level must keep.
         """
-        cfg_file = PROJECT_ROOT / 'config' / 'media_gen' / 'media_gen.json'
         seed = {
             'timeout': 120,
             'comfyui': {'url': 'http://seed-comfy:1', 'workflow_dir': 'wd',
@@ -3372,12 +3355,12 @@ class TestMediaGenProjectRoot:
             'kobold_tts': {'binary': 'sentinel-kobold'},
             'chatterbox': {'python': 'sentinel-chatterbox'},
         }
-        cfg_file.write_text(json.dumps(seed), encoding='utf-8')
+        self._save_media_gen(seed)
         resp = client.post('/api/media_gen',
                            json={'timeout': 150, 'comfyui': {'url': 'http://edited-comfy:2'}})
         assert resp.status_code == 200
         assert resp.json() == {'status': 'ok'}
-        on_disk = json.loads(cfg_file.read_text(encoding='utf-8'))
+        _, on_disk = self._on_disk_media_gen()
         for key in ('sdcpp', 'kobold_tts', 'chatterbox'):
             assert on_disk[key] == seed[key], \
                 f'{key} block must survive a POST that omits it entirely'
@@ -3395,15 +3378,14 @@ class TestMediaGenProjectRoot:
         renders one block, so the unknown key has to be preserved by the outer
         merge loop while the inner per-key merge runs on the posted one.
         """
-        cfg_file = PROJECT_ROOT / 'config' / 'media_gen' / 'media_gen.json'
         seed = {'timeout': 100,
                 'future_backend': {'marker': 'keep-me', 'nested': {'deep': [1, 2, 3]}},
                 'comfyui': {'url': 'http://c:1', 'workflow_dir': 'wd'}}
-        cfg_file.write_text(json.dumps(seed), encoding='utf-8')
+        self._save_media_gen(seed)
         resp = client.post('/api/media_gen', json={'comfyui': {'url': 'http://c:2'}})
         assert resp.status_code == 200
         assert resp.json() == {'status': 'ok'}
-        on_disk = json.loads(cfg_file.read_text(encoding='utf-8'))
+        _, on_disk = self._on_disk_media_gen()
         assert on_disk['future_backend'] == seed['future_backend'], \
             'unknown block must survive a save that never mentions it'
         assert on_disk['comfyui'] == {'url': 'http://c:2', 'workflow_dir': 'wd'}

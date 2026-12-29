@@ -72,6 +72,7 @@ def test_extra_persist_keys_match():
     assert set(EXTRA_PERSIST_KEYS) == {
         'disabled_tools', 'auto_security', 'compression_fraction',
         'enable_stack_swap', 'stack_restore_on_boot', 'auto_load_skills',
+        'media_gen',
     }
 
 
@@ -301,9 +302,9 @@ def test_stack_swap_keys_registry_coverage():
         _POOL_SETTINGS_KEY_COUNT,
     )
 
-    # Counts are pinned: pool is now 148 (log_index_prune_dead_files + log_index_max_db_mb for BUG_0470, + 2 skill-relevance keys for BUG_0469, + 2 context-warning band-dedup keys for BUG_0605, + self_compression_enabled for BUG_0631, + compression_kv_precheckpoint + compression_kv_precheckpoint_threshold, + 4 candidate-promotion gate keys for skill-UI-knobs, + skill_rebalance_min_interval for BUG_0710, + auto_async_timeout_threshold for BUG_0723), extra persist is 6 (auto_load_skills for BUG_0572).
+    # Counts are pinned: pool is 148 (log_index_prune_dead_files + log_index_max_db_mb for BUG_0470, + 2 skill-relevance keys for BUG_0469, + 2 context-warning band-dedup keys for BUG_0605, + self_compression_enabled for BUG_0631, + compression_kv_precheckpoint + compression_kv_precheckpoint_threshold, + 4 candidate-promotion gate keys for skill-UI-knobs, + skill_rebalance_min_interval for BUG_0710, + auto_async_timeout_threshold for BUG_0723), extra persist is 7 (auto_load_skills for BUG_0572, media_gen for BUG_0751).
     assert _POOL_SETTINGS_KEY_COUNT == 148, 'pool key count must stay 148'
-    assert _EXTRA_PERSIST_KEY_COUNT == 6, 'extra-persist key count must be 6 (auto_load_skills added for BUG_0572)'
+    assert _EXTRA_PERSIST_KEY_COUNT == 7, 'extra-persist key count must be 7 (media_gen merged into pool_settings for BUG_0751)'
 
     for key in ('enable_stack_swap', 'stack_restore_on_boot'):
         assert key in SETTING_SPECS, f"{key} missing from the registry specs"

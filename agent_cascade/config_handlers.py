@@ -1105,6 +1105,31 @@ def _handle_auto_load_skills(ui_cfg: dict, agent_pool: Optional[Any], agents: li
         _logger.warning(f"[auto_load_skills] Failed to update auto_load_skills config: {e}")
 
 
+@register_config_handler('media_gen')
+def _handle_media_gen(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Persist media_gen backend settings into the shared pool_settings store.
+
+    Accepts the full nested media_gen config object (the exported/importable
+    shape). Validation mirrors POST /api/media_gen: a dict body with every
+    registered backend block itself a dict. Writes through the shared store so
+    the media_gen tool cache is invalidated immediately.
+    """
+    if 'media_gen' not in ui_cfg:
+        return
+    from agent_cascade import media_gen_config
+    from agent_cascade.log import logger as _logger
+
+    raw = ui_cfg['media_gen']
+    error = media_gen_config.validate_media_gen_config(raw)
+    if error:
+        _logger.warning('[media_gen] Ignoring invalid settings: %s', error)
+        return
+    try:
+        media_gen_config.save_media_gen_config(raw)
+    except (OSError, TypeError) as e:
+        _logger.warning('[media_gen] Failed to save settings: %s', e)
+
+
 # ── PoolSettings handlers for fields without special logic ───────────────
 
 
