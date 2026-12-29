@@ -172,8 +172,13 @@ def check_tool(name, cls):
     return drift, warnings
 
 
-def collect_tools(root):
+def collect_tools(root, return_modules=False):
     """Import tool modules under ``root``; return (registry, import_errors).
+
+    When ``return_modules`` is true, the third element is the ordered list of
+    dotted module names that passed the skip guards, so a caller that needs
+    the import set for reproducibility does not duplicate this walk and its
+    skip rules.
 
     Guarded per-module walk of ``agent_cascade/tools`` so one bad module
     is recorded, not fatal.  ``resource/`` holds kernel-init scripts,
@@ -196,6 +201,8 @@ def collect_tools(root):
         except Exception as exc:  # noqa: BLE001 - one bad module must not kill the walk
             import_errors.append(_finding(mod, '', 'import_error', f"{type(exc).__name__}: {exc}"))
     from agent_cascade.tools.base import TOOL_REGISTRY
+    if return_modules:
+        return dict(TOOL_REGISTRY), import_errors, modules
     return dict(TOOL_REGISTRY), import_errors
 
 
