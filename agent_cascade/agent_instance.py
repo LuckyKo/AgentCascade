@@ -389,6 +389,9 @@ class AgentInstance:
     _unloaded_mcp_tools: List[str] = field(
         default_factory=list
     )  # Discovered MCP names currently unloaded (suppressed from the offered set), append order
+    # Deferred-tail >50% warning already emitted for this instance (re-arms when the
+    # tail drops back at/below the fraction). Declared: slots=True.
+    _deferred_tail_warned: bool = False
     # MCP tool names SUCCESSFULLY INVOKED since the last L1 unload. Written by the tool-dispatch
     # path (engine/tool_execution.py) on a successful MCP call; the post-L1 unload hook
     # uses it as the keep-set and CLEARS it (the L1 summarize is the window boundary). Declared

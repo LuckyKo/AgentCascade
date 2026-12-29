@@ -92,6 +92,24 @@ def test_discovered_tail_in_insertion_order():
     assert offered == ['core_a', 'srv-zeta', 'srv-alpha']
 
 
+def test_deferred_tail_warning_once_per_crossing(caplog):
+    """The >50% deferred-tail warning fires once per crossing, not per prompt
+    build; dropping at/below the fraction re-arms it."""
+    import logging
+
+    names = ['srv-a', 'srv-b', 'srv-c', 'srv-d', 'srv-e']
+    inst = SimpleNamespace(_discovered_mcp_tools=['srv-a', 'srv-b', 'srv-c'], instance_name='i')
+    with _registered_mcp(*names), caplog.at_level(logging.WARNING, logger='agent_cascade.engine.helpers'):
+        order_offered_tool_names(_func_map(['core_a'] + names), set(), instance=inst)
+        order_offered_tool_names(_func_map(['core_a'] + names), set(), instance=inst)
+        assert sum('discovered deferred tail' in r.message for r in caplog.records) == 1
+        inst._discovered_mcp_tools = ['srv-a', 'srv-b']  # re-arm
+        order_offered_tool_names(_func_map(['core_a'] + names), set(), instance=inst)
+        inst._discovered_mcp_tools = ['srv-a', 'srv-b', 'srv-c']
+        order_offered_tool_names(_func_map(['core_a'] + names), set(), instance=inst)
+        assert sum('discovered deferred tail' in r.message for r in caplog.records) == 2
+
+
 def test_discovered_deduped():
     # Already in the discovered tail, and core sort, are never duplicated in the output.
     inst = SimpleNamespace(_discovered_mcp_tools=['srv-a', 'srv-a'], instance_name='i')

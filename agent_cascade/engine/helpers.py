@@ -228,10 +228,17 @@ def order_offered_tool_names(func_map: dict, disabled: set, instance=None, *,
                 seen.add(name)
                 unlocked += 1
         if deferred and unlocked > _MCP_DISCOVERY_WARN_FRACTION * len(deferred):
-            logger.warning(
-                f"[{getattr(instance, 'instance_name', 'UNKNOWN')}] discovered deferred tail "
-                f"({unlocked}/{len(deferred)}) exceeds {_MCP_DISCOVERY_WARN_FRACTION:.0%} of the deferred "
-                f"set — the deferred-tool token win is largely eroded for this instance.")
+            # Warn once per crossing: re-arm when the tail drops back at/below
+            # the fraction (e.g. post-consolidation unload), else this fires on
+            # every prompt build for the life of the instance.
+            if not getattr(instance, '_deferred_tail_warned', False):
+                instance._deferred_tail_warned = True  # type: ignore[attr-defined]
+                logger.warning(
+                    f"[{getattr(instance, 'instance_name', 'UNKNOWN')}] discovered deferred tail "
+                    f"({unlocked}/{len(deferred)}) exceeds {_MCP_DISCOVERY_WARN_FRACTION:.0%} of the deferred "
+                    f"set — the deferred-tool token win is largely eroded for this instance.")
+        elif getattr(instance, '_deferred_tail_warned', False):
+            instance._deferred_tail_warned = False  # type: ignore[attr-defined]
 
     return offered
 
