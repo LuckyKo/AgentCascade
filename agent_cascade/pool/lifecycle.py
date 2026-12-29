@@ -491,13 +491,15 @@ class LifecycleMixin:
         # (not unregister): a detached process may still be running, but once the instance is
         # dismissed there is no owner to re-adopt it. Clearing the mode map too avoids a stale
         # 'detach' resurfacing if the name is reused. Guarded so legacy doubles stay clean.
-        with self._foreground_lock:
-            for attr in ('_detached_processes', '_foreground_fingerprints'):
-                entry_map = getattr(self, attr, None)
-                if entry_map is not None:
-                    entry_map.pop(instance_name, None)
-        with self._terminate_tools_lock:
-            getattr(self, '_terminate_tools_mode', {}).pop(instance_name, None)
+        if hasattr(self, '_foreground_lock'):
+            with self._foreground_lock:
+                for attr in ('_detached_processes', '_foreground_fingerprints'):
+                    entry_map = getattr(self, attr, None)
+                    if entry_map is not None:
+                        entry_map.pop(instance_name, None)
+        if hasattr(self, '_terminate_tools_lock'):
+            with self._terminate_tools_lock:
+                getattr(self, '_terminate_tools_mode', {}).pop(instance_name, None)
 
         # Clear message queue to prevent stale messages from being processed
         with self._queue_lock:
