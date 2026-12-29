@@ -108,6 +108,13 @@ def _schema_record(cls):
     }
 
 
+def _non_tool_record(name, cls):
+    """Census record for a non-tool entry: no inspectable signature, so the
+    signature fields are empty and only the schema shape is reported."""
+    return {'name': name, 'mode': 'non-tool', 'signature_shape': [], 'named_extras': 0,
+            'has_var_kwargs': False, 'schema': _schema_record(cls)}
+
+
 def census_tool(name, cls):
     """Return a read-only census record for one registry entry.
 
@@ -115,22 +122,22 @@ def census_tool(name, cls):
     ``inspect.signature(cls.call)`` only, exactly like ``check_api_drift``.
     """
     skip = classify_skip(name, cls)
-    if skip:
+    if skip == 'non-tool':
+        return _non_tool_record(name, cls)
+    if skip:  # proxy / sentinel -- report the skip mode verbatim
         return {'name': name, 'mode': skip, 'signature_shape': [], 'named_extras': 0,
                 'has_var_kwargs': False, 'schema': _schema_record(cls)}
 
     try:
         sig = inspect.signature(cls.call)
     except (TypeError, ValueError):
-        return {'name': name, 'mode': 'non-tool', 'signature_shape': [], 'named_extras': 0,
-                'has_var_kwargs': False, 'schema': _schema_record(cls)}
+        return _non_tool_record(name, cls)
 
     params = list(sig.parameters.values())
     if params and params[0].name == 'self':
         params = params[1:]
     if not params:
-        return {'name': name, 'mode': 'non-tool', 'signature_shape': [], 'named_extras': 0,
-                'has_var_kwargs': False, 'schema': _schema_record(cls)}
+        return _non_tool_record(name, cls)
 
     has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
     is_envelope = params[0].name == 'params' and params[0].kind in POSITIONAL_KINDS
@@ -176,9 +183,7 @@ def _summarize(records):
         mode = rec['mode']
         if mode == 'proxy':
             summary['proxy_skipped'] += 1
-        elif mode == 'sentinel':
-            summary['skipped'].append(rec['name'])
-        elif mode == 'non-tool':
+        elif mode in ('sentinel', 'non-tool'):
             summary['skipped'].append(rec['name'])
         else:
             summary['checked'] += 1
@@ -240,7 +245,7 @@ def main(argv=None) -> int:
         return 2
 
     try:
-        registry, import_errors, import_modules = drift.collect_tools(root, return_modules=True)
+        registry, import_errors, import_modules = drift.collect_tools(root)
     except Exception as exc:  # noqa: BLE001 - unreadable tree is an exit-2 error
         print(f"error: failed to load tool registry: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

@@ -172,13 +172,12 @@ def check_tool(name, cls):
     return drift, warnings
 
 
-def collect_tools(root, return_modules=False):
-    """Import tool modules under ``root``; return (registry, import_errors).
+def collect_tools(root):
+    """Import tool modules under ``root``; return (registry, import_errors, modules).
 
-    When ``return_modules`` is true, the third element is the ordered list of
-    dotted module names that passed the skip guards, so a caller that needs
-    the import set for reproducibility does not duplicate this walk and its
-    skip rules.
+    ``modules`` is the ordered list of dotted module names that passed the skip
+    guards, so a caller that needs the import set for reproducibility does not
+    duplicate this walk and its skip rules.
 
     Guarded per-module walk of ``agent_cascade/tools`` so one bad module
     is recorded, not fatal.  ``resource/`` holds kernel-init scripts,
@@ -201,9 +200,7 @@ def collect_tools(root, return_modules=False):
         except Exception as exc:  # noqa: BLE001 - one bad module must not kill the walk
             import_errors.append(_finding(mod, '', 'import_error', f"{type(exc).__name__}: {exc}"))
     from agent_cascade.tools.base import TOOL_REGISTRY
-    if return_modules:
-        return dict(TOOL_REGISTRY), import_errors, modules
-    return dict(TOOL_REGISTRY), import_errors
+    return dict(TOOL_REGISTRY), import_errors, modules
 
 
 def _check_proxy_schemas():
@@ -223,6 +220,25 @@ def _check_proxy_schemas():
     return drift
 
 
+def _render_findings(title, findings):
+    """Render a findings block: a title line, findings grouped by tool (sorted by
+    ``(tool, param, kind)`` then by tool name), then a trailing blank line.
+
+    Used by both the 'Drift (failures):' and 'Warnings:' sections of
+    ``_render_text`` so the two render paths stay byte-identical.
+    """
+    lines = [title]
+    by_tool = {}
+    for f in sorted(findings, key=lambda d: (d['tool'], d['param'], d['kind'])):
+        by_tool.setdefault(f['tool'], []).append(f)
+    for tool in sorted(by_tool):
+        lines.append(f"  {tool}")
+        for f in by_tool[tool]:
+            lines.append(f"    {f['param'] or '-'}  {f['kind']}  {f['detail']}")
+    lines.append('')
+    return lines
+
+
 def _render_text(res, args):
     lines = []
     if args.list_skipped:
@@ -234,25 +250,9 @@ def _render_text(res, args):
         lines.append('  MCP tools: runtime-generated, out of scope')
         lines.append('')
     if res['drift']:
-        lines.append('Drift (failures):')
-        by_tool = {}
-        for f in sorted(res['drift'], key=lambda d: (d['tool'], d['param'], d['kind'])):
-            by_tool.setdefault(f['tool'], []).append(f)
-        for tool in sorted(by_tool):
-            lines.append(f"  {tool}")
-            for f in by_tool[tool]:
-                lines.append(f"    {f['param'] or '-'}  {f['kind']}  {f['detail']}")
-        lines.append('')
+        lines.extend(_render_findings('Drift (failures):', res['drift']))
     if res['warnings'] and not args.quiet_warnings:
-        lines.append('Warnings:')
-        by_tool = {}
-        for f in sorted(res['warnings'], key=lambda d: (d['tool'], d['param'], d['kind'])):
-            by_tool.setdefault(f['tool'], []).append(f)
-        for tool in sorted(by_tool):
-            lines.append(f"  {tool}")
-            for f in by_tool[tool]:
-                lines.append(f"    {f['param'] or '-'}  {f['kind']}  {f['detail']}")
-        lines.append('')
+        lines.extend(_render_findings('Warnings:', res['warnings']))
     status = 'OK' if res['exit'] == 0 else 'FAIL'
     lines.append(f"{status}: {len(res['drift'])} drift, {len(res['warnings'])} warning(s), "
                  f"{res['tools_checked']} tool(s) checked, exit {res['exit']}")
@@ -275,7 +275,7 @@ def main(argv=None) -> int:
         return 2
 
     try:
-        registry, import_errors = collect_tools(root)
+        registry, import_errors, _import_modules = collect_tools(root)
     except Exception as exc:  # noqa: BLE001 - unreadable tree is an exit-2 error
         print(f"error: failed to load tool registry: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
