@@ -555,8 +555,9 @@ class AgentInstance:
     _system_prompt_frozen: bool = field(
         default=False)  # True after first successful _setup_turn; conversation[0] is immutable
     # Soul-body staleness marker for the "refresh souls" feature (see pool.refresh_agents /
-    # _apply_soul_refresh_to_existing_instances). Holds pool._compute_template_hash(agent_class)
-    # — the hash of the soul body (template.system_message) currently embedded in conv[0]. It is a
+    # _apply_soul_refresh_to_existing_instances). Holds pool._compute_template_hash(agent_class,
+    # instance=self) — the hash of the soul body (template.system_message) currently embedded in
+    # conv[0], folded with the workflow variant selected at mint. It is a
     # SEPARATE marker because conv[0].content is soul-body + injected volatile sections and is never
     # equal to the raw template.system_message, so content cannot be the staleness signal.
     # Set to the current hash at genuine instance creation (find_or_create_instance fresh branch,
@@ -566,18 +567,6 @@ class AgentInstance:
     # so the first "refresh souls" re-syncs it. A None/older hash != current triggers a rewrite;
     # an equal hash is a true no-op (no conv[0] touch, no config bump).
     _soul_body_hash: Optional[str] = None
-    # Workflow-variant staleness marker (BUG_0754 follow-up): the
-    # orchestrator-workflow-* variant selected by
-    # engine.system_prompt._select_orchestrator_workflow_variant at the last
-    # soul mint (build_instance_system_prompt). A name string when a variant
-    # was selected, None when none was injected. The '' default is a distinct
-    # UNMINTED sentinel (not None): restored/legacy instances carry '' and are
-    # treated as stale by _apply_soul_refresh_to_existing_instances, while a
-    # minted instance with no variant (None) is a true no-op when the selector
-    # still picks None. Soul-refresh skips only when _soul_body_hash matches
-    # AND this stamp equals the selector's current pick, so a dial / auto /
-    # delegator-toggle change re-mints even when the soul body is unchanged.
-    _workflow_variant: Optional[str] = ''
     # BUG_0568: caller-supplied bespoke base for a bespoke root/job prompt. When set,
     # build_instance_system_prompt uses THIS text as the soul base (identity-stamped)
     # instead of deriving it from template.system_message, so a soul refresh never clobbers

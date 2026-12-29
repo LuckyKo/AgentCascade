@@ -461,7 +461,7 @@ class AgentLifecycleManager:
             # _compute_template_hash is always present: AgentPool hardwires ConfigPersistMixin as
             # a base, so self.pool is always an AgentPool. Call it directly — a missing method would
             # be a wiring bug worth failing loud on, not a silent degrade-to-None.
-            inst._soul_body_hash = self.pool._compute_template_hash(agent_class)
+            inst._soul_body_hash = self.pool._compute_template_hash(agent_class, instance=inst)
 
             if existing is not None or replacing_active:
                 # Warn about overwriting an active instance

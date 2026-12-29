@@ -442,17 +442,10 @@ def build_instance_system_prompt(
     if template is None:
         template = getattr(pool, 'get_template', lambda _c: None)(instance.agent_class)
 
-    # Stamp the workflow variant this mint selects, so soul-refresh can tell
-    # a dial/auto/toggle change apart from a no-op (the soul-body hash alone
-    # is soul-file-only). Single stamp site: every mint path — creation,
-    # soul refresh, rotation, child spawn — funnels through this builder, so
-    # the refresh rewrite re-stamps here with no second write. Best-effort:
-    # a double without a writable field must never break assembly.
+    # The selected variant is folded into the instance's _soul_body_hash at
+    # mint/refresh (pool._compute_template_hash(..., instance=instance)), so
+    # no separate stamp is needed here — selection only drives injection below.
     _selected_variant = _select_orchestrator_workflow_variant(pool, instance)
-    try:
-        instance._workflow_variant = _selected_variant
-    except Exception:  # noqa: BLE001
-        pass
 
     # 1. Base + identity — a bespoke root/job keeps its caller-authored base (never clobbered
     #    by a template re-derivation on a later refresh). getattr so a missing value is inert.

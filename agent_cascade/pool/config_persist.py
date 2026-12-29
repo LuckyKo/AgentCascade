@@ -1007,11 +1007,18 @@ class ConfigPersistMixin:
             'tools': active_tool_names,  # Now filtered by disabled_tools config
         }
 
-    def _compute_template_hash(self, template_name: str) -> Optional[str]:
+    def _compute_template_hash(self, template_name: str, instance=None) -> Optional[str]:
         """Compute a hash of the template's system message for change detection.
 
         Args:
             template_name: Name of the agent template
+            instance: When given, fold the workflow variant currently selected
+                for this instance (``_select_orchestrator_workflow_variant``)
+                into the hash, so the instance-level staleness marker also
+                catches a dial / auto-effort / delegator-toggle change with an
+                unchanged soul body. When the selection is None (or no
+                instance is given), the hash is soul-only — template-level
+                callers and non-variant instances are unaffected.
 
         Returns:
             SHA256 hex digest of the template content, or None if template not found.
@@ -1030,6 +1037,10 @@ class ConfigPersistMixin:
 
             # Create a deterministic string representation for hashing
             content_str = f"{template_name}|{system_msg}"
+            if instance is not None:
+                variant = _select_orchestrator_workflow_variant(self, instance)
+                if variant:
+                    content_str += f"\0{variant}"
             return hashlib.sha256(content_str.encode('utf-8')).hexdigest()
         except Exception as e:
             logger.debug(f"Error computing hash for template {template_name}: {e}")
@@ -1132,12 +1143,12 @@ class ConfigPersistMixin:
         Staleness is decided by each instance's `_soul_body_hash` marker — NOT by comparing
         conv[0].content to template.system_message, because conv[0].content is the soul body
         PLUS the injected sections and is never equal to the raw body. When the marker
-        already equals the current `_compute_template_hash(agent_class)` the instance is
-        up-to-date and is left byte-identical (a no-op refresh touches nothing); when it
-        differs (None for restored instances, or an older hash) conv[0] is rewritten.
-        The same applies when the stamped ``_workflow_variant`` differs from the
-        selector's current pick (effort dial / auto-effort / delegator toggle), even
-        with a matching soul-body hash.
+        already equals the current `_compute_template_hash(agent_class, instance=instance)`
+        the instance is up-to-date and is left byte-identical (a no-op refresh touches
+        nothing); when it differs (None for restored instances, or an older hash) conv[0]
+        is rewritten. The instance-level hash folds in the currently-selected workflow
+        variant, so a dial / auto-effort / delegator-toggle change also re-mints even
+        with a matching soul body.
 
         The rewrite rebuilds the FULL conv[0] from live sources via the single builder
         (:func:`agent_cascade.engine.system_prompt.build_instance_system_prompt`): the soul
@@ -1175,20 +1186,14 @@ class ConfigPersistMixin:
             new_soul = getattr(template, 'system_message', '') or ''
             if not new_soul:
                 continue
-            current_hash = self._compute_template_hash(agent_class)
-            # Up-to-date marker → conv[0] already carries this soul body. Skip so a no-op
-            # refresh leaves the instance byte-identical (no volatile strip, no config bump).
-            # current_hash is always non-None here: the template is confirmed non-None above
-            # and system_message is a str, so _compute_template_hash cannot return None.
-            # The soul-body hash is soul-file-only, so also require the stamped workflow
-            # variant to still be the selector's pick: a dial / auto-effort / delegator
-            # toggle change re-mints even when the soul body is unchanged. A missing
-            # stamp ('' unminted sentinel, or a legacy double with no attribute) never
-            # equals a name or None, so it is treated as stale — same philosophy as a
-            # None _soul_body_hash. The rewrite re-stamps via the builder (single site).
-            if (instance._soul_body_hash == current_hash
-                    and getattr(instance, '_workflow_variant', '')
-                    == _select_orchestrator_workflow_variant(self, instance)):
+            current_hash = self._compute_template_hash(agent_class, instance=instance)
+            # Up-to-date marker → conv[0] already carries this soul body and the
+            # currently-selected workflow variant (folded into current_hash). Skip so a
+            # no-op refresh leaves the instance byte-identical (no volatile strip, no
+            # config bump). current_hash is always non-None here: the template is
+            # confirmed non-None above and system_message is a str, so
+            # _compute_template_hash cannot return None.
+            if instance._soul_body_hash == current_hash:
                 continue
             with instance._compression_lock:
                 if not instance.conversation:

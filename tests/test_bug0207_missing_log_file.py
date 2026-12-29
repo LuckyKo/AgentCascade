@@ -198,7 +198,7 @@ class FakePool:
     def register_async_call(self, **kwargs):
         pass
 
-    def _compute_template_hash(self, template_name):
+    def _compute_template_hash(self, template_name, instance=None):
         # find_or_create_instance stamps inst._soul_body_hash via this (refresh-souls
         # staleness marker, ConfigPersistMixin). This test does not exercise soul refresh,
         # so return None ("unknown vintage") — matches the real Optional[str] contract.

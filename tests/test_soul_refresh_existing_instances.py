@@ -115,7 +115,7 @@ def soul_pool(tmp_path):
 
 
 def _make_inst(name, agent_class, sys_body, *, frozen=True, soul_body_hash=None,
-               workflow_variant='__UNSET__', system_started_at='2024-01-01 00:00'):
+               system_started_at='2024-01-01 00:00'):
     """Bare AgentInstance whose conv[0] carries sys_body, with _cached_messages mirroring
     production's shallow copy of conversation (so cached[0] IS conversation[0]).
 
@@ -142,11 +142,6 @@ def _make_inst(name, agent_class, sys_body, *, frozen=True, soul_body_hash=None,
     inst._cached_messages = conversation
     inst._system_prompt_frozen = frozen
     inst._soul_body_hash = soul_body_hash
-    if workflow_variant != '__UNSET__':
-        # Model a minted instance: the builder stamps the selector's pick
-        # (None when no variant was injected), distinct from the '' unminted
-        # default a restored/legacy instance carries.
-        inst._workflow_variant = workflow_variant
     return inst
 
 
@@ -258,8 +253,9 @@ class TestRefreshAgentsEndToEnd:
 
         # Up-to-date instance: its marker equals the current template hash, so the always-run
         # soul-sync skips it (no volatile strip, no config bump).
-        inst = _make_inst('LiveNoChange', key, _DECORATED_PROMPT, soul_body_hash=current_hash,
-                          workflow_variant=None)  # minted, no variant for this class
+        # No variant selected for this class, so the instance-level hash
+        # equals the template-level hash and the marker is current.
+        inst = _make_inst('LiveNoChange', key, _DECORATED_PROMPT, soul_body_hash=current_hash)
         assert inst._system_prompt_frozen is True
         pool.instances['LiveNoChange'] = inst
         cv_before = pool._config_version
@@ -505,9 +501,11 @@ class TestSoulRefreshPreservesInjectedSections:
 class TestWorkflowVariantRefresh:
     """BUG_0754 follow-up: refresh re-mints when the effort-dial variant changes.
 
-    The soul-body hash is soul-file-only, so the builder's ``_workflow_variant``
-    stamp is the second staleness signal: hash match AND stamp == selector's
-    current pick skips; either mismatch rewrites via the single builder.
+    The workflow variant is folded into the instance-level ``_soul_body_hash``
+    (``_compute_template_hash(key, instance=inst)``), so the single marker
+    comparison catches a dial / auto-effort / delegator-toggle change even
+    with an unchanged soul body. Template-level (instance=None) hashes stay
+    soul-only. Assertions are via conv[0] and the marker only.
     """
 
     def _mint(self, pool, key, name):
@@ -517,7 +515,7 @@ class TestWorkflowVariantRefresh:
         pool.instances[name] = inst
         inst.conversation[0].content = build_instance_system_prompt(
             pool, inst, template=pool.templates[key])
-        inst._soul_body_hash = pool._compute_template_hash(key)  # creation-path stamp
+        inst._soul_body_hash = pool._compute_template_hash(key, instance=inst)
         return inst
 
     def _install_variant_source(self, pool, key, effort='ultra'):
@@ -540,19 +538,23 @@ class TestWorkflowVariantRefresh:
         key = _template_key(pool)
         self._install_variant_source(pool, key, effort='ultra')
         inst = self._mint(pool, key, 'Dial1')
-        assert inst._workflow_variant == 'orchestrator-workflow-ultra'
         assert 'WF-BODY-orchestrator-workflow-ultra' in inst.conversation[0].content
         hash_before = inst._soul_body_hash
+        # Folded hash differs from the soul-only template hash.
+        assert hash_before != pool._compute_template_hash(key)
+        template_hash_before = pool._compute_template_hash(key)
 
         pool.settings.effort_level = 'medium'  # soul body untouched
-        assert pool._compute_template_hash(key) == hash_before
+        # Soul-only hash is dial-invariant; the instance hash is not.
+        assert pool._compute_template_hash(key) == template_hash_before
+        assert pool._compute_template_hash(key, instance=inst) != hash_before
         assert pool._apply_soul_refresh_to_existing_instances() is True
 
         content = inst.conversation[0].content
-        assert inst._workflow_variant == 'orchestrator-workflow-medium'
         assert 'WF-BODY-orchestrator-workflow-medium' in content
         assert 'WF-BODY-orchestrator-workflow-ultra' not in content
         assert inst._system_prompt_frozen is False
+        assert inst._soul_body_hash == pool._compute_template_hash(key, instance=inst)
 
     def test_no_change_refresh_keeps_variant_byte_identical(self, soul_pool):
         pool, _ = soul_pool
@@ -563,8 +565,8 @@ class TestWorkflowVariantRefresh:
 
         assert pool._apply_soul_refresh_to_existing_instances() is False
         assert inst.conversation[0].content == before
-        assert inst._workflow_variant == 'orchestrator-workflow-ultra'
         assert inst._system_prompt_frozen is True
+        assert inst._soul_body_hash == pool._compute_template_hash(key, instance=inst)
 
     def test_toggle_off_removes_workflow_section(self, soul_pool):
         pool, _ = soul_pool
@@ -577,18 +579,20 @@ class TestWorkflowVariantRefresh:
         assert pool._apply_soul_refresh_to_existing_instances() is True
 
         content = inst.conversation[0].content
-        assert inst._workflow_variant is None
         assert 'WF-BODY-orchestrator-workflow-ultra' not in content
         assert 'orchestrator-workflow-ultra' not in content
+        # No variant selected now: instance hash collapses to the soul-only hash.
+        assert inst._soul_body_hash == pool._compute_template_hash(key)
+        assert inst._soul_body_hash == pool._compute_template_hash(key, instance=inst)
 
-    def test_missing_stamp_is_stale_even_with_current_hash(self, soul_pool):
+    def test_missing_marker_is_stale_even_with_current_conv(self, soul_pool):
         pool, _ = soul_pool
         key = _template_key(pool)
         self._install_variant_source(pool, key, effort='ultra')
         inst = self._mint(pool, key, 'Unminted1')
-        inst._workflow_variant = ''  # restored/legacy: unminted sentinel
+        inst._soul_body_hash = None  # restored/legacy: unknown vintage
         before = inst.conversation[0].content
 
         assert pool._apply_soul_refresh_to_existing_instances() is True
-        assert inst._workflow_variant == 'orchestrator-workflow-ultra'
+        assert inst._soul_body_hash == pool._compute_template_hash(key, instance=inst)
         assert inst.conversation[0].content == before  # same live sources, re-stamped
