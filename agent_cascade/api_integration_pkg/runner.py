@@ -17,6 +17,7 @@ from agent_cascade.execution_engine import ExecutionEngine
 from agent_cascade.llm.schema import SYSTEM, USER, Message
 from agent_cascade.log import logger
 from agent_cascade.prompts.dna import LOOP_FEEDBACK_MESSAGES
+from agent_cascade.steering_provenance import SENDER_KIND_USER, enqueue_steering_message
 
 
 def _resolve_class_soul_prompt(pool, agent_class: str) -> str:
@@ -466,7 +467,9 @@ def execute_agent_turn(
     # Enqueue the user message when provided; None means continue the existing
     # conversation as-is (e.g., resuming an interrupted stack after park/restore).
     if user_message_content is not None:
-        pool.enqueue_message(instance_name, user_message_content)
+        enqueue_steering_message(
+            pool, instance_name, user_message_content,
+            sender='user', sender_kind=SENDER_KIND_USER)
 
     # Apply UI config if provided (sanitize and inject into LLM config)
     if ui_cfg:

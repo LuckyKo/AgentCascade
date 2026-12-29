@@ -11,6 +11,7 @@ from agent_cascade import message_outbox, settings
 from agent_cascade.agent_instance import ACTIVE_STATES, AgentState
 from agent_cascade.operation_manager.path_security import _get_current_instance_name
 from agent_cascade.prompts.dna import TOOL_METADATA
+from agent_cascade.steering_provenance import SENDER_KIND_AGENT, enqueue_steering_message
 from agent_cascade.user_message_log import log_user_message
 
 if TYPE_CHECKING:
@@ -196,7 +197,9 @@ class SendMessage(BaseTool):
         # Enqueue outside the pool lock (enqueue_message has its own queue lock).
         # Safe for both ACTIVE and IDLE targets: enqueue_message self-locks and does
         # no state check; the agent is NOT started by this call.
-        pool.enqueue_message(destination, tagged_message)
+        enqueue_steering_message(
+            pool, destination, tagged_message,
+            sender=sender, sender_kind=SENDER_KIND_AGENT)
 
         if is_idle_target:
             return (f"Message queued for idle agent '{destination}' "

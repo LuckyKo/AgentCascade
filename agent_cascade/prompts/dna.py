@@ -41,6 +41,17 @@ available_agent_types_label = '\nAvailable Agent Types (call via call_agent):\n'
 
 no_agents_available = '- None currently available.\n'
 
+# Steering provenance notices (BUG_0752). Lowercase => hash-invisible, same as
+# the other runtime LLM-facing notice fragments above.
+steering_notification_text = (
+    "Sub-agent '{instance_name}' was externally instructed while running by: {senders}. "
+    'Its original instruction may have changed — {log_pointer}.'
+)
+steering_log_pointer_exact = 'inspect its logs at {log_path}'
+steering_log_pointer_hint = 'inspect its logs ({log_path})'
+steering_log_pointer_missing = "search logs/ for '{instance_name}'"
+steering_failure_summary = 'Externally instructed while running by: {senders}.'
+
 arg_caching_pool_text = """
 ### Advanced Feature: Argument Caching Pool
 The system maintains a rolling cache of tool arguments and large outputs (>1000 chars).

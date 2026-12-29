@@ -997,6 +997,13 @@ class RunLoopMixin:
                     drained_count += 1
                 except Exception as e:
                     logger.error(f"Failed to append queued message for {inst_name}: {e}")
+            if drained_count:
+                # BUG_0752: these drained messages are being injected into the child.
+                try:
+                    from agent_cascade.steering_provenance import record_injected_steering
+                    record_injected_steering(self.pool, inst_name, queued)
+                except Exception:
+                    pass
 
             # ── Tail sync check after early-exit logging (design doc §5.2
             # — D1 fix) ──

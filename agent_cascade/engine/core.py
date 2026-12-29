@@ -312,6 +312,14 @@ class ExecutionEngine(LLMCallMixin, CompressionExecMixin, ToolExecMixin, MemoryH
         if not processed_messages:
             return False
 
+        # BUG_0752: record external-steering provenance carried by the drained
+        # batch being injected (no-op for plain lists / fake pools without metadata).
+        try:
+            from agent_cascade.steering_provenance import record_injected_steering
+            record_injected_steering(self.pool, inst_name, raw_data)
+        except Exception:
+            pass
+
         # Drain pending compression notifications into the first USER message
         # (in-tool-response pattern)
         if self.compression_handler:

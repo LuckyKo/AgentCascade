@@ -19,6 +19,7 @@ logger = _AppLoggerProxy()
 # Re-exports for backward compatibility (Phase 4b refactor)
 from agent_cascade import settings
 from agent_cascade.session_state_store import DEFAULT_SESSION_NAME
+from agent_cascade.steering_provenance import SENDER_KIND_USER, enqueue_steering_message
 from agent_cascade.ws_helpers import _clear_caches_safely, _validate_disabled_tools
 
 
@@ -990,7 +991,9 @@ class WsMessageHandler:
                 from agent_cascade.api_server import _parse_multimodal_content
                 target = self._resolve_instance_name(data)
                 parsed_content = _parse_multimodal_content(text)
-                self.agent_pool.enqueue_message(target, parsed_content)
+                enqueue_steering_message(
+                    self.agent_pool, target, parsed_content,
+                    sender='user', sender_kind=SENDER_KIND_USER)
             return
 
         self._apply_session_cfg(data)
@@ -1025,7 +1028,9 @@ class WsMessageHandler:
                             f"[CONTINUE_FIX] Cleared stale _continue_saved_msg for {instance_name} on new message")
                         inst._continue_saved_msg = None
 
-            self.agent_pool.enqueue_message(instance_name, parsed_content)
+            enqueue_steering_message(
+                self.agent_pool, instance_name, parsed_content,
+                sender='user', sender_kind=SENDER_KIND_USER)
 
         self._start_gen_thread(instance_name=instance_name)
         await self._broadcast(generating=True)
@@ -3051,7 +3056,9 @@ class WsMessageHandler:
             # Route through the shared user-message parse path so /goal rewriting
             # and image handling apply here too.
             from agent_cascade.api_server import _parse_multimodal_content
-            self.agent_pool.enqueue_message(target, _parse_multimodal_content(text))
+            enqueue_steering_message(
+                self.agent_pool, target, _parse_multimodal_content(text),
+                sender='user', sender_kind=SENDER_KIND_USER)
 
     async def handle_dismiss_queue(self, data: dict) -> None:
         """Handle 'dismiss_queue' — remove a queued message by index.

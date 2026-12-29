@@ -211,6 +211,7 @@ class LifecycleMixin:
         # Memory leak prevention now handled in dismiss_instance() after join.
         with self._queue_lock:
             self.message_queues.pop(instance_name, None)
+            self._message_meta_map().pop(instance_name, None)
         # Clean up mapping's dict storage to prevent stale keys
         if hasattr(self, '_instance_conversations'):
             try:
@@ -491,6 +492,7 @@ class LifecycleMixin:
             if instance_name in self.message_queues:
                 try:
                     self.message_queues[instance_name].clear()
+                    self._message_meta_map().pop(instance_name, None)
                 except Exception as e:
                     logger.debug(f"Clearing message queue for {instance_name} failed (non-critical): {e}")
 

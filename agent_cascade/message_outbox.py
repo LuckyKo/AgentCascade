@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional
 
 from agent_cascade.log import _AppLoggerProxy
+from agent_cascade.steering_provenance import SENDER_KIND_AGENT, enqueue_steering_message
 
 if TYPE_CHECKING:
     from agent_cascade.agent_pool import AgentPool
@@ -270,7 +271,9 @@ def drain_into_pool(pool: 'AgentPool', destination: str,
         sender = rec.get('sender') or 'unknown'
         tagged_message = f"[MESSAGE from {sender}]: {text}"
         try:
-            pool.enqueue_message(destination, tagged_message)
+            enqueue_steering_message(
+                pool, destination, tagged_message,
+                sender=sender, sender_kind=SENDER_KIND_AGENT)
             enqueued += 1
         except Exception as e:
             logger.warning(f"[OUTBOX] Failed to enqueue drained message for '{destination}': {e}")

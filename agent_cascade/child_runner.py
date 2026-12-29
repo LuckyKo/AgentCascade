@@ -14,6 +14,12 @@ from agent_cascade.utils.utils import extract_text_from_message
 from agent_cascade.log import logger
 from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
 from agent_cascade.llm.schema import FUNCTION
+from agent_cascade.steering_provenance import (
+    begin_child_steering_capture,
+    end_child_steering_capture,
+    format_steering_failure_summary,
+    format_steering_notice,
+)
 
 
 class ChildAgentFailedError(Exception):
@@ -192,6 +198,7 @@ def _format_result(
     total_cost: float = None,
     incl_subagents: bool = False,
     log_path: Optional[str] = None,
+    steering_notice: Optional[str] = None,
 ) -> str:
     """Format child agent result string with explicit prefix.
 
@@ -227,6 +234,8 @@ def _format_result(
                 if cost_str != '$0':
                     suffix += f", cost: {cost_str}"
         text = f"[{prefix} '{instance_name}' Completed{suffix}]:\n{result}"
+    if steering_notice:
+        text += f"\n\n{steering_notice}"
     if log_path:
         text += f"\nLog: {log_path}"
     return text
@@ -393,7 +402,8 @@ def _termination_reason(pool, instance_name: str, inst, was_stopped: bool, resul
             '(likely user cancellation or infrastructure teardown).')
 
 
-def _failure_detail(pool, instance_name: str, inst, conv, reason: str) -> str:
+def _failure_detail(pool, instance_name: str, inst, conv, reason: str,
+                    steering_events=None) -> str:
     """Compose the enriched detail block appended to a ChildAgentFailedError message.
 
     The base message stays an exact prefix (so callers and `match=` assertions keep working);
@@ -401,12 +411,16 @@ def _failure_detail(pool, instance_name: str, inst, conv, reason: str) -> str:
 
     Line order is truncation-aware: async_tools.py delivers this through
     error_reporting.format_crash, which collapses newlines and cuts at MAX_MSG_CHARS=160.
-    Reason comes first (always survives), then the last-step hint, and the log path LAST so a
-    truncated parent still sees the cause + partial work before losing the recovery pointer.
+    Reason comes first (always survives), then an external-steering summary when present,
+    then the last-step hint, and the log path LAST so a truncated parent still sees the cause
+    + partial work before losing the recovery pointer.
     """
     reason_line = f'Reason: {reason}'[:200]
     step = _last_step_hint(conv, instance_name)
     lines = [reason_line]
+    steering_summary = format_steering_failure_summary(steering_events)
+    if steering_summary:
+        lines.append(steering_summary)
     if step:
         lines.append(f'Last completed step: {step}')
     log_path, is_exact = _resolve_child_log_path(pool, instance_name)
@@ -477,6 +491,9 @@ def run_child_core(
         own_baseline = int(_telem.get_instance_generated_tokens(instance_name)) if _telem is not None else 0
     except Exception:  # noqa: BLE001 - observability must not fail the run
         own_baseline = 0
+    # BUG_0752: capture external steering injected into this child during the run.
+    # Ends in finally so exceptions never leak an active capture entry.
+    steering_token = begin_child_steering_capture(pool, instance_name)
     try:
         inst, conv = engine._create_and_run_agent(
             agent_class,
@@ -486,9 +503,8 @@ def run_child_core(
             child_depth,
             force_fresh=force_fresh,
         )
-    except (KeyboardInterrupt, SystemExit):
-        # Never swallow user interrupts or explicit exits
-        raise
+    finally:
+        steering_events = end_child_steering_capture(pool, instance_name, steering_token)
 
     # Check for null results before doing anything else.
     # When inst is None but conv has content, it's a structured rejection
@@ -546,14 +562,15 @@ def run_child_core(
         # The system-error text IS the cause; still append the log path + last step so the
         # parent can recover partial work without guessing.
         detail = _failure_detail(pool, instance_name, inst, conv,
-                                reason=result.strip())
+                                reason=result.strip(), steering_events=steering_events)
         raise ChildAgentFailedError(f"Sub-agent '{instance_name}' failed: {result.strip()}\n{detail}")
     # Termination is also a failure for the parent (child didn't produce useful output)
     if was_terminated and result:
         # Base message kept an exact prefix so callers/match assertions still pass; the
         # detail adds reason + log path + last-step hint.
         reason = _termination_reason(pool, instance_name, inst, was_stopped, result)
-        detail = _failure_detail(pool, instance_name, inst, conv, reason=reason)
+        detail = _failure_detail(pool, instance_name, inst, conv, reason=reason,
+                                 steering_events=steering_events)
         raise ChildAgentFailedError(f"Sub-agent '{instance_name}' was terminated.\n{detail}")
 
     # Slice 3: enrich the completion tag with elapsed time, the child's generated
@@ -628,6 +645,8 @@ def run_child_core(
         child_log_path, log_exact = _resolve_child_log_path(pool, instance_name)
     except Exception:  # noqa: BLE001 - observability must not fail the run
         child_log_path, log_exact = None, False
+    steering_notice = format_steering_notice(
+        instance_name, steering_events, child_log_path, log_exact)
     return _format_result(
         instance_name=instance_name,
         result=result,
@@ -639,4 +658,5 @@ def run_child_core(
         total_cost=total_cost,
         incl_subagents=bool(getattr(inst, '_child_instances', None)),
         log_path=child_log_path if log_exact else None,
+        steering_notice=steering_notice or None,
     )

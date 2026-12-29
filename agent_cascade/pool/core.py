@@ -345,6 +345,10 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         self.message_queues: Dict[str, List[str]] = {}  # per-agent message queues
         self._queue_lock = threading.Lock()  # Protects message_queues mutations
         self._message_condition = threading.Condition(self._queue_lock)  # For __wait blocking support
+        # BUG_0752: aligned per-message provenance metadata + active steering captures.
+        self._message_queue_meta: Dict[str, List[Optional[dict]]] = {}
+        self._steering_captures: Dict[str, List[dict]] = {}
+        self._message_enqueue_seq: int = 0
 
         # ── Async Tools Infrastructure (SLEEPING state support) ─────────────
         # These attributes support the SLEEPING state guard for async background tools.

@@ -447,6 +447,7 @@ class SessionIOMixin:
                     if inst_name in self.message_queues:
                         try:
                             self.message_queues[inst_name].clear()
+                            self._message_meta_map().pop(inst_name, None)
                             queue_cleared += 1
                         except Exception as e:
                             logger.debug(f"Queue clear failed for {inst_name}: {e}")

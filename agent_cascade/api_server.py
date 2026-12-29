@@ -73,6 +73,7 @@ except ImportError:
 
 # Re-exports for backward compatibility
 from agent_cascade.content_parse import _extract_system_message, _parse_multimodal_content
+from agent_cascade.steering_provenance import SENDER_KIND_USER, enqueue_steering_message
 from agent_cascade.path_security import _get_allowed_file_roots, _is_path_allowed, _is_within  # noqa: F401 (only _get_allowed_file_roots is a re-export; _is_path_allowed/_is_within are used in-module)
 
 # Pre-compiled regexes moved to agent_cascade.utils.thinking_block
@@ -3553,7 +3554,9 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
 
             if agent_pool:
                 parsed_content = _parse_multimodal_content(text)
-                agent_pool.enqueue_message(target, parsed_content)
+                enqueue_steering_message(
+                    agent_pool, target, parsed_content,
+                    sender='user', sender_kind=SENDER_KIND_USER)
 
                 # Start generation thread (same as WebSocket 'message' handler).
                 # Only start if not already generating to avoid overlapping runs.

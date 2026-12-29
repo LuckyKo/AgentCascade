@@ -24,6 +24,7 @@ from agent_cascade.api_router_pkg.normalization import normalize_api_base
 from agent_cascade.exceptions import AgentTerminatedError, ToolArgumentValidationError
 from agent_cascade.log import logger
 from agent_cascade.slot_yield_utils import resolve_effective_slot_info, yield_caller_slot
+from agent_cascade.steering_provenance import SENDER_KIND_AGENT, enqueue_steering_message
 from agent_cascade import crash_forensics
 
 # Tail-inclusive DMS shield margin for call_cli_agent: the enforced wall-clock is the CLI timeout
@@ -690,7 +691,9 @@ class ToolDispatcher:
                 # Enqueue OUTSIDE any _pool_lock (enqueue_message has its own queue lock),
                 # matching send_message.py:129-130. State was read under _state_lock above.
                 tagged = f"[MESSAGE from {caller_name}]: {task_text}"
-                self.pool.enqueue_message(target_canonical, tagged)
+                enqueue_steering_message(
+                    self.pool, target_canonical, tagged,
+                    sender=caller_name, sender_kind=SENDER_KIND_AGENT)
                 return f"Message sent successfully to '{target_canonical}'. It will be delivered on their next turn."
 
         # P2: Stacked-name cloning — if the target name is already in the execution stack

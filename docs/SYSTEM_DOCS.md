@@ -1,7 +1,7 @@
 # Agent Cascade — System Architecture
 
 **Architecture:** Unified Single-Instance Model
-**Last Updated:** 2026-12-22
+**Last Updated:** 2026-12-29
 
 > This document is the **high-level map** of Agent Cascade's architecture: what the major components are, how they fit together, and which package/file owns each concern. For exact signatures, line numbers, default constants, and env-backed knobs, check the source directly (primarily `agent_cascade/settings.py`, `agent_cascade/settings_registry.py`, and the modules listed in [§8 Repository Map](#8-repository-map)). For test/CI policy, see `docs/ci_testing.md`.
 
@@ -265,6 +265,7 @@ All `call_agent` invocations are **async-by-default**:
 2. **Async path (default):** `pool.register_async_call()` → `AsyncToolRegistry` → `ThreadPoolExecutor` runs child `ExecutionEngine.run()`. Caller continues and may enter `SLEEPING` until results arrive.
 3. **Sync fallback (deadlock prevention):** If the caller already holds a slot that a child needs, execution runs inline via `_run_child_sync()`. The caller yields its slot through the shared `yield_caller_slot()` helper (`slot_yield_utils.py`) and re-acquires it in `finally` only if a real yield occurred. Path 2 leak recovery finds and releases a leaked permit from its authoritative owning pool (`find_slot_holder`), and `describe_pool_holders()` reports that pool's holders.
 4. Completion results are delivered through `pool.message_queues` and drained by the caller as `[Parallel Agent ...]` messages.
+5. **External steering provenance:** user messages (WS/REST/runner) and agent messages (`send_message`, active-instance `call_agent`, outbox replay) are enqueued with sender metadata (`steering_provenance.py`). Messages actually injected into a child while its enclosing `run_child_core` capture is open (drain/inject paths in `engine/core.py` and `engine/run_loop.py`) are recorded per child; the final `call_agent` result then carries a deduplicated `<system-notification>` block naming the external sender(s) and pointing at the child log (failure/stop paths carry the sender summary in `_failure_detail`). Untagged framework/async-result messages, pre-run/idle-queued messages, and non-injected/discarded batches never trigger the notice.
 
 ### 4.3 State Broadcasting & Authoritative Settings
 
@@ -391,6 +392,8 @@ Out-of-band notices ride per-instance in-memory queues on `AgentInstance` and ar
 | `_cache_notifications` | Leading `[CACHE INFO]` | Endpoint/model cache notices |
 | `_tool_warnings` | Trailing `<system-notification>` block | Truncation hints, path security, low-RAM advice, MCP unloads, memory/skill hints, context-limit warnings, endpoint-failover notices |
 | `_pending_notifications` | After notifications | Compression outcomes |
+
+The same fenced `<system-notification>` wrapper is used at `call_agent` delivery time to report external steering of a child (see 4.2); that notice rides the child result text rather than an instance queue so it reaches the parent on both sync and async result paths.
 
 Assembly ensures notifications are never lost to tool-body truncation and are persisted in the conversation/JSONL/UI. Undrained entries stay queued for the next drain (tool result or session-load first user message); the opt-in end-of-run flush (`AGENT_CASCADE_MEMORY_HINT_SURFACE_ON_TEXT_TURN=1`) additionally persists them as a SYSTEM-role note when no tool call follows. Stale context-limit warnings are purged after compression drops usage back below threshold.
 
@@ -535,6 +538,6 @@ Optional, zero-LLM passive observer (`agent_cascade/monitor/`, default OFF) usin
 | External CLI agents | `engine/cli_agent_runner.py`, `engine/cli_agent_oauth.py`, `engine/cli_agent_adapters/`, `async_shell_pkg/cli_agent_tracker.py` |
 | Memory & skills | `memory_hint/` (`manager.py`, `matcher.py`, `vault.py`, `stats.py`), `skills/` (`manager.py`, `scoring.py`, `matcher.py`, `advisor.py`, `parser.py`), `agents/global/skills-metrics.json` |
 | Indexing & monitoring | `log_index/` (`indexer.py`, `search.py`), `monitor/`, `crash_forensics.py`, `telemetry.py` |
-| Oversight & effort | `child_runner.py`, `advisor_runner.py`, `effort_estimator.py`, `lifecycle_manager.py` |
+| Oversight & effort | `child_runner.py`, `steering_provenance.py`, `advisor_runner.py`, `effort_estimator.py`, `lifecycle_manager.py` |
 | Clients & UI | `web_ui/`, `telegram_bridge/` |
 | Config | `config/` (`mcp_servers.json`, `api_endpoints*.json`, `pool_settings*.json`, `session_state*.json`) |
