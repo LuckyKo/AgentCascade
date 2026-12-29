@@ -863,6 +863,31 @@ def _order_self_augmentation_first(loaded_skills: list) -> list:
     return front + rest if front else loaded_skills
 
 
+def _cap_skill_pairs(pairs, max_skills, protected_names=None):
+    """Cap a ``(name, body)`` pair list to ``max_skills`` without dropping protected skills.
+
+    Protected skills (the class's always-load list) are kept ALL, in original
+    order, even when they alone exceed the cap — an always-load entry is a
+    per-class guarantee, not a hint. Non-protected pairs fill the remaining
+    budget in original order. ``protected_names=None`` preserves the legacy
+    behaviour (self-augmentation promoted first, then ``[:max]``). ``max <= 0``
+    or a list already within budget passes through unchanged.
+    """
+    if max_skills <= 0 or len(pairs) <= max_skills:
+        return list(pairs)
+    if not protected_names:
+        return _order_self_augmentation_first(list(pairs))[:max_skills]
+    protected = {str(n).lower() for n in protected_names}
+    kept, rest = [], []
+    for p in pairs:
+        if isinstance(p, tuple) and len(p) == 2 and str(p[0]).lower() in protected:
+            kept.append(p)
+        else:
+            rest.append(p)
+    budget = max(0, max_skills - len(kept))
+    return kept + rest[:budget]
+
+
 def mark_resident_skill_names(instance, kept_skills):
     """Record the kept-after-cap skill names as the instance's RESIDENT set (BUG_0618).
 
@@ -919,12 +944,13 @@ def _build_skills_block(loaded_skills: list) -> str:
     return '\n'.join(parts)
 
 
-def _inject_skills_to_system_message(pool, instance_or_sysmsg, skills_to_inject=None):
+def _inject_skills_to_system_message(pool, instance_or_sysmsg, skills_to_inject=None, protected_names=None):
     """Inject given skills into a system message.
 
     General-purpose helper used by both main agent and sub-agent paths to inject
     skill instructions into a system message. Checks for existing '## Active Skills'
-    block to avoid duplicate injection.
+    block to avoid duplicate injection. ``protected_names`` exempts those skills
+    from the session count cap (always-load skills pass their own names).
 
     Accepts either:
       - an AgentInstance with conversation[0] as the system message, or
@@ -954,7 +980,7 @@ def _inject_skills_to_system_message(pool, instance_or_sysmsg, skills_to_inject=
     from agent_cascade.settings import MAX_ACTIVE_SKILLS_PER_SESSION
     max_skills = int(MAX_ACTIVE_SKILLS_PER_SESSION or 0)  # 0 = count cap disabled
     if max_skills > 0 and len(skills_to_inject) > max_skills:
-        skills_to_inject = _order_self_augmentation_first(list(skills_to_inject))[:max_skills]
+        skills_to_inject = _cap_skill_pairs(list(skills_to_inject), max_skills, protected_names)
 
     # Support both AgentInstance and direct Message object
     from agent_cascade.agent_instance import AgentInstance
@@ -1086,7 +1112,10 @@ def _inject_self_augmentation_skill(pool, instance) -> bool:
                      'nothing to inject', instance.agent_class)
         return False
 
-    injected = _inject_skills_to_system_message(pool, instance, skills_to_inject)
+    # Every skill collected here is always-load for this class: protect all
+    # of them from the session count cap so a class with N always-load skills
+    # gets all N, not the first MAX_ACTIVE_SKILLS_PER_SESSION.
+    injected = _inject_skills_to_system_message(pool, instance, skills_to_inject, protected_names=loaded_names)
 
     # Seed the reflection list so the root/main agent's "Skills loaded this run" is
     # accurate: every always-load skill IS in its system message on every path that reaches

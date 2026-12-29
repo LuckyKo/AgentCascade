@@ -331,3 +331,44 @@ class TestBroadcast:
         snap = build_pool_settings_snapshot(real_pool)
         assert snap['auto_load_skills_default'] == list(DEFAULT_AUTO_LOAD_SKILLS)
         assert snap['auto_load_skills'] == {'coder': ['skill-x']}
+
+
+# ---------------------------------------------------------------------------
+# Session cap exemption: a class with N always-load skills gets all N
+# ---------------------------------------------------------------------------
+
+class TestAlwaysLoadCapExemption:
+    def test_cap_helper_keeps_all_protected(self):
+        from agent_cascade.engine.helpers import _cap_skill_pairs
+
+        pairs = [(f's{i}', f'body{i}') for i in range(10)] + [('extra', 'x')]
+        protected = [f's{i}' for i in range(10)]  # 10 protected > cap 8
+        kept = _cap_skill_pairs(pairs, 8, protected)
+        assert [n for n, _ in kept] == [f's{i}' for i in range(10)]  # all N, extra dropped
+
+    def test_cap_helper_fills_remaining_budget_with_unprotected(self):
+        from agent_cascade.engine.helpers import _cap_skill_pairs
+
+        pairs = [('a', '1'), ('b', '2'), ('c', '3'), ('d', '4'), ('e', '5')]
+        kept = _cap_skill_pairs(pairs, 3, ['a'])
+        assert [n for n, _ in kept] == ['a', 'b', 'c']  # protected first, rest in order
+
+    def test_cap_helper_legacy_when_no_protected(self):
+        from agent_cascade.engine.helpers import _cap_skill_pairs
+
+        pairs = [('x', '1'), ('self-augmentation', '2'), ('y', '3')]
+        kept = _cap_skill_pairs(pairs, 2, None)
+        assert [n for n, _ in kept] == ['self-augmentation', 'x']
+
+    def test_injection_keeps_all_always_load_above_session_cap(self, monkeypatch):
+        import agent_cascade.settings as settings
+        from agent_cascade.engine.helpers import _inject_self_augmentation_skill
+
+        monkeypatch.setattr(settings, 'MAX_ACTIVE_SKILLS_PER_SESSION', 8)
+        names = ['self-augmentation'] + [f'always-{i}' for i in range(9)]  # 10 > cap 8
+        sm = _FakeSkillManager(names)
+        pool = _InjectPool(names, sm)
+        msg = _fake_sysmsg('gamemaster')
+        assert _inject_self_augmentation_skill(pool, msg) is True
+        for n in names:
+            assert f'INSTRUCTIONS[{n}]' in msg.content, n

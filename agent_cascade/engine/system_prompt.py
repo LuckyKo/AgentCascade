@@ -426,12 +426,13 @@ def build_instance_system_prompt(
     ``skill_manager.load_full_instructions(name, count_load=False)`` — an internal rebuild
     must not inflate ``total_loads`` / the skill-hint bandit. Deleted skills (``None`` body)
     are skipped. A stable class (``Security`` / ``Compressor``) is hard-filtered to ``None``
-    skills before resolve/order/cap. Skills are capped to ``MAX_ACTIVE_SKILLS_PER_SESSION``
-    ORDER-BEFORE-CAP (``self-augmentation`` promoted first, then ``[:max]``) to match the
+    skills before resolve/cap. Skills are capped to ``MAX_ACTIVE_SKILLS_PER_SESSION``
+    via ``helpers._cap_skill_pairs`` with the class's always-load names protected
+    (all N survive; non-always-load pairs fill the remaining budget), matching the
     creation path (``helpers._inject_skills_to_system_message``).
     """
     from agent_cascade.engine.helpers import (_build_resources_block, _build_session_metadata,
-                                              _build_skills_block, _order_self_augmentation_first,
+                                              _build_skills_block, _cap_skill_pairs,
                                               mark_resident_skill_names)
     from agent_cascade.engine.turn_setup import _resolve_untrusted_wrapper_flag
     from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
@@ -477,11 +478,14 @@ def build_instance_system_prompt(
         else:
             skill_pairs = _resolve_instance_skill_bodies(pool, instance)
         if skill_pairs:
-            # ORDER-BEFORE-CAP: promote self-augmentation to the front first so truncating
-            # to the leading entries can never drop it (matches the creation path).
+            # Always-load skills for this class are protected from the cap: a class
+            # with N always-load skills gets all N; non-always-load pairs fill the
+            # remaining budget (matches the creation path in helpers).
+            _get_al = getattr(pool, 'get_ui_auto_load_skills_for_agent', None)
+            _protected = _get_al(getattr(instance, 'agent_class', '')) if callable(_get_al) else None
             max_skills = int(MAX_ACTIVE_SKILLS_PER_SESSION or 0)  # 0 = count cap disabled
             if max_skills > 0 and len(skill_pairs) > max_skills:
-                skill_pairs = _order_self_augmentation_first(skill_pairs)[:max_skills]
+                skill_pairs = _cap_skill_pairs(skill_pairs, max_skills, _protected)
             # BUG_0618: record the kept-after-cap set as resident so skills truncated out above
             # are dropped from the resident set; the next rebuild's resolver filters by this set,
             # so they do not silently oscillate back in. Selection order is unchanged.
