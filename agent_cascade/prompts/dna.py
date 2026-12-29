@@ -949,6 +949,12 @@ TOOL_METADATA = {
                 'File-name-only glob pattern to include (e.g. "*.py", "*.md"). Default: "*".',
             'exclude':
                 'File-name-only glob pattern to exclude (e.g. "*_test.py", "*.md"). Default: "".',
+            'exclude_dirs':
+                'List of directory globs that drop WHOLE directory trees from the search. '
+                'Bare names (no "/") match a directory at any depth; path-prefixed entries '
+                '(e.g. "runs/*/workspace") match relative to the search root, and "*" '
+                'segments are allowed. Example: ["runs", "logs", "__pycache__"]. Absolute '
+                'paths, drive letters, and ".." are rejected.',
             'ignore_vcs':
                 'When True (default), honor .gitignore/.ignore/.rgignore and skip VCS/build '
                 'directories. False searches everything, including gitignored files.',

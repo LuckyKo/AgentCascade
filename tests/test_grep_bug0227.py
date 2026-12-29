@@ -23,14 +23,14 @@ def _make_om(root: Path) -> OperationManager:
 
 
 def _truncated_walk(self, root, include, exclude, ignore_vcs, max_bytes,
-                    deadline, resolver=None):
+                    deadline, resolver=None, *, exclude_dirs=()):
     """Pretend the over-cap enumeration ran out of budget before finishing."""
     return 0, [], True
 
 
 def _capturing_walk(store):
     def walk(self, root, include, exclude, ignore_vcs, max_bytes, deadline,
-             resolver=None):
+             resolver=None, *, exclude_dirs=()):
         store.append(deadline - time.monotonic())
         return 0, [], False
     return walk

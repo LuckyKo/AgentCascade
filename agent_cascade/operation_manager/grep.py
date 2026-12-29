@@ -256,6 +256,81 @@ def _exclude_matches(basename: str, pattern: str) -> bool:
     return fnmatch.fnmatch(basename, pattern)
 
 
+def _normalize_exclude_dirs(exclude_dirs) -> list:
+    """Normalize the ``exclude_dirs`` tool parameter to a canonical list of dir globs.
+
+    Accepts None (→ []), a list/tuple of strings, or a single comma-separated string.
+    Each entry is stripped, backslashes converted to '/', and trailing '/' removed;
+    empty results are skipped and duplicates are collapsed (first occurrence wins).
+
+    Semantics of a normalized entry:
+      * a bare name (no '/'), e.g. ``'runs'`` — excludes a directory of that name at
+        ANY depth (``src/runs``, ``x/y/runs`` alike);
+      * a path-prefixed entry, e.g. ``'runs/*/workspace'`` — matched as a relative
+        prefix from the search root (deeper nesting is implied by directory pruning).
+      ``'*'`` segments are allowed and matched with fnmatch against path segments.
+
+    Raises:
+        ValueError: on non-string entries, absolute paths ('/'-prefixed, drive-letter,
+            or UNC), or any '..' segment — same refusal class as the include/exclude
+            glob sanitizer, so a crafted entry can never climb out of the search root.
+    """
+    if exclude_dirs is None:
+        return []
+    if isinstance(exclude_dirs, str):
+        parts = exclude_dirs.split(',')
+    elif isinstance(exclude_dirs, (list, tuple)):
+        parts = list(exclude_dirs)
+    else:
+        raise ValueError(f'exclude_dirs must be a list of directory globs (got {exclude_dirs!r})')
+
+    out: list = []
+    for part in parts:
+        if not isinstance(part, str):
+            raise ValueError(f'exclude_dirs entries must be strings (got {part!r})')
+        cleaned = part.strip().replace('\\', '/')
+        while cleaned.startswith('./'):
+            cleaned = cleaned[2:]
+        while cleaned.endswith('/'):
+            cleaned = cleaned[:-1]
+        if not cleaned:
+            continue
+        if cleaned.startswith('/'):
+            raise ValueError(f'absolute paths are not allowed in exclude_dirs (got {part!r})')
+        if len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ':':
+            raise ValueError(f'absolute paths are not allowed in exclude_dirs (got {part!r})')
+        segments = cleaned.split('/')
+        if '..' in segments:
+            raise ValueError(f"path traversal ('..') is not allowed in exclude_dirs (got {part!r})")
+        if cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+def _exclude_dir_matches(rel_child: str, normalized: list) -> bool:
+    """True when a '/'-separated relative directory path must be pruned.
+
+    ``rel_child`` is the directory's path relative to the search root. A bare
+    normalized entry matches when ANY path segment fnmatch-matches the name (any
+    depth); a path-prefixed entry matches when its segments fnmatch-match the first
+    segments of ``rel_child`` (prefix match — pruning the directory drops the whole
+    subtree, so deeper paths need no further checking).
+    """
+    if not normalized:
+        return False
+    segments = rel_child.split('/')
+    for entry in normalized:
+        entry_segments = entry.split('/')
+        if len(entry_segments) == 1:
+            if any(fnmatch.fnmatch(seg, entry_segments[0]) for seg in segments):
+                return True
+        elif len(entry_segments) <= len(segments):
+            if all(fnmatch.fnmatch(segments[i], e)
+                   for i, e in enumerate(entry_segments)):
+                return True
+    return False
+
+
 def _rg_glob_match(rel: str, pattern: str) -> bool:
     """Match a ``/``-separated relative path against a ripgrep-style file glob.
 
@@ -658,7 +733,8 @@ class GrepMixin:
                        *,
                        force_no_ignore: bool = False,
                        exclude_git: bool = False,
-                       literal: bool = False) -> list:
+                       literal: bool = False,
+                       exclude_dirs: tuple = ()) -> list:
         """Single source of truth for the ripgrep argv used by BOTH the fast path and the
         BUG_0061 ignored-path probe, so the two can never drift apart (a drifting probe
         would silently misreport how many matches are hidden).
@@ -672,9 +748,14 @@ class GrepMixin:
                             the probe always wants it (to avoid descending into .git/).
           literal         — emit `-F` (fixed-string mode) so ripgrep treats the pattern as
                             a literal string rather than a regex.
+          exclude_dirs    — emit one `--glob '!<entry>/'` per normalized directory glob so
+                            whole directory trees are dropped from the candidate walk.
+                            Entries arrive pre-normalized (`'/'`-separated, no leading '/',
+                            no '..'); directory form `name/` (not `name/**`) is used for the
+                            same reason as the `.git` line below.
 
-        Defaults are False/False/False so neither behaviour is imposed on a caller implicitly —
-        each call site must state which behaviour it needs.
+        Defaults are False/False/False/() so neither behaviour is imposed on a caller
+        implicitly — each call site must state which behaviour it needs.
 
         Ordering is load-bearing: ripgrep uses "last match wins" for --glob, so the user
         globs must precede '!.git/' for the .git exclusion to hold against a user include
@@ -732,6 +813,13 @@ class GrepMixin:
                 if _e:
                     cmd.extend(['--glob', f'!{_e}'])
 
+        # Directory-tree excludes (normalized by grep()). Emitted BEFORE the .git glob
+        # below so "last match wins" keeps .git excluded even against an exclude_dirs
+        # entry that would otherwise re-match inside .git; directory form 'name/'
+        # (not 'name/**') matches nested copies reliably (same evidence as .git/).
+        for _d in exclude_dirs:
+            cmd.extend(['--glob', f'!{_d}/'])
+
         if exclude_git:
             # --hidden overrides ripgrep's implicit .git skip, so re-exclude .git to keep
             # the documented .git exclusion guarantee (matches the Python fallback, which
@@ -770,7 +858,8 @@ class GrepMixin:
     def _iter_grep_scope_entries(self, root: Path, include: str, exclude: str,
                                  ignore_vcs: bool, deadline: float, resolver=None,
                                  *, include_size: bool = False,
-                                 large_only_bytes: Optional[int] = None):
+                                 large_only_bytes: Optional[int] = None,
+                                 exclude_dirs: tuple = ()):
         """Yield ``(path, rel_path, size)`` for files matching grep's include/exclude/ignore rules.
 
         Mirrors the Python fallback's filtering (default excludes, basename-vs-path exclude
@@ -792,6 +881,13 @@ class GrepMixin:
         ``resolver`` (BUG_0221 #7): an optional shared :class:`IgnoreResolver` so one
         count-only grep can reuse the same instance (and its cached ``git ls-files`` set)
         across the fallback walk, the over-cap walk and the ignored-match probe.
+
+        ``exclude_dirs``: pre-normalized directory globs (see
+        :func:`_normalize_exclude_dirs`). A child directory is pruned — not pushed onto
+        the stack — when :func:`_exclude_dir_matches` hits, dropping the whole subtree.
+        This is the single choke point every Python-side walk goes through (fallback,
+        over-cap, large-file scan), so the rg fast path's ``--glob '!name/'`` and the
+        fallback cannot drift.
         """
         if large_only_bytes is not None:
             include_size = True
@@ -835,6 +931,8 @@ class GrepMixin:
             kept_dirs = []
             for entry in dirs:
                 rel_child = f'{rel_dir}/{entry.name}' if rel_dir else entry.name
+                if exclude_dirs and _exclude_dir_matches(rel_child, exclude_dirs):
+                    continue
                 if resolver is not None and resolver.is_ignored_rel(rel_child, is_dir=True):
                     continue
                 kept_dirs.append((entry.path, rel_child))
@@ -878,16 +976,18 @@ class GrepMixin:
                 stack.append((child_path, child_rel))
 
     def _iter_grep_scope_files(self, root: Path, include: str, exclude: str,
-                               ignore_vcs: bool, deadline: float, resolver=None):
+                               ignore_vcs: bool, deadline: float, resolver=None,
+                               *, exclude_dirs: tuple = ()):
         """Yield ``(path, rel_path)`` for files matching grep's include/exclude/ignore rules."""
         for fp, rel_str, _size in self._iter_grep_scope_entries(
-                root, include, exclude, ignore_vcs, deadline, resolver=resolver):
+                root, include, exclude, ignore_vcs, deadline, resolver=resolver,
+                exclude_dirs=exclude_dirs):
             yield fp, rel_str
 
     def _scan_large_files(self, root: Path, include: str, exclude: str, pattern: str, *,
                           ignore_vcs: bool = True, smart_case: bool = True,
                           literal: bool = False, head_scan: bool = True,
-                          resolver=None) -> dict:
+                          resolver=None, exclude_dirs: tuple = ()) -> dict:
         """Find over-size files in the scope and (optionally) match their headers.
 
         Returns ``{'formatted', 'count', 'large_files', 'scanned', 'total_bytes', 'partial'}``:
@@ -916,7 +1016,7 @@ class GrepMixin:
         try:
             for fp, rel_str, size in self._iter_grep_scope_entries(
                     root, include, exclude, ignore_vcs, deadline, resolver=resolver,
-                    include_size=True, large_only_bytes=max_bytes):
+                    include_size=True, large_only_bytes=max_bytes, exclude_dirs=exclude_dirs):
                 out['large_files'] += 1
                 out['total_bytes'] += size
                 if not head_scan:
@@ -942,7 +1042,9 @@ class GrepMixin:
                                exclude: str,
                                smart_case: bool,
                                timeout: float,
-                               literal: bool = False) -> tuple:
+                               literal: bool = False,
+                               *,
+                               exclude_dirs: tuple = ()) -> tuple:
         """Best-effort match records hiding behind VCS ignore rules (BUG_0061 / BUG_0202).
 
         With ignore_vcs=True the fast path passes NO explicit ignore flag, so ripgrep applies
@@ -995,7 +1097,8 @@ class GrepMixin:
                                   smart_case,
                                   force_no_ignore=True,
                                   exclude_git=True,
-                                  literal=literal)
+                                  literal=literal,
+                                  exclude_dirs=exclude_dirs)
 
         # Bounded: never let the diagnostic probe exceed the caller's time budget.
         # Cap at 5s for sanity, but also clamp to the caller's own timeout so a
@@ -1036,7 +1139,9 @@ class GrepMixin:
                                  literal: bool,
                                  timeout: float,
                                  ignore_vcs: bool,
-                                 resolver=None) -> tuple:
+                                 resolver=None,
+                                 *,
+                                 exclude_dirs: tuple = ()) -> tuple:
         """BUG_0202 (F3): shared recovery helper for both zero-match call sites.
 
         Runs the ``--no-ignore`` probe, then filters its records through the resolver (F1+F2):
@@ -1058,7 +1163,8 @@ class GrepMixin:
         if not ignore_vcs:
             return [], 0, False
         probe, probe_rc = self._probe_ignored_matches(
-            pattern, resolved, include, exclude, smart_case, timeout, literal)
+            pattern, resolved, include, exclude, smart_case, timeout, literal,
+            exclude_dirs=exclude_dirs)
         if probe is None:  # probe failed / no records (rc None) — nothing to recover, not partial
             return [], 0, False
         if not probe:  # probe ran (rc 0/1) but found nothing; rc==2 is a partial result
@@ -1083,7 +1189,8 @@ class GrepMixin:
                              context: int = 0,
                              smart_case: bool = True,
                              literal: bool = False,
-                             spill_file_path: Optional[str] = None):
+                             spill_file_path: Optional[str] = None,
+                             exclude_dirs: tuple = ()):
         """Fast-path grep using ripgrep via subprocess (the only supported engine).
 
         Returns (results_list, count, was_timed_out, was_truncated, original_output_size,
@@ -1121,7 +1228,8 @@ class GrepMixin:
                                       smart_case,
                                       force_no_ignore=is_vcs_search,
                                       exclude_git=not is_vcs_search,
-                                      literal=literal)
+                                      literal=literal,
+                                      exclude_dirs=exclude_dirs)
             # Parse ripgrep's --json stdout into (formatted, match_count). Shared by the
             # rc==0/rc==2 paths AND the timeout path (BUG_0236: a killed rg still leaves
             # partial events on stdout) so a partial search never discards matches found.
@@ -1318,7 +1426,8 @@ class GrepMixin:
         return None, 0, False, False, 0, None, 0, 0
 
     def _over_cap_rel_paths(self, root: Path, include: str, exclude: str,
-                            ignore_vcs: bool, max_bytes: int, deadline: float, resolver=None):
+                            ignore_vcs: bool, max_bytes: int, deadline: float, resolver=None,
+                            *, exclude_dirs: tuple = ()):
         """BUG_0190/BUG_0202: ``(count, rel_paths, truncated)`` for in-scope files over the cap.
 
         Reuses :func:`_iter_grep_scope_files` (the same include/exclude/ignore filtering the rg
@@ -1331,7 +1440,7 @@ class GrepMixin:
         count = 0
         for _fp, rel_str, _size in self._iter_grep_scope_entries(
                 root, include, exclude, ignore_vcs, deadline, resolver=resolver,
-                include_size=True, large_only_bytes=max_bytes):
+                include_size=True, large_only_bytes=max_bytes, exclude_dirs=exclude_dirs):
             count += 1
             if len(paths) < 11:
                 paths.append(rel_str)
@@ -1352,7 +1461,8 @@ class GrepMixin:
                          literal: bool,
                          timeout: float,
                          agent_name: str,
-                         searched_note: str) -> str:
+                         searched_note: str,
+                         exclude_dirs: tuple = ()) -> str:
         """BUG_0190: count matching lines per file (plus a per-alternative breakdown) without
         materializing the matched lines.
 
@@ -1430,7 +1540,8 @@ class GrepMixin:
                                       smart_case,
                                       force_no_ignore=is_vcs_search,
                                       exclude_git=not is_vcs_search,
-                                      literal=literal)
+                                      literal=literal,
+                                      exclude_dirs=exclude_dirs)
             result = None
             try:
                 result = subprocess.run(cmd,
@@ -1464,7 +1575,8 @@ class GrepMixin:
                 if max_bytes:
                     skipped_count, skipped_paths, _over_cap_truncated = self._over_cap_rel_paths(
                         resolved, include, exclude, ignore_vcs, max_bytes,
-                        time.monotonic() + _walk_budget_s, resolver=_count_resolver)
+                        time.monotonic() + _walk_budget_s, resolver=_count_resolver,
+                        exclude_dirs=exclude_dirs)
                     # F5 (BUG_0202/RC-B): a truncated over-cap walk means the skip set (and thus
                     # the count) is partial — surface it through its own flag, NOT the caller-
                     # deadline flags (the walk's 0.75 s budget is not the caller's deadline).
@@ -1475,7 +1587,7 @@ class GrepMixin:
             scanned = 0
             for fp, rel_str, size in self._iter_grep_scope_entries(
                     resolved, include, exclude, ignore_vcs, deadline,
-                    resolver=_count_resolver, include_size=True):
+                    resolver=_count_resolver, include_size=True, exclude_dirs=exclude_dirs):
                 if size is None:
                     continue
                 if max_bytes and size > max_bytes:
@@ -1514,7 +1626,7 @@ class GrepMixin:
         if total == 0:
             survivors, probe_total, probe_partial = self._recover_ignored_matches(
                 pattern, resolved, include, exclude, smart_case, literal, timeout, ignore_vcs,
-                resolver=_count_resolver)
+                resolver=_count_resolver, exclude_dirs=exclude_dirs)
             if survivors:
                 per_file = {}
                 for rel, _ln, _text in survivors:
@@ -1742,11 +1854,22 @@ class GrepMixin:
              literal: bool = False,
              spill_file_path: Optional[str] = None,
              *,
-             count_only: bool = False) -> str:
+             count_only: bool = False,
+             exclude_dirs=None) -> str:
         """Search for text pattern in files.
 
         Uses ripgrep via subprocess as a fast path, falling back to pure Python if the
         subprocess approach fails/times out. ripgrep is a hard dependency (BUG_0221).
+
+        ``exclude_dirs``: optional list of directory globs that drop WHOLE directory
+        trees from the candidate walk (the file-name ``exclude`` glob cannot — path
+        separators are rejected there). Bare names (no '/') match a directory of that
+        name at any depth; path-prefixed entries (e.g. 'runs/*/workspace') match
+        relative to the search root. Normalized and validated once here; every walk
+        (rg fast path, Python fallback, count-only, over-cap and diagnostic scans)
+        receives the same normalized list so the paths cannot drift. A single-file
+        search (``path`` names a file) does not walk any directory, so ``exclude_dirs``
+        is intentionally not applied there.
         """
 
         try:
@@ -1781,6 +1904,14 @@ class GrepMixin:
                 except ValueError as e:
                     return f"ERROR: Invalid glob pattern in 'exclude': {e}"
 
+            # Directory-tree excludes are validated and normalized ONCE here; every
+            # downstream walk receives the same tuple, so the rg fast path and the
+            # Python fallback cannot disagree about what is excluded.
+            try:
+                _exclude_dirs = tuple(_normalize_exclude_dirs(exclude_dirs))
+            except ValueError as e:
+                return f"ERROR: Invalid exclude_dirs entry: {e}"
+
             if resolved.is_file():
                 return self._grep_single_file(resolved,
                                               pattern,
@@ -1809,7 +1940,8 @@ class GrepMixin:
                                              literal,
                                              timeout,
                                              agent_name,
-                                             searched_note)
+                                             searched_note,
+                                             exclude_dirs=_exclude_dirs)
 
             # ── Fast path: try subprocess-based ripgrep ──
             (results, count, was_timed_out, _sub_truncated, _original_output_size, _sub_spill_rel, _sub_total_lines,
@@ -1825,7 +1957,8 @@ class GrepMixin:
                   context=context,
                   smart_case=smart_case,
                   literal=literal,
-                  spill_file_path=spill_file_path)
+                  spill_file_path=spill_file_path,
+                  exclude_dirs=_exclude_dirs)
             # 9th element (BUG_0236): abbreviation count computed before truncation. Legacy
             # 8-tuple mocks/callers have no such element, so fall back to inspecting results.
             _sub_abbrev_note = _sub_extra[0] if _sub_extra else ''
@@ -1861,7 +1994,8 @@ class GrepMixin:
                 _max_mb, _head_bytes, _scan_limit, _budget_s = _grep_large_file_limits()
                 _diag = self._scan_large_files(resolved, include, exclude, pattern,
                                                ignore_vcs=ignore_vcs, smart_case=smart_case,
-                                               literal=literal, head_scan=False) \
+                                               literal=literal, head_scan=False,
+                                               exclude_dirs=_exclude_dirs) \
                     if _max_mb > 0 else {'large_files': 0, 'total_bytes': 0}
                 # BUG_0185: the diagnostic walk runs under a budget (GREP_LARGE_FILE_SCAN_BUDGET_S),
                 # so on a huge tree it can expire BEFORE reaching the oversized files and report
@@ -1894,7 +2028,8 @@ class GrepMixin:
                     _zero_resolver = IgnoreResolver(resolved) if ignore_vcs else None
                     survivors, probe_total, probe_partial = self._recover_ignored_matches(
                         pattern, resolved, include, exclude, smart_case,
-                        literal, timeout, ignore_vcs, resolver=_zero_resolver)
+                        literal, timeout, ignore_vcs, resolver=_zero_resolver,
+                        exclude_dirs=_exclude_dirs)
                     if survivors:
                         # BUG_0202 (F3): route the recovered body through the shared render rule
                         # (_format_grep_entry / _grep_body_with_legend) so it cannot drift from
@@ -1936,7 +2071,8 @@ class GrepMixin:
                         _large = self._scan_large_files(resolved, include, exclude, pattern,
                                                         ignore_vcs=ignore_vcs, smart_case=smart_case,
                                                         literal=literal, head_scan=True,
-                                                        resolver=_zero_resolver)
+                                                        resolver=_zero_resolver,
+                                                        exclude_dirs=_exclude_dirs)
                         if _large['count'] > 0:
                             _head_kb = _head_bytes // 1024
                             _summary = f"Found {_large['count']} matches for '{pattern}'{searched_note}"
@@ -2070,7 +2206,7 @@ class GrepMixin:
             deadline = time.monotonic() + timeout
             for file_path, rel_str, _entry_size in self._iter_grep_scope_entries(
                     resolved, include, exclude, ignore_vcs, deadline,
-                    include_size=bool(_large_max_bytes)):
+                    include_size=bool(_large_max_bytes), exclude_dirs=_exclude_dirs):
                 if time.time() - start_time > timeout:
                     was_timed_out = True
                     break

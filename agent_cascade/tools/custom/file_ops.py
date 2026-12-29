@@ -1940,6 +1940,13 @@ class Grep(BaseTool):
                 'type': 'string',
                 'description': TOOL_METADATA['grep']['parameters']['exclude']
             },
+            'exclude_dirs': {
+                'type': 'array',
+                'items': {
+                    'type': 'string'
+                },
+                'description': TOOL_METADATA['grep']['parameters']['exclude_dirs']
+            },
             'ignore_vcs': {
                 'type': 'boolean',
                 'default': True,
@@ -1996,6 +2003,10 @@ class Grep(BaseTool):
         exclude = params.get('exclude')
         if exclude is None:
             exclude = ''
+        # Directory-tree excludes: passed through as-is (None-safe). grep() normalizes,
+        # validates (absolute/'..'/drive entries → loud ERROR) and threads them into
+        # every walk path, so the tool layer must not pre-empt that.
+        exclude_dirs = params.get('exclude_dirs')
         # BUG_0056: comma-separated globs (e.g. "*.py,*.js") are supported —
         # split and applied per-pattern in operation_manager/grep.py.
         # FIX: Handle None/Null values properly for ignore_vcs
@@ -2051,6 +2062,7 @@ class Grep(BaseTool):
             smart_case=bool(smart_case),
             literal=bool(literal),
             count_only=count_only,
+            exclude_dirs=exclude_dirs,
             spill_file_path=spill_file_path)
 
 
