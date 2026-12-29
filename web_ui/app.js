@@ -456,6 +456,11 @@ function syncPoolSettings(ps) {
     }
   }
 
+  if (ps.delegator_workflow && typeof ps.delegator_workflow === 'object') {
+    Object.assign(agentDelegatorWorkflow, ps.delegator_workflow);
+    renderDelegatorWorkflowForSelectedAgent();
+  }
+
   // Server's default always-load list (what an ABSENT class actually loads). Hydrate it so
   // the checkboxes for unset classes show the default checked (e.g. Self-Augmentation),
   // matching the server. Re-render only when it actually changes to avoid flicker on every
@@ -6872,6 +6877,9 @@ const _noBaselineResyncAt = {};
 const settingAgentSelect = $('#setting-agent-select');
 const settingToolsList = $('#setting-tools-list');
 const settingSkillsList = $('#setting-skills-list');
+const settingDelegatorWorkflow = $('#setting-delegator-workflow');
+// Per-class delegator workflow booleans; server is authoritative. Absent = ON.
+let agentDelegatorWorkflow = {};
 
 // Per-agent always-load skill list (BUG_0572). Mirrors agentDisabledTools: server is
 // authoritative, no localStorage. Keyed by agent.name -> list[str] of skill names that
@@ -6924,6 +6932,32 @@ function renderAgentSelect() {
   // Same first-load guarantee for the Auto-Load Skills panel: render now (not only on a
   // select change / later frame) so an absent class shows the server default checked at once.
   renderSkillsForSelectedAgent();
+  renderDelegatorWorkflowForSelectedAgent();
+}
+
+function renderDelegatorWorkflowForSelectedAgent() {
+  if (!settingDelegatorWorkflow || !settingAgentSelect) return;
+  const idx = parseInt(settingAgentSelect.value);
+  if (isNaN(idx)) return;
+  const agent = state.agents.find(a => a.index === idx);
+  if (!agent || String(agent.name).toLowerCase() !== 'orchestrator') {
+    settingDelegatorWorkflow.innerHTML =
+      '<div style="color: var(--text-muted); font-size: 12px;">Delegator workflow applies to orchestrators only.</div>';
+    return;
+  }
+  const enabled = agent.name in agentDelegatorWorkflow ? Boolean(agentDelegatorWorkflow[agent.name]) : true;
+  settingDelegatorWorkflow.innerHTML = `
+    <label class="setting-field toggle-field">
+      <span>Load delegator workflow</span>
+      <input type="checkbox" class="delegator-workflow-toggle" data-agent="${escapeHtml(agent.name)}" ${enabled ? 'checked' : ''} />
+    </label>`;
+  const chk = settingDelegatorWorkflow.querySelector('.delegator-workflow-toggle');
+  if (chk) chk.addEventListener('change', handleDelegatorWorkflowToggleChange);
+}
+
+function handleDelegatorWorkflowToggleChange(e) {
+  agentDelegatorWorkflow[e.target.dataset.agent] = Boolean(e.target.checked);
+  queueSettingChange('delegator_workflow', { ...agentDelegatorWorkflow });
 }
 
 function renderToolsForSelectedAgent() {
@@ -7029,6 +7063,7 @@ if (settingAgentSelect) {
     state.viewingAgentIndex = parseInt(e.target.value);
     renderToolsForSelectedAgent();
     renderSkillsForSelectedAgent();
+    renderDelegatorWorkflowForSelectedAgent();
   });
 }
 
@@ -8340,6 +8375,10 @@ function getGenerateCfg() {
   // full save carries it too, matching the delta pipeline (queueSettingChange) path.
   if (typeof agentAutoLoadSkills !== 'undefined') {
     cfg.auto_load_skills = { ...agentAutoLoadSkills };
+  }
+
+  if (typeof agentDelegatorWorkflow !== 'undefined') {
+    cfg.delegator_workflow = { ...agentDelegatorWorkflow };
   }
 
   // CLI Agents (call_cli_agent): per-harness enable + model dicts (server-authoritative,

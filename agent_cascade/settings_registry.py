@@ -101,8 +101,8 @@ _POOL_KEYS: Tuple[str, ...] = (
 # Top-level extra keys persisted to config/pool_settings.json (historical
 # ``EXTRA_PERSIST_KEYS``).
 _EXTRA_KEYS: Tuple[str, ...] = (
-    'auto_load_skills', 'auto_security', 'compression_fraction', 'disabled_tools',
-    'enable_stack_swap', 'media_gen', 'stack_restore_on_boot',
+    'auto_load_skills', 'auto_security', 'compression_fraction', 'delegator_workflow',
+    'disabled_tools', 'enable_stack_swap', 'media_gen', 'stack_restore_on_boot',
 )
 
 # Disk-only keys written by ``_save_pool_settings()`` today but absent from the two
@@ -291,6 +291,9 @@ _SEED_DEFAULTS: Dict[str, Any] = {
     # is NOT auto-derived (default_factory fields are EXCLUDED from _POOL_FIELD_DEFAULTS),
     # so it must be seeded here or _make_specs() KeyErrors at import.
     'auto_load_skills': {},
+    # Per-class delegator workflow booleans (dict[agent_class -> bool]); seeded
+    # here for the same import-time reason as auto_load_skills above.
+    'delegator_workflow': {},
     # CLI-agent dict maps (default_factory fields are EXCLUDED from _POOL_FIELD_DEFAULTS,
     # so they must be seeded explicitly here or _make_specs() KeyErrors at import).
     'cli_agent_enabled': {},
@@ -322,6 +325,8 @@ _PY_TYPES: Dict[str, Any] = {
     'media_gen': dict,
     # Per-class always-load skills: the live shape is dict[agent_class, list[str]].
     'auto_load_skills': dict,
+    # Per-class delegator workflow: the live shape is dict[agent_class, bool].
+    'delegator_workflow': (dict, list),
     'work_access_folders_ro': list,
     'work_access_folders_rw': list,
     'stop_sequences': (str, list),
@@ -593,7 +598,7 @@ def spec(key: str) -> SettingSpec:
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
 _POOL_SETTINGS_KEY_COUNT: int = 148
-_EXTRA_PERSIST_KEY_COUNT: int = 7
+_EXTRA_PERSIST_KEY_COUNT: int = 8
 
 
 def validate_registry() -> None:

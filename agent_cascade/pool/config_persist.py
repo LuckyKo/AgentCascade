@@ -56,6 +56,10 @@ class ConfigPersistMixin:
                     if self._ui_auto_load_skills:
                         data['auto_load_skills'] = dict(self._ui_auto_load_skills)
 
+                with self._ui_delegator_workflow_lock:
+                    if self._ui_delegator_workflow:
+                        data['delegator_workflow'] = dict(self._ui_delegator_workflow)
+
                 # Add work folders + default workspace from operation_manager.
                 # An empty list is a VALID persisted value (an intentional clear must
                 # round-trip), so always write both lists when operation_manager exists —
@@ -190,6 +194,7 @@ class ConfigPersistMixin:
             enable_stack_swap_raw = data.pop('enable_stack_swap', None)
             stack_restore_on_boot_raw = data.pop('stack_restore_on_boot', None)
             auto_load_skills_raw = data.pop('auto_load_skills', None)
+            delegator_workflow_raw = data.pop('delegator_workflow', None)
 
             # Apply stack swap & boot restore settings to settings module
             from agent_cascade import settings as _ac_settings
@@ -210,6 +215,8 @@ class ConfigPersistMixin:
             # while an absent key means "no overrides yet" and leaves the default path.
             if auto_load_skills_raw is not None:
                 self._apply_loaded_auto_load_skills(auto_load_skills_raw)
+            if delegator_workflow_raw is not None:
+                self._apply_loaded_delegator_workflow(delegator_workflow_raw)
 
             # Apply work folders after operation_manager is initialized
             # (This is called during __init__ before om exists, so defer to post-init).
@@ -607,6 +614,58 @@ class ConfigPersistMixin:
                         value = m[key]
                         return list(value) if isinstance(value, (list, tuple, set)) else []
         return list(DEFAULT_AUTO_LOAD_SKILLS)
+
+    def _apply_loaded_delegator_workflow(self, delegator_workflow_raw):
+        """Apply loaded delegator_workflow config (per-class workflow booleans)."""
+        try:
+            if isinstance(delegator_workflow_raw, dict):
+                self.set_ui_delegator_workflow({
+                    str(k): bool(v) for k, v in delegator_workflow_raw.items()
+                })
+            else:
+                logger.warning(
+                    '[delegator_workflow] Loaded value is type %r (expected dict); ignoring',
+                    type(delegator_workflow_raw).__name__,
+                )
+        except Exception as e:
+            logger.warning(f"[delegator_workflow] Failed to apply loaded config: {e}")
+
+    def set_ui_delegator_workflow(self, delegator_workflow_dict: dict | None = None) -> None:
+        """Update the live UI delegator_workflow config from the settings panel.
+
+        Thread-safe write that replaces the entire cache atomically. An absent
+        class means ON; a present False is an explicit opt-out for that class.
+        """
+        if delegator_workflow_dict is None:
+            delegator_workflow_dict = {}
+        elif not isinstance(delegator_workflow_dict, dict):
+            logger.warning(f"[delegator_workflow] set_ui_delegator_workflow called with non-dict type "
+                           f"{type(delegator_workflow_dict).__name__}, ignoring")
+            return
+        with self._ui_delegator_workflow_lock:
+            self._ui_delegator_workflow = {
+                str(k): bool(v) for k, v in delegator_workflow_dict.items()
+            }
+
+    def get_ui_delegator_workflow_enabled(self, agent_class: str) -> bool:
+        """Whether the workflow family loads for a class; default ON when absent.
+
+        Lookup mirrors the auto_load_skills key chain so a map written by the UI
+        (keyed by agent name) matches whatever token the selector holds.
+        """
+        with self._ui_delegator_workflow_lock:
+            m = self._ui_delegator_workflow
+            if m and agent_class:
+                candidates = (
+                    agent_class,
+                    agent_class.lower(),
+                    agent_class.lower().replace(' ', '_'),
+                    agent_class.title(),
+                )
+                for key in candidates:
+                    if key in m:
+                        return bool(m[key])
+        return True
 
     def _migrate_class_defaults_to_ui_config(self):
         """One-time migration: seed pool_settings.json with the old per-class tool defaults.

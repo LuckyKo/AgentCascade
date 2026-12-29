@@ -1105,6 +1105,30 @@ def _handle_auto_load_skills(ui_cfg: dict, agent_pool: Optional[Any], agents: li
         _logger.warning(f"[auto_load_skills] Failed to update auto_load_skills config: {e}")
 
 
+@register_config_handler('delegator_workflow')
+def _handle_delegator_workflow(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Update per-agent-class delegator workflow booleans from the settings panel.
+
+    Coerces values to bool and never 500s on a bad payload. An empty map clears
+    all overrides (every class falls back to the default: ON).
+    """
+    if agent_pool is None or 'delegator_workflow' not in ui_cfg:
+        return
+    from agent_cascade.log import logger as _logger
+    raw = ui_cfg['delegator_workflow']
+    if not raw:
+        agent_pool.set_ui_delegator_workflow({})
+        return
+    if not isinstance(raw, dict):
+        _logger.warning('[delegator_workflow] Ignoring non-dict value of type %s',
+                        type(raw).__name__)
+        return
+    try:
+        agent_pool.set_ui_delegator_workflow({str(k): bool(v) for k, v in raw.items()})
+    except Exception as e:
+        _logger.warning(f"[delegator_workflow] Failed to update config: {e}")
+
+
 @register_config_handler('media_gen')
 def _handle_media_gen(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Persist media_gen backend settings into the shared pool_settings store.

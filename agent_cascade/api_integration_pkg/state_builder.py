@@ -462,6 +462,15 @@ def build_pool_settings_snapshot(pool: Any) -> Dict[str, Any]:
         except Exception:
             pass  # Don't let lock issues break state broadcast
 
+    # Add delegator_workflow from live cache if available (mirrors auto_load_skills).
+    if hasattr(pool, '_ui_delegator_workflow') and pool._ui_delegator_workflow:
+        try:
+            with pool._ui_delegator_workflow_lock:
+                if pool._ui_delegator_workflow:
+                    pool_settings['delegator_workflow'] = dict(pool._ui_delegator_workflow)
+        except Exception:
+            pass  # Don't let lock issues break state broadcast
+
     # Expose the server's DEFAULT always-load list as a read-side hint. The server resolves a
     # class ABSENT from auto_load_skills to DEFAULT_AUTO_LOAD_SKILLS, so an unset class is NOT
     # "nothing" — without this the UI shows every checkbox unchecked for a fresh class and its

@@ -483,6 +483,10 @@ def build_instance_system_prompt(
             # remaining budget (matches the creation path in helpers).
             _get_al = getattr(pool, 'get_ui_auto_load_skills_for_agent', None)
             _protected = _get_al(getattr(instance, 'agent_class', '')) if callable(_get_al) else None
+            _protected = set(str(x).lower() for x in (_protected or ()))
+            _wf = _select_orchestrator_workflow_variant(pool, instance)
+            if _wf:
+                _protected.add(_wf.lower())
             max_skills = int(MAX_ACTIVE_SKILLS_PER_SESSION or 0)  # 0 = count cap disabled
             if max_skills > 0 and len(skill_pairs) > max_skills:
                 skill_pairs = _cap_skill_pairs(skill_pairs, max_skills, _protected)
@@ -501,6 +505,31 @@ def build_instance_system_prompt(
         base, metadata=metadata, resources=resources, skills=skills_block, trust=trust)
 
 
+_WORKFLOW_FAMILY_PREFIX = 'orchestrator-workflow-'
+
+
+def _select_orchestrator_workflow_variant(pool, instance):
+    """Which orchestrator-workflow skill this instance carries; None for others.
+
+    When pool auto-effort is on, the elastic auto variant wins over the notch
+    variant (kills prefix-cache churn from estimator flips); otherwise ultra
+    for every non-auto notch until per-notch variants land. Never raises; a
+    hostile double degrades to the notch variant.
+    """
+    if (getattr(instance, 'agent_class', '') or '').lower() != 'orchestrator':
+        return None
+    _get_wf = getattr(pool, 'get_ui_delegator_workflow_enabled', None)
+    if callable(_get_wf) and not _get_wf(getattr(instance, 'agent_class', '')):
+        return None
+    settings = getattr(pool, 'settings', None)
+    if getattr(settings, 'auto_effort_enabled', False):
+        return 'orchestrator-workflow-auto'
+    # Stage-1 gate: only the ultra workflow body exists until per-notch variants
+    # land, so every non-auto notch resolves to ultra. This guarantees an
+    # orchestrator is never left with no workflow when the effort dial is lowered.
+    return 'orchestrator-workflow-ultra'
+
+
 def _resolve_instance_skill_bodies(pool, instance) -> list:
     """Resolve ``(name, body)`` pairs for an instance's active skills from live sources.
 
@@ -513,19 +542,36 @@ def _resolve_instance_skill_bodies(pool, instance) -> list:
     skill_manager = getattr(pool, 'skill_manager', None)
     if skill_manager is None:
         return []
+
+    variant = _select_orchestrator_workflow_variant(pool, instance)
+    is_orch = (getattr(instance, 'agent_class', '') or '').lower() == 'orchestrator'
+
     global_skills_enabled = getattr(getattr(pool, 'settings', None), 'default_load_skill_mode',
                                    None) != 'NONE'
-    if not global_skills_enabled:
+
+    if not global_skills_enabled and not variant:
         return []
 
-    names = getattr(instance, '_loaded_skill_names', None)
-    if not names:
-        conv = getattr(instance, 'conversation', None) or []
-        if conv:
-            m0 = conv[0]
-            m0_content = m0.get('content', '') if isinstance(m0, dict) else getattr(m0, 'content', '')
-            skills_section = extract_section(m0_content, SECTION_ACTIVE_SKILLS)
-            names = parse_active_skill_names(skills_section)
+    if not global_skills_enabled:
+        # The orchestrator-workflow family is exempt from skills-off: only the
+        # live-selected variant survives; every other skill stays out.
+        names = []
+    else:
+        names = getattr(instance, '_loaded_skill_names', None)
+        if not names:
+            conv = getattr(instance, 'conversation', None) or []
+            if conv:
+                m0 = conv[0]
+                m0_content = m0.get('content', '') if isinstance(m0, dict) else getattr(m0, 'content', '')
+                skills_section = extract_section(m0_content, SECTION_ACTIVE_SKILLS)
+                names = parse_active_skill_names(skills_section)
+        # Restore/staleness guard: any workflow-family name here is a snapshot of a
+        # previous selection. Drop the whole family whenever the instance is an
+        # orchestrator so the live selection below is the single authority. Gate on
+        # class, not variant: when the toggle is off the append is skipped, so this
+        # strip is the only thing that removes a previously-pinned workflow name.
+        if is_orch:
+            names = [n for n in (names or []) if not str(n).lower().startswith(_WORKFLOW_FAMILY_PREFIX)]
 
     # BUG_0618: when the residency set has been established by a prior cap (spawn or rebuild),
     # only re-home skills that are still RESIDENT. A skill truncated out of the cap was dropped
@@ -546,4 +592,14 @@ def _resolve_instance_skill_bodies(pool, instance) -> list:
             continue  # skill deleted from the registry since it was loaded — skip silently.
         if (name, body) not in pairs:
             pairs.append((name, body))
+
+    # Append the live-selected variant after the resident filter so residency
+    # eviction can never drop it. Dedup guarantees exactly one.
+    if variant and not any(str(n).lower() == variant.lower() for n, _ in pairs):
+        try:
+            vbody = skill_manager.load_full_instructions(variant, count_load=False)
+        except Exception:  # best-effort, same policy as the loop above
+            vbody = None
+        if vbody is not None:
+            pairs.append((variant, vbody))
     return pairs
