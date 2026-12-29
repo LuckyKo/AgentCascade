@@ -22,6 +22,15 @@ from agent_cascade.llm.schema import Message, SYSTEM
 ROOT = Path(__file__).resolve().parents[1]
 ULTRA_PATH = ROOT / 'agents' / 'global' / 'skills' / 'orchestrator-workflow-ultra' / 'SKILL.md'
 AUTO_PATH = ROOT / 'agents' / 'global' / 'skills' / 'orchestrator-workflow-auto' / 'SKILL.md'
+HIGH_PATH = ROOT / 'agents' / 'global' / 'skills' / 'orchestrator-workflow-high' / 'SKILL.md'
+MEDIUM_PATH = ROOT / 'agents' / 'global' / 'skills' / 'orchestrator-workflow-medium' / 'SKILL.md'
+LOW_PATH = ROOT / 'agents' / 'global' / 'skills' / 'orchestrator-workflow-low' / 'SKILL.md'
+NOTCH_PATHS = {
+    'low': LOW_PATH,
+    'medium': MEDIUM_PATH,
+    'high': HIGH_PATH,
+    'ultra': ULTRA_PATH,
+}
 SOUL_PATH = ROOT / 'agents' / 'orchestrator_soul.md'
 
 # Full workflow block captured from the pre-edit soul at 90b792e1
@@ -95,12 +104,73 @@ def test_auto_skill_is_elastic_and_keeps_quality_bar():
     assert 'quality bar never drops' in auto
 
 
+def _notch_body(notch):
+    return _skill_body(NOTCH_PATHS[notch])
+
+
+def test_all_notch_variants_keep_section_structure_and_quality_bar():
+    for notch in ('low', 'medium', 'high', 'ultra'):
+        body = _notch_body(notch)
+        for heading in ('## Core Principles', '## Calibrate to Blast Radius',
+                        '## Workflow', '## Verification'):
+            assert heading in body, f'{notch} missing section: {heading}'
+        assert 'quality bar never drops' in body, notch
+        assert 'reviewed before shipping' in body, notch
+        assert 'commit only on explicit PASS' in body, notch
+
+
+def test_review_strictness_progression_across_notches():
+    high, medium, low = _notch_body('high'), _notch_body('medium'), _notch_body('low')
+    ultra = _skill_body(ULTRA_PATH)
+    for body in (high, ultra):
+        assert 'TWO independent reviews' in body
+        assert 'NEW instance' in body
+    assert 'TWO independent reviews' not in medium
+    assert 'TWO independent reviews' not in low
+    assert 'ONE combined reviewer' in medium
+    assert 'by default' in medium
+    assert 'Review lighter' in low
+    assert 'Do contained work yourself' in low
+    assert 'check the work before shipping' in low
+
+
+def test_high_is_near_ultra_except_edge_case_table_trim():
+    high, ultra = _notch_body('high'), _skill_body(ULTRA_PATH)
+    assert 'exhaustive edge-case tables' in ultra
+    assert 'exhaustive edge-case tables' not in high
+    # The two-reviewer high-risk rule and milestone discipline survive the trim.
+    assert 'TWO independent reviews' in high
+    assert 'run the full regression suite yourself' in high
+    assert len(high) > len(ultra) * 0.8
+
+
+def test_medium_relaxes_milestone_full_suite_but_keeps_root_cause():
+    medium = _notch_body('medium')
+    assert 'run the full regression suite yourself' not in medium
+    assert 'affected test areas' in medium
+    assert 'Fix root causes, not symptoms' in medium
+    assert 'Never ship disabled/hidden features' in medium
+
+
+def test_low_is_most_concise_and_keeps_quality_bar():
+    bodies = {notch: _notch_body(notch) for notch in ('low', 'medium', 'high')}
+    assert len(bodies['low']) < len(bodies['medium']) < len(bodies['high'])
+    assert 'quality bar never drops' in bodies['low']
+
+
 # ── Selection ────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize('effort', ['low', 'medium', 'high', 'ultra'])
-def test_non_auto_notches_resolve_to_ultra(effort):
+def test_each_notch_resolves_to_its_variant(effort):
     assert _select_orchestrator_workflow_variant(
-        _pool(auto_effort=False, effort=effort), _inst()) == 'orchestrator-workflow-ultra'
+        _pool(auto_effort=False, effort=effort), _inst()) == f'orchestrator-workflow-{effort}'
+
+
+def test_instance_override_wins_over_pool_dial():
+    inst = _inst()
+    inst.effort_level_override = 'low'
+    assert _select_orchestrator_workflow_variant(
+        _pool(auto_effort=False, effort='ultra'), inst) == 'orchestrator-workflow-low'
 
 
 def test_auto_effort_resolves_to_auto_regardless_of_notch():
@@ -140,6 +210,13 @@ def test_restore_normalizes_stale_conv_variant():
     conv = [{'content': '## Active Skills\n\n### Skill orchestrator-workflow-low\n\nbody\n'}]
     pairs = _resolve_instance_skill_bodies(_pool(), _inst(conv=conv))
     assert _names(pairs) == ['orchestrator-workflow-ultra']
+
+
+@pytest.mark.parametrize('current', ['low', 'medium', 'high', 'ultra'])
+def test_restore_normalizes_stale_variant_to_current_notch(current):
+    conv = [{'content': '## Active Skills\n\n### Skill orchestrator-workflow-ultra\n\nbody\n'}]
+    pairs = _resolve_instance_skill_bodies(_pool(effort=current), _inst(conv=conv))
+    assert _names(pairs) == [f'orchestrator-workflow-{current}']
 
 
 def test_variant_immune_to_residency_eviction():
@@ -226,8 +303,9 @@ def _bare(pool, name, loaded=None):
 
 
 def _real_skill_manager():
-    bodies = {'orchestrator-workflow-ultra': _skill_body(ULTRA_PATH),
-              'orchestrator-workflow-auto': _skill_body(AUTO_PATH)}
+    bodies = {f'orchestrator-workflow-{notch}': _skill_body(path)
+              for notch, path in NOTCH_PATHS.items()}
+    bodies['orchestrator-workflow-auto'] = _skill_body(AUTO_PATH)
 
     def load(name, count_load=True, **kwargs):
         return bodies.get(name, f'{name} live body')
@@ -245,6 +323,19 @@ def test_builder_ultra_prompt_contains_workflow(soul_pool):
     prompt = build_instance_system_prompt(pool, _bare(pool, 'Ultra1', loaded=[]))
     # Compose strips the prompt's trailing newline; the block itself is verbatim.
     assert _EXPECTED_WORKFLOW_BLOCK.rstrip('\n') in prompt
+
+
+@pytest.mark.parametrize('notch', ['low', 'medium', 'high', 'ultra'])
+def test_builder_prompt_carries_exactly_the_dialed_notch(soul_pool, notch):
+    pool = soul_pool
+    pool.settings.default_load_skill_mode = 'AUTO'
+    pool.settings.auto_effort_enabled = False
+    pool.settings.effort_level = notch
+    pool.skill_manager = _real_skill_manager()
+    prompt = build_instance_system_prompt(pool, _bare(pool, f'Notch{notch}', loaded=[]))
+    assert f'### Skill orchestrator-workflow-{notch}' in prompt
+    assert prompt.count('### Skill orchestrator-workflow-') == 1
+    assert _notch_body(notch).rstrip('\n') in prompt
 
 
 def test_builder_explicit_skills_bypasses_variant(soul_pool):

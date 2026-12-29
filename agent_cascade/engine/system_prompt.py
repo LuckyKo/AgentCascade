@@ -512,22 +512,20 @@ def _select_orchestrator_workflow_variant(pool, instance):
     """Which orchestrator-workflow skill this instance carries; None for others.
 
     When pool auto-effort is on, the elastic auto variant wins over the notch
-    variant (kills prefix-cache churn from estimator flips); otherwise ultra
-    for every non-auto notch until per-notch variants land. Never raises; a
-    hostile double degrades to the notch variant.
+    variant (kills prefix-cache churn from estimator flips); otherwise the
+    current effective notch. Never raises; a hostile double degrades to the
+    notch variant via the module-level normalizer.
     """
     if (getattr(instance, 'agent_class', '') or '').lower() != 'orchestrator':
         return None
     _get_wf = getattr(pool, 'get_ui_delegator_workflow_enabled', None)
     if callable(_get_wf) and not _get_wf(getattr(instance, 'agent_class', '')):
         return None
-    settings = getattr(pool, 'settings', None)
-    if getattr(settings, 'auto_effort_enabled', False):
+    pool_settings = getattr(pool, 'settings', None)
+    if getattr(pool_settings, 'auto_effort_enabled', False):
         return _WORKFLOW_FAMILY_PREFIX + 'auto'
-    # Stage-1 gate: only the ultra workflow body exists until per-notch variants
-    # land, so every non-auto notch resolves to ultra. This guarantees an
-    # orchestrator is never left with no workflow when the effort dial is lowered.
-    return _WORKFLOW_FAMILY_PREFIX + 'ultra'
+    return _WORKFLOW_FAMILY_PREFIX + settings.effective_effort_level(
+        getattr(pool_settings, 'effort_level', None), instance)
 
 
 def _resolve_instance_skill_bodies(pool, instance) -> list:
