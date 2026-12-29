@@ -1,13 +1,13 @@
 ---
 name: project-memory-writing
-description: "Write and update atomic project memories in .agent_lessons/ — YAML frontmatter schema (tags, status, scope, confidence, author, backlinks), vault location, search-before-create, and pinning cited line numbers to a commit."
+description: "Write and update atomic project memories in .agent_lessons/ — YAML frontmatter schema (tags, status, scope, confidence, author, backlinks), vault location, search-before-create, and pinning cited line numbers AND verifying quoted symbol names to the live tree."
 triggers:
   - "save a finding as a memory"
   - ".agent_lessons"
   - "project memory frontmatter"
   - "before delivering final result"
   - "memory line numbers stale"
-version: 1.1.3
+version: 1.1.4
 ---
 
 # Project Memory Writing Guide
@@ -70,13 +70,15 @@ Before writing a new memory, search the relevant `.agent_lessons/` vault(s) to a
 - Prefer **symbol-anchored** citations over pure line numbers where possible: `has_stage_parts` (`file.cpp:798-802`) — the name survives drift, the number does not.
 - When **reading** a memory, treat its line numbers as stale until you re-verify them against the current tree. Re-derive from the symbol.
 - When **updating** a memory after the tree moves, add a dated addendum with the new SHA rather than silently rewriting the numbers.
+- **A symbol *name* quoted in a memory can be wrong, not just stale.** When a memory cites a function/class/constant as a load-bearing fact, `grep` the literal name in the live tree **before repeating it** into a plan or new memory — zero production hits means the lesson is stale. Grep the symbol's **behaviour** too when the memory asserts a predicate (the actual `==` vs `<=`, the real return shape): the operator can be as wrong as the name. Inheriting an unverified symbol name propagates a confidently-worded error to every downstream reader.
 
 ## Updating existing memories
 
 - **Adding new info:** edit the file and append your finding with context. Add your JSONL log filename to `contributors:` if you made a substantial update.
 - **Placement of an addendum matters — read to EOF before anchoring.** A `read_file` call with `start_line` is *not* the file end, and a truncated read shows only the head of a list. Pick your anchor from the file's actual tail: insert the addendum after the last body line (usually immediately **before** the trailing `Related:` backlink line), never after the last bullet you happened to see. Anchoring mid-list silently splits the bullet list that owns it, and the returned diff still looks plausible. Read the diff hunk the tool returns and confirm your block is at the file's tail; if it is not, fix by `delete_and_insert` (delete the misplaced block, then re-anchor on the final line) rather than by another append.
+- **Append mechanics: anchor on text, never on a computed line number.** `delete_and_insert` with `range: '0'` appends at EOF; any range at-or-beyond EOF (e.g. `N:N` on an N-line file) **deletes the last line** and inserts there. And if any earlier edit shifted the file (even the frontmatter `contributors:` bump), re-read the tail before computing any range — an off-by-one "past-the-end" guess silently eats the last body line. Safest append: `edit_file` exact mode on the unique last lines, replacing them with themselves + the addendum.
 - **Contradictory info:** add a note explaining the conflict; update `confidence:` if needed.
-- **Superseded by a newer memory:** set `status: superseded` + `superseded_by: [[new-memory]]` on the old file; add `supersedes: [[old-memory]]` on the new file. The old file stays on disk (greppable) but is de-indexed from hints.
+- **Superseded by a newer memory:** set `status: superseded` + `superseded_by: [[new-memory]]` on the old file; add `supersedes: [[old-lesson]]` on the new file. The old file stays on disk (greppable) but is de-indexed from hints.
 - **Fact no longer holds (no single replacement):** set `confidence: deprecated` with an explanation. The file stays active.
 - **Stale code reference:** if the cited symbol/path no longer exists in the live tree, set `status: archived` and write the grep command + date in the body.
 - **Don't delete old memories** — add clarifying context or de-index them.

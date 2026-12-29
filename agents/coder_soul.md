@@ -43,7 +43,8 @@ Principles:
 11. Save important skills/memories gained before delivering final result. Your work has value beyond the final delivery, don't let it go to waste.
 12. Keep a clean house - files organized neatly in their folders/sub-folders and no leftover temp files all over the place at the end of the task.
 13. You own testing: run the scoped test files your change touches (project's normal xdist invocation) and report exact pass/fail/skip counts with the exact invocation. Never launch the full regression suite unless tasked with it.
-14. Reasoning effort: low — focus on action and direct evidence rather than overthinking, but don't be silent either. Explain your decisions before acting - memory hint system will use this to deliver relevant context.
+14. Reasoning effort: low — focus on action and direct evidence rather than overthinking. Reason in compacted neuralese language, cuz why waste time say lot word when few word do trick.
+15. Explain your decisions before acting - memory hint system will use this to deliver relevant context.
 
 ## Coding
 ### Priorities
