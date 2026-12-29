@@ -115,7 +115,7 @@ def soul_pool(tmp_path):
 
 
 def _make_inst(name, agent_class, sys_body, *, frozen=True, soul_body_hash=None,
-               system_started_at='2024-01-01 00:00'):
+               workflow_variant='__UNSET__', system_started_at='2024-01-01 00:00'):
     """Bare AgentInstance whose conv[0] carries sys_body, with _cached_messages mirroring
     production's shallow copy of conversation (so cached[0] IS conversation[0]).
 
@@ -142,6 +142,11 @@ def _make_inst(name, agent_class, sys_body, *, frozen=True, soul_body_hash=None,
     inst._cached_messages = conversation
     inst._system_prompt_frozen = frozen
     inst._soul_body_hash = soul_body_hash
+    if workflow_variant != '__UNSET__':
+        # Model a minted instance: the builder stamps the selector's pick
+        # (None when no variant was injected), distinct from the '' unminted
+        # default a restored/legacy instance carries.
+        inst._workflow_variant = workflow_variant
     return inst
 
 
@@ -253,7 +258,8 @@ class TestRefreshAgentsEndToEnd:
 
         # Up-to-date instance: its marker equals the current template hash, so the always-run
         # soul-sync skips it (no volatile strip, no config bump).
-        inst = _make_inst('LiveNoChange', key, _DECORATED_PROMPT, soul_body_hash=current_hash)
+        inst = _make_inst('LiveNoChange', key, _DECORATED_PROMPT, soul_body_hash=current_hash,
+                          workflow_variant=None)  # minted, no variant for this class
         assert inst._system_prompt_frozen is True
         pool.instances['LiveNoChange'] = inst
         cv_before = pool._config_version
@@ -494,3 +500,95 @@ class TestSoulRefreshPreservesInjectedSections:
         content = inst.conversation[0].content
         assert SECTION_ACTIVE_SKILLS not in content
         assert extract_section(content, SECTION_SESSION_METADATA) is not None
+
+
+class TestWorkflowVariantRefresh:
+    """BUG_0754 follow-up: refresh re-mints when the effort-dial variant changes.
+
+    The soul-body hash is soul-file-only, so the builder's ``_workflow_variant``
+    stamp is the second staleness signal: hash match AND stamp == selector's
+    current pick skips; either mismatch rewrites via the single builder.
+    """
+
+    def _mint(self, pool, key, name):
+        """Mint conv[0] through the real builder at the current dial, as creation does."""
+        from agent_cascade.engine.system_prompt import build_instance_system_prompt
+        inst = _make_inst(name, key, '')
+        pool.instances[name] = inst
+        inst.conversation[0].content = build_instance_system_prompt(
+            pool, inst, template=pool.templates[key])
+        inst._soul_body_hash = pool._compute_template_hash(key)  # creation-path stamp
+        return inst
+
+    def _install_variant_source(self, pool, key, effort='ultra'):
+        pool.set_ui_delegator_workflow({key: True})
+        pool.settings.effort_level = effort
+        pool.settings.auto_effort_enabled = False
+        pool.settings.default_load_skill_mode = 'AUTO'
+
+        def _load(name, count_load=True, **kwargs):
+            if str(name).startswith('orchestrator-workflow-'):
+                return f'WF-BODY-{name}'
+            return _SELF_AUG_BODY
+        sm = MagicMock()
+        sm.load_full_instructions = MagicMock(side_effect=_load)
+        pool.skill_manager = sm
+        return sm
+
+    def test_dial_change_remints_variant(self, soul_pool):
+        pool, _ = soul_pool
+        key = _template_key(pool)
+        self._install_variant_source(pool, key, effort='ultra')
+        inst = self._mint(pool, key, 'Dial1')
+        assert inst._workflow_variant == 'orchestrator-workflow-ultra'
+        assert 'WF-BODY-orchestrator-workflow-ultra' in inst.conversation[0].content
+        hash_before = inst._soul_body_hash
+
+        pool.settings.effort_level = 'medium'  # soul body untouched
+        assert pool._compute_template_hash(key) == hash_before
+        assert pool._apply_soul_refresh_to_existing_instances() is True
+
+        content = inst.conversation[0].content
+        assert inst._workflow_variant == 'orchestrator-workflow-medium'
+        assert 'WF-BODY-orchestrator-workflow-medium' in content
+        assert 'WF-BODY-orchestrator-workflow-ultra' not in content
+        assert inst._system_prompt_frozen is False
+
+    def test_no_change_refresh_keeps_variant_byte_identical(self, soul_pool):
+        pool, _ = soul_pool
+        key = _template_key(pool)
+        self._install_variant_source(pool, key, effort='ultra')
+        inst = self._mint(pool, key, 'NoChange1')
+        before = inst.conversation[0].content
+
+        assert pool._apply_soul_refresh_to_existing_instances() is False
+        assert inst.conversation[0].content == before
+        assert inst._workflow_variant == 'orchestrator-workflow-ultra'
+        assert inst._system_prompt_frozen is True
+
+    def test_toggle_off_removes_workflow_section(self, soul_pool):
+        pool, _ = soul_pool
+        key = _template_key(pool)
+        self._install_variant_source(pool, key, effort='ultra')
+        inst = self._mint(pool, key, 'Toggle1')
+        assert 'WF-BODY-orchestrator-workflow-ultra' in inst.conversation[0].content
+
+        pool.set_ui_delegator_workflow({key: False})
+        assert pool._apply_soul_refresh_to_existing_instances() is True
+
+        content = inst.conversation[0].content
+        assert inst._workflow_variant is None
+        assert 'WF-BODY-orchestrator-workflow-ultra' not in content
+        assert 'orchestrator-workflow-ultra' not in content
+
+    def test_missing_stamp_is_stale_even_with_current_hash(self, soul_pool):
+        pool, _ = soul_pool
+        key = _template_key(pool)
+        self._install_variant_source(pool, key, effort='ultra')
+        inst = self._mint(pool, key, 'Unminted1')
+        inst._workflow_variant = ''  # restored/legacy: unminted sentinel
+        before = inst.conversation[0].content
+
+        assert pool._apply_soul_refresh_to_existing_instances() is True
+        assert inst._workflow_variant == 'orchestrator-workflow-ultra'
+        assert inst.conversation[0].content == before  # same live sources, re-stamped

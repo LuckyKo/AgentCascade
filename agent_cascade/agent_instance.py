@@ -566,6 +566,18 @@ class AgentInstance:
     # so the first "refresh souls" re-syncs it. A None/older hash != current triggers a rewrite;
     # an equal hash is a true no-op (no conv[0] touch, no config bump).
     _soul_body_hash: Optional[str] = None
+    # Workflow-variant staleness marker (BUG_0754 follow-up): the
+    # orchestrator-workflow-* variant selected by
+    # engine.system_prompt._select_orchestrator_workflow_variant at the last
+    # soul mint (build_instance_system_prompt). A name string when a variant
+    # was selected, None when none was injected. The '' default is a distinct
+    # UNMINTED sentinel (not None): restored/legacy instances carry '' and are
+    # treated as stale by _apply_soul_refresh_to_existing_instances, while a
+    # minted instance with no variant (None) is a true no-op when the selector
+    # still picks None. Soul-refresh skips only when _soul_body_hash matches
+    # AND this stamp equals the selector's current pick, so a dial / auto /
+    # delegator-toggle change re-mints even when the soul body is unchanged.
+    _workflow_variant: Optional[str] = ''
     # BUG_0568: caller-supplied bespoke base for a bespoke root/job prompt. When set,
     # build_instance_system_prompt uses THIS text as the soul base (identity-stamped)
     # instead of deriving it from template.system_message, so a soul refresh never clobbers

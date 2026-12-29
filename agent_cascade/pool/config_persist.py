@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from agent_cascade.agents import Assistant
 from agent_cascade.engine.system_prompt import (SECTION_SESSION_METADATA,
+                                                _select_orchestrator_workflow_variant,
                                                 build_instance_system_prompt, extract_section,
                                                 parse_work_folders)
 from agent_cascade.log import logger
@@ -1134,6 +1135,9 @@ class ConfigPersistMixin:
         already equals the current `_compute_template_hash(agent_class)` the instance is
         up-to-date and is left byte-identical (a no-op refresh touches nothing); when it
         differs (None for restored instances, or an older hash) conv[0] is rewritten.
+        The same applies when the stamped ``_workflow_variant`` differs from the
+        selector's current pick (effort dial / auto-effort / delegator toggle), even
+        with a matching soul-body hash.
 
         The rewrite rebuilds the FULL conv[0] from live sources via the single builder
         (:func:`agent_cascade.engine.system_prompt.build_instance_system_prompt`): the soul
@@ -1176,7 +1180,15 @@ class ConfigPersistMixin:
             # refresh leaves the instance byte-identical (no volatile strip, no config bump).
             # current_hash is always non-None here: the template is confirmed non-None above
             # and system_message is a str, so _compute_template_hash cannot return None.
-            if instance._soul_body_hash == current_hash:
+            # The soul-body hash is soul-file-only, so also require the stamped workflow
+            # variant to still be the selector's pick: a dial / auto-effort / delegator
+            # toggle change re-mints even when the soul body is unchanged. A missing
+            # stamp ('' unminted sentinel, or a legacy double with no attribute) never
+            # equals a name or None, so it is treated as stale — same philosophy as a
+            # None _soul_body_hash. The rewrite re-stamps via the builder (single site).
+            if (instance._soul_body_hash == current_hash
+                    and getattr(instance, '_workflow_variant', '')
+                    == _select_orchestrator_workflow_variant(self, instance)):
                 continue
             with instance._compression_lock:
                 if not instance.conversation:
