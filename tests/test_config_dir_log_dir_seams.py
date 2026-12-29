@@ -53,7 +53,7 @@ def test_resolve_config_dir_fallback_used_when_env_unset():
 def test_media_gen_path_honors_env(tmp_path):
     """C2: media_gen settings live in the resolved config dir's pool_settings file."""
     from agent_cascade.instance_id import instance_scoped_filename
-    from agent_cascade.tools.media_gen import _media_gen_config_path
+    from agent_cascade.media_gen_config import media_gen_config_path as _media_gen_config_path
     cfg = tmp_path / 'cfg'
     pool_name = instance_scoped_filename('pool_settings')
     with pytest.MonkeyPatch.context() as mp:

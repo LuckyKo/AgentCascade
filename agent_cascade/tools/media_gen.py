@@ -101,17 +101,6 @@ _config_cache: dict = {}
 _config_lock = threading.Lock()
 
 
-def _media_gen_config_path() -> Path:
-    """Return the shared settings file that stores media_gen settings.
-
-    Delegates to :func:`agent_cascade.media_gen_config.media_gen_config_path`
-    (the instance-scoped ``pool_settings.json`` under the resolved config dir,
-    honoring ``AGENT_CASCADE_CONFIG_DIR`` / the test config-dir redirect).
-    """
-    from agent_cascade import media_gen_config
-    return media_gen_config.media_gen_config_path()
-
-
 def _get_media_gen_config() -> dict:
     """Read media_gen config with a 30s cache to avoid concurrent read/write races.
 
