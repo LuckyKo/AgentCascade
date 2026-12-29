@@ -296,10 +296,13 @@ def _direct_children(tracker_path):
     except OSError:
         return out
     for name in names:
-        if name == '.':
-            continue
         out.append(f"{TRACKER_DIR}/{name}")
     return out
+
+
+def _unknown_git_state(tracked=()):
+    """Fresh 'unknown' git-state dict, optionally carrying parsed tracked paths."""
+    return {'state': 'unknown', 'tracked': set(tracked), 'ignore_rules': {}}
 
 
 def git_state(repo):
@@ -319,11 +322,11 @@ def git_state(repo):
     """
     r = _git(repo, ['ls-files', '-z', TRACKER_DIR])
     if r is None:
-        return {'state': 'unknown', 'tracked': set(), 'ignore_rules': {}}
+        return _unknown_git_state()
     if r.returncode == 128 or 'not a git repository' in (r.stderr or ''):
         return {'state': 'n/a (no git repo)', 'tracked': set(), 'ignore_rules': {}}
     if r.returncode != 0:
-        return {'state': 'unknown', 'tracked': set(), 'ignore_rules': {}}
+        return _unknown_git_state()
     tracked = {p for p in r.stdout.split('\0') if p}
 
     rules = {}
@@ -331,10 +334,8 @@ def git_state(repo):
     if children:
         r2 = _git(repo, ['check-ignore', '-v', '-z', '--stdin'],
                   input_data='\0'.join(children) + '\0')
-        if r2 is None:
-            return {'state': 'unknown', 'tracked': tracked, 'ignore_rules': {}}
-        if r2.returncode not in (0, 1):
-            return {'state': 'unknown', 'tracked': tracked, 'ignore_rules': {}}
+        if r2 is None or r2.returncode not in (0, 1):
+            return _unknown_git_state(tracked)
         rules = _parse_ignore_rules(r2.stdout)
 
     if tracked:
@@ -473,6 +474,15 @@ def render_json(report):
 # CLI.
 # ---------------------------------------------------------------------------
 
+def _collect_values(args, i):
+    """Collect following non-'--' values starting at index i. Returns (values, next_i)."""
+    vals = []
+    while i < len(args) and not args[i].startswith('--'):
+        vals.append(args[i])
+        i += 1
+    return vals, i
+
+
 def main(argv):
     args = argv[1:]
     json_out = '--json' in args
@@ -488,17 +498,9 @@ def main(argv):
     while i < len(args):
         a = args[i]
         if a == '--roots':
-            i += 1
-            roots = []
-            while i < len(args) and not args[i].startswith('--'):
-                roots.append(args[i])
-                i += 1
+            roots, i = _collect_values(args, i + 1)
         elif a == '--include':
-            i += 1
-            vals = []
-            while i < len(args) and not args[i].startswith('--'):
-                vals.append(args[i])
-                i += 1
+            vals, i = _collect_values(args, i + 1)
             include_dirs = frozenset(vals)
         elif a.startswith('--'):
             print(f"bug_tracker_root_resolver: unknown option {a}", file=sys.stderr)
