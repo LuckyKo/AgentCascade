@@ -203,6 +203,10 @@ class FakeLifecycle:
         self.build_task_message = MagicMock(return_value=Message(role='user', content='TASK'))
         self.initialize_conversation = MagicMock(return_value=[Message(role=SYSTEM, content='SYS')])
         self.propagate_settings = MagicMock()
+        # No-router fallback shape of the real resolver: (max_turns, effort_level,
+        # token_budget, budget_unit); build_task_message is a mock so the cap is
+        # only consumed as a kwarg.
+        self._resolve_dispatch_budget = MagicMock(return_value=(None, 'medium', 0, 'turns'))
 
     def _find_or_create(self, agent_class, instance_name, caller, nest_depth, force_fresh, log_file=None):
         self.pool.order.append('allocate')  # record allocation for order assertions
