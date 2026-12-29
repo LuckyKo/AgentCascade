@@ -1,8 +1,7 @@
-"""Phase 4 (GGE) AC tweaks: C1 env seams, gge_scene registration, scoped
-call_cli_agent mounts, story-firewall hook in register_skill_from_content."""
+"""Phase 4 (GGE) AC tweaks: C1 env seams, scoped call_cli_agent mounts,
+story-firewall hook in register_skill_from_content."""
 import json
 import os
-from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
@@ -107,7 +106,7 @@ def test_firewall_bad_canon_file_fails_closed(tmp_path, monkeypatch):
     assert ok is False and errors
 
 
-# ── (3) gge_scene ────────────────────────────────────────────────────────────
+# ── (3) no gge_scene special case ────────────────────────────────────────────
 
 def _fake_agent():
     class A:
@@ -116,27 +115,23 @@ def _fake_agent():
     return A()
 
 
-_GGE_SCENE_PATH = Path(__file__).resolve().parent.parent.parent / 'gge_ac' / 'tools' / 'gge_scene.py'
-
-
-@pytest.mark.skipif(not _GGE_SCENE_PATH.is_file(), reason='GGE tree (gge_ac/tools/gge_scene.py) not present — standalone AC checkout')
-def test_gge_scene_registered_when_bridge_configured(monkeypatch):
-    from agent_cascade.agent_factory import register_standard_tools
-    scene = _GGE_SCENE_PATH
+def test_gge_scene_not_special_cased_when_bridge_configured(tmp_path, monkeypatch):
+    # A loadable fake tool file: the deleted special case would have imported
+    # it and injected gge_scene. AC must now ignore both env vars entirely.
+    fake_scene = tmp_path / 'gge_scene.py'
+    fake_scene.write_text(
+        'class GgeSceneTool:\n'
+        "    name = 'gge_scene'\n"
+        '    def __init__(self):\n'
+        "        self.name = 'gge_scene'\n",
+        encoding='utf-8')
     monkeypatch.setenv('GGE_BRIDGE_URL', 'http://127.0.0.1:8765')
-    monkeypatch.setenv('GGE_SCENE_TOOL_PATH', str(scene))
-    agent = _fake_agent()
-    register_standard_tools(agent, NS(), 'gamemaster')
-    assert 'gge_scene' in agent.function_map
-    assert agent.function_map['gge_scene'].name == 'gge_scene'
-
-
-def test_gge_scene_absent_without_bridge(monkeypatch):
+    monkeypatch.setenv('GGE_SCENE_TOOL_PATH', str(fake_scene))
     from agent_cascade.agent_factory import register_standard_tools
-    monkeypatch.delenv('GGE_BRIDGE_URL', raising=False)
     agent = _fake_agent()
     register_standard_tools(agent, NS(), 'gamemaster')
     assert 'gge_scene' not in agent.function_map
+    assert 'call_agent' in agent.function_map  # proves registration actually ran
 
 
 # ── (4) scoped call_cli_agent ────────────────────────────────────────────────

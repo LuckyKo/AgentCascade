@@ -186,7 +186,6 @@ RUNTIME_REGISTERED_TOOLS: frozenset[str] = frozenset({
     'call_cli_agent',
     'dismiss_agent',
     'list_agents',
-    'gge_scene',  # GGE bridge tool, registered at runtime only when GGE_BRIDGE_URL is set
     '__all_mcp_tools__',  # Sentinel value for MCP tool blocking (not a real tool)
 })
 
