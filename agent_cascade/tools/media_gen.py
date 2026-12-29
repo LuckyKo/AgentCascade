@@ -115,9 +115,9 @@ def _media_gen_config_path() -> Path:
 def _get_media_gen_config() -> dict:
     """Read media_gen config with a 30s cache to avoid concurrent read/write races.
 
-    Reads the shared store (``pool_settings.json::media_gen`` with legacy
-    ``media_gen/media_gen.json`` fallback/migration). Returns an empty dict if
-    the config is missing or malformed.
+    Reads the shared store (``pool_settings.json::media_gen``, migrating and
+    removing a legacy ``media_gen/media_gen.json`` on first read). Returns an
+    empty dict if the config is missing or malformed.
     """
     global _config_cache
     now = time.time()

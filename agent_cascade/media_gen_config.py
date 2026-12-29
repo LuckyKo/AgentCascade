@@ -5,10 +5,11 @@ media_gen settings live as a top-level ``media_gen`` object inside the common
 export/import, pool saves, the REST routes (``/api/media_gen``), and the
 media_gen tool all read and write the same key.
 
-A legacy standalone ``<config dir>/media_gen/media_gen.json`` file is still
-honored as a fallback: when ``pool_settings.json`` has no ``media_gen`` key and
-the legacy file exists, the legacy value is migrated into ``pool_settings.json``
-on first read and the legacy file is no longer written.
+A legacy standalone ``<config dir>/media_gen/media_gen.json`` file is read only
+as a one-time migration source: when ``pool_settings.json`` has no ``media_gen``
+key and the legacy file exists, the legacy value is moved into
+``pool_settings.json`` on first load/read and the legacy file is removed. After
+migration ``pool_settings.json`` is the only media_gen settings file.
 """
 from __future__ import annotations
 
@@ -102,6 +103,17 @@ def _invalidate_tools_cache() -> None:
         logger.debug('media_gen cache invalidation skipped: %s', exc)
 
 
+def _remove_legacy_file(legacy_path: Path) -> None:
+    """Delete the legacy standalone media_gen file after it has been migrated."""
+    try:
+        legacy_path.unlink()
+        logger.info('[media_gen] Removed migrated legacy file %s', legacy_path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning('[media_gen] Failed to remove migrated legacy %s: %s', legacy_path, exc)
+
+
 def _write_pool_settings_media_gen(pool_file: Path, config: dict) -> None:
     """Set the media_gen key in ``pool_file`` (preserving every other key) atomically.
 
@@ -118,18 +130,23 @@ def _get_for_file_locked(pool_file: Path) -> dict:
 
     Caller must hold ``_POOL_SETTINGS_LOCK``.
     """
+    legacy_path = pool_file.parent / 'media_gen' / 'media_gen.json'
     data = _read_json_object(pool_file)
     if data is not None and MEDIA_GEN_KEY in data:
         value = data.get(MEDIA_GEN_KEY)
         if isinstance(value, dict):
+            # pool_settings owns media_gen now; drop any legacy file left behind
+            # by an earlier migration so there is only one settings file.
+            if legacy_path.exists():
+                _remove_legacy_file(legacy_path)
             return _sanitize(value)
         logger.warning('[media_gen] Ignoring non-dict %s key in %s', MEDIA_GEN_KEY, pool_file)
 
-    legacy_path = pool_file.parent / 'media_gen' / 'media_gen.json'
     legacy = _read_legacy_media_gen(legacy_path)
     if legacy:
         try:
             _write_pool_settings_media_gen(pool_file, legacy)
+            _remove_legacy_file(legacy_path)
             logger.info('[media_gen] Migrated legacy %s into %s', legacy_path, pool_file)
         except OSError as exc:
             logger.warning('[media_gen] Failed to migrate legacy %s into %s: %s',
@@ -187,13 +204,17 @@ def ensure_legacy_migrated(pool_file: Optional[Path] = None) -> None:
     try:
         target = Path(pool_file) if pool_file is not None else pool_settings_path()
         with _POOL_SETTINGS_LOCK:
+            legacy_path = target.parent / 'media_gen' / 'media_gen.json'
             data = _read_json_object(target)
             if data is not None and isinstance(data.get(MEDIA_GEN_KEY), dict):
+                if legacy_path.exists():
+                    _remove_legacy_file(legacy_path)
                 return
-            legacy = _read_legacy_media_gen(target.parent / 'media_gen' / 'media_gen.json')
+            legacy = _read_legacy_media_gen(legacy_path)
             if not legacy:
                 return
             _write_pool_settings_media_gen(target, legacy)
+            _remove_legacy_file(legacy_path)
             logger.info('[media_gen] Migrated legacy media_gen settings into %s', target)
     except (OSError, TypeError, AttributeError) as exc:
         logger.debug('[media_gen] Legacy migration skipped: %s', exc)
@@ -210,13 +231,17 @@ def current_media_gen_for_save(pool_file: Path) -> dict:
     with _POOL_SETTINGS_LOCK:
         if target == pool_settings_path():
             return _get_for_file_locked(target)
+        legacy_path = target.parent / 'media_gen' / 'media_gen.json'
         data = _read_json_object(target)
         if data is not None and isinstance(data.get(MEDIA_GEN_KEY), dict):
+            if legacy_path.exists():
+                _remove_legacy_file(legacy_path)
             return _sanitize(data[MEDIA_GEN_KEY])
-        legacy = _read_legacy_media_gen(target.parent / 'media_gen' / 'media_gen.json')
+        legacy = _read_legacy_media_gen(legacy_path)
         if legacy:
             try:
                 _write_pool_settings_media_gen(target, legacy)
+                _remove_legacy_file(legacy_path)
             except OSError as exc:
                 logger.debug('[media_gen] Failed to migrate legacy config for %s: %s', target, exc)
             return legacy

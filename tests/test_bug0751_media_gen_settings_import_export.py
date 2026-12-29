@@ -144,10 +144,11 @@ def test_legacy_media_gen_file_migrates_into_pool_settings():
     assert loaded == SAMPLE_MEDIA_GEN
     assert 'project_root' not in loaded
 
-    # Migrated into the shared settings file on first read.
+    # Moved into the shared settings file on first read; the old file is removed.
     assert pool_path.exists()
     on_disk = json.loads(pool_path.read_text(encoding='utf-8'))
     assert on_disk['media_gen'] == SAMPLE_MEDIA_GEN
+    assert not legacy_path.exists()
 
     # pool_settings is authoritative once migrated; a later store write wins over legacy.
     updated = {'timeout': 42, 'comfyui': {'url': 'http://new:1'}}
@@ -170,7 +171,28 @@ def test_pool_load_migrates_legacy_media_gen_without_pool_settings_file():
     assert pool._pool_settings_path.exists()
     on_disk = json.loads(pool._pool_settings_path.read_text(encoding='utf-8'))
     assert on_disk['media_gen'] == SAMPLE_MEDIA_GEN
+    assert not legacy_path.exists()
     assert pool.settings == PoolSettings()
+
+
+def test_legacy_file_left_by_earlier_migration_is_removed():
+    """A stale media_gen.json is cleaned up once pool_settings owns the key."""
+    from agent_cascade import media_gen_config
+
+    pool_path = media_gen_config.pool_settings_path()
+    pool_path.parent.mkdir(parents=True, exist_ok=True)
+    pool_path.write_text(json.dumps({'media_gen': SAMPLE_MEDIA_GEN, 'max_turns': 55}),
+                         encoding='utf-8')
+    legacy_path = media_gen_config.legacy_media_gen_config_path()
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(json.dumps({'timeout': 1}), encoding='utf-8')
+
+    assert media_gen_config.get_media_gen_config() == SAMPLE_MEDIA_GEN
+    assert not legacy_path.exists()
+    # The pool_settings value wins; unrelated keys are untouched.
+    on_disk = json.loads(pool_path.read_text(encoding='utf-8'))
+    assert on_disk['max_turns'] == 55
+    assert on_disk['media_gen'] == SAMPLE_MEDIA_GEN
 
 
 def test_media_gen_applies_through_settings_delta_and_persists_once():

@@ -2244,8 +2244,8 @@ class WsMessageHandler:
 
             # media_gen settings live in the shared pool_settings store (top-level
             # 'media_gen' key); include them even when the pool file has not been
-            # rewritten since the last media_gen save (and migrate a legacy
-            # media_gen/media_gen.json on the way).
+            # rewritten since the last media_gen save (and move a legacy
+            # media_gen/media_gen.json into pool_settings on the way).
             try:
                 from agent_cascade import media_gen_config
                 settings_data['media_gen'] = media_gen_config.get_media_gen_config()
