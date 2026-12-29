@@ -1587,15 +1587,14 @@ def build_media_gen_router() -> 'APIRouter':
 
         try:
             # Merge-preserve so fields the UI does not render survive the save
-            # (see the pure module-level _merge_media_gen_config).
+            # (see the pure module-level _merge_media_gen_config). The store save
+            # busts the settings cache, so the tool sees the merge immediately.
             existing = media_gen_config.get_media_gen_config()
             merged = _merge_media_gen_config(existing, data)
             media_gen_config.save_media_gen_config(merged)
         except OSError as e:
             return JSONResponse(status_code=500, content={'message': f"Failed to write config: {e}"})
 
-        from agent_cascade.tools.media_gen import _invalidate_media_gen_config
-        _invalidate_media_gen_config()
         return {'status': 'ok'}
 
     @router.get('/api/media_gen/manifest')

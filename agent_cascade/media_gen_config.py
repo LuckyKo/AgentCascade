@@ -17,6 +17,7 @@ import copy
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -31,6 +32,25 @@ MEDIA_GEN_KEY = 'media_gen'
 #: Serializes read-modify-write cycles on the shared pool_settings file between
 #: media_gen writes, legacy migration, and AgentPool._save_pool_settings().
 _POOL_SETTINGS_LOCK = threading.RLock()
+
+#: How long (seconds) the read cache stays authoritative: settings are read on
+#: every tool call but written rarely, and every store write through this module
+#: busts the cache immediately, so the TTL only bounds out-of-process staleness.
+_CONFIG_TTL = 30
+
+#: Single read cache for media_gen settings: ``{'path': str, 'ts': float,
+#: 'value': dict}`` while fresh, ``None`` when empty or busted. The resolved
+#: store path is part of the key so a config-dir redirect never reads stale data.
+_config_cache: Optional[Dict[str, Any]] = None
+
+#: Guards ``_config_cache`` only. Lock order is always pool -> cache: a store
+#: write invalidates the cache while holding ``_POOL_SETTINGS_LOCK``, so readers
+#: must never hold this lock across the pool read (AB-BA deadlock otherwise).
+_config_cache_lock = threading.Lock()
+
+#: Bumped on every invalidation so a reader that began its store read before a
+#: save does not repopulate the cache with the superseded value it just read.
+_config_cache_epoch = 0
 
 
 def pool_settings_lock() -> threading.RLock:
@@ -94,13 +114,35 @@ def _sanitize(config: Any) -> dict:
     return cfg
 
 
-def _invalidate_tools_cache() -> None:
-    """Bust the media_gen tool's TTL cache after a store mutation."""
-    try:
-        from agent_cascade.tools.media_gen import _invalidate_media_gen_config
-        _invalidate_media_gen_config()
-    except Exception as exc:  # pragma: no cover - defensive against import cycles
-        logger.debug('media_gen cache invalidation skipped: %s', exc)
+def invalidate_media_gen_config() -> None:
+    """Bust the media_gen read cache (called by every store mutation path)."""
+    global _config_cache, _config_cache_epoch
+    with _config_cache_lock:
+        _config_cache = None
+        _config_cache_epoch += 1
+
+
+def _cache_get_locked() -> Optional[dict]:
+    """Return a copy of the cached settings when fresh, else None.
+
+    Caller must hold ``_config_cache_lock``. The store path is part of the key so
+    a config-dir redirect (tests / ``AGENT_CASCADE_CONFIG_DIR``) never serves a
+    value cached under a different store.
+    """
+    cached = _config_cache
+    if (cached is None
+            or cached['path'] != str(pool_settings_path())
+            or time.time() - cached['ts'] >= _CONFIG_TTL):
+        return None
+    return copy.deepcopy(cached['value'])
+
+
+def _cache_set_locked(value: dict) -> None:
+    """Store a copy of ``value`` in the read cache. Caller must hold the lock."""
+    global _config_cache
+    _config_cache = {'path': str(pool_settings_path()),
+                     'ts': time.time(),
+                     'value': copy.deepcopy(value)}
 
 
 def _remove_legacy_file(legacy_path: Path) -> None:
@@ -117,12 +159,13 @@ def _remove_legacy_file(legacy_path: Path) -> None:
 def _write_pool_settings_media_gen(pool_file: Path, config: dict) -> None:
     """Set the media_gen key in ``pool_file`` (preserving every other key) atomically.
 
-    Caller must hold ``_POOL_SETTINGS_LOCK``. Invalidates the tool cache.
+    Caller must hold ``_POOL_SETTINGS_LOCK``. Invalidates the read cache (which
+    takes ``_config_cache_lock`` under the pool lock: the pool -> cache order).
     """
     data = _read_json_object(pool_file) or {}
     data[MEDIA_GEN_KEY] = _sanitize(config)
     atomic_write_json(pool_file, data)
-    _invalidate_tools_cache()
+    invalidate_media_gen_config()
 
 
 def _get_for_file_locked(pool_file: Path) -> dict:
@@ -158,12 +201,29 @@ def _get_for_file_locked(pool_file: Path) -> dict:
 def get_media_gen_config() -> dict:
     """Return the current media_gen settings object (copy).
 
-    Reads the ``media_gen`` key from ``pool_settings.json``; if absent, falls back
-    to the legacy ``media_gen/media_gen.json`` file and migrates it in place.
+    Reads the cached value when fresh; otherwise reads the ``media_gen`` key from
+    ``pool_settings.json`` (falling back to the legacy ``media_gen/media_gen.json``
+    file and migrating it in place), then repopulates the cache. Store writes
+    through this module invalidate the cache immediately, so a save is visible on
+    the next read; the TTL only bounds staleness of out-of-process edits.
     Returns ``{}`` when neither exists or the value is unreadable.
     """
+    with _config_cache_lock:
+        cached = _cache_get_locked()
+        epoch = _config_cache_epoch
+        if cached is not None:
+            return cached
+    # Read the store WITHOUT holding _config_cache_lock: the write path takes this
+    # cache's lock while holding _POOL_SETTINGS_LOCK, so nesting the other way
+    # would deadlock across threads.
     with _POOL_SETTINGS_LOCK:
-        return _get_for_file_locked(pool_settings_path())
+        data = _get_for_file_locked(pool_settings_path())
+    with _config_cache_lock:
+        # Only repopulate if no invalidation happened during the store read, so a
+        # concurrent save's newer value is never replaced by our older read.
+        if _config_cache_epoch == epoch:
+            _cache_set_locked(data)
+    return data
 
 
 def save_media_gen_config(config: dict) -> None:
