@@ -4313,7 +4313,7 @@ class TestAlwaysProtectedSkills:
 
     # ------------------------------------------------------------------ backward-compat (persistence)
     def test_persist_missing_key_leaves_unset(self, tmp_path):
-        """Old config missing the key → llm_cfg unset → manager falls back to the default four."""
+        """Old config missing the key → llm_cfg unset → manager falls back to the default protected set."""
         from agent_cascade.pool.config_persist import ConfigPersistMixin
 
         class _Pool(ConfigPersistMixin):
@@ -4364,8 +4364,8 @@ class TestAlwaysProtectedSkills:
         assert _status_of(m, 'self-augmentation') == 'active'
         assert _status_of(m, 'evil') == 'inactive'
 
-    def test_default_four_protected_out_of_the_box(self):
-        """With NO pool/llm_cfg (fresh manager) the DEFAULT four meta-skills are protected."""
+    def test_sampled_defaults_protected_out_of_the_box(self):
+        """With NO pool/llm_cfg (fresh manager) sampled default meta-skills are protected."""
         names = ['self-augmentation', 'project-memory-writing',
                  'bug-tracker-entry-format', 'skill-creator']
         m = _rebalance_manager(self.tmp, names)  # no .pool set → defaults apply

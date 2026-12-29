@@ -464,7 +464,7 @@ class ConfigPersistMixin:
                 # STRING setting: normalize to the canonical sorted comma-separated string
                 # (case-insensitive, empty tokens ignored) so llm_cfg stays JSON-serializable for
                 # _save_pool_settings(). A MISSING key leaves llm_cfg unset so the manager falls
-                # back to the DEFAULT four skills (backward-compat, no crash); a blank value is
+                # back to the DEFAULT protected set (backward-compat, no crash); a blank value is
                 # normalized by format_skill_always_protected() back to that same default.
                 from agent_cascade.settings import format_skill_always_protected
                 val = data.pop('skill_always_protected', None)

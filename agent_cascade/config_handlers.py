@@ -762,8 +762,8 @@ def _handle_skill_always_protected(ui_cfg: dict, agent_pool: Optional[Any], agen
     Normalized to the canonical sorted comma-separated STRING (lowercase; empty/whitespace tokens
     ignored; case-insensitive on both sides) so the value stays JSON-serializable inside the shared
     llm_cfg dict (pool_settings.json / api_endpoints.json). Consumers re-parse it via
-    parse_skill_always_protected(). A missing/blank value falls back to the DEFAULT four
-    meta-skills, so an old config or a cleared field always keeps them protected. Non-clamped
+    parse_skill_always_protected(). A missing/blank value falls back to the DEFAULT
+    protected set, so an old config or a cleared field always keeps them protected. Non-clamped
     STRING setting — modeled on ``skill_auto_invalidate_enabled`` (not the numeric
     SKILL_SCORE_SETTINGS table)."""
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):

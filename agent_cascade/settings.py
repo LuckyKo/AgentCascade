@@ -2034,11 +2034,14 @@ SKILL_OUTCOME_RATINGS: dict[str, float] = {
 # would classify them BAD (BAD normally overrides the fair-window PROTECTED). This is a STRING
 # setting (comma-separated names), NOT one of the clamped numeric SKILL_SCORE_SETTINGS above — it
 # is normalized to the canonical lowercase comma-separated string via
-# format_skill_always_protected() at load/ingress time (consumers re-parse it). The four defaults
-# are the process skills the system itself depends on; a user can add/remove without code changes.
+# format_skill_always_protected() at load/ingress time (consumers re-parse it). The defaults
+# are the process/orchestration skills the system itself depends on; a user can add/remove
+# without code changes.
 SKILL_ALWAYS_PROTECTED_DEFAULT: str = (
-    'self-augmentation,project-memory-writing,bug-tracker-entry-format,skill-creator,'
-    'memory-vault-consolidation')
+    'bug-tracker-entry-format,goal-first-minimal-change-planning,'
+    'memory-vault-consolidation,orchestrator-workflow-auto,orchestrator-workflow-high,'
+    'orchestrator-workflow-low,orchestrator-workflow-medium,orchestrator-workflow-ultra,'
+    'project-memory-writing,self-augmentation,skill-creator')
 
 
 def parse_skill_always_protected(value) -> frozenset:
@@ -2046,8 +2049,8 @@ def parse_skill_always_protected(value) -> frozenset:
 
     Accepts a comma-separated string (or an already-parsed list/tuple/set). Empty and whitespace-only
     tokens are ignored; every surviving token is stripped + lowercased so matching against live skill
-    names is case-insensitive on both sides. On ``None``/empty/unparseable input the DEFAULT four
-    skills are returned, so a missing or blank config always protects the meta-skill set (safe).
+    names is case-insensitive on both sides. On ``None``/empty/unparseable input the DEFAULT
+    protected set is returned, so a missing or blank config always protects the meta-skill set (safe).
     """
     _DEFAULT_SET = frozenset(t.strip().lower() for t in SKILL_ALWAYS_PROTECTED_DEFAULT.split(','))
     if value is None:
@@ -2056,7 +2059,7 @@ def parse_skill_always_protected(value) -> frozenset:
         raw = value
         if raw.strip().lower().startswith(('frozenset(', 'set(')):
             # Legacy poisoned literal (e.g. "frozenset({'a','b'})") — tokenizing it would
-            # mint junk "skills" and silently unprotect the meta-skills; the default four are
+            # mint junk "skills" and silently unprotect the meta-skills; the default set is
             # the only safe interpretation of a value that is no longer a name list.
             return _DEFAULT_SET
     elif isinstance(value, (list, tuple, set, frozenset)):
