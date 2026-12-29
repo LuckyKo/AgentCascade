@@ -72,6 +72,22 @@ def test_lazy_path_unwraps_mcpServers_before_init_lazy(tmp_path):
     assert inner == {'gge': {'command': 'python', 'args': ['srv.py'], 'enabled': True}}
 
 
+def test_lazy_path_accepts_flat_mcp_servers_shape(tmp_path):
+    """The flat convention (config/mcp_servers.json, PUT /api/mcp-config) must
+    also reach init_lazy as-is — unwrapping unconditionally would skip every
+    server in a flat file."""
+    project_root = tmp_path
+    _write_config(project_root, {'gge': {'command': 'python', 'args': ['srv.py'], 'enabled': True}})
+    pool = _make_pool()
+    fake_mgr = MagicMock()
+    fake_mgr.init_lazy.return_value = {'parked': 1, 'registered': 0, 'cold': []}
+    with patch('agent_cascade.tools.mcp_manager.MCPManager', return_value=fake_mgr), \
+         patch('agent_cascade.settings.MCP_LAZY_CONNECT', True):
+        initialize_mcp_servers(pool, project_root)
+    fake_mgr.init_lazy.assert_called_once()
+    assert fake_mgr.init_lazy.call_args.args[0] == {'gge': {'command': 'python', 'args': ['srv.py'], 'enabled': True}}
+
+
 def test_noop_when_config_file_missing(tmp_path):
     """No config file → handler must not be called and boot continues (no crash)."""
     pool = _make_pool()
