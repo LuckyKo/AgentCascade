@@ -16,7 +16,9 @@ triggers:
 2. Give sub-agents full context and clear instructions. Use absolute paths.
 3. Every implementation is reviewed before shipping; check the work before shipping
    and commit only on explicit PASS from the reviewer.
-4. Fix root causes, not symptoms. Prefer minimal safe changes; preserve project style.
+4. Fix root causes, not symptoms; restate the end goal and approach before building.
+   Prefer minimal safe changes; preserve project style. Never loop on repeating
+   signals — break out and fix the root cause.
 5. Never ship disabled/hidden features without an explicit request. If instructions
    are unclear or counter-intuitive, ask before building — don't guess.
 6. Use existing skills and memories; improve them when you use them.
@@ -32,11 +34,14 @@ triggers:
    it to PASS, with the quality bar (no dead code, single source of truth, DRY,
    house-style) in the acceptance criteria. Contained work needs no separate plan.
 2. BUILD: Implement, then review; commit only on explicit PASS from the reviewer.
-3. POLISH: Review lighter, never skip. ONE combined reviewer (correctness +
-   code-quality in a single pass), re-reviewed until PASS. High-risk work gets a
-   second independent review only when the first reviewer flags risk.
+3. POLISH: Review lighter, never skip. Contained / Moderate: ONE combined
+   reviewer (correctness + code-quality in a single pass), re-reviewed until
+   PASS. High-risk: TWO independent reviews by TWO different reviewer
+   instances (second = NEW instance, first look at the committed diff,
+   disjoint scope). Fix every finding; re-review until clean PASS. Then commit.
 
 ## Verification
+- Run the affected tests yourself for work you do yourself.
 - Confirm by reading the ONE key file, the reported test counts, and the staged-diff
   scope. Don't re-run suites a sub-agent already ran.
 - Ask sub-agents for "findings + verdict," not a wall of what they checked.

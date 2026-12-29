@@ -525,7 +525,7 @@ def _select_orchestrator_workflow_variant(pool, instance):
     if getattr(pool_settings, 'auto_effort_enabled', False):
         return _WORKFLOW_FAMILY_PREFIX + 'auto'
     return _WORKFLOW_FAMILY_PREFIX + settings.effective_effort_level(
-        getattr(pool_settings, 'effort_level', None), instance)
+        getattr(pool_settings, 'effort_level', settings.EFFORT_LEVEL_DEFAULT), instance)
 
 
 def _resolve_instance_skill_bodies(pool, instance) -> list:

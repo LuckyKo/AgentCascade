@@ -45,11 +45,11 @@ triggers:
    acceptance criteria.
 2. BUILD: Implement, then review; commit only on explicit PASS from the reviewer.
 3. POLISH:
-   - Default: ONE combined reviewer (correctness + code-quality in a single pass),
-     re-reviewed until clean PASS. No separate polish phase.
-   - High-risk: ONE combined reviewer by default; add a second independent review
-     only when the first reviewer flags risk, and re-review until clean PASS.
-     Then commit.
+   - Contained / Moderate: ONE combined reviewer (correctness + code-quality in a
+     single pass), re-reviewed until clean PASS. No separate polish phase.
+   - High-risk: TWO independent reviews by TWO different reviewer instances
+     (second = NEW instance, first look at the committed diff, disjoint scope).
+     Fix every finding; re-review until clean PASS. Then commit.
 
 ## Verification
 - Trust sub-agent test output; confirm by reading the ONE key file, the reported test

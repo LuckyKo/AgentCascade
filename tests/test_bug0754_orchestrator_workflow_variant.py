@@ -122,16 +122,27 @@ def test_all_notch_variants_keep_section_structure_and_quality_bar():
 def test_review_strictness_progression_across_notches():
     high, medium, low = _notch_body('high'), _notch_body('medium'), _notch_body('low')
     ultra = _skill_body(ULTRA_PATH)
-    for body in (high, ultra):
+    # High-risk two-reviewer rule is unconditional in every notch.
+    for body in (high, medium, low, ultra):
         assert 'TWO independent reviews' in body
         assert 'NEW instance' in body
-    assert 'TWO independent reviews' not in medium
-    assert 'TWO independent reviews' not in low
-    assert 'ONE combined reviewer' in medium
-    assert 'by default' in medium
+    # Relaxation is scoped to Contained / Moderate only.
+    assert 'Contained / Moderate: ONE combined reviewer' in medium
+    assert 'Contained / Moderate: ONE combined reviewer' in low.replace('\n   ', ' ')
     assert 'Review lighter' in low
     assert 'Do contained work yourself' in low
     assert 'check the work before shipping' in low
+
+
+def test_restored_high_risk_and_low_tokens_pinned():
+    for notch in ('low', 'medium', 'high', 'ultra'):
+        assert 'TWO independent reviews by TWO different reviewer instances' \
+            in _notch_body(notch).replace('\n   ', ' ').replace('\n  ', ' ')
+    low = _notch_body('low')
+    low_flat = low.replace('\n   ', ' ')
+    assert 'restate the end goal and approach before building' in low
+    assert 'Never loop on repeating signals' in low_flat
+    assert 'Run the affected tests yourself for work you do yourself.' in low
 
 
 def test_high_is_near_ultra_except_edge_case_table_trim():
