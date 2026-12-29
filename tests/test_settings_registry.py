@@ -302,7 +302,7 @@ def test_stack_swap_keys_registry_coverage():
         _POOL_SETTINGS_KEY_COUNT,
     )
 
-    # Counts are pinned: pool is 148 (log_index_prune_dead_files + log_index_max_db_mb for BUG_0470, + 2 skill-relevance keys for BUG_0469, + 2 context-warning band-dedup keys for BUG_0605, + self_compression_enabled for BUG_0631, + compression_kv_precheckpoint + compression_kv_precheckpoint_threshold, + 4 candidate-promotion gate keys for skill-UI-knobs, + skill_rebalance_min_interval for BUG_0710, + auto_async_timeout_threshold for BUG_0723), extra persist is 7 (auto_load_skills for BUG_0572, media_gen for BUG_0751).
+    # Counts are pinned: pool is 148 (log_index_prune_dead_files + log_index_max_db_mb for BUG_0470, + 2 skill-relevance keys for BUG_0469, + 2 context-warning band-dedup keys for BUG_0605, + self_compression_enabled for BUG_0631, + compression_kv_precheckpoint + compression_kv_precheckpoint_threshold, + 4 candidate-promotion gate keys for skill-UI-knobs, + skill_rebalance_min_interval for BUG_0710, + auto_async_timeout_threshold for BUG_0723), extra persist is 8 (auto_load_skills for BUG_0572, media_gen for BUG_0751, delegator_workflow for BUG_0754).
     assert _POOL_SETTINGS_KEY_COUNT == 148, 'pool key count must stay 148'
     assert _EXTRA_PERSIST_KEY_COUNT == 8, 'extra-persist key count must be 8 (delegator_workflow added)'
 

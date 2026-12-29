@@ -523,11 +523,11 @@ def _select_orchestrator_workflow_variant(pool, instance):
         return None
     settings = getattr(pool, 'settings', None)
     if getattr(settings, 'auto_effort_enabled', False):
-        return 'orchestrator-workflow-auto'
+        return _WORKFLOW_FAMILY_PREFIX + 'auto'
     # Stage-1 gate: only the ultra workflow body exists until per-notch variants
     # land, so every non-auto notch resolves to ultra. This guarantees an
     # orchestrator is never left with no workflow when the effort dial is lowered.
-    return 'orchestrator-workflow-ultra'
+    return _WORKFLOW_FAMILY_PREFIX + 'ultra'
 
 
 def _resolve_instance_skill_bodies(pool, instance) -> list:

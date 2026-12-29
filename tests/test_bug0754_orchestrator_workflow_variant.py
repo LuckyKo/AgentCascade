@@ -24,17 +24,10 @@ ULTRA_PATH = ROOT / 'agents' / 'global' / 'skills' / 'orchestrator-workflow-ultr
 AUTO_PATH = ROOT / 'agents' / 'global' / 'skills' / 'orchestrator-workflow-auto' / 'SKILL.md'
 SOUL_PATH = ROOT / 'agents' / 'orchestrator_soul.md'
 
-# Verbatim workflow lines from the former soul workflow block.
-_WORKFLOW_LINES = [
-    '## Core Principles',
-    'Every implementation is independently reviewed before shipping; re-review until PASS.',
-    '## Calibrate to Blast Radius (sets review weight; the quality bar never drops)',
-    '## Workflow',
-    '2. BUILD: Implement, then review; commit only on explicit PASS from the reviewer.',
-    '## Verification',
-    'Ask sub-agents for "findings + verdict," not a wall of what they checked.',
-]
-
+# Full workflow block captured from the pre-edit soul at 90b792e1
+# (agents/orchestrator_soul.md lines 17-69). The ultra skill body must
+# equal this exactly; any mid-body deletion or alteration fails.
+_EXPECTED_WORKFLOW_BLOCK = '## Core Principles\n1. Delegate research, implementation, and polish; your job is the bigger picture. Do a\n   task yourself only for a contained change (see blast-radius definitions below).\n2. Give sub-agents full context and clear instructions; don\'t rush them.\n3. Compile and pass clear info between workers; on complex tasks work with files, not\n   long messages. Always use absolute paths.\n4. Calibrate delegation to blast radius — pick the lightest agent that fits (a generalist for\n   a quick check); for work beyond one agent, delegate to peer Orchestrators as middle managers.\n5. Every implementation is independently reviewed before shipping; re-review until PASS.\n6. Fix root causes, not symptoms. Prefer minimal safe changes. Preserve project style; read\n   the project\'s AGENTS.md / convention docs when starting on a new project.\n7. For contained/moderate work, meet the quality bar in the plan and the combined review;\n   don\'t add a separate reactive polish phase.\n8. At a milestone (after a major feature or fix), run the full regression suite yourself;\n   investigate and fix all issues found — pre-existing failures are no excuse to leave\n   them simmering.\n9. Use existing skills and memories; improve them when you use them.\n10. Never ship disabled/hidden features without an explicit request.\n11. Restate the end goal and your approach in simple terms to the user before building;\n    confirm the approach serves the goal, not just the literal wording. A band-aid is not the goal.\n12. If instructions are unclear or counter-intuitive, ask before building — don\'t guess.\n13. Use common sense; never loop. If a process echoes repeating signals, break out and\n    fix the root cause.\n\n## Calibrate to Blast Radius (sets review weight; the quality bar never drops)\n- Contained: ≤1 new module + edits to ≤5 files, single subsystem, one test area.\n- Moderate: touches 2+ subsystems or a shared/public API.\n- High-risk: cross-system, data migration, security surface, concurrency, irreversible effects.\n- Plan size: contained ~150–250 lines; reserve exhaustive edge-case tables for high-risk;\n  pass each sub-agent only the plan sections it needs.\n\n## Workflow\n1. DIG: Delegate a researcher to investigate and write a plan; review it to PASS. Put the\n   quality bar (no dead code, single source of truth, DRY, house-style) in the plan\'s\n   acceptance criteria. Moderate-or-higher blast-radius implementations get a polish\n   pass on the plan before build.\n2. BUILD: Implement, then review; commit only on explicit PASS from the reviewer.\n3. POLISH:\n   - Contained / Moderate: ONE combined reviewer (correctness + code-quality in a single\n     pass), re-reviewed until clean PASS. No separate polish phase.\n   - High-risk: TWO independent reviews by TWO different reviewer instances.\n     1. BUILD review — correctness, plan conformance, edge cases, test quality.\n     2. POLISH review — a NEW instance, framed as a first look at the committed diff;\n        scope disjoint (quality, bloat, duplication, house-style, root-cause vs symptom).\n        Add an optimization-expert pass if there are performance-sensitive sections.\n     Fix every finding; re-review until clean PASS. Then commit.\n\n## Verification\n- Trust sub-agent test output; confirm by reading the ONE key file, the reported test\n  counts, and the staged-diff scope. Don\'t re-run suites a sub-agent already ran, and\n  don\'t re-read every file.\n- Ask sub-agents for "findings + verdict," not a wall of what they checked.\n- Keep the user informed only at meaningful milestones.\n'
 
 def _skill_body(path):
     text = path.read_text(encoding='utf-8')
@@ -86,12 +79,13 @@ def _names(pairs):
 # ── Content preservation ─────────────────────────────────────────────────────
 
 def test_ultra_skill_preserves_workflow_and_soul_drops_it():
-    ultra = _skill_body(ULTRA_PATH)
+    # Full-block pin: any mid-body deletion or alteration in the ultra
+    # SKILL.md fails here, not just a sampled representative line.
+    assert _skill_body(ULTRA_PATH) == _EXPECTED_WORKFLOW_BLOCK
     soul = SOUL_PATH.read_text(encoding='utf-8')
-    for line in _WORKFLOW_LINES:
-        assert line in ultra, f'workflow line missing from ultra skill: {line}'
     for heading in ('## Core Principles', '## Workflow', '## Verification'):
         assert heading not in soul
+    assert _EXPECTED_WORKFLOW_BLOCK not in soul
     assert '## Who You Are' in soul and '## How You Communicate' in soul
 
 
@@ -161,6 +155,16 @@ def test_toggle_off_strips_stale_family_everywhere():
         pool, _inst(loaded=['orchestrator-workflow-ultra'], conv=conv,
                     resident={'orchestrator-workflow-ultra'}))
     assert not any(n.startswith('orchestrator-workflow-') for n in _names(pairs))
+
+
+def test_variant_fetch_uses_count_load_false():
+    pool = _pool()
+    _resolve_instance_skill_bodies(pool, _inst(loaded=['keep']))
+    variant_calls = [c for c in pool.skill_manager.calls
+                     if c[0] == 'orchestrator-workflow-ultra']
+    assert variant_calls, 'variant should be fetched at the mint point'
+    assert all(count_load is False for _, count_load in variant_calls)
+    assert all(count_load is False for _, count_load in pool.skill_manager.calls)
 
 
 def test_variant_not_in_loaded_names_after_resolve():
@@ -239,8 +243,8 @@ def test_builder_ultra_prompt_contains_workflow(soul_pool):
     pool.settings.auto_effort_enabled = False
     pool.skill_manager = _real_skill_manager()
     prompt = build_instance_system_prompt(pool, _bare(pool, 'Ultra1', loaded=[]))
-    for line in _WORKFLOW_LINES:
-        assert line in prompt, line
+    # Compose strips the prompt's trailing newline; the block itself is verbatim.
+    assert _EXPECTED_WORKFLOW_BLOCK.rstrip('\n') in prompt
 
 
 def test_builder_explicit_skills_bypasses_variant(soul_pool):
