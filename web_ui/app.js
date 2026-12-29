@@ -6940,12 +6940,8 @@ function renderDelegatorWorkflowForSelectedAgent() {
   const idx = parseInt(settingAgentSelect.value);
   if (isNaN(idx)) return;
   const agent = state.agents.find(a => a.index === idx);
-  if (!agent || String(agent.name).toLowerCase() !== 'orchestrator') {
-    settingDelegatorWorkflow.innerHTML =
-      '<div style="color: var(--text-muted); font-size: 12px;">Delegator workflow applies to orchestrators only.</div>';
-    return;
-  }
-  const enabled = agent.name in agentDelegatorWorkflow ? Boolean(agentDelegatorWorkflow[agent.name]) : true;
+  if (!agent) return;
+  const enabled = agent.name in agentDelegatorWorkflow ? Boolean(agentDelegatorWorkflow[agent.name]) : String(agent.name).toLowerCase() === 'orchestrator';
   settingDelegatorWorkflow.innerHTML = `
     <label class="setting-field toggle-field">
       <span>Load delegator workflow</span>

@@ -67,7 +67,7 @@ def _pool(mode='AUTO', auto_effort=False, effort='ultra', wf=None, bodies=None):
             auto_effort_enabled=auto_effort,
             effort_level=effort,
         ),
-        get_ui_delegator_workflow_enabled=lambda cls: wf.get(cls, True),
+        get_ui_delegator_workflow_enabled=lambda cls: wf.get(cls, str(cls or '').lower() == 'orchestrator'),
     )
 
 
@@ -203,6 +203,21 @@ def test_selector_non_orchestrator_and_toggle_off():
         _pool(wf={'orchestrator': True}), _inst()) == 'orchestrator-workflow-ultra'
 
 
+def test_selector_non_orchestrator_explicit_on_gets_variant():
+    assert _select_orchestrator_workflow_variant(
+        _pool(effort='high', wf={'coder': True}), _inst('coder')) == 'orchestrator-workflow-high'
+
+
+def test_selector_non_orchestrator_default_off():
+    assert _select_orchestrator_workflow_variant(_pool(), _inst('coder')) is None
+    assert _select_orchestrator_workflow_variant(_pool(), _inst('researcher')) is None
+
+
+def test_selector_orchestrator_default_on():
+    assert _select_orchestrator_workflow_variant(
+        _pool(), _inst()) == 'orchestrator-workflow-ultra'
+
+
 # ── Resolver ─────────────────────────────────────────────────────────────────
 
 def test_none_mode_orchestrator_keeps_only_variant():
@@ -212,6 +227,12 @@ def test_none_mode_orchestrator_keeps_only_variant():
 
 def test_none_mode_non_orchestrator_gets_nothing():
     assert _resolve_instance_skill_bodies(_pool(mode='NONE'), _inst('coder', loaded=['x'])) == []
+
+
+def test_none_mode_non_orchestrator_explicit_on_keeps_only_variant():
+    pairs = _resolve_instance_skill_bodies(
+        _pool(mode='NONE', wf={'coder': True}), _inst('coder', loaded=['x']))
+    assert _names(pairs) == ['orchestrator-workflow-ultra']
 
 
 def test_resolver_strips_stale_family_from_loaded_names():
@@ -242,11 +263,12 @@ def test_variant_immune_to_residency_eviction():
     assert 'orchestrator-workflow-ultra' in _names(pairs)
 
 
-def test_toggle_off_strips_stale_family_everywhere():
-    pool = _pool(wf={'orchestrator': False})
+@pytest.mark.parametrize('cls', ['orchestrator', 'coder'])
+def test_toggle_off_strips_stale_family_everywhere(cls):
+    pool = _pool(wf={cls: False})
     conv = [{'content': '## Active Skills\n\n### Skill orchestrator-workflow-ultra\n\nbody\n'}]
     pairs = _resolve_instance_skill_bodies(
-        pool, _inst(loaded=['orchestrator-workflow-ultra'], conv=conv,
+        pool, _inst(cls, loaded=['orchestrator-workflow-ultra'], conv=conv,
                     resident={'orchestrator-workflow-ultra'}))
     assert not any(n.startswith('orchestrator-workflow-') for n in _names(pairs))
 
@@ -306,9 +328,9 @@ def soul_pool(tmp_path):
     return pool
 
 
-def _bare(pool, name, loaded=None):
+def _bare(pool, name, loaded=None, agent_class='orchestrator'):
     from agent_cascade.agent_instance import AgentInstance
-    inst = AgentInstance(instance_name=name, agent_class='orchestrator',
+    inst = AgentInstance(instance_name=name, agent_class=agent_class,
                          conversation=[Message(role=SYSTEM, content='')],
                          created_at=time.monotonic(), last_activity=time.monotonic(),
                          latest_marker_index=-1, system_started_at='2026-01-01 00:00',
@@ -382,6 +404,36 @@ def test_builder_toggle_off_removes_variant(soul_pool):
     assert 'orchestrator-workflow-ultra' not in prompt
     pool.set_ui_delegator_workflow({})
     assert pool.get_ui_delegator_workflow_enabled('orchestrator') is True
+
+
+def test_builder_non_orchestrator_toggle_on_injects_workflow(soul_pool):
+    pool = soul_pool
+    pool.settings.default_load_skill_mode = 'AUTO'
+    pool.settings.auto_effort_enabled = False
+    pool.settings.effort_level = 'high'
+    pool.skill_manager = _real_skill_manager()
+    pool.set_ui_delegator_workflow({'coder': True})
+    prompt = build_instance_system_prompt(
+        pool, _bare(pool, 'CoderOn', loaded=[], agent_class='coder'))
+    assert '### Skill orchestrator-workflow-high' in prompt
+    assert _notch_body('high').rstrip('\n') in prompt
+    pool.set_ui_delegator_workflow({})
+    assert pool.get_ui_delegator_workflow_enabled('coder') is False
+    prompt = build_instance_system_prompt(
+        pool, _bare(pool, 'CoderDefault', loaded=[], agent_class='coder'))
+    assert 'orchestrator-workflow-' not in prompt
+
+
+def test_builder_stable_class_gets_no_workflow_even_explicit_on(soul_pool):
+    # STABLE exemption (system_prompt.py `if not stable:`) sits above the
+    # resolver, so assert at builder level: explicit ON must stay inert.
+    pool = soul_pool
+    pool.settings.default_load_skill_mode = 'AUTO'
+    pool.skill_manager = _real_skill_manager()
+    pool.set_ui_delegator_workflow({'security': True})
+    prompt = build_instance_system_prompt(
+        pool, _bare(pool, 'SecOn', loaded=[], agent_class='security'))
+    assert 'orchestrator-workflow-' not in prompt
 
 
 # ── Registry / handler / snapshot ────────────────────────────────────────────

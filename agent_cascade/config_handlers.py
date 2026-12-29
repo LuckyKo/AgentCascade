@@ -1110,7 +1110,7 @@ def _handle_delegator_workflow(ui_cfg: dict, agent_pool: Optional[Any], agents: 
     """Update per-agent-class delegator workflow booleans from the settings panel.
 
     Coerces values to bool and never 500s on a bad payload. An empty map clears
-    all overrides (every class falls back to the default: ON).
+    all overrides (orchestrator falls back to ON, other classes to OFF).
     """
     if agent_pool is None or 'delegator_workflow' not in ui_cfg:
         return

@@ -509,15 +509,16 @@ _WORKFLOW_FAMILY_PREFIX = 'orchestrator-workflow-'
 
 
 def _select_orchestrator_workflow_variant(pool, instance):
-    """Which orchestrator-workflow skill this instance carries; None for others.
+    """Which orchestrator-workflow skill this instance carries, if enabled.
 
-    When pool auto-effort is on, the elastic auto variant wins over the notch
-    variant (kills prefix-cache churn from estimator flips); otherwise the
-    current effective notch. Never raises; a hostile double degrades to the
-    notch variant via the module-level normalizer.
+    Gated only by the per-class delegator-workflow toggle (default ON for
+    orchestrator, OFF for other classes); see
+    ``get_ui_delegator_workflow_enabled``. When pool auto-effort is on, the
+    elastic auto variant wins over the notch variant (kills prefix-cache churn
+    from estimator flips); otherwise the current effective notch. Never raises;
+    a hostile double degrades to the notch variant via the module-level
+    normalizer.
     """
-    if (getattr(instance, 'agent_class', '') or '').lower() != 'orchestrator':
-        return None
     _get_wf = getattr(pool, 'get_ui_delegator_workflow_enabled', None)
     if callable(_get_wf) and not _get_wf(getattr(instance, 'agent_class', '')):
         return None
@@ -542,7 +543,6 @@ def _resolve_instance_skill_bodies(pool, instance) -> list:
         return []
 
     variant = _select_orchestrator_workflow_variant(pool, instance)
-    is_orch = (getattr(instance, 'agent_class', '') or '').lower() == 'orchestrator'
 
     global_skills_enabled = getattr(getattr(pool, 'settings', None), 'default_load_skill_mode',
                                    None) != 'NONE'
@@ -564,12 +564,11 @@ def _resolve_instance_skill_bodies(pool, instance) -> list:
                 skills_section = extract_section(m0_content, SECTION_ACTIVE_SKILLS)
                 names = parse_active_skill_names(skills_section)
         # Restore/staleness guard: any workflow-family name here is a snapshot of a
-        # previous selection. Drop the whole family whenever the instance is an
-        # orchestrator so the live selection below is the single authority. Gate on
-        # class, not variant: when the toggle is off the append is skipped, so this
-        # strip is the only thing that removes a previously-pinned workflow name.
-        if is_orch:
-            names = [n for n in (names or []) if not str(n).lower().startswith(_WORKFLOW_FAMILY_PREFIX)]
+        # previous selection. Drop the whole family for every class so the live
+        # selection below is the single authority. Gate on the family, not variant:
+        # when the toggle is off the append is skipped, so this strip is the only
+        # thing that removes a previously-pinned workflow name.
+        names = [n for n in (names or []) if not str(n).lower().startswith(_WORKFLOW_FAMILY_PREFIX)]
 
     # BUG_0618: when the residency set has been established by a prior cap (spawn or rebuild),
     # only re-home skills that are still RESIDENT. A skill truncated out of the cap was dropped

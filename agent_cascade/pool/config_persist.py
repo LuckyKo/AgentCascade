@@ -634,7 +634,8 @@ class ConfigPersistMixin:
         """Update the live UI delegator_workflow config from the settings panel.
 
         Thread-safe write that replaces the entire cache atomically. An absent
-        class means ON; a present False is an explicit opt-out for that class.
+        orchestrator means ON, absent other classes means OFF; a present value
+        is an explicit per-class setting that wins over the default.
         """
         if delegator_workflow_dict is None:
             delegator_workflow_dict = {}
@@ -648,10 +649,12 @@ class ConfigPersistMixin:
             }
 
     def get_ui_delegator_workflow_enabled(self, agent_class: str) -> bool:
-        """Whether the workflow family loads for a class; default ON when absent.
+        """Whether the workflow family loads for a class.
 
-        Lookup mirrors the auto_load_skills key chain so a map written by the UI
-        (keyed by agent name) matches whatever token the selector holds.
+        Explicit per-class entries win; absent entries default ON for
+        orchestrator and OFF for all other classes. Lookup mirrors the
+        auto_load_skills key chain so a map written by the UI (keyed by agent
+        name) matches whatever token the selector holds.
         """
         with self._ui_delegator_workflow_lock:
             m = self._ui_delegator_workflow
@@ -665,7 +668,7 @@ class ConfigPersistMixin:
                 for key in candidates:
                     if key in m:
                         return bool(m[key])
-        return True
+        return str(agent_class or '').lower() == 'orchestrator'
 
     def _migrate_class_defaults_to_ui_config(self):
         """One-time migration: seed pool_settings.json with the old per-class tool defaults.

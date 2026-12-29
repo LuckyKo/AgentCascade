@@ -243,7 +243,8 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
         # _apply_loaded_auto_load_skills() -> set_ui_auto_load_skills() which acquires this lock.
         self._ui_auto_load_skills: Dict[str, list] = {}
         self._ui_auto_load_skills_lock = threading.RLock()
-        # Live UI delegator_workflow cache (per-class boolean). Absent class = ON.
+        # Live UI delegator_workflow cache (per-class boolean). Absent class =
+        # ON for orchestrator, OFF for others (see getter).
         # Must exist BEFORE _load_pool_settings(): its load path calls the setter.
         self._ui_delegator_workflow: Dict[str, bool] = {}
         self._ui_delegator_workflow_lock = threading.RLock()
