@@ -33,10 +33,10 @@ NOTCH_PATHS = {
 }
 SOUL_PATH = ROOT / 'agents' / 'orchestrator_soul.md'
 
-# Full workflow block captured from the pre-edit soul at 90b792e1
-# (agents/orchestrator_soul.md lines 17-69). The ultra skill body must
+# Workflow-only block captured from the pre-edit soul at 90b792e1
+# (agents/orchestrator_soul.md lines 48-63). The ultra skill body must
 # equal this exactly; any mid-body deletion or alteration fails.
-_EXPECTED_WORKFLOW_BLOCK = '## Core Principles\n1. Delegate research, implementation, and polish; your job is the bigger picture. Do a\n   task yourself only for a contained change (see blast-radius definitions below).\n2. Give sub-agents full context and clear instructions; don\'t rush them.\n3. Compile and pass clear info between workers; on complex tasks work with files, not\n   long messages. Always use absolute paths.\n4. Calibrate delegation to blast radius — pick the lightest agent that fits (a generalist for\n   a quick check); for work beyond one agent, delegate to peer Orchestrators as middle managers.\n5. Every implementation is independently reviewed before shipping; re-review until PASS.\n6. Fix root causes, not symptoms. Prefer minimal safe changes. Preserve project style; read\n   the project\'s AGENTS.md / convention docs when starting on a new project.\n7. For contained/moderate work, meet the quality bar in the plan and the combined review;\n   don\'t add a separate reactive polish phase.\n8. At a milestone (after a major feature or fix), run the full regression suite yourself;\n   investigate and fix all issues found — pre-existing failures are no excuse to leave\n   them simmering.\n9. Use existing skills and memories; improve them when you use them.\n10. Never ship disabled/hidden features without an explicit request.\n11. Restate the end goal and your approach in simple terms to the user before building;\n    confirm the approach serves the goal, not just the literal wording. A band-aid is not the goal.\n12. If instructions are unclear or counter-intuitive, ask before building — don\'t guess.\n13. Use common sense; never loop. If a process echoes repeating signals, break out and\n    fix the root cause.\n\n## Calibrate to Blast Radius (sets review weight; the quality bar never drops)\n- Contained: ≤1 new module + edits to ≤5 files, single subsystem, one test area.\n- Moderate: touches 2+ subsystems or a shared/public API.\n- High-risk: cross-system, data migration, security surface, concurrency, irreversible effects.\n- Plan size: contained ~150–250 lines; reserve exhaustive edge-case tables for high-risk;\n  pass each sub-agent only the plan sections it needs.\n\n## Workflow\n1. DIG: Delegate a researcher to investigate and write a plan; review it to PASS. Put the\n   quality bar (no dead code, single source of truth, DRY, house-style) in the plan\'s\n   acceptance criteria. Moderate-or-higher blast-radius implementations get a polish\n   pass on the plan before build.\n2. BUILD: Implement, then review; commit only on explicit PASS from the reviewer.\n3. POLISH:\n   - Contained / Moderate: ONE combined reviewer (correctness + code-quality in a single\n     pass), re-reviewed until clean PASS. No separate polish phase.\n   - High-risk: TWO independent reviews by TWO different reviewer instances.\n     1. BUILD review — correctness, plan conformance, edge cases, test quality.\n     2. POLISH review — a NEW instance, framed as a first look at the committed diff;\n        scope disjoint (quality, bloat, duplication, house-style, root-cause vs symptom).\n        Add an optimization-expert pass if there are performance-sensitive sections.\n     Fix every finding; re-review until clean PASS. Then commit.\n\n## Verification\n- Trust sub-agent test output; confirm by reading the ONE key file, the reported test\n  counts, and the staged-diff scope. Don\'t re-run suites a sub-agent already ran, and\n  don\'t re-read every file.\n- Ask sub-agents for "findings + verdict," not a wall of what they checked.\n- Keep the user informed only at meaningful milestones.\n'
+_EXPECTED_WORKFLOW_BLOCK = "## Workflow\n1. DIG: Delegate a researcher to investigate and write a plan; review it to PASS. Put the\n   quality bar (no dead code, single source of truth, DRY, house-style) in the plan's\n   acceptance criteria. Moderate-or-higher blast-radius implementations get a polish\n   pass on the plan before build.\n2. BUILD: Implement, then review; commit only on explicit PASS from the reviewer.\n3. POLISH:\n   - Contained / Moderate: ONE combined reviewer (correctness + code-quality in a single\n     pass), re-reviewed until clean PASS. No separate polish phase.\n   - High-risk: TWO independent reviews by TWO different reviewer instances.\n     1. BUILD review — correctness, plan conformance, edge cases, test quality.\n     2. POLISH review — a NEW instance, framed as a first look at the committed diff;\n        scope disjoint (quality, bloat, duplication, house-style, root-cause vs symptom).\n        Add an optimization-expert pass if there are performance-sensitive sections.\n     Fix every finding; re-review until clean PASS. Then commit.\n"
 
 def _skill_body(path):
     text = path.read_text(encoding='utf-8')
@@ -87,13 +87,17 @@ def _names(pairs):
 
 # ── Content preservation ─────────────────────────────────────────────────────
 
-def test_ultra_skill_preserves_workflow_and_soul_drops_it():
+def test_ultra_skill_is_workflow_only_and_soul_keeps_identity_sections():
     # Full-block pin: any mid-body deletion or alteration in the ultra
     # SKILL.md fails here, not just a sampled representative line.
     assert _skill_body(ULTRA_PATH) == _EXPECTED_WORKFLOW_BLOCK
+    assert _EXPECTED_WORKFLOW_BLOCK.startswith('## Workflow\n')
     soul = SOUL_PATH.read_text(encoding='utf-8')
-    for heading in ('## Core Principles', '## Workflow', '## Verification'):
-        assert heading not in soul
+    # Identity sections live in the soul; only Workflow is notch-dependent.
+    for heading in ('## Core Principles', '## Calibrate to Blast Radius',
+                    '## Verification'):
+        assert heading in soul, f'soul missing identity section: {heading}'
+    assert '## Workflow' not in soul
     assert _EXPECTED_WORKFLOW_BLOCK not in soul
     assert '## Who You Are' in soul and '## How You Communicate' in soul
 
@@ -102,71 +106,73 @@ def test_auto_skill_is_elastic_and_keeps_quality_bar():
     auto = _skill_body(AUTO_PATH)
     assert 'elastic' in auto.lower()
     assert 'quality bar never drops' in auto
+    assert 'TWO independent reviews' in auto
+    assert '## Core Principles' not in auto and '## Verification' not in auto
 
 
 def _notch_body(notch):
     return _skill_body(NOTCH_PATHS[notch])
 
 
-def test_all_notch_variants_keep_section_structure_and_quality_bar():
+def test_all_notch_variants_are_workflow_only():
     for notch in ('low', 'medium', 'high', 'ultra'):
         body = _notch_body(notch)
+        assert body.startswith('## Workflow'), notch
+        for step in ('1. DIG:', '2. BUILD:', '3. POLISH:'):
+            assert step in body, f'{notch} missing {step}'
         for heading in ('## Core Principles', '## Calibrate to Blast Radius',
-                        '## Workflow', '## Verification'):
-            assert heading in body, f'{notch} missing section: {heading}'
-        assert 'quality bar never drops' in body, notch
-        assert 'reviewed before shipping' in body, notch
-        assert 'commit only on explicit PASS' in body, notch
+                        '## Verification'):
+            assert heading not in body, f'{notch} leaked identity section: {heading}'
+        assert 'commit only on explicit PASS' in body.replace('\n   ', ' '), notch
 
 
 def test_review_strictness_progression_across_notches():
     high, medium, low = _notch_body('high'), _notch_body('medium'), _notch_body('low')
-    ultra = _skill_body(ULTRA_PATH)
     # High-risk two-reviewer rule is unconditional in every notch.
-    for body in (high, medium, low, ultra):
+    for body in (high, medium, low, _skill_body(ULTRA_PATH)):
         assert 'TWO independent reviews' in body
         assert 'NEW instance' in body
     # Relaxation is scoped to Contained / Moderate only.
     assert 'Contained / Moderate: ONE combined reviewer' in medium
     assert 'Contained / Moderate: ONE combined reviewer' in low.replace('\n   ', ' ')
     assert 'Review lighter' in low
-    assert 'Do contained work yourself' in low
-    assert 'check the work before shipping' in low
+    assert 'Check the work before shipping' in low
 
 
 def test_restored_high_risk_and_low_tokens_pinned():
     for notch in ('low', 'medium', 'high', 'ultra'):
         assert 'TWO independent reviews by TWO different reviewer instances' \
             in _notch_body(notch).replace('\n   ', ' ').replace('\n  ', ' ')
-    low = _notch_body('low')
-    low_flat = low.replace('\n   ', ' ')
-    assert 'restate the end goal and approach before building' in low
-    assert 'Never loop on repeating signals' in low_flat
+    low = _notch_body('low').replace('\n   ', ' ')
     assert 'Run the affected tests yourself for work you do yourself.' in low
 
 
-def test_high_is_near_ultra_except_edge_case_table_trim():
+def test_high_is_near_ultra_except_plan_polish_trim():
     high, ultra = _notch_body('high'), _skill_body(ULTRA_PATH)
-    assert 'exhaustive edge-case tables' in ultra
-    assert 'exhaustive edge-case tables' not in high
-    # The two-reviewer high-risk rule and milestone discipline survive the trim.
+    assert 'Moderate-or-higher' in ultra
+    assert 'Moderate-or-higher' not in high
+    assert 'High-risk implementations get a polish pass' in high
+    assert 'review it to PASS' in high
+    assert 'commit only on explicit PASS' in high
     assert 'TWO independent reviews' in high
-    assert 'run the full regression suite yourself' in high
     assert len(high) > len(ultra) * 0.8
 
 
-def test_medium_relaxes_milestone_full_suite_but_keeps_root_cause():
+def test_medium_single_combined_reviewer_default():
     medium = _notch_body('medium')
-    assert 'run the full regression suite yourself' not in medium
-    assert 'affected test areas' in medium
-    assert 'Fix root causes, not symptoms' in medium
-    assert 'Never ship disabled/hidden features' in medium
+    assert 'Contained / Moderate: ONE combined reviewer' in medium
+    assert 'TWO independent reviews' in medium
+    assert 'review it to PASS' in medium
+    assert 'commit only on explicit PASS' in medium
 
 
-def test_low_is_most_concise_and_keeps_quality_bar():
+def test_low_is_most_concise_and_lighter_never_skips():
     bodies = {notch: _notch_body(notch) for notch in ('low', 'medium', 'high')}
     assert len(bodies['low']) < len(bodies['medium']) < len(bodies['high'])
-    assert 'quality bar never drops' in bodies['low']
+    low = bodies['low'].replace('\n   ', ' ')
+    assert 'Review lighter, never skip' in low
+    assert 'Check the work before shipping' in low
+    assert 'Run the affected tests yourself for work you do yourself.' in low
 
 
 # ── Selection ────────────────────────────────────────────────────────────────
