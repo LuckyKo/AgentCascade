@@ -130,13 +130,19 @@ def test_review_strictness_progression_across_notches():
     high, medium, low = _notch_body('high'), _notch_body('medium'), _notch_body('low')
     # High-risk two-reviewer rule is unconditional in every notch.
     for body in (high, medium, low, _skill_body(ULTRA_PATH)):
-        assert 'TWO independent reviews' in body
-        assert 'NEW instance' in body
-    # Relaxation is scoped to Contained / Moderate only.
-    assert 'Contained / Moderate: ONE combined reviewer' in medium
-    assert 'Contained / Moderate: ONE combined reviewer' in low.replace('\n   ', ' ')
+        flat = body.replace('\n   ', ' ').replace('\n  ', ' ')
+        assert 'TWO independent reviews' in flat
+        assert 'NEW instance' in flat
+    # Default is one combined reviewer in low and medium; low is self plan+build.
+    assert 'ONE combined reviewer' in medium
+    assert 'ONE combined reviewer' in low.replace('\n   ', ' ')
     assert 'Review lighter' in low
     assert 'Check the work before shipping' in low
+    assert 'Write the plan yourself' in low
+    assert 'Implement it yourself' in low
+    assert 'delegate ONLY review + polish' in low.replace('\n   ', ' ')
+    assert 'Delegate plan AND build to a coder' in medium
+    assert 'DIG/plan before building' in medium.replace('\n   ', ' ')
 
 
 def test_restored_high_risk_and_low_tokens_pinned():
@@ -144,7 +150,12 @@ def test_restored_high_risk_and_low_tokens_pinned():
         assert 'TWO independent reviews by TWO different reviewer instances' \
             in _notch_body(notch).replace('\n   ', ' ').replace('\n  ', ' ')
     low = _notch_body('low').replace('\n   ', ' ')
-    assert 'Run the affected tests yourself for work you do yourself.' in low
+    assert 'Write the plan yourself (no researcher delegation)' in low
+    assert 'Implement it yourself. Run the affected tests yourself.' in low
+    assert 'delegate ONLY review + polish' in low
+    assert 'Moderate+ only' not in low
+    assert 'Contained: no separate plan' not in low
+    assert 'Do contained work yourself' not in low
 
 
 def test_high_is_near_ultra_except_plan_polish_trim():
@@ -159,10 +170,13 @@ def test_high_is_near_ultra_except_plan_polish_trim():
 
 
 def test_medium_single_combined_reviewer_default():
-    medium = _notch_body('medium')
-    assert 'Contained / Moderate: ONE combined reviewer' in medium
+    medium = _notch_body('medium').replace('\n   ', ' ')
+    assert 'Delegate plan AND build to a coder in one delegation' in medium
+    assert '(no separate researcher delegation)' in medium
+    assert 'DIG/plan before building: investigate, write a plan, review it to PASS internally' in medium
+    assert 'ONE combined reviewer (correctness + code-quality in a single pass)' in medium
+    assert 'delegate review + polish in one' in medium
     assert 'TWO independent reviews' in medium
-    assert 'review it to PASS' in medium
     assert 'commit only on explicit PASS' in medium
 
 
@@ -171,8 +185,12 @@ def test_low_is_most_concise_and_lighter_never_skips():
     assert len(bodies['low']) < len(bodies['medium']) < len(bodies['high'])
     low = bodies['low'].replace('\n   ', ' ')
     assert 'Review lighter, never skip' in low
+    assert 'quality bar never drops' in low
     assert 'Check the work before shipping' in low
-    assert 'Run the affected tests yourself for work you do yourself.' in low
+    assert 'Write the plan yourself' in low
+    assert 'Implement it yourself' in low
+    assert 'Run the affected tests yourself' in low
+    assert 'delegate ONLY review + polish' in low
 
 
 # ── Selection ────────────────────────────────────────────────────────────────
