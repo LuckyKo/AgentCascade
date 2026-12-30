@@ -213,6 +213,36 @@ path works.
 
 ## 5. Running locally to match CI
 
+### 5.1 The standard (basic) run: `scripts/run_regression.py`
+
+The standard/basic test run is:
+
+```bash
+python scripts/run_regression.py
+```
+
+With no arguments this is the bare `pytest` run — the `pytest.ini`
+`addopts` apply as usual — but every run leaves a checkable log under
+`AgentWorkspace/logs/regression/` (a sibling of the repo, resolved from
+the repo root's parent). The log filename is
+`<YYYYMMDD_HHMMSS>_<short-sha>.log` and contains a header (timestamp,
+git HEAD short + full SHA, dirty-tree flag, exact command), pytest's
+full stdout/stderr, and a trailer (exit code, wall-clock seconds).
+The wrapper exits with pytest's exit code. If git is unavailable the
+header records `sha=unknown` / `dirty=unknown` and the run still proceeds.
+
+Passthrough arguments go to pytest verbatim, with or without `--`:
+
+```bash
+python scripts/run_regression.py -- tests/test_shard_balance.py -q
+python scripts/run_regression.py tests/test_shard_balance.py -q
+```
+
+The only wrapper flag is `--keep N` (default 20), parsed before `--`:
+it prunes the log directory to the newest N logs matching the
+wrapper's own `<YYYYMMDD_HHMMSS>_<short-sha>[-N].log` pattern; other
+files there are never deleted. Use `--help` for the full contract.
+
 ```bash
 # 1. deps (installs the 3 pytest plugins from requirements.txt)
 pip install -r requirements.txt
