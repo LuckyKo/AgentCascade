@@ -598,22 +598,25 @@ class ToolExecMixin:
             self._handle_orphaned_tool_calls(
                 instance, inst_name, turn_output, executed_tools, response)
 
-        compressing = False
+        compression_actually_rebuilt_this_turn = False
         if used_any_tool:
-            compressing = self._proactive_compression_check(
+            compression_actually_rebuilt_this_turn = self._proactive_compression_check(
                 instance, messages, llm_messages, response, check_label='post-tool') or False
 
-        # BUG_0575: the SYNC last child's _run_child_sync re-acquired the slot but deferred
-        # the parent KV restore to here — AFTER the compression check above — so we do not
-        # reload a KV cache that compression is about to discard. Run the deferred restore
-        # only when the child actually armed the marker (it must have been a SYNC last
-        # child; an ASYNC last child never arms it and self-heals at the next _setup_turn)
-        # and compression will not rebuild the working set. If compression fired we leave
-        # _state_label pending; the normal next-turn self-heal picks it up. Read-and-clear
-        # so the one-shot signal never double-fires.
+        # The SYNC last child's _run_child_sync re-acquired the slot
+        # but deferred the parent KV restore to here — AFTER the compression check above
+        # — so we do not reload a KV cache that compression actually rebuilt/discarded.
+        # Run the deferred restore only when the child actually armed the marker (it
+        # must have been a SYNC last child; an ASYNC last child never arms it and
+        # self-heals at the next _setup_turn) and compression did NOT rebuild the
+        # working set this turn. A signalled-but-not-rebuilt compression (cooldown,
+        # overfeeding, fast-fail) leaves the deferred KV valid, so restore it here,
+        # before the next LLM call — _setup_turn runs once per run, not per turn, so
+        # there is no same-run self-heal to rely on. Read-and-clear so the one-shot
+        # signal never double-fires.
         if instance._last_ca_sync_deferred_restore:
             instance._last_ca_sync_deferred_restore = False
-            if not compressing:
+            if not compression_actually_rebuilt_this_turn:
                 # Slot is still held (the sync child's defer short-circuit re-acquired
                 # it and never released), so skip_reacquire=True avoids re-entering
                 # reacquire_for, which would log a misleading sticky-keep WARNING.

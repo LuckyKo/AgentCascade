@@ -276,14 +276,17 @@ class CompressionExecMixin:
             check_label: Label for log messages ("post-tool", "async-drain", etc.)
 
         Returns:
-            True iff usage_pct > proactive_threshold — i.e. the LLM working set may
-            be rebuilt and any KV cache restored earlier this turn would be discarded.
-            This holds even when _force_compression is itself skipped by cooldown /
-            max-attempts (it logs and defers to the next pre-LLM guard): compression is
-            imminent, so a KV reload would be discarded either way and the pending
-            _state_label self-heals at the next _setup_turn. The caller (BUG_0575) uses
-            this to skip a wasted KV reload. False only when usage_pct is at/below the
-            threshold, or on any exception (fail-safe: the caller then still reloads).
+            True iff _force_compression actually rebuilt the working set this turn.
+            A threshold prediction alone (usage_pct > proactive_threshold)
+            is NOT sufficient — _force_compression returns True also on cooldown /
+            overfeeding guard short-circuits, and False on a fast-fail attempt, so
+            the return value is confirmed via the forced-compression counter the
+            cooldown gate advances (precedent: _fire_loop_recovery_compression in
+            llm_call.py). A signalled-but-not-rebuilt compression leaves the
+            deferred KV restore valid, so the caller must still reload it before
+            the next LLM call. False when usage_pct is at/below the threshold, on
+            any guard short-circuit / failure, or on any exception (fail-safe:
+            the caller then still reloads).
         """
         try:
             inst_name = instance.instance_name
@@ -304,13 +307,20 @@ class CompressionExecMixin:
                     f"[{inst_name}] {check_label} proactive check: context at {usage_pct:.1f}% "
                     f"(threshold {proactive_threshold}%), triggering compression"
                 )
+                count_before = getattr(instance, '_force_compress_count', 0)
                 result = self._force_compression(instance, messages, llm_messages, usage_pct, response)
-                if not result:
+                count_after = getattr(instance, '_force_compress_count', 0)
+                cap = getattr(self.pool.settings, 'compression_max_attempts', 100)
+                if not isinstance(cap, int):
+                    cap = 100
+                rebuilt = bool(result) and count_after > count_before and count_after < cap
+                if not rebuilt:
                     logger.warning(
-                        f"[{inst_name}] {check_label} compression skipped (cooldown/max-attempts) "
-                        f"at {usage_pct:.1f}% — pre-LLM guard will catch overflow"
+                        f"[{inst_name}] {check_label} compression signalled but did not rebuild "
+                        f"the working set (guard-skip/failure) at {usage_pct:.1f}% — "
+                        f"deferred KV restore still valid; pre-LLM guard will catch overflow"
                     )
-                return True
+                return rebuilt
             return False
         except Exception as e:
             # Never let this fail the caller's path (tool execution or async drain)

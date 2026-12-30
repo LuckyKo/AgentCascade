@@ -53,6 +53,16 @@ class _SimpleInstance:
         self.parent_instance = None
         self._slot_key = None
         self.is_terminated = is_terminated
+        # BUG_0778: real forced-compression guard state — the confirmed-rebuild
+        # discriminator reads _force_compress_count, and the real guard chain
+        # mutates all three under _compression_lock. Pin plain values (a MagicMock
+        # would freeze/truthy-poison the discriminator).
+        self._compression_lock = threading.RLock()
+        self._last_force_compress_time = 0.0
+        self._force_compress_count = 0
+        self._force_compress_fail_streak = 0
+        self._last_force_compress_fail_at = 0.0
+        self.compression_summary = None
         self.state = MagicMock(name=f"{instance_name}_state")
 
 
@@ -97,6 +107,9 @@ def _make_pool(caller, *, allow_parallel=True, real_router=None):
     # unless a test explicitly overrides them (see magicmock-pool-setting-truthy-default).
     pool.settings.compression_proactive_threshold = 100.0
     pool.settings.compression_warning_threshold = 100.0
+    # BUG_0778: pin the confirmed-rebuild discriminator inputs to real values.
+    pool.settings.compression_max_attempts = 100
+    pool.settings.compression_force_cooldown = 2.0
 
     pool.instances = {caller.instance_name: caller}
     pool.get_instance.side_effect = lambda name: pool.instances.get(name)
@@ -335,27 +348,60 @@ def test_mixed_batch_last_async_no_in_batch_load():
 # ---------------------------------------------------------------------------
 
 
-def _drive_with_measurement(engine, pool, caller, usage_pct, threshold=80.0):
-    """Run a single SYNC call_agent batch with a fixed proactive-compression usage.
+def _drive_with_measurement(engine, pool, caller, usage_pct, threshold=80.0, outcome='success',
+                            events=None):
+    """Run a single SYNC call_agent batch through the REAL compression guard chain.
 
-    Overrides only _proactive_compression_check's measurement seams on the real engine:
-    _measure_usage (fixed usage_pct), _get_max_tokens, _force_compression (recorder),
-    and _inject_compression_warning (no-op). Returns (save, restore, compressed) mocks
-    recorded over one _run_batch.
+    BUG_0778: only the measurement seams and the IO boundary ``compress_context``
+    are faked. ``_proactive_compression_check`` → ``_force_compression`` →
+    ``CompressionHandler.check_cooldown`` / ``check_overfeeding`` /
+    ``execute_force_compression`` all run for real, mutating the pinned guard
+    state on ``caller`` — a MagicMock on ``engine._force_compression`` would
+    freeze ``_force_compress_count`` and pass the discriminator vacuously.
+    ``outcome`` selects the compress_context result: 'success' (rebuilt),
+    'fast-fail' (success=False, streak++ — the attempt #11 production path),
+    or 'cooldown' (caller pinned inside the cooldown window).
+    Returns (save, restore, compress_mock).
     """
+    import time as _time
+
+    from agent_cascade.compression.handler import CompressionHandler
+    from agent_cascade.compression.result import CompressResult
+
     pool.settings.compression_proactive_threshold = threshold
     pool.settings.compression_warning_threshold = 95.0  # above usage → warning branch skipped
     engine._get_max_tokens = lambda inst: 1000
     engine._measure_usage = lambda inst, msgs, maxt: (900, 1000, usage_pct)
-    compressed = MagicMock(return_value=True)
-    engine._force_compression = compressed
     engine._inject_compression_warning = lambda *a, **k: None
+
+    handler = CompressionHandler(pool)
+    handler.set_engine(engine)
+    engine.compression_handler = handler
+    if outcome == 'cooldown':
+        caller._last_force_compress_time = _time.monotonic()  # inside cooldown window
+
+    if outcome == 'fast-fail':
+        result = CompressResult(success=False, summary_text=None, marker_message=None,
+                                messages_discarded=0, tail_count=0,
+                                error='fast-fail (attempt #11)', mode='auto')
+    else:
+        result = CompressResult(success=True, summary_text='summary', marker_message=None,
+                                messages_discarded=10, tail_count=5, error=None,
+                                mode='auto', tokens_before=900, tokens_after=300)
+    compress = MagicMock(return_value=result)
+    engine._telemetry = lambda: None
+    pool.halt_instance = MagicMock()
+    pool.resume_all_instances = MagicMock()
+    pool.get_conversation.return_value = None
 
     turn_output = [_ca_msg('childA', SYNC_CHILD_CLASS)]
     save, restore, resolve = _state_ops_patches()
-    with save as sv, restore as rs, resolve, _child_runner_patch():
+    with save as sv, restore as rs, resolve, _child_runner_patch(), \
+            patch('agent_cascade.compression.core.compress_context', compress):
+        if events is not None:
+            rs.side_effect = lambda *a, **k: events.append('restore') or True
         _run_batch(engine, caller, turn_output)
-    return sv, rs, compressed
+    return sv, rs, compress
 
 
 def test_last_sync_child_skips_restore_when_compression_fires():
@@ -364,20 +410,21 @@ def test_last_sync_child_skips_restore_when_compression_fires():
     pool = _make_pool(caller, allow_parallel=False)  # force SYNC (the child is also last)
     engine = _make_engine(pool, caller)
 
-    sv, rs, compressed = _drive_with_measurement(engine, pool, caller, usage_pct=95.0, threshold=80.0)
+    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
+                                               threshold=80.0, outcome='success')
 
-    # Precondition: the patched measurement genuinely exceeds the threshold, so the skip
-    # is not vacuous (the compression path MUST have been entered).
-    assert 95.0 > pool.settings.compression_proactive_threshold, \
-        'patched usage must exceed the proactive threshold for this test to mean anything'
-    assert compressed.called, '_force_compression must have been entered (compression will rebuild the set)'
-    # Compression discards the just-restored KV, so the deferred restore must NOT fire.
+    # Precondition: real guard chain ran and CONFIRMED a rebuild (count advanced,
+    # streak reset) — not a MagicMock vacuous pass.
+    assert 95.0 > pool.settings.compression_proactive_threshold
+    assert compress.called, 'compress_context must have been entered'
+    assert caller._force_compress_count == 1, 'cooldown gate must have advanced the counter'
+    assert caller._force_compress_fail_streak == 0
+    # Confirmed rebuild discards the just-restored KV, so the deferred restore must NOT fire.
     assert sv.call_count == 1, f"the sync last child must still save ONCE, got {sv.call_count}"
     assert rs.call_count == 0, (
-        f"/state/load must be SKIPPED when compression will fire, got {rs.call_count}")
-    # Label stays pending — it self-heals at the next turn's _setup_turn (not wasted).
+        f"/state/load must be SKIPPED when compression actually rebuilt, got {rs.call_count}")
     assert caller._state_label == f'{CALLER_NAME}_20260101_000000', \
-        'label must remain pending for the next-turn self-heal when the reload is skipped'
+        'label must remain pending when a confirmed rebuild discards the KV'
 
 
 def test_last_sync_child_reloads_when_no_compression():
@@ -386,18 +433,80 @@ def test_last_sync_child_reloads_when_no_compression():
     pool = _make_pool(caller, allow_parallel=False)
     engine = _make_engine(pool, caller)
 
-    sv, rs, compressed = _drive_with_measurement(engine, pool, caller, usage_pct=5.0, threshold=80.0)
+    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=5.0, threshold=80.0)
 
-    # Precondition: measurement is below the threshold, so compression must NOT fire.
-    assert 5.0 <= pool.settings.compression_proactive_threshold, \
-        'patched usage must stay at or below the proactive threshold'
-    assert not compressed.called, 'compression must not fire below the threshold'
-    # No rebuild → the deferred restore MUST still run exactly once (no-regression guard:
-    # identical to test_single_call_agent_control_one_save_one_load).
+    assert 5.0 <= pool.settings.compression_proactive_threshold
+    assert not compress.called, 'compression must not fire below the threshold'
+    assert caller._force_compress_count == 0
     assert sv.call_count == 1, f"single sync child must save ONCE, got {sv.call_count}"
     assert rs.call_count == 1, (
         f"deferred /state/load must fire EXACTLY ONCE when no compression fires, got {rs.call_count}")
     assert caller._state_label is None, 'the deferred restore must consume the pending label'
+
+
+def test_last_sync_child_reloads_when_compression_fast_fails():
+    """BUG_0778 (a): usage > threshold but compress_context fast-fails (attempt #11,
+    success=False, streak++). The gate must NOT treat the threshold prediction as a
+    rebuild — the deferred restore fires exactly once and consumes the label."""
+    caller = _SimpleInstance(CALLER_NAME, CALLER_CLASS, slot_release=lambda: None,
+                             last_endpoint_config=dict(_ENDPOINT_CFG))
+    pool = _make_pool(caller, allow_parallel=False)
+    engine = _make_engine(pool, caller)
+
+    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
+                                               threshold=80.0, outcome='fast-fail')
+
+    # Execution witnesses: the real chain ran — counter advanced by the cooldown gate,
+    # compress_context entered, failure recorded on the instance (not a frozen mock).
+    assert compress.called, 'compress_context must have been entered'
+    assert caller._force_compress_count == 1, 'cooldown gate must have advanced the counter'
+    assert caller._force_compress_fail_streak == 1, 'fast-fail must increment the fail streak'
+    # Black-box effect: restore fired exactly once and the label was consumed.
+    assert sv.call_count == 1, f"sync last child must save ONCE, got {sv.call_count}"
+    assert rs.call_count == 1, (
+        f"deferred /state/load must fire EXACTLY ONCE when compression did not rebuild, "
+        f"got {rs.call_count}")
+    assert caller._state_label is None, 'the deferred restore must consume the pending label'
+
+
+def test_last_sync_child_reloads_when_compression_cooldown_skipped():
+    """BUG_0778: cooldown guard-skip returns True from _force_compression but advances
+    no counter — the discriminator must report no rebuild and restore anyway."""
+    caller = _SimpleInstance(CALLER_NAME, CALLER_CLASS, slot_release=lambda: None,
+                             last_endpoint_config=dict(_ENDPOINT_CFG))
+    pool = _make_pool(caller, allow_parallel=False)
+    engine = _make_engine(pool, caller)
+
+    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
+                                               threshold=80.0, outcome='cooldown')
+
+    assert not compress.called, 'cooldown gate must short-circuit before compress_context'
+    assert caller._force_compress_count == 0, 'cooldown skip must not advance the counter'
+    assert rs.call_count == 1, f"restore must fire once on cooldown skip, got {rs.call_count}"
+    assert caller._state_label is None
+
+
+def test_deferred_restore_fires_before_next_llm_call_when_not_rebuilt():
+    """BUG_0778 (b) engine-level: sync last call_agent, compression signalled but not
+    rebuilt (fast-fail) — the /state/load must fire IN-BATCH (hence before any next
+    LLM call), not be left pending for a once-per-run _setup_turn self-heal. The
+    'next_llm_call' event is appended after _run_batch returns, so the events
+    assertion pins the structural in-batch guarantee via rs.call_count == 1."""
+    caller = _SimpleInstance(CALLER_NAME, CALLER_CLASS, slot_release=lambda: None,
+                             last_endpoint_config=dict(_ENDPOINT_CFG))
+    pool = _make_pool(caller, allow_parallel=False)
+    engine = _make_engine(pool, caller)
+
+    events = []
+    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
+                                               threshold=80.0, outcome='fast-fail',
+                                               events=events)
+    assert compress.called and caller._force_compress_fail_streak == 1
+    assert rs.call_count == 1, f"restore must fire in-batch, got {rs.call_count}"
+    assert caller._state_label is None, 'label must be consumed BEFORE the next LLM call'
+    events.append('next_llm_call')
+    assert events == ['restore', 'next_llm_call'], (
+        f"/state/load must precede the next LLM call, got {events}")
 
 
 if __name__ == '__main__':
