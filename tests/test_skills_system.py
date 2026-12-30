@@ -263,6 +263,67 @@ class TestParseFrontmatter:
         fm, _ = parse_frontmatter(content)
         assert fm['name'] == 'x'
 
+    # --- Strict-parse fallback logging (path + mark, deduped WARNING) --------
+
+    _BAD_WIKI_LINK_CONTENT = ('---\n'
+                              'name: bad-skill\n'
+                              'description: A skill with unquoted wiki-links\n'
+                              'related: [[alpha]] [[beta]]\n'
+                              '---\nBody text\n')
+
+    def test_fallback_log_contains_path_reason_mark_and_line(self, caplog):
+        import logging
+        from agent_cascade.skills import parser as _parser_mod
+        _parser_mod._STRICT_PARSE_FALLBACK_WARNED.clear()
+        path = Path('skills/bad-skill/SKILL.md')
+        with caplog.at_level(logging.DEBUG, logger='agent_cascade_logger'):
+            parse_frontmatter(self._BAD_WIKI_LINK_CONTENT, context=path)
+        msgs = [r.getMessage() for r in caplog.records if '[SKILLS] Strict YAML parse failed' in r.getMessage()]
+        assert msgs, 'expected a strict-parse fallback log'
+        msg = msgs[0]
+        assert str(path) in msg
+        assert 'ParserError' in msg and 'expected <block end>' in msg
+        # yaml_lines[0] is raw line 2: mark.line 2 -> fm_line=3, raw file line 4.
+        assert 'fm_line=3' in msg and 'raw file line 4' in msg
+        assert 'related: [[alpha]] [[beta]]' in msg
+        assert any(r.levelname == 'WARNING' for r in caplog.records)
+
+    def test_fallback_warning_deduped_second_parse_debug_only(self, caplog):
+        import logging
+        from agent_cascade.skills import parser as _parser_mod
+        _parser_mod._STRICT_PARSE_FALLBACK_WARNED.clear()
+        path = Path('skills/bad-skill/SKILL.md')
+        with caplog.at_level(logging.DEBUG, logger='agent_cascade_logger'):
+            parse_frontmatter(self._BAD_WIKI_LINK_CONTENT, context=path)
+            parse_frontmatter(self._BAD_WIKI_LINK_CONTENT, context=path)
+        fallback = [r for r in caplog.records if '[SKILLS] Strict YAML parse failed' in r.getMessage()]
+        assert len([r for r in fallback if r.levelname == 'WARNING']) == 1
+        assert len([r for r in fallback if r.levelname == 'DEBUG']) == 2
+
+    def test_fixed_wiki_link_skills_strict_parse(self):
+        """Regression pin: the two skills fixed for unquoted ``related: [[...]]`` must
+        strict-parse via yaml.safe_load on the parser's frontmatter extraction."""
+        root = Path(__file__).resolve().parents[1]
+        cases = {
+            'extract-plan-citation-forms-before-resolving':
+                '[[polish-citation-and-header-hygiene]] [[verify-reviewer-citation-objections-before-applying]] '
+                '[[adjudicate-claim-attribution-not-just-line-number]]',
+            'triage-engine-integration-fork-and-os-target':
+                '[[map-launch-contract-by-executing-launcher-code]], [[prove-live-binary-identity-before-repro]]',
+        }
+        for name, expected_related in cases.items():
+            text = (root / 'agents' / 'global' / 'skills' / name / 'SKILL.md').read_text(encoding='utf-8')
+            lines = text.lstrip('\ufeff').strip().split('\n')
+            yaml_lines = []
+            import re as _re
+            for line in lines[1:]:
+                if _re.fullmatch(r'-{3,}', line.strip()):
+                    break
+                yaml_lines.append(line)
+            parsed = yaml.safe_load('\n'.join(yaml_lines))  # must not raise
+            assert parsed['name'] == name
+            assert parsed['related'] == expected_related
+
     # --- Tolerant parser: positive / edge cases (Layer 2 + Layer 3) -----------
 
     def test_colon_in_description_recovered(self):

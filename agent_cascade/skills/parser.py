@@ -315,7 +315,42 @@ def _normalize_frontmatter(fm: Dict[str, Any]) -> Dict[str, Any]:
     return fm
 
 
-def parse_frontmatter(content: str) -> Tuple[Dict[str, Any], str]:
+# (path, error signature) pairs already announced at WARNING. The lenient
+# fallback is hit once per parse pass, so the same bad file would otherwise
+# warn on every scan; warn once per session, DEBUG on every occurrence.
+_STRICT_PARSE_FALLBACK_WARNED: set = set()
+
+
+def _log_strict_parse_fallback(e: yaml.YAMLError, yaml_lines: List[str],
+                               context: Optional[Path] = None) -> None:
+    """Self-diagnosing fallback log: path, one-line reason, mark + offending line.
+
+    ``yaml_lines[0]`` is raw file line 2 (line 1 is the opening ``---``), so a
+    ``MarkedYAMLError.problem_mark.line`` (0-based, relative to the frontmatter
+    block) maps to frontmatter line ``mark.line + 1`` and raw file line
+    ``mark.line + 2``. Both are stated so neither mapping has to be guessed.
+    """
+    path_label = str(context) if context is not None else '<no-path>'
+    reason = str(e).replace('\n', ' ')
+    mark = getattr(e, 'problem_mark', None)
+    if mark is not None:
+        offending = yaml_lines[mark.line] if 0 <= mark.line < len(yaml_lines) else ''
+        loc = (f'fm_line={mark.line + 1} (raw file line {mark.line + 2}) '
+               f'col={mark.column + 1} (0-based col {mark.column}): {offending[:120]}')
+    else:
+        loc = 'no problem_mark'
+    msg = (f'[SKILLS] Strict YAML parse failed for {path_label}: {type(e).__name__} {reason} '
+           f'[{loc}]; using tolerant lenient parse')
+    signature = (path_label, type(e).__name__,
+                 getattr(mark, 'line', None), getattr(mark, 'column', None),
+                 getattr(e, 'problem', '') or '')
+    if signature not in _STRICT_PARSE_FALLBACK_WARNED:
+        _STRICT_PARSE_FALLBACK_WARNED.add(signature)
+        logger.warning(msg)
+    logger.debug(msg)
+
+
+def parse_frontmatter(content: str, context: Optional[Path] = None) -> Tuple[Dict[str, Any], str]:
     """Split content into YAML frontmatter dict and remaining body text.
 
     Uses pyyaml's safe_load for robust parsing that handles edge cases like:
@@ -338,6 +373,8 @@ def parse_frontmatter(content: str) -> Tuple[Dict[str, Any], str]:
 
     Args:
         content: Raw file content string.
+        context: Optional skill-file path, used only to make the strict-parse
+            fallback log self-diagnosing. Callers without a path omit it.
 
     Returns:
         Tuple of (frontmatter_dict, body_text).
@@ -378,8 +415,9 @@ def parse_frontmatter(content: str) -> Tuple[Dict[str, Any], str]:
         frontmatter = yaml.safe_load(yaml_text) or {}
     except yaml.YAMLError as e:
         # Layer-2 fallback is EXPECTED for messy third-party headers (todo.md:133 incident).
-        # Demote WARNING -> DEBUG so a partially-quoted trigger no longer spams every load.
-        logger.debug('[SKILLS] Strict YAML parse failed (%s); using tolerant lenient parse', type(e).__name__)
+        # Per-occurrence DEBUG (the original demotion, so no scan spam); one deduped
+        # WARNING per (path, error) so a bad skill is still visible at INFO level.
+        _log_strict_parse_fallback(e, yaml_lines, context)
         return _normalize_frontmatter(_lenient_parse(yaml_lines)), body.strip()
 
     if not isinstance(frontmatter, dict):
@@ -449,7 +487,7 @@ def parse_skill_file(skill_path: Path) -> Dict[str, Any]:
         raise FileNotFoundError(f"Skill file not found: {skill_path}")
 
     content = skill_path.read_text(encoding='utf-8')
-    frontmatter, body = parse_frontmatter(content)
+    frontmatter, body = parse_frontmatter(content, context=skill_path)
 
     result = {
         'frontmatter': frontmatter,
