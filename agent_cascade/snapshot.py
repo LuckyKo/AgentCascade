@@ -884,6 +884,10 @@ def _capture_instance(
             _safe_get(instance, '_last_force_compress_time', 0.0), now_wall=now_wall, now_mono=now_mono),
         'last_force_compress_fail_at': monotonic_to_wall(
             _safe_get(instance, '_last_force_compress_fail_at', 0.0), now_wall=now_wall, now_mono=now_mono),
+        # R6: carry the KV-save cooldown clock (None = never saved, preserved by
+        # the falsy-sentinel guards) so a rehydrated instance keeps its window.
+        'last_kv_save_ts': monotonic_to_wall(
+            _safe_get(instance, '_last_kv_save_ts', None), now_wall=now_wall, now_mono=now_mono),
     }
     system_prompt = {
         'system_prompt_frozen': bool(_safe_get(instance, '_system_prompt_frozen', False)),
@@ -1094,7 +1098,8 @@ def _save_streaming_kv(instance, kv_cfg: Dict[str, Any]) -> Optional[Dict[str, A
     endpoint_cfg = kv_cfg['endpoint_cfg']
     saved = False
     try:
-        saved = bool(save_instance_state(instance, set_label=False))
+        saved = bool(save_instance_state(instance, set_label=False,
+                                         bypass_cooldown=True, bypass_min_context=True))
     except Exception as e:  # noqa: BLE001 — a save failure records saved:false, never aborts capture
         logger.info('[FLEET_SNAPSHOT] KV save failed for %s: %s', instance.instance_name, e)
 
@@ -1696,6 +1701,8 @@ def _instantiate_instance(
         cm['last_force_compress_time'], now_wall=now_wall, now_mono=now_mono)
     inst._last_force_compress_fail_at = wall_to_monotonic(
         cm['last_force_compress_fail_at'], now_wall=now_wall, now_mono=now_mono)
+    inst._last_kv_save_ts = wall_to_monotonic(
+        cm.get('last_kv_save_ts'), now_wall=now_wall, now_mono=now_mono)
     return inst
 
 

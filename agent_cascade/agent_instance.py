@@ -26,7 +26,7 @@ from agent_cascade.settings import (
     DEFAULT_AUTO_SKILL_MODE, DEFAULT_COMPRESSION_CONTEXT_RESERVE_TOKENS, DEFAULT_COMPRESSION_COOLDOWN_SECONDS,
     DEFAULT_COMPRESSION_MAX_ATTEMPTS, DEFAULT_COMPRESSION_PROACTIVE_THRESHOLD, DEFAULT_LOAD_SKILL_MODE,
     DEFAULT_MAX_TURNS, DEFAULT_TOKEN_BUDGET, DISMISS_THREAD_JOIN_TIMEOUT, EFFORT_LEVEL_DEFAULT, MAX_CLI_AGENT_CHILDREN, SAFE_MODE_AUTO_RAM_FLOOR_MB, SAFE_MODE_AUTO_VRAM_FLOOR_MB, SELF_COMPRESSION_ENABLED, SKILL_BANDIT_WEIGHT, SKILL_SELECTOR_MODE_KEYWORD, SOFT_TURN_LIMIT, STREAM_MAX_SILENCE_SECONDS,
-    STREAM_MAX_TOTAL_SECONDS, SYSTEM_AGENT_IDLE_TIMEOUT, WARM_AGENT_IDLE_TIMEOUT, TOOL_LOOP_DETECTION_ENABLED, TOOL_LOOP_SIM_THRESHOLD,
+    STATE_SAVE_COOLDOWN_S, STATE_SAVE_MIN_CONTEXT_TOKENS, STREAM_MAX_TOTAL_SECONDS, SYSTEM_AGENT_IDLE_TIMEOUT, WARM_AGENT_IDLE_TIMEOUT, TOOL_LOOP_DETECTION_ENABLED, TOOL_LOOP_SIM_THRESHOLD,
     LOOP_EXACT_ROLLBACK_ENABLED, LOOP_FUZZY_WARNING_ENABLED, TOOL_LOOP_FUZZY_ROLLBACK_ENABLED,
     UNLOAD_UNUSED_TOOLS_POST_COMPRESSION)
 
@@ -454,6 +454,9 @@ class AgentInstance:
     _allocated_max_input_tokens: int = field(default=0)  # Max input tokens allocated for the last LLM call
 
     # ── Compression Cooldown and Overfeeding Detection ───────────────────────
+    # Monotonic timestamp (time.monotonic()) of last successful KV state save;
+    # None = never saved (sentinel — never do arithmetic on a bare 0.0).
+    _last_kv_save_ts: Optional[float] = field(default=None)
     _last_force_compress_time: float = field(default=0.0)  # Monotonic timestamp of last forced compression attempt
     _force_compress_count: int = field(default=0)  # Number of forced compressions in current session
     _force_compress_fail_streak: int = field(
@@ -1388,6 +1391,12 @@ class PoolSettings:
     # users opt in explicitly via the Web UI / Telegram setting, and shell_cmd 'safe'
     # forces it on for its window via the _safe_mode_kv override.
     state_kv_save_enabled: bool = False
+
+    # KV state-save gates: minimum seconds between successful saves per instance
+    # (0 disables) and minimum context tokens worth persisting (0 disables;
+    # unknown context — _last_actual_token_count <= 0 — always saves).
+    state_save_cooldown_s: float = STATE_SAVE_COOLDOWN_S
+    state_save_min_context_tokens: int = STATE_SAVE_MIN_CONTEXT_TOKENS
 
     # shell_cmd AUTO low-RAM guard floors (see state_ops.ram_vram_pressure + shell_cmd hook):
     # below the RAM floor AUTO forces safe mode; VRAM is advisory-only. Explicit 'sync'/'safe' win.

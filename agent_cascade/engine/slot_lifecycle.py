@@ -160,7 +160,9 @@ class SlotLifecycleMixin:
             return KvSaveResult(False, 'skipped', 'disabled by toggle')
         try:
             with instance._state_lock:
-                return save_instance_state_result(instance)
+                # R7: cooldown-exempt — restore consumes _state_label, so a
+                # cooldown-skipped yield would cold-prefill; min-context still gates.
+                return save_instance_state_result(instance, bypass_cooldown=True)
         except Exception as e:
             logger.debug('[STATE_SAVE_SKIP] %s (%s) — save before slot yield failed: %s',
                          inst_name, reason or 'slot-yield', e)

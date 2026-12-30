@@ -89,7 +89,8 @@ _POOL_KEYS: Tuple[str, ...] = (
     'skill_max_evictions_per_pass', 'skill_rebalance_min_interval', 'skill_score_dq', 'skill_score_ghalf', 'skill_score_kq',
     'skill_score_nhalf', 'skill_score_nmin', 'skill_score_q0', 'skill_score_rflood',
     'skill_score_tau_turns', 'skill_selector_mode', 'sleeping_wakeup_interval', 'slot_queue_timeout_seconds',
-    'soft_turn_limit', 'state_kv_save_enabled', 'stream_max_silence_seconds', 'stream_max_total_seconds',
+    'soft_turn_limit', 'state_kv_save_enabled', 'state_save_cooldown_s', 'state_save_min_context_tokens',
+    'stream_max_silence_seconds', 'stream_max_total_seconds',
     'strong_endpoint_id', 'strong_model',
     'system_agent_idle_timeout_seconds', 'tail_sync_check_enabled', 'telegram_bridge_enabled',
     'tier_class_weights', 'tier_threshold', 'tiered_routing_enabled',
@@ -600,7 +601,7 @@ def spec(key: str) -> SettingSpec:
 
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
-_POOL_SETTINGS_KEY_COUNT: int = 150
+_POOL_SETTINGS_KEY_COUNT: int = 152
 _EXTRA_PERSIST_KEY_COUNT: int = 8
 
 

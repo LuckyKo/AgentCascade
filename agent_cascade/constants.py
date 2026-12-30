@@ -292,6 +292,8 @@ NON_LLM_KEYS: tuple[str, ...] = (
     'auto_effort_estimator',   # Auto-effort estimator mode ('classifier'|'heuristic'), execution control only
     'allow_parallel_agents',
     'state_kv_save_enabled',
+    'state_save_cooldown_s',
+    'state_save_min_context_tokens',
     'untrusted_tool_output_wrapper',  # Trust-boundary wrapper (OWASP LLM01): execution control, must NOT leak to LLM API
     'unload_unused_tools_post_compression',
     'self_compression_enabled',  # BUG_0631: same-agent compression toggle — execution control, must NOT leak to LLM API

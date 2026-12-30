@@ -1503,7 +1503,7 @@ class ShellCmd(BaseTool):
             # advisor (removes a torn-state window). Safe because the instance's own _state_lock
             # is an RLock and save_instance_state re-acquires it.
             with instance._state_lock:
-                saved = bool(save_instance_state(instance))  # BEFORE the guard
+                saved = bool(save_instance_state(instance, bypass_cooldown=True))  # BEFORE the guard
 
         def _release_model():
             # First statement inside the try in ShellMixin.execute_shell_command → its

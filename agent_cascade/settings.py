@@ -311,6 +311,13 @@ COMPRESSION_KV_PRECHECKPOINT: bool = os.getenv(
 COMPRESSION_KV_PRECHECKPOINT_THRESHOLD: float = float(
     os.getenv('AGENT_CASCADE_COMPRESSION_KV_PRECHECKPOINT_THRESHOLD', '90'))
 
+# KV state-save gates (state_ops.save_instance_state_result): per-instance cooldown
+# between successful saves and a minimum context size worth persisting. 0 disables
+# each gate. Read live from pool.settings (PoolSettings defaults seeded here);
+# state_ops falls back to these constants when no pool is attached.
+STATE_SAVE_COOLDOWN_S: float = 600
+STATE_SAVE_MIN_CONTEXT_TOKENS: int = 100000
+
 # ── Tool dry-run / preview-before-commit + preview-verified auto-confirm (BUG_0425) ──
 # Optional preview of a side-effecting tool's concrete effect (unified diff for write/edit,
 # affected-files+sizes for delete/copy/move, command-echo for shell) BEFORE it commits, plus

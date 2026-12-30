@@ -828,7 +828,8 @@ class WsMessageHandler:
         instance, cfg = target
 
         # Pure save, no label (D3), no unload (D4). save_instance_state never raises.
-        ok = state_ops.save_instance_state(instance, set_label=False)
+        ok = state_ops.save_instance_state(instance, set_label=False,
+                                           bypass_cooldown=True, bypass_min_context=True)
         if ok:
             logger.info(f"[KV_MANUAL] Saved KV state for {instance_name} "
                         f"({cfg.get('api_base')}/{cfg.get('model')})")

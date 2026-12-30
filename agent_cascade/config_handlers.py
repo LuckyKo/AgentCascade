@@ -1585,6 +1585,24 @@ def _handle_state_kv_save_enabled(ui_cfg: dict, agent_pool: Optional[Any], agent
         agent_pool.settings.state_kv_save_enabled = bool(ui_cfg['state_kv_save_enabled'])
 
 
+@register_config_handler('state_save_cooldown_s')
+def _handle_state_save_cooldown_s(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        try:
+            agent_pool.settings.state_save_cooldown_s = max(0.0, float(ui_cfg['state_save_cooldown_s']))
+        except (TypeError, ValueError):
+            pass
+
+
+@register_config_handler('state_save_min_context_tokens')
+def _handle_state_save_min_context_tokens(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    if agent_pool is not None and hasattr(agent_pool, 'settings'):
+        try:
+            agent_pool.settings.state_save_min_context_tokens = max(0, int(ui_cfg['state_save_min_context_tokens']))
+        except (TypeError, ValueError):
+            pass
+
+
 @register_config_handler('safe_mode_auto_ram_floor_mb')
 def _handle_safe_mode_auto_ram_floor_mb(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     if agent_pool is not None and hasattr(agent_pool, 'settings'):

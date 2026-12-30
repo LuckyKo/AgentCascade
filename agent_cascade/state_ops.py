@@ -21,7 +21,8 @@ import weakref
 import httpx
 
 from agent_cascade.log import _AppLoggerProxy
-from agent_cascade.settings import STATE_HTTP_TIMEOUT
+from agent_cascade.settings import (STATE_HTTP_TIMEOUT, STATE_SAVE_COOLDOWN_S,
+                                    STATE_SAVE_MIN_CONTEXT_TOKENS)
 from agent_cascade import crash_forensics
 
 # Late-bound delegate to the live app logger (see agent_cascade.log._AppLoggerProxy):
@@ -271,7 +272,25 @@ def _save_failed(reason: str, failure_kind: str) -> KvSaveResult:
     return KvSaveResult(False, 'failed', reason, failure_kind)
 
 
-def save_instance_state_result(instance: 'AgentInstance', set_label: bool = True) -> KvSaveResult:
+def _gate_setting(instance, name: str, default):
+    """Live pool.settings value for a save gate, coerced; constant fallback.
+
+    Only a real int/float (not bool) wins; a missing _pool_ref/settings or a
+    wrong-typed value (e.g. a MagicMock chain) falls back to the constant.
+    """
+    pool = getattr(instance, '_pool_ref', None)
+    settings = getattr(pool, 'settings', None) if pool is not None else None
+    if settings is None:
+        return default
+    value = getattr(settings, name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return value
+
+
+def save_instance_state_result(instance: 'AgentInstance', set_label: bool = True,
+                               *, bypass_cooldown: bool = False,
+                               bypass_min_context: bool = False) -> KvSaveResult:
     """Save KV cache state for an instance and classify the outcome.
 
     Same side effects as :func:`save_instance_state`, but returns a
@@ -298,15 +317,36 @@ def save_instance_state_result(instance: 'AgentInstance', set_label: bool = True
             logger.debug('Missing api_base/model for state save on %s', instance.instance_name)
             return _save_skipped('missing api_base/model')
 
+        if not bypass_cooldown:
+            cooldown = _gate_setting(instance, 'state_save_cooldown_s', STATE_SAVE_COOLDOWN_S)
+            if cooldown > 0:
+                with instance._state_lock:
+                    last = getattr(instance, '_last_kv_save_ts', None)
+                if isinstance(last, (int, float)) and not isinstance(last, bool) \
+                        and time.monotonic() - last < cooldown:
+                    logger.debug('[STATE_SAVE_SKIP] %s — cooldown', instance.instance_name)
+                    return _save_skipped('cooldown')
+        if not bypass_min_context:
+            min_context = _gate_setting(instance, 'state_save_min_context_tokens',
+                                        STATE_SAVE_MIN_CONTEXT_TOKENS)
+            tok = getattr(instance, '_last_actual_token_count', 0)
+            # <= 0 means unknown (first turn / post-compression), not small: fail open.
+            if min_context > 0 and isinstance(tok, (int, float)) and not isinstance(tok, bool) \
+                    and tok > 0 and tok < min_context:
+                logger.debug('[STATE_SAVE_SKIP] %s — context below minimum', instance.instance_name)
+                return _save_skipped('context below minimum')
+
         # Single source of the per-session key: <name>_<birthTS>. Passed to save_state as
         # `label` (flows to the POST body + the returned _state_label); the BARE instance_name
         # arg is still forwarded for the path-traversal check and cleanup prefix.
         kv_label = kv_save_label(instance)
         label = save_state(api_base, model, instance.instance_name, label=kv_label)
         if label:
-            if set_label:
-                with instance._state_lock:
+            with instance._state_lock:
+                if set_label:
                     instance._state_label = label
+                # Only a successful save consumes the cooldown window.
+                instance._last_kv_save_ts = time.monotonic()
             logger.debug('Saved state %s for instance %s (label %s)',
                          label, instance.instance_name,
                          'stored' if set_label else 'not stored')
@@ -320,7 +360,9 @@ def save_instance_state_result(instance: 'AgentInstance', set_label: bool = True
         return _save_failed(str(e), 'transient')
 
 
-def save_instance_state(instance: 'AgentInstance', set_label: bool = True) -> bool:
+def save_instance_state(instance: 'AgentInstance', set_label: bool = True, *,
+                        bypass_cooldown: bool = False,
+                        bypass_min_context: bool = False) -> bool:
     """Save KV cache state for an instance.
 
     Uses cached endpoint config from the instance (set during endpoint allocation),
@@ -342,7 +384,9 @@ def save_instance_state(instance: 'AgentInstance', set_label: bool = True) -> bo
     to distinguish ``skipped`` from ``failed`` (the BUG_0481 swap gate) use the result
     form directly.
     """
-    return save_instance_state_result(instance, set_label=set_label).saved
+    return save_instance_state_result(instance, set_label=set_label,
+                                      bypass_cooldown=bypass_cooldown,
+                                      bypass_min_context=bypass_min_context).saved
 
 
 def restore_instance_state(instance: 'AgentInstance', held_endpoint_cfg: Optional[dict] = None,
