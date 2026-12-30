@@ -24,6 +24,11 @@ actionable — it is read by agents with limited context.
 - Never hardcode magic numbers/strings. Constants can stay defined locally;
   tuneable parameters must be defined in `settings.py`; any prompt that goes
   to an LLM must be defined in `dna.py`.
+- All configurable settings — the settings dataclasses themselves and every
+  default — must be defined in `settings.py` as the single source of truth
+  (like prompts in `dna.py`). No second default literal in a config handler
+  (`ui_cfg.get(key, literal)`) or read site (`getattr(..., literal)`): fall
+  back to the dataclass field default / class attribute instead.
 
 ## Comment style
 - A comment on a setting/constant documents **what it does**: purpose, units, default,
