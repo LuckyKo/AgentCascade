@@ -144,8 +144,10 @@ jobs:
           # The CLI -m REPLACES (does not combine with) the addopts -m, so it must
           # repeat the FULL pytest.ini filter verbatim, plus "not fullstack_e2e": the
           # full-stack streaming E2E test is timing-sensitive and runs ONLY in the
-          # dedicated serial tests-e2e-fullstack job (Node 24 + websocket-client).
-          pytest -n auto -m "not fullstack_e2e and not live_api and not skip_if_no_local and not extra_examples and not extra_tools and not extra_vl and not stress" -p no:cacheprovider
+          # dedicated serial tests-e2e-fullstack job (Node 24 + websocket-client),
+          # and "not serial": serial tests spawn real OS process trees and race
+          # under xdist, so they run ONLY in the dedicated tests-serial job.
+          pytest -n auto -m "not fullstack_e2e and not live_api and not skip_if_no_local and not extra_examples and not extra_tools and not extra_vl and not stress and not serial" -p no:cacheprovider
 
       - name: Assert Docker-gated tests PASS (not skipped)
         env:
@@ -204,8 +206,9 @@ jobs:
           # -n 2 on the constrained runner (see docs/ci_testing.md §5).
           # The CLI -m REPLACES the addopts -m, so repeat the FULL pytest.ini filter
           # verbatim plus "not fullstack_e2e": this job has no Node, so it must never
-          # try to run the node-harness E2E test (that runs in tests-e2e-fullstack).
-          pytest -n 2 -m "not fullstack_e2e and not live_api and not skip_if_no_local and not extra_examples and not extra_tools and not extra_vl and not stress" -p no:cacheprovider
+          # try to run the node-harness E2E test (that runs in tests-e2e-fullstack),
+          # and "not serial": serial tests run only in the dedicated tests-serial job.
+          pytest -n 2 -m "not fullstack_e2e and not live_api and not skip_if_no_local and not extra_examples and not extra_tools and not extra_vl and not stress and not serial" -p no:cacheprovider
 
       - name: Assert Docker-gated tests SKIP (not fail)
         env:
@@ -221,6 +224,37 @@ jobs:
             echo "FAIL: Docker-gated tests FAILED instead of skipping"; exit 1
           fi
           echo "$out" | grep -qE '[1-9][0-9]* skipped'
+
+  tests-serial:
+    # Dedicated single-process job for @pytest.mark.serial tests (real-process
+    # tests spawning OS process trees, probed via tasklist/CIM/procfs). xdist
+    # workers race on PIDs and leak orphans, so they must not run under -n auto
+    # (pytest.ini L34 convention). Excluded from the parallel jobs above via a
+    # CLI -m override, so this is the ONLY push/PR place they run. Nightly
+    # tests-nightly-full also excludes them (it runs -n auto); this job covers
+    # nightly too since it has no schedule restriction. See docs/ci_testing.md §1.3.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run serial tests (single-process)
+        env:
+          AGENT_WORKSPACE: ${{ github.workspace }}/.ci_workspace
+        run: |
+          mkdir -p "$AGENT_WORKSPACE"
+          # Exact pytest.ini L34 convention: -o addopts="-n 0" drops the pinned
+          # -n auto (CLI -o replaces addopts wholesale); -m serial selects only
+          # the serial tests. No xdist workers.
+          python -m pytest -p no:cacheprovider -m serial -o addopts="-n 0"
 
   tests-e2e-fullstack:
     # Dedicated SERIAL job for the full-stack streaming E2E test

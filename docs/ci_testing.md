@@ -22,6 +22,7 @@ a resource the dev machine has.
 | `tests-normal` | available | — | `pytest -n auto -m "not fullstack_e2e and …"` | Full suite should be **green** (minus `fullstack_e2e`). `requires_docker` tests **PASS** (not skip); `windows_only` tests **SKIP** on Linux. |
 | `tests-no-docker` | forced off | — | `pytest -n 2 -m "not fullstack_e2e and …"` | Proves the capability skip-guards turn would-be failures into clean **skips** (minus `fullstack_e2e`). |
 | `tests-e2e-fullstack` | available | **24** | `python -m pytest tests/test_streaming_fullstack_e2e.py -v --timeout=540 -o addopts=""` | The full-stack streaming E2E test, run **serially** in its own job (see §1.2). |
+| `tests-serial` | available | — | `python -m pytest -p no:cacheprovider -m serial -o addopts="-n 0"` | All `@pytest.mark.serial` tests, **single-process** in their own job (see §1.3). |
 
 The two parallel jobs share this shape:
 
@@ -33,13 +34,16 @@ pytest -n <N> -m "<addopts filter> and not fullstack_e2e" -p no:cacheprovider
 ```
 
 The `-m` filter is the **`addopts` filter from `pytest.ini` repeated verbatim, plus
-`not fullstack_e2e`** — not a divergent test list. It is set on the command line because
-the CLI `-m` **replaces** (does not combine with) the `addopts` `-m`, so the full filter
-must be restated; the only *change* from `addopts` is the added `not fullstack_e2e`
-clause, which keeps the timing-sensitive full-stack E2E test out of the parallel runs
-(it runs once, in the dedicated serial `tests-e2e-fullstack` job, §1.2). `-n` is the only
-other override and is allowed because CLI args are appended after `addopts`. The shared
-`pytest.ini` `addopts` line is left **untouched** (minimum separation).
+`not fullstack_e2e` and `not serial`** — not a divergent test list. It is set on the
+command line because the CLI `-m` **replaces** (does not combine with) the `addopts`
+`-m`, so the full filter must be restated; the changes from `addopts` are the added
+`not fullstack_e2e` clause, which keeps the timing-sensitive full-stack E2E test out of
+the parallel runs (it runs once, in the dedicated serial `tests-e2e-fullstack` job,
+§1.2), and `not serial`, which keeps real-process tests out of xdist (they run once,
+single-process, in the dedicated `tests-serial` job, §1.3). Without `not serial` the
+CLI override silently re-included `serial` tests that `addopts` excludes. `-n` is the
+only other override and is allowed because CLI args are appended after `addopts`. The
+shared `pytest.ini` `addopts` line is left **untouched** (minimum separation).
 
 ### 1.1 The three pytest plugins
 
@@ -98,6 +102,32 @@ This does **not** change the Windows dev-machine default run (`pytest`), which s
 includes `fullstack_e2e` (§3). It only stops the CI parallel jobs from trying to run a
 Node test on a runner that has no Node.
 
+### 1.3 The dedicated serial job (`tests-serial`)
+
+`@pytest.mark.serial` tests (4, in `tests/test_async_shell_stall_watchdog.py`,
+`tests/test_bug0384_reap_on_exit.py`, `tests/test_bug0663_external_backend_survives_sweep.py`;
+2 carry `skipif os.name != 'nt'`, so on Linux CI they are selected and skipped, 2 run)
+spawn real OS process trees and probe them externally (tasklist/CIM/procfs). xdist
+workers race on PIDs and leak orphans, so they run **single-process only** — the
+`pytest.ini` L34 convention:
+
+```
+python -m pytest -p no:cacheprovider -m serial -o addopts="-n 0"
+```
+
+`-o addopts="-n 0"` replaces the pinned `-n auto` addopts wholesale; `-m serial`
+selects only the serial tests. The job runs on push/PR (and `workflow_dispatch`,
+like `tests-normal`) on `ubuntu-latest`, Python 3.12, with `AGENT_WORKSPACE` set.
+
+**Excluded from the parallel jobs.** `tests-normal` and `tests-no-docker` pass a CLI
+`-m` filter, which *replaces* the `addopts` `-m` (which already excludes `serial`)
+— so both repeat the full filter plus `and not serial`. The same exclusion is
+already present in `tests-sharded` and `tests-nightly-full` (both run under xdist:
+`-n 2` / `-n auto`). Nightly-full therefore does not run serial tests either; the
+unrestricted `tests-serial` job is their nightly coverage as well. `pytest.ini`
+`addopts` is untouched, and the dev-machine default run (`pytest`) still excludes
+`serial` via addopts — run it explicitly with the command above.
+
 ---
 
 ## 2. Required environment variables
@@ -126,6 +156,7 @@ Markers registered in `pytest.ini` `[markers]`. The `addopts` `-m` filter exclud
 | `extra_vl` | vision-language model tests | **excluded** | `pytest -m extra_vl` |
 | `stress` | heavy-concurrency breaker stress tests | **excluded** | `pytest -m stress` |
 | `fullstack_e2e` | full-stack E2E streaming test | **INCLUDED in the default run** (a live-server streaming test that works under xdist; timing-variable, can flake — re-run single-process to confirm a failure) | to skip it: add `"and not fullstack_e2e"` to the `-m` filter; to run alone: `pytest -m fullstack_e2e -o addopts=""`. **CI:** runs in the dedicated serial `tests-e2e-fullstack` job (§1.2) and is excluded from the two parallel jobs via a command-line `-m` override (not `pytest.ini`). |
+| `serial` | real-process tests spawning OS process trees (tasklist/CIM/procfs) | **excluded** (addopts) | `python -m pytest -p no:cacheprovider -m serial -o addopts="-n 0"` (pytest.ini L34). **CI:** runs only in the dedicated single-process `tests-serial` job (§1.3); excluded from all parallel jobs via CLI `-m` (`and not serial`). |
 | `requires_docker` | constructs `CodeInterpreter` (Docker daemon required) | **included, but skipped when no Docker daemon** (capability guard, §4) | runs automatically on any Docker-capable runner |
 | `heavy_concurrency` | spawns ≥100 raw OS threads | **included, but skipped when the OS thread limit is too low** (capability guard, §4) | runs automatically when the thread limit allows |
 | `windows_only` | exercises Windows-only OS APIs (`ctypes.WINFUNCTYPE` / console Ctrl+C handler) | **included, but skipped off Windows** (capability guard, §4) | runs automatically on Windows |
