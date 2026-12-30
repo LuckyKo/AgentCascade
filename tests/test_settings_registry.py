@@ -179,7 +179,7 @@ _GOLDEN_CORE = {
     'system_agent_idle_timeout_seconds': 300.0,
     'max_parallel_agents': 3,
     'auto_continue': True,
-    'completion_classifier_enabled': True,
+    'completion_classifier_enabled': False,
     'enable_agent_budgeting': False,
     'allow_parallel_agents': True,
     'state_kv_save_enabled': False,

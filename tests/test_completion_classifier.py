@@ -464,29 +464,29 @@ class TestToggleGate:
         assert result is True
         mock_post.assert_called_once()
 
-    def test_missing_setting_defaults_to_enabled(self):
-        """getattr(..., True): a pool without the field behaves as if ON."""
+    def test_missing_setting_defaults_to_disabled(self):
+        """getattr(..., False): a pool without the field behaves as if OFF."""
         router = _make_router([('ep1', 'Codiv', 'https://api.codiv.ai/v1/systemone', 'openjev-latest')],
                               priorities=['ep1'])
         engine = _engine(_FakePool(classifier_enabled=None, router=router))
         instance = _make_instance()
         with patch(_POST, return_value=_post_verdict('incomplete')) as mock_post:
             result = _run(engine, instance, [_text_only_msg()])
-        mock_post.assert_called_once()   # missing field → defaults ON
-        assert result is True
+        mock_post.assert_not_called()   # missing field → defaults OFF
+        assert result is False
 
 
 class TestSettingPlumbing:
 
-    def test_pool_settings_default_true(self):
+    def test_pool_settings_default_false(self):
         from agent_cascade.agent_instance import PoolSettings
-        assert PoolSettings().completion_classifier_enabled is True
+        assert PoolSettings().completion_classifier_enabled is False
 
     def test_setting_round_trips_through_from_dict_to_dict(self):
         from agent_cascade.agent_instance import PoolSettings
         restored = PoolSettings.from_dict({'completion_classifier_enabled': False})
         assert restored.completion_classifier_enabled is False
-        assert PoolSettings.from_dict({}).completion_classifier_enabled is True
+        assert PoolSettings.from_dict({}).completion_classifier_enabled is False
         assert restored.to_dict()['completion_classifier_enabled'] is False
 
     @pytest.mark.parametrize('value', [True, False])
@@ -499,12 +499,12 @@ class TestSettingPlumbing:
         handler({'completion_classifier_enabled': value}, pool, [])
         assert pool.settings.completion_classifier_enabled is value
 
-    def test_config_handler_defaults_to_true_when_absent(self):
+    def test_config_handler_defaults_to_false_when_absent(self):
         from agent_cascade.config_handlers import CONFIG_HANDLERS
         pool = MagicMock()
-        pool.settings.completion_classifier_enabled = False
+        pool.settings.completion_classifier_enabled = True
         CONFIG_HANDLERS['completion_classifier_enabled']({}, pool, [])
-        assert pool.settings.completion_classifier_enabled is True
+        assert pool.settings.completion_classifier_enabled is False
 
     def test_config_handler_no_ops_without_pool(self):
         """No pool → no raise, returns None, and mutates nothing.

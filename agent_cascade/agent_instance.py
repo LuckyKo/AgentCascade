@@ -1183,7 +1183,8 @@ class PoolSettings:
     # Completion classifier at natural end (Recovery & Continuity toggle). When True, a
     # text-only/tool-call-free turn is judged by the shared decision model; 'incomplete'
     # feeds the existing generic auto-continue retry path. Fail-open: no verdict = no change.
-    completion_classifier_enabled: bool = True
+    # Default OFF: this is the single source of truth for the toggle's default.
+    completion_classifier_enabled: bool = False
 
     # SLEEPING state settings (for async tools)
     # DEPRECATED: sleeping_timeout is no longer used; agents stay SLEEPING until woken by messages or completed.

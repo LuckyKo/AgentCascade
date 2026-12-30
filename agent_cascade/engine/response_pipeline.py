@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 from typing import List
 
-from agent_cascade.agent_instance import AgentInstance
+from agent_cascade.agent_instance import AgentInstance, PoolSettings
 from agent_cascade.engine.helpers import (_check_message_truncation, _extract_text_content,
                                           _is_incomplete_state, _normalize_gemma_thought_tags,
                                           _normalize_thinking_blocks)
@@ -203,14 +203,16 @@ class ResponsePipelineMixin:
             False otherwise.
         """
         is_incomplete = _is_incomplete_state(turn_output)
-        # BUG_0048: a text-bearing, tool-call-free turn is structurally ambiguous - the
+        # A text-bearing, tool-call-free turn is structurally ambiguous - the
         # structural detector cannot tell "final answer" from "announced more work".
         # Ask the decision model; an 'incomplete' verdict becomes an opaque tag that lands
         # in the EXISTING generic retry path below (rollback + rebuild + clear). Gate on BOTH
         # toggles before the call so either being off costs zero HTTP and is byte-identical
-        # to the pre-fix path. getattr default True: the feature is on by default.
+        # to the pre-fix path. The getattr fallback is the PoolSettings default, so a
+        # settings double without the field behaves exactly like a fresh PoolSettings.
         if (is_incomplete is None and self.pool.settings.auto_continue
-                and getattr(self.pool.settings, 'completion_classifier_enabled', True)):
+                and getattr(self.pool.settings, 'completion_classifier_enabled',
+                            PoolSettings.completion_classifier_enabled)):
             verdict = classify_completion(self.pool, _last_assistant_text(turn_output))
             if verdict == 'incomplete':
                 is_incomplete = 'text-only-incomplete'

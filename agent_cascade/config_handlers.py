@@ -12,6 +12,7 @@ from collections import deque as Deque
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from agent_cascade.agent_instance import PoolSettings
 from agent_cascade.constants import MAX_IMAGES_FOR_LLM_DEFAULT
 from agent_cascade.settings import (CI_MIN_EXECUTION_TIMEOUT, CI_MIN_STALE_CONTAINER_TTL, CI_MIN_WATCHDOG_TIMEOUT,
                                     CLI_AGENT_MIN_CHILDREN, CLI_AGENT_MIN_TIMEOUT,
@@ -251,10 +252,10 @@ def _handle_auto_continue(ui_cfg: dict, agent_pool: Optional[Any], agents: list)
 
 @register_config_handler('completion_classifier_enabled')
 def _handle_completion_classifier_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Toggle the completion classifier (BUG_0048). Default True when absent."""
+    """Toggle the completion classifier. Absent key falls back to the PoolSettings default."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
         agent_pool.settings.completion_classifier_enabled = bool(
-            ui_cfg.get('completion_classifier_enabled', True))
+            ui_cfg.get('completion_classifier_enabled', PoolSettings.completion_classifier_enabled))
 
 
 @register_config_handler('inner_loop_detect_enabled')
