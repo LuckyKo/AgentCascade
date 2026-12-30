@@ -93,6 +93,7 @@ class ConfigPersistMixin:
 
                 # Add async shell console window toggle
                 data['enable_async_shell_console_window'] = bool(self._enable_async_shell_console_window)
+                data['enable_async_shell_durable_registry'] = bool(self._enable_async_shell_durable_registry)
 
                 # Add compression_fraction as percentage (read from live state)
                 data['compression_fraction'] = round(_runtime_state.compression_fraction * 100, 1)
@@ -193,6 +194,7 @@ class ConfigPersistMixin:
             afk_message_raw = data.pop('afk_message', None)
             afk_mode_raw = data.pop('afk_mode', None)
             enable_async_shell_console_window_raw = data.pop('enable_async_shell_console_window', None)
+            enable_async_shell_durable_registry_raw = data.pop('enable_async_shell_durable_registry', None)
             enable_stack_swap_raw = data.pop('enable_stack_swap', None)
             stack_restore_on_boot_raw = data.pop('stack_restore_on_boot', None)
             auto_load_skills_raw = data.pop('auto_load_skills', None)
@@ -264,6 +266,8 @@ class ConfigPersistMixin:
             # Apply async shell console window toggle from disk if present
             if enable_async_shell_console_window_raw is not None:
                 self._enable_async_shell_console_window = bool(enable_async_shell_console_window_raw)
+            if enable_async_shell_durable_registry_raw is not None:
+                self._enable_async_shell_durable_registry = bool(enable_async_shell_durable_registry_raw)
 
             # Apply compression_fraction from disk if present (single writer)
             compression_fraction_raw = data.pop('compression_fraction', None)

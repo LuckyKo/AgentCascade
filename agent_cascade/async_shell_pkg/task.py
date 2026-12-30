@@ -120,6 +120,10 @@ class AsyncShellTask:
     # ``_lock`` at spawn; read under ``_lock`` in the kill path. Empty on POSIX (which uses killpg).
     tracked_pids: Dict[int, Tuple[str, str]] = field(default_factory=dict)
 
+    # Durable-registry opt-in: when True, spawn appends a JSONL record so a
+    # fresh tracker after a hard crash can kill (not re-adopt) the orphan.
+    durable: bool = False
+
     # Human-readable descriptions (e.g. "PID 2000 (worker.exe)") of reparented strays that
     # survived BOTH the tree-kill and the creation-time-gated auto-reap. Populated by
     # ``_kill_process_tree`` and surfaced in the agent-facing __kill/timeout/stall result.

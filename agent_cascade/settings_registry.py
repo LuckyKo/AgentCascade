@@ -69,7 +69,7 @@ _POOL_KEYS: Tuple[str, ...] = (
     'compression_max_attempts', 'compression_proactive_threshold', 'compression_review_max_retries', 'compression_size_trigger_enabled', 'compression_timeout',
     'compression_warning_band_dedup', 'compression_warning_band_size', 'compression_warning_threshold', 'default_load_skill_mode', 'default_workspace',
     'dismiss_thread_join_timeout', 'effort_level', 'enable_agent_budgeting', 'enable_approval_timeout',
-    'enable_async_shell_console_window', 'enable_log_index', 'endpoint_max_retries', 'grep_char_limit', 'grep_spillover',
+    'enable_async_shell_console_window', 'enable_async_shell_durable_registry', 'enable_log_index', 'endpoint_max_retries', 'grep_char_limit', 'grep_spillover',
     'idle_check_interval', 'idle_timeout_seconds', 'image_caption_mode', 'inner_loop_detect_enabled',
     'list_dir_char_limit', 'log_index_max_db_mb', 'log_index_prune_dead_files', 'loop_char_run_enabled', 'loop_char_run_limit', 'loop_confirm_required',
     'loop_cooldown_feeds', 'loop_exact_rollback_enabled', 'loop_fuzzy_warning_enabled', 'loop_max_chars',
@@ -161,7 +161,7 @@ _LLM_CFG_SOURCED: FrozenSet[str] = frozenset({
 _RUNTIME_SOURCED: FrozenSet[str] = frozenset({
     'approval_timeout_seconds', 'enable_approval_timeout',
     'afk_enabled', 'afk_message', 'afk_mode',
-    'enable_async_shell_console_window', 'auto_security', 'compression_fraction',
+    'enable_async_shell_console_window', 'enable_async_shell_durable_registry', 'auto_security', 'compression_fraction',
     'enable_stack_swap', 'stack_restore_on_boot',
 })
 
@@ -209,6 +209,7 @@ _SEED_DEFAULTS: Dict[str, Any] = {
     'approval_timeout_seconds': 300,
     'enable_approval_timeout': True,
     'enable_async_shell_console_window': False,
+    'enable_async_shell_durable_registry': False,
     'auto_security': True,
     'compression_fraction': round(COMPRESSION_DEFAULT_FRACTION_SEED * 100, 1),
     'enable_stack_swap': False,
@@ -599,7 +600,7 @@ def spec(key: str) -> SettingSpec:
 
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
-_POOL_SETTINGS_KEY_COUNT: int = 149
+_POOL_SETTINGS_KEY_COUNT: int = 150
 _EXTRA_PERSIST_KEY_COUNT: int = 8
 
 

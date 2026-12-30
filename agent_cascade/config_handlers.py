@@ -207,6 +207,17 @@ def _handle_enable_async_shell_console_window(ui_cfg: dict, agent_pool: Optional
             _logger.warning(f"Failed to set async shell console window toggle: {e}")
 
 
+@register_config_handler('enable_async_shell_durable_registry')
+def _handle_enable_async_shell_durable_registry(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Update durable async-shell registry toggle. Takes effect on next tracker."""
+    from agent_cascade.log import logger as _logger
+    if agent_pool is not None:
+        try:
+            agent_pool._enable_async_shell_durable_registry = bool(ui_cfg['enable_async_shell_durable_registry'])
+        except Exception as e:
+            _logger.warning(f"Failed to set async shell durable registry toggle: {e}")
+
+
 def _apply_max_workers(agent_pool: Any, raw) -> None:
     """Shared body for max_parallel_agents / max_workers (identical except source key)."""
     from agent_cascade.log import logger as _logger

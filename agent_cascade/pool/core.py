@@ -213,6 +213,7 @@ class AgentPool(LifecycleMixin, ConversationMixin, MessageQueueMixin, SlotsMixin
 
         # ── Defaults for attributes that can be overridden by persisted settings ──
         self._enable_async_shell_console_window = False  # default OFF; _load_pool_settings may override
+        self._enable_async_shell_durable_registry = False  # default OFF; _load_pool_settings may override
 
         # ── PoolSettings persistence ────────────────────────────────────────
         self._pool_settings_path = self.api_router._config_dir / instance_scoped_filename('pool_settings')

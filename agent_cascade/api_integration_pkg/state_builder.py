@@ -366,6 +366,7 @@ def _add_pool_runtime_settings(pool: Any, pool_settings: dict) -> None:
 
     # Async shell console window toggle from pool if available
     pool_settings['enable_async_shell_console_window'] = getattr(pool, '_enable_async_shell_console_window', False)
+    pool_settings['enable_async_shell_durable_registry'] = getattr(pool, '_enable_async_shell_durable_registry', False)
 
     # Auto-Ask Security toggle + compression fraction live on the runtime-state singleton,
     # NOT on PoolSettings — the registry-driven loop in build_pool_settings_snapshot can

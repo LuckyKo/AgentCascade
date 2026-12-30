@@ -20,6 +20,7 @@ import weakref
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from agent_cascade.async_shell_pkg import constants
+from agent_cascade.async_shell_pkg import job_registry
 # Bare-name timing constants (never patched by tests). KILL_WAIT_TIMEOUT is deliberately
 # NOT imported here — it is read via `constants.KILL_WAIT_TIMEOUT` so test patches take effect.
 from agent_cascade.async_shell_pkg.constants import (DRAIN_THREAD_FLUSH_DELAY, LAUNCH_POLL_INTERVAL,
@@ -349,6 +350,117 @@ class AsyncShellTracker:
             atexit.register(_atexit_kill_all_trackers)
         _prune_dead_refs()
         _ATRACKERS.append(weakref.ref(self))
+        # Boot-time orphan sweep (background, off the init critical path) —
+        # only when the durable registry is enabled; default-off is inert.
+        self._job_registry_dir: Optional[str] = None  # test/override hook
+        self._sweep_thread: Optional[threading.Thread] = None
+        if self._durable_enabled():
+            self._start_job_sweep()
+
+    def _durable_enabled(self) -> bool:
+        """Pool-level durable-registry gate (default off)."""
+        pool = self._pool
+        if pool is None:
+            return False
+        # `is True` (not truthiness): a bare MagicMock pool auto-creates a
+        # truthy child attribute, which must not silently enable the feature.
+        return getattr(pool, '_enable_async_shell_durable_registry', False) is True
+
+    def _registry_base_dir(self) -> Optional[str]:
+        """Directory holding async_shell_jobs/ (test hook wins, else pool logs)."""
+        if self._job_registry_dir:
+            return self._job_registry_dir
+        try:
+            from agent_cascade.instance_id import get_session_log_dir
+            return str(get_session_log_dir(self._pool))
+        except Exception:
+            return None
+
+    def _record_durable_job(self, task: 'AsyncShellTask', proc) -> None:
+        """Append one registry record for a just-spawned process (best-effort)."""
+        try:
+            base = self._registry_base_dir()
+            if not base:
+                return
+            creation_time, process_name = '', ''
+            if ON_WINDOWS:
+                current = self._get_windows_pid_ctimes([proc.pid])
+                if proc.pid in current:
+                    creation_time, process_name = current[proc.pid]
+            try:
+                pgid = os.getpgid(proc.pid)
+            except Exception:
+                pgid = proc.pid
+            if not ON_WINDOWS and pgid == proc.pid:
+                creation_time = 'posix-session-leader'
+            job_registry.append_record(base, {
+                'pid': proc.pid,
+                'pgid': pgid,
+                'creation_time': creation_time,
+                'process_name': process_name,
+                'agent': task.agent_name,
+                'tool_id': task.tool_id,
+                'command': task.command,
+                'output_file': task.redirect_target,
+                'started_at': task.start_time,
+                'timeout': task.timeout,
+            })
+        except Exception as e:  # registry failure must never break a spawn
+            logger.debug(f"[AsyncShell] Durable registry record failed: {e}")
+
+    def _fingerprint_for(self, pid: int) -> Optional[str]:
+        """Live creation-time fingerprint for ``pid`` (None = dead/unanswerable).
+
+        Windows reuses the spawn-time query; POSIX has no creation-time
+        source, so a live session leader (pgid == pid) is the identity proof
+        and its fingerprint is the sentinel 'posix-session-leader'.
+        """
+        if ON_WINDOWS:
+            current = self._get_windows_pid_ctimes([pid])
+            return current[pid][0] if pid in current else None
+        try:
+            os.kill(pid, 0)
+            return 'posix-session-leader' if os.getpgid(pid) == pid else None
+        except OSError:
+            return None
+
+    def sweep_orphans(self) -> int:
+        """Kill fingerprint-matching registry orphans and reap every record.
+
+        Synchronous core of the boot sweep; errors are logged, never fatal.
+        """
+        base = self._registry_base_dir()
+        if not base:
+            return 0
+        try:
+            return job_registry.sweep(
+                base, fingerprint_of=self._fingerprint_for,
+                kill=self._kill_registry_record)
+        except Exception as e:
+            logger.debug(f'[AsyncShell] Orphan sweep failed: {e}')
+            return 0
+
+    def _kill_registry_record(self, record: dict) -> None:
+        """Kill one verified orphan via the guarded tree-kill path."""
+        class _OrphanProc:
+            def __init__(self, pid: int):
+                self.pid = pid
+            def poll(self):
+                return None  # fingerprint already proved it alive
+        self._kill_process_tree(_OrphanProc(record['pid']),
+                                record.get('agent', 'unknown'),
+                                record.get('tool_id', 0))
+
+    def _start_job_sweep(self) -> None:
+        """Launch the one-shot orphan sweep on a daemon thread."""
+        def _run():
+            try:
+                self.sweep_orphans()
+            except Exception as e:
+                logger.debug(f'[AsyncShell] Boot orphan sweep failed: {e}')
+        self._sweep_thread = threading.Thread(
+            target=_run, daemon=True, name='async_shell_job_sweep')
+        self._sweep_thread.start()
 
     # ────────────────────────────────────────────────────────────────
     def _atexit_kill_all(self) -> None:
@@ -525,6 +637,7 @@ class AsyncShellTracker:
         timeout: int = ASYNC_SHELL_DEFAULT_TIMEOUT,
         cwd: Optional[str] = None,
         console_window: bool = False,
+        durable: bool = False,
     ) -> Tuple[int, int, Optional[List[str]], bool, Optional[int]]:
         """Launch a shell command in the background.
 
@@ -577,6 +690,7 @@ class AsyncShellTracker:
             timeout=timeout,
             console_window=console_window,
             redirect_target=_detect_file_redirect(command),
+            durable=bool(durable or self._durable_enabled()),
         )
 
         # Register the task before launching so tracking thread can find it
@@ -892,6 +1006,9 @@ class AsyncShellTracker:
             except Exception as e:
                 logger.warning(f"[AsyncShell] Early PID capture failed for {agent_name} "
                              f"tool_id={tool_id}: {e}")
+
+        if task.durable:
+            self._record_durable_job(task, proc)
 
         logger.debug(f"[AsyncShell] Launched tool_id={tool_id} for {agent_name}, "
                      f"PID={proc.pid}, cmd='{original_command[:80]}'")
