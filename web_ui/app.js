@@ -8265,7 +8265,7 @@ function getGenerateCfg() {
   if ($('#setting-memory-hint-enabled')) cfg.memory_hint_enabled = $('#setting-memory-hint-enabled').checked;
   if ($('#setting-memory-hint-threshold')) { const _mht = parseFloat($('#setting-memory-hint-threshold').value); cfg.memory_hint_threshold = Number.isNaN(_mht) ? 0.35 : Math.min(1, Math.max(0, _mht)); }
   if ($('#setting-memory-hint-max-entries')) { const _mme = parseInt($('#setting-memory-hint-max-entries').value); cfg.memory_hint_max_entries = Number.isNaN(_mme) ? 3 : Math.min(4, Math.max(1, _mme)); }
-  if ($('#setting-memory-hint-query-chars')) { const _mqc = parseInt($('#setting-memory-hint-query-chars').value); cfg.memory_hint_query_chars = Number.isNaN(_mqc) ? 1000 : Math.min(4000, Math.max(100, _mqc)); }
+  if ($('#setting-memory-hint-query-chars')) { const _mqc = parseInt($('#setting-memory-hint-query-chars').value); cfg.memory_hint_query_chars = Number.isNaN(_mqc) ? 2000 : Math.min(4000, Math.max(100, _mqc)); }
   if ($('#setting-memory-hint-cooldown')) { const _mcd = parseFloat($('#setting-memory-hint-cooldown').value); cfg.memory_hint_cooldown_seconds = Number.isNaN(_mcd) ? 600 : Math.min(86400, Math.max(0, _mcd)); }
   // Skill invalidation (adaptive count-cap) — clamped to match the server-side config handlers.
   if ($('#setting-skill-invalidate-enabled')) cfg.skill_auto_invalidate_enabled = $('#setting-skill-invalidate-enabled').checked;

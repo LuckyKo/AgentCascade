@@ -670,13 +670,26 @@ def _handle_memory_hint_max_entries(ui_cfg: dict, agent_pool: Optional[Any], age
 
 @register_config_handler('memory_hint_query_chars')
 def _handle_memory_hint_query_chars(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
-    """Chars of turn text used as the hint query key. Clamped to [100, 4000]."""
+    """Chars of turn text used as the memory hint query key. Clamped to [100, 4000]."""
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = int(ui_cfg.get('memory_hint_query_chars', 1000))
+            val = int(ui_cfg.get('memory_hint_query_chars', 2000))
+        except (TypeError, ValueError):
+            val = 2000
+        agent_pool.llm_cfg['memory_hint_query_chars'] = min(max(100, val), 4000)
+
+
+@register_config_handler('memory_hint_skill_query_chars')
+def _handle_memory_hint_skill_query_chars(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
+    """Chars of turn text used as the skill hint query key (split cap).
+    Clamped to [100, 4000]; default 1000 keeps the Σ-IDF-normalized skill scorer
+    undiluted while the memory query runs longer."""
+    if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
+        try:
+            val = int(ui_cfg.get('memory_hint_skill_query_chars', 1000))
         except (TypeError, ValueError):
             val = 1000
-        agent_pool.llm_cfg['memory_hint_query_chars'] = min(max(100, val), 4000)
+        agent_pool.llm_cfg['memory_hint_skill_query_chars'] = min(max(100, val), 4000)
 
 
 @register_config_handler('memory_hint_cooldown_seconds')

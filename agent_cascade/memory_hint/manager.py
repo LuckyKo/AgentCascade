@@ -372,7 +372,8 @@ class MemoryHintManager:
 
     # ── Producer (turn-loop hook) ────────────────────────────────────────────
 
-    def submit(self, instance_name: str, query: str, agent_class: str, turn: int = -1) -> 'Optional[HintHandle]':
+    def submit(self, instance_name: str, query: str, agent_class: str, turn: int = -1,
+               skill_query: 'Optional[str]' = None) -> 'Optional[HintHandle]':
         """Non-blocking submit of a hint job. Most-recent-wins per instance.
 
         A newer submit REPLACES any still-pending job for the same instance: the pending
@@ -392,9 +393,12 @@ class MemoryHintManager:
         with self._pending_lock:
             gen = self._generation.get(instance_name, 0) + 1
             self._generation[instance_name] = gen
+            # Skill sub-pipeline uses its own (shorter) query; fall back
+            # to the memory query for legacy callers that pass only one.
             job = {
                 'instance_name': instance_name,
                 'query': query,
+                'skill_query': skill_query if skill_query and skill_query.strip() else query,
                 'agent_class': agent_class,
                 'submitted_at': now,
                 'turn': turn,
@@ -412,8 +416,8 @@ class MemoryHintManager:
         try:
             self._job_queue.put_nowait(job)
             if settings.DEBUG_SLOTS:
-                logger.debug('[MEMORY_HINT] %s: hint job submitted (turn=%d, query_len=%d)',
-                             instance_name, turn, len(query))
+                logger.debug('[MEMORY_HINT] %s: hint job submitted (turn=%d, query_len=%d, skill_query_len=%d)',
+                             instance_name, turn, len(query), len(job['skill_query']))
         except Exception as e:  # noqa: BLE001 — never block/raise on the main path
             logger.debug('[MEMORY_HINT] submit failed for %s: %s', instance_name, e)
         return handle
@@ -578,9 +582,14 @@ class MemoryHintManager:
         except (TypeError, ValueError):
             max_entries = 3
         try:
-            query_chars = int(cfg.get('memory_hint_query_chars', 1000))
+            query_chars = int(cfg.get('memory_hint_query_chars', 2000))
         except (TypeError, ValueError):
-            query_chars = 1000
+            query_chars = 2000
+        # Skill sub-pipeline cap, separate from the memory cap.
+        try:
+            skill_query_chars = int(cfg.get('memory_hint_skill_query_chars', 1000))
+        except (TypeError, ValueError):
+            skill_query_chars = 1000
         # Master sub-toggle for skill suggestions within memory hints (plan §D7):
         # ON by default; a user who finds skill spam can silence just the skill part
         # without disabling memory hints entirely.
@@ -621,6 +630,7 @@ class MemoryHintManager:
             'max_entries': max_entries,
             'cooldown_seconds': cooldown,
             'query_chars': query_chars,
+            'skill_query_chars': skill_query_chars,
             'skill_suggestions': skill_suggestions,
             'skill_threshold': skill_threshold,
             'skill_autoload_enabled': skill_autoload_enabled,
@@ -1769,24 +1779,27 @@ class MemoryHintManager:
         # On that fallback path n_in_vocab = 0 means "stats unavailable" — the correction
         # is then SKIPPED inside _update_skill_floor (norm = top1, pass-through), NOT
         # zeroed (which would pin the floor to SKILL_FLOOR_MIN).
+        # Skill pipeline matches the skill-capped query, not the
+        # (longer) memory query — its Σ-IDF normalization dilutes on length.
+        skill_query = job.get('skill_query') or job['query']
         matches, n_tokens, n_in_vocab = [], 0, 0
         try:
             # Prefer pure-keyword stats so per-turn background hinting never hammers ApiSelector.
             kw_used = False
             kw_raw = getattr(sm, '_keyword_match_with_stats', None)
             if callable(kw_raw):
-                out = kw_raw(job['query'])
+                out = kw_raw(skill_query)
                 if isinstance(out, tuple) and len(out) == 3 and isinstance(out[0], list):
                     matches, n_tokens, n_in_vocab = out
                     kw_used = True
             if not kw_used:
                 raw = getattr(sm, 'match_skills_with_stats', None)
                 if callable(raw):
-                    out = raw(job['query'])
+                    out = raw(skill_query)
                     if isinstance(out, tuple) and len(out) == 3 and isinstance(out[0], list):
                         matches, n_tokens, n_in_vocab = out
                 if not matches:
-                    matches = sm.match_skills(job['query'])     # [(name, score)] desc
+                    matches = sm.match_skills(skill_query)     # [(name, score)] desc
         except Exception as e:                          # plan §D6 — never break the memory path
             logger.debug('[MEMORY_HINT] %s: skill match failed: %s', name, e)
             return []
@@ -1908,8 +1921,8 @@ class MemoryHintManager:
         # when its only overlap with the turn is stopwords (`the`/`and`/`for`, or
         # the engineering boilerplate `add`/`existing`/`line`/...). See skill_gate.
         candidates = to_hint
-        to_hint = filter_stopword_only_names(job['query'], candidates, sm)
-        dropped = describe_dropped(job['query'], to_hint, candidates, sm)
+        to_hint = filter_stopword_only_names(skill_query, candidates, sm)
+        dropped = describe_dropped(skill_query, to_hint, candidates, sm)
         if dropped:
             logger.debug('[MEMORY_HINT] %s: content gate dropped stopword-only '
                          'match(es): %s', name, dropped)

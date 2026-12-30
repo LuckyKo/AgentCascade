@@ -229,6 +229,7 @@ POOL_SETTINGS_TO_BROADCAST: tuple[str, ...] = (
     'memory_hint_threshold',
     'memory_hint_max_entries',
     'memory_hint_query_chars',
+    'memory_hint_skill_query_chars',
     'memory_hint_cooldown_seconds',
     'memory_hint_skill_suggestions',
         'memory_hint_skill_threshold',

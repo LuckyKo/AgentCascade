@@ -2256,6 +2256,65 @@ class TestEngineQueryExtraction:
         assert q == ''
 
 
+class TestBug0764SplitCaps:
+    """BUG_0764: memory cap 2000, skill cap 1000 — all three extraction paths."""
+
+    @staticmethod
+    def _extract(turn, cap):
+        from agent_cascade.engine.core import ExecutionEngine
+        return ExecutionEngine._extract_memory_hint_query(turn, cap)
+
+    def test_memory_cap_2000_fast_path(self):
+        from agent_cascade.llm.schema import ASSISTANT, Message
+        q = self._extract([Message(role=ASSISTANT, content='a' * 3000)], 2000)
+        assert len(q) == 2000
+
+    def test_skill_cap_1000_fast_path_unchanged(self):
+        from agent_cascade.llm.schema import ASSISTANT, Message
+        q = self._extract([Message(role=ASSISTANT, content='a' * 3000)], 1000)
+        assert len(q) == 1000
+
+    def test_justification_path_at_2000_reserves_block(self):
+        from agent_cascade.llm.schema import ASSISTANT, FunctionCall, Message
+        msg = Message(role=ASSISTANT, content='p' * 3000,
+                      function_call=FunctionCall(name='edit_file',
+                                                 arguments='{"path":"x.py","justification":"Fix broken logger sink"}'))
+        q = self._extract([msg], 2000)
+        assert len(q) <= 2000
+        assert '[tool-justification] Fix broken logger sink' in q
+        block = q[q.index('[tool-justification]'):]
+        assert len(block) <= 2000 // 3 + len('[tool-justification] ')  # ≤1/3 + prefix
+        assert len(q) - len(block) >= 1000  # prose not starved by the block
+
+    def test_justification_path_at_1000_reserves_block(self):
+        from agent_cascade.llm.schema import ASSISTANT, FunctionCall, Message
+        msg = Message(role=ASSISTANT, content='p' * 3000,
+                      function_call=FunctionCall(name='edit_file',
+                                                 arguments='{"path":"x.py","justification":"Fix broken logger sink"}'))
+        q = self._extract([msg], 1000)
+        assert len(q) <= 1000 and '[tool-justification] Fix broken logger sink' in q
+        block = q[q.index('[tool-justification]'):]
+        assert len(block) <= 1000 // 3 + len('[tool-justification] ')
+
+    def test_submit_stores_distinct_skill_query(self, tmp_path):
+        mgr, _inst = TestManagerDedup()._manager_with_lesson(tmp_path)
+        mgr.submit('w', 'm' * 2000, 'test_agent', turn=1, skill_query='s' * 1000)
+        job = mgr._pending['w']
+        assert len(job['query']) == 2000 and len(job['skill_query']) == 1000
+
+    def test_submit_skill_query_falls_back_to_query(self, tmp_path):
+        mgr, _inst = TestManagerDedup()._manager_with_lesson(tmp_path)
+        mgr.submit('w', 'only query', 'test_agent', turn=1)
+        assert mgr._pending['w']['skill_query'] == 'only query'
+
+    def test_settings_defaults_split_caps(self, tmp_path):
+        mgr, _inst = TestManagerDedup()._manager_with_lesson(tmp_path)
+        mgr._pool.llm_cfg.pop('memory_hint_query_chars', None)
+        mgr._pool.llm_cfg.pop('memory_hint_skill_query_chars', None)
+        s = mgr._settings()
+        assert s['query_chars'] == 2000 and s['skill_query_chars'] == 1000
+
+
 class TestToolJustificationExtraction:
     """Cases 1-18 from the plan: tool-call justification extraction into the hint query."""
 

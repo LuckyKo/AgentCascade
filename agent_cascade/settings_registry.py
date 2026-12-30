@@ -77,6 +77,7 @@ _POOL_KEYS: Tuple[str, ...] = (
     'max_auto_rollbacks', 'max_cli_agent_children', 'max_images_for_llm', 'max_nesting_depth', 'max_parallel_agents', 'max_turns',
     'max_workers', 'memory_hint_cooldown_seconds', 'memory_hint_enabled', 'memory_hint_max_entries',
     'memory_hint_query_chars', 'memory_hint_skill_autoload_enabled',
+    'memory_hint_skill_query_chars',
     'memory_hint_skill_autoload_threshold',
     'memory_hint_skill_relevance_band', 'memory_hint_skill_relevance_gate',
     'memory_hint_skill_suggestions', 'memory_hint_skill_threshold',
@@ -142,7 +143,7 @@ _LLM_CFG_SOURCED: FrozenSet[str] = frozenset({
     'tool_result_max_chars', 'wild_read_truncation_chars', 'grep_char_limit', 'grep_spillover',
     'shell_char_limit', 'code_char_limit', 'list_dir_char_limit', 'read_file_max_chars', 'max_images_for_llm',
     'memory_hint_enabled', 'memory_hint_threshold', 'memory_hint_max_entries',
-    'memory_hint_query_chars', 'memory_hint_cooldown_seconds', 'memory_hint_skill_suggestions',
+    'memory_hint_query_chars', 'memory_hint_skill_query_chars', 'memory_hint_cooldown_seconds', 'memory_hint_skill_suggestions',
     'memory_hint_skill_threshold', 'memory_hint_skill_autoload_enabled',
     'memory_hint_skill_autoload_threshold',
     'memory_hint_skill_relevance_gate', 'memory_hint_skill_relevance_band',
@@ -235,7 +236,8 @@ _SEED_DEFAULTS: Dict[str, Any] = {
     'memory_hint_enabled': False,
     'memory_hint_threshold': 0.0,
     'memory_hint_max_entries': 3,
-    'memory_hint_query_chars': 1000,
+    'memory_hint_query_chars': 2000,
+    'memory_hint_skill_query_chars': 1000,
     'memory_hint_cooldown_seconds': 600,
     'memory_hint_skill_suggestions': True,
     'memory_hint_skill_threshold': 0.0,
@@ -597,7 +599,7 @@ def spec(key: str) -> SettingSpec:
 
 #: Drift guard: the pinned sizes of the derived compat key sets. Adding/removing a
 #: persisted key updates these on purpose (a silent size change is a bug).
-_POOL_SETTINGS_KEY_COUNT: int = 148
+_POOL_SETTINGS_KEY_COUNT: int = 149
 _EXTRA_PERSIST_KEY_COUNT: int = 8
 
 

@@ -374,6 +374,13 @@ class ConfigPersistMixin:
                     except (ValueError, TypeError):
                         pass
 
+                val = data.pop('memory_hint_skill_query_chars', None)
+                if val is not None:
+                    try:
+                        self.llm_cfg['memory_hint_skill_query_chars'] = min(max(100, int(val)), 4000)
+                    except (ValueError, TypeError):
+                        pass
+
                 val = data.pop('memory_hint_cooldown_seconds', None)
                 if val is not None:
                     try:

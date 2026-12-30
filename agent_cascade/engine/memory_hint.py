@@ -14,7 +14,7 @@ from agent_cascade.llm.schema import ASSISTANT
 from agent_cascade.log import logger
 
 # Justifications carried in the hint query. Deliberately small: the query is
-# capped at memory_hint_query_chars (default 1000) and this text competes with
+# capped at memory_hint_query_chars (default 2000) and this text competes with
 # the assistant's own prose for that budget.
 JUSTIFICATION_MAX_CHARS = 240        # per justification
 JUSTIFICATION_MAX_ITEMS = 4          # per turn
@@ -55,12 +55,29 @@ class MemoryHintMixin:
             except Exception:  # noqa: BLE001
                 pass
 
-            query = self._extract_memory_hint_query(turn_output, int(cfg.get('memory_hint_query_chars', 1000)))
+            # The two sub-pipelines respond to query length differently —
+            # the memory TF-IDF matcher gains recall up to ~2000 chars, while the
+            # skill scorer normalizes by Σ query IDF, so length dilutes it. Build
+            # each query at its own cap (skill query is a separate extraction so
+            # its justification reservation is computed against its own budget,
+            # not front-truncated out of the longer memory query).
+            try:
+                memory_cap = int(cfg.get('memory_hint_query_chars', 2000))
+            except (TypeError, ValueError):
+                memory_cap = 2000
+            try:
+                skill_cap = int(cfg.get('memory_hint_skill_query_chars', 1000))
+            except (TypeError, ValueError):
+                skill_cap = 1000
+            query = self._extract_memory_hint_query(turn_output, memory_cap)
             if not query:
                 return  # no text, reasoning, or justifications → nothing to match.
+            skill_query = query if skill_cap == memory_cap else \
+                self._extract_memory_hint_query(turn_output, skill_cap)
 
             handle = manager.submit(instance.instance_name, query, getattr(instance, 'agent_class', ''),
-                                    turn=getattr(instance, '_current_turn', -1))
+                                    turn=getattr(instance, '_current_turn', -1),
+                                    skill_query=skill_query)
             # BUG_0382 §3.3: stash the same-turn completion handle (returned only when
             # inline mode is on) on the instance so the post-Phase-4 peek can find it.
             # No-op when inline is OFF (handle is None) → field never read in the OFF path.
