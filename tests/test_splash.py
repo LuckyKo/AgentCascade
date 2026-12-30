@@ -39,11 +39,20 @@ class _FakeStream:
         return self._buf.getvalue()
 
 
-class _Size:
+class _Size(tuple):
+    """Terminal-size stand-in: unpackable like shutil.get_terminal_size's
+    return AND attribute-accessible (.columns/.lines) for splash.py."""
 
-    def __init__(self, columns):
-        self.columns = columns
-        self.lines = 30
+    def __new__(cls, columns, lines=30):
+        return super().__new__(cls, (columns, lines))
+
+    @property
+    def columns(self):
+        return self[0]
+
+    @property
+    def lines(self):
+        return self[1]
 
 
 def _capture(monkeypatch, tty=True, cols=120, env=None):
