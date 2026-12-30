@@ -243,6 +243,28 @@ it prunes the log directory to the newest N logs matching the
 wrapper's own `<YYYYMMDD_HHMMSS>_<short-sha>[-N].log` pattern; other
 files there are never deleted. Use `--help` for the full contract.
 
+**Checking a previous run** — no re-run needed. The newest log is the
+last run; its header names the SHA it belongs to, and its trailer
+records the exit code:
+
+```bash
+# newest regression log + its verdict
+ls -t AgentWorkspace/logs/regression/*.log | head -1 | xargs head -12
+ls -t AgentWorkspace/logs/regression/*.log | head -1 | xargs tail -3
+# was this SHA green? find its log by short SHA in the filename
+ls AgentWorkspace/logs/regression/*_2f7ed0cf.log
+```
+
+**Variants through the wrapper** (passthrough args are pytest's, so
+every pytest.ini form works):
+
+```bash
+python scripts/run_regression.py -- -m serial -o addopts="-n 0" -p no:cacheprovider
+python scripts/run_regression.py -- -m fullstack_e2e -o addopts="-n 0" --timeout=540
+# constrained host (this machine): cap the RAM guard
+set AGENT_CASCADE_RAM_GUARD_MB=2048 && python scripts/run_regression.py -- -n 2
+```
+
 ```bash
 # 1. deps (installs the 3 pytest plugins from requirements.txt)
 pip install -r requirements.txt
