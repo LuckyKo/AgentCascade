@@ -36,7 +36,7 @@ SOUL_PATH = ROOT / 'agents' / 'orchestrator_soul.md'
 # Workflow-only block captured from the pre-edit soul at 90b792e1
 # (agents/orchestrator_soul.md lines 48-63). The ultra skill body must
 # equal this exactly; any mid-body deletion or alteration fails.
-_EXPECTED_WORKFLOW_BLOCK = "## Workflow\n1. DIG: Delegate a researcher to investigate and write a plan; review it to PASS. Put the\n   quality bar (no dead code, single source of truth, DRY, house-style) in the plan's\n   acceptance criteria. Moderate-or-higher blast-radius implementations get a polish\n   pass on the plan before build.\n2. BUILD: Implement, then review; commit only on explicit PASS from the reviewer.\n3. POLISH:\n   - Contained / Moderate: ONE combined reviewer (correctness + code-quality in a single\n     pass), re-reviewed until clean PASS. No separate polish phase.\n   - High-risk: TWO independent reviews by TWO different reviewer instances.\n     1. BUILD review — correctness, plan conformance, edge cases, test quality.\n     2. POLISH review — a NEW instance, framed as a first look at the committed diff;\n        scope disjoint (quality, bloat, duplication, house-style, root-cause vs symptom).\n        Add an optimization-expert pass if there are performance-sensitive sections.\n     Fix every finding; re-review until clean PASS. Then commit.\n"
+_EXPECTED_WORKFLOW_BLOCK = "## Workflow\n1. DIG: Delegate a researcher to investigate and write a plan; review it to PASS. Put the\n   quality bar (no dead code, single source of truth, DRY, house-style) in the plan's\n   acceptance criteria. Call it with adequate planning skill. Moderate-or-higher blast-radius\n   implementations get a polish pass on the plan before build.\n2. BUILD: Implement, then review; commit only on explicit PASS from the reviewer.\n3. POLISH:\n   - Contained / Moderate: ONE combined reviewer (correctness + code-quality in a single\n     pass), re-reviewed until clean PASS. No separate polish phase.\n   - High-risk: TWO independent reviews by TWO different reviewer instances.\n     1. BUILD review — correctness, plan conformance, edge cases, test quality.\n     2. POLISH review — a NEW instance, framed as a first look at the committed diff;\n        scope disjoint (quality, bloat, duplication, house-style, root-cause vs symptom).\n        Add an optimization-expert pass if there are performance-sensitive sections.\n     Fix every finding; re-review until clean PASS. Then commit.\n"
 
 def _skill_body(path):
     text = path.read_text(encoding='utf-8')
@@ -123,7 +123,12 @@ def test_all_notch_variants_are_workflow_only():
         for heading in ('## Core Principles', '## Calibrate to Blast Radius',
                         '## Verification'):
             assert heading not in body, f'{notch} leaked identity section: {heading}'
-        assert 'commit only on explicit PASS' in body.replace('\n   ', ' '), notch
+        flat = body.replace('\n   ', ' ')
+        if notch == 'medium':
+            assert 'then self review.' in flat, notch
+            assert 're-review until clean PASS. Then commit.' in flat, notch
+        else:
+            assert 'commit only on explicit PASS' in flat, notch
 
 
 def test_review_strictness_progression_across_notches():
@@ -172,12 +177,13 @@ def test_high_is_near_ultra_except_plan_polish_trim():
 def test_medium_single_combined_reviewer_default():
     medium = _notch_body('medium').replace('\n   ', ' ')
     assert 'Delegate plan AND build to a coder in one delegation' in medium
-    assert '(no separate researcher delegation)' in medium
+    assert 'Call it with adequate planning+building skills.' in medium
     assert 'DIG/plan before building: investigate, write a plan, review it to PASS internally' in medium
     assert 'ONE combined reviewer (correctness + code-quality in a single pass)' in medium
     assert 'delegate review + polish in one' in medium
     assert 'TWO independent reviews' in medium
-    assert 'commit only on explicit PASS' in medium
+    assert 'then self review.' in medium
+    assert 're-review until clean PASS. Then commit.' in medium
 
 
 def test_low_is_most_concise_and_lighter_never_skips():

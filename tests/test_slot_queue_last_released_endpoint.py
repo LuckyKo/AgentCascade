@@ -65,7 +65,7 @@ def _make_child_pool(router):
         # Refresh-souls staleness marker: find_or_create_instance stamps inst._soul_body_hash
         # via this (ConfigPersistMixin). The test does not exercise soul refresh, so return
         # None ("unknown vintage") — matches the real Optional[str] contract.
-        _compute_template_hash=lambda name: None,
+        _compute_template_hash=lambda name, instance=None: None,
         # Reuse path (via _prepare_instance_for_reuse) reads these:
         _children_lock=threading.RLock(),
         # Fresh-registration path (lifecycle_manager.py:440-441) clears a stale termination

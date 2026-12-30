@@ -230,6 +230,9 @@ def _make_pool(tmp_path, ro=(), rw=()):
     # the real _Pool.__init__ sets both, so the reduced test pool must too.
     pool._ui_auto_load_skills = {}
     pool._ui_auto_load_skills_lock = threading.Lock()
+    pool._ui_delegator_workflow = {}
+    pool._ui_delegator_workflow_lock = threading.RLock()
+    pool._enable_async_shell_durable_registry = False
     return pool
 
 

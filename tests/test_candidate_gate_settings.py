@@ -168,6 +168,9 @@ class _PersistPool(ConfigPersistMixin):
         self._ui_disabled_tools = None
         self._ui_auto_load_skills_lock = threading.Lock()
         self._ui_auto_load_skills = None
+        self._ui_delegator_workflow = {}
+        self._ui_delegator_workflow_lock = threading.RLock()
+        self._enable_async_shell_durable_registry = False
         self.auto_security = False
         self._enable_async_shell_console_window = False
         self.operation_manager = None

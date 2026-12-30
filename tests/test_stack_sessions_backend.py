@@ -131,6 +131,9 @@ class _ConfigPool(ConfigPersistMixin):
         # BUG_0572: registry-driven save path needs the auto-load map + its lock.
         self._ui_auto_load_skills = {}
         self._ui_auto_load_skills_lock = threading.RLock()
+        self._ui_delegator_workflow = {}
+        self._ui_delegator_workflow_lock = threading.RLock()
+        self._enable_async_shell_durable_registry = False
         self.llm_cfg = {}
         self.settings = PoolSettings()
         self.auto_security = False

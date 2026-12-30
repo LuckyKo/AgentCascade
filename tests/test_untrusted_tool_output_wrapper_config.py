@@ -75,7 +75,7 @@ class TestWiringSeams:
         assert KEY in CONFIG_HANDLERS
 
     def test_registry_drift_guard_bumped(self):
-        assert _POOL_SETTINGS_KEY_COUNT == 148
+        assert _POOL_SETTINGS_KEY_COUNT == 150
         assert len(POOL_SETTINGS_KEYS) == _POOL_SETTINGS_KEY_COUNT
         validate_registry()
 
