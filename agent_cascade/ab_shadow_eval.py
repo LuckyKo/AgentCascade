@@ -95,6 +95,13 @@ class ShadowEvalResult:
 # ---------------------------------------------------------------------------
 # Grading
 # ---------------------------------------------------------------------------
+class _Missing:
+    pass
+
+
+_MISSING = _Missing()
+
+
 def _field(task, name, default=None):
     if isinstance(task, dict):
         return task.get(name, default)
@@ -128,13 +135,6 @@ def grade_deterministic(task, response) -> bool | None:
     return None
 
 
-class _Missing:
-    pass
-
-
-_MISSING = _Missing()
-
-
 # ---------------------------------------------------------------------------
 # Execution (both arms, temp=0, cached)
 # ---------------------------------------------------------------------------
@@ -164,11 +164,6 @@ def _cache_get(cache, key):
         return cache[key]
     except Exception:  # noqa: BLE001 — a malformed cache is a miss
         return _MISSING
-
-
-def _cache_put(cache, key, value) -> None:
-    if cache is not None:
-        cache[key] = value
 
 
 def _load_cache(path):
@@ -228,16 +223,17 @@ def execute_arms(tasks, arms, executor, *, judge_trust_fn=None,
                 record = _normalize_response(executor(task, arm, temperature=0))
                 # Cache only executor output; grade/pairwise are derived
                 # per run and must be recomputed on every hit.
-                _cache_put(cache, key, {k: v for k, v in record.items()
-                                        if k not in ('grade', 'pairwise')})
+                if cache is not None:
+                    cache[key] = {k: v for k, v in record.items()
+                                  if k not in ('grade', 'pairwise')}
             record['grade'] = grade_deterministic(task, record)
             records.append(record)
             per_arm[arm].append(record)
         if pairwise_judge is not None and any(r['grade'] is None for r in records):
             judge_used = True
             verdict = pairwise_judge(records[0], records[1])
-            per_arm[arms[0]][-1]['pairwise'] = verdict
-            per_arm[arms[1]][-1]['pairwise'] = verdict
+            records[0]['pairwise'] = verdict
+            records[1]['pairwise'] = verdict
     if cache_path:
         _save_cache(cache_path, cache)
     return {'arms': per_arm, 'judge_used': judge_used,
@@ -256,13 +252,13 @@ def score_arm(arm: str, records, suite_id: str, *, warn_only: bool) -> ShadowEva
     success = (sum(1 for r in decisive if r['grade'] is True) / len(decisive)
                if decisive else 0.0)
     tool_vals = [float(r['tool_acc']) for r in records if isinstance(r.get('tool_acc'), (int, float))]
+    cost_vals = [float(r.get('cost', 0.0) or 0.0) for r in records]
     return ShadowEvalRow(
         arm=arm, suite_id=suite_id, n_tasks=len(records),
         task_success=success,
         task_inconclusive=len(records) - len(decisive),
         tool_acc=(sum(tool_vals) / len(tool_vals)) if tool_vals else 0.0,
-        cost_per_task=(sum(float(r.get('cost', 0.0) or 0.0) for r in records) / len(records)
-                       if records else 0.0),
+        cost_per_task=(sum(cost_vals) / len(cost_vals)) if cost_vals else 0.0,
         latency_p50_ms=_p50([float(r['latency_ms']) for r in records
                              if isinstance(r.get('latency_ms'), (int, float))]),
         warn_only=warn_only,
@@ -279,19 +275,20 @@ def score(executed: dict, arms, *, suite_id: str = '') -> tuple[ShadowEvalRow, S
     verdict was rendered.
     """
     warn_only = bool(executed.get('judge_used')) and executed.get('trust') != HEALTHY
-    rows = tuple(score_arm(arm, executed['arms'][arm], suite_id, warn_only=warn_only)
+    by_arm = executed['arms']
+    rows = tuple(score_arm(arm, by_arm[arm], suite_id, warn_only=warn_only)
                  for arm in arms)
     # Paired denominators: task_success is computed over tasks decisive in
     # BOTH arms, so the delta's N is exactly the denominator of both rates.
-    paired_idx = [i for i in range(len(executed['arms'][arms[0]]))
-                  if executed['arms'][arms[0]][i].get('grade') is not None
-                  and executed['arms'][arms[1]][i].get('grade') is not None]
+    paired_idx = [i for i in range(len(by_arm[arms[0]]))
+                  if by_arm[arms[0]][i].get('grade') is not None
+                  and by_arm[arms[1]][i].get('grade') is not None]
     n_paired = len(paired_idx)
     if paired_idx:
         rows = tuple(replace(row, task_success=(
-            sum(1 for i in paired_idx if executed['arms'][arm][i]['grade'] is True)
+            sum(1 for i in paired_idx if by_arm[arm][i]['grade'] is True)
             / n_paired)) for arm, row in zip(arms, rows))
-    pairwise = [r.get('pairwise') for r in executed['arms'][arms[0]]
+    pairwise = [r.get('pairwise') for r in by_arm[arms[0]]
                 if r.get('pairwise') in ('a', 'b')]
     win_rate = (sum(1 for v in pairwise if v == 'b') / len(pairwise)
                 if pairwise else None)
@@ -310,11 +307,13 @@ def canary_triggers_met(control: ShadowEvalRow, candidate: ShadowEvalRow,
     ``ShadowEvalRow`` carries no count metrics to compute an efficiency
     release, so >= cap always flags (HOLD-safe direction).
     """
-    th = dict(SHADOW_THRESHOLDS) if thresholds is None else dict(thresholds)
+    th = thresholds if thresholds is not None else SHADOW_THRESHOLDS
     met = []
     if (candidate.tool_acc - control.tool_acc) * 100.0 <= th['canary_tool_acc_floor_pts']:
         met.append(CANARY_ROLLBACK_TRIGGERS[0])
-    if control.cost_per_task and (candidate.cost_per_task - control.cost_per_task) / control.cost_per_task * 100 >= th['canary_cost_cap_pct']:
+    if control.cost_per_task and (
+            (candidate.cost_per_task - control.cost_per_task)
+            / control.cost_per_task * 100 >= th['canary_cost_cap_pct']):
         met.append(CANARY_ROLLBACK_TRIGGERS[2])
     return tuple(met)
 
@@ -329,49 +328,54 @@ def decide_verdict(control: ShadowEvalRow, candidate: ShadowEvalRow, *,
     at HOLD/INCONCLUSIVE. Regression uses <= (one point stricter than
     dna_cohort's G-H2 strict <; HOLD-safe direction).
     """
-    th = dict(SHADOW_THRESHOLDS) if thresholds is None else dict(thresholds)
+    th = thresholds if thresholds is not None else SHADOW_THRESHOLDS
     delta_pts = (candidate.task_success - control.task_success) * 100.0
     deltas = {m: (getattr(candidate, m), getattr(control, m))
               for m in ('task_success', 'tool_acc', 'cost_per_task', 'latency_p50_ms')}
     triggers = canary_triggers_met(control, candidate, th)
+
+    def decide(status, failing, reasoning, warn_only=False, canary_triggers=()):
+        return ShadowEvalDecision(status, failing, reasoning, deltas,
+                                  warn_only=warn_only, canary_triggers=canary_triggers)
+
     if n_paired < th['min_n']:
-        return ShadowEvalDecision(
+        return decide(
             INCONCLUSIVE, (f'N<{int(th['min_n'])}',),
             f'{n_paired} paired decisive tasks < min-N {int(th['min_n'])}; '
             f'delta {delta_pts:+.1f}pts is not evidence yet (N paired with delta).',
-            deltas, warn_only=warn_only)
+            warn_only=warn_only)
     if delta_pts <= th['regression_pts']:
-        return ShadowEvalDecision(
+        return decide(
             HOLD, ('regression',),
             f'candidate task_success {delta_pts:+.1f}pts vs control (n={n_paired}); regression.',
-            deltas, warn_only=warn_only, canary_triggers=triggers)
+            warn_only=warn_only, canary_triggers=triggers)
     if warn_only:
-        return ShadowEvalDecision(
+        return decide(
             INCONCLUSIVE, ('warn-only-judge',),
             f'delta {delta_pts:+.1f}pts (n={n_paired}) rests on untrusted judge evidence; '
             'warn-only until the judge reports HEALTHY.',
-            deltas, warn_only=True)
+            warn_only=True)
     if delta_pts >= th['ship_delta_pts']:
-        return ShadowEvalDecision(
+        return decide(
             SHIP, (),
             f'candidate task_success {delta_pts:+.1f}pts vs control (n={n_paired}).',
-            deltas, warn_only=False, canary_triggers=triggers)
+            warn_only=False, canary_triggers=triggers)
     if delta_pts > 0 and triggers:
-        return ShadowEvalDecision(
+        return decide(
             HOLD, tuple(f'canary:{t}' for t in triggers),
             f'marginal delta {delta_pts:+.1f}pts (n={n_paired}) but canary trigger(s): '
             + '; '.join(triggers) + '.',
-            deltas, warn_only=False, canary_triggers=triggers)
+            warn_only=False, canary_triggers=triggers)
     if delta_pts > 0:
-        return ShadowEvalDecision(
+        return decide(
             SHIP_CANARY, (),
             f'marginal positive delta {delta_pts:+.1f}pts (n={n_paired}); '
             'ship as canary under the rollback triggers.',
-            deltas, warn_only=False, canary_triggers=CANARY_ROLLBACK_TRIGGERS)
-    return ShadowEvalDecision(
+            warn_only=False, canary_triggers=CANARY_ROLLBACK_TRIGGERS)
+    return decide(
         HOLD, ('no-improvement',),
         f'candidate task_success {delta_pts:+.1f}pts vs control (n={n_paired}); no improvement.',
-        deltas, warn_only=warn_only, canary_triggers=triggers)
+        warn_only=warn_only, canary_triggers=triggers)
 
 
 # ---------------------------------------------------------------------------
