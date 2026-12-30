@@ -15,6 +15,9 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Nightly safety net: full single-runner suite + fresh durations file.
+    - cron: '0 3 * * *'
 
 permissions:
   contents: read
@@ -25,6 +28,93 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  tests-sharded:
+    # K=4 duration-balanced shards (pytest-split, least_duration by stored
+    # durations). The shard count is hardcoded in BOTH --splits and the
+    # matrix below — they must stay in sync, or groups above the matrix
+    # range would never run. Durations come from the committed
+    # .test_durations file (refreshed by the nightly job below); until
+    # the first nightly run commits it, pytest-split falls back to an
+    # even split. Shard union == full collect-only set is guaranteed by
+    # pytest-split's partition; verify it locally with
+    # scripts/shard_balance.py. Additive on push/PR — the full-suite
+    # jobs below still run on every event.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run shard ${{ matrix.shard }} of 4
+        env:
+          AGENT_WORKSPACE: ${{ github.workspace }}/.ci_workspace
+        run: |
+          mkdir -p "$AGENT_WORKSPACE"
+          # --splits/--group select one pytest-split shard; -n 2 inside the
+          # shard; --splitting-algorithm least_duration matches
+          # scripts/shard_balance.py. The CLI -m REPLACES the addopts -m,
+          # so repeat the pytest.ini filter plus "not fullstack_e2e" (that
+          # test runs only in tests-e2e-fullstack) and "not serial"
+          # (serial tests must run single-process).
+          pytest --splits 4 --group ${{ matrix.shard }} \
+            --splitting-algorithm least_duration \
+            --durations-path .test_durations -n 2 \
+            -m "not fullstack_e2e and not serial and not live_api and not skip_if_no_local and not extra_examples and not extra_tools and not extra_vl and not stress" -p no:cacheprovider
+
+  tests-nightly-full:
+    # Nightly safety net: the whole suite on one runner, so no shard can
+    # silently drop a test. Also refreshes the committed .test_durations
+    # file the shard jobs read from checkout (artifact download is
+    # current-run only in download-artifact@v4, so committing is the
+    # only cross-run path).
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run full suite and store durations
+        env:
+          AGENT_WORKSPACE: ${{ github.workspace }}/.ci_workspace
+        run: |
+          mkdir -p "$AGENT_WORKSPACE"
+          pytest --store-durations --durations-path .test_durations -n auto \
+            -m "not fullstack_e2e and not serial and not live_api and not skip_if_no_local and not extra_examples and not extra_tools and not extra_vl and not stress" -p no:cacheprovider
+
+      - name: Commit refreshed durations file
+        run: |
+          if [ -z "$(git status --porcelain -- .test_durations)" ]; then
+            echo "No duration changes; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .test_durations
+          git commit -m "chore(ci): refresh .test_durations [skip ci]"
+          git push
+
   tests-normal:
     # Docker-capable runner: the full suite should be GREEN. The requires_docker
     # tests must PASS here (not skip) and the windows_only tests SKIP on Linux.
