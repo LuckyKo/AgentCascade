@@ -1194,6 +1194,44 @@ def _maybe_unload_unused_mcp_tools(agent_pool, target_agent_name: str, summary_t
         logger.debug(f"[UNLOAD] post-compression unload failed for '{target_agent_name}': {e}")
 
 
+def _thaw_system_prompt_after_compression(agent_pool, target_agent_name: str) -> None:
+    """Thaw a frozen conv[0] so the next turn re-derives it from live sources.
+
+    L1 already discards history and busts the KV prefix, so rebuilding the
+    system prompt on the next turn costs no extra prefix loss — and live-resolved
+    content (e.g. the orchestrator workflow variant selected from the pool's
+    effort dial) would otherwise stay frozen until an unrelated rebuild. This
+    only thaws: ``request_system_prompt_rebuild`` clears the freeze barrier and
+    forces one working-set rebuild, then the normal NOT-frozen branch of
+    ``_refresh_system_prompt`` rebuilds conv[0] and ``_sync_turn_cache``
+    re-freezes it. Stable classes are skipped, mirroring the L2 chapter-rotation
+    refresh: their prompts must stay byte-identical across reuse. Unfrozen
+    instances are left alone (their next working-set miss already rebuilds).
+    Best-effort: failures never affect the compression result.
+    """
+    try:
+        from agent_cascade.shared_init import STABLE_SYSTEM_PROMPT_CLASSES
+
+        get_instance = getattr(agent_pool, 'get_instance', None)
+        instance = get_instance(target_agent_name) if callable(get_instance) else None
+        if instance is None:
+            return
+        if (getattr(instance, 'agent_class', '') or '').lower() in STABLE_SYSTEM_PROMPT_CLASSES:
+            return
+        lock = getattr(instance, '_compression_lock', None)
+        if lock is None:
+            return
+        # RLock: request_system_prompt_rebuild re-acquires it on this thread.
+        # Holding it across the frozen check + thaw keeps the pair atomic
+        # against a concurrent freeze on another thread.
+        with lock:
+            if not getattr(instance, '_system_prompt_frozen', False):
+                return
+            instance.request_system_prompt_rebuild()
+    except Exception as e:  # noqa: BLE001 — best-effort, never affect compression result
+        logger.debug(f"[SYSTEM_PROMPT] post-compression thaw failed for '{target_agent_name}': {e}")
+
+
 @compress_phase('compress_enter')
 def compress_context(
         agent_pool,
@@ -1849,6 +1887,15 @@ def compress_context(
                 _mh_inst._reset_memory_hint_state()
         except Exception as e:  # noqa: BLE001 — best-effort, never affect compression result
             logger.debug(f"[MEMORY_HINT] post-compression reset failed for '{target_agent_name}': {e}")
+
+    # ── 15b. Thaw the system prompt so the next turn re-derives conv[0] ─────
+    # Only reachable on a real (non-dry-run) success: every failure path returns
+    # earlier, and the dry-run return above skips this. Placed after step 14 so
+    # an L2 consolidation that already rebuilt conv[0] directly does not leave
+    # the freeze set behind it; the next turn's rebuild is then a no-op write
+    # when the builder output is unchanged.
+    if not dry_run:
+        _thaw_system_prompt_after_compression(agent_pool, target_agent_name)
 
     return CompressResult(
         success=True,
