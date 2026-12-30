@@ -233,7 +233,7 @@ You are <instance>.            ← identity line
 ## Trust Boundary              ← present only when untrusted-output wrapper is ON
 ```
 
-Section updates use `upsert_section` (insert or replace, byte-identical when unchanged to preserve KV-cache prefixes). Restored sessions pin their extra paths via `_saved_work_folders` so refreshes do not narrow session paths. Soul refreshes (`refresh_agents()`) rebuild `conversation[0]` from the fresh soul base while re-deriving all other sections from their live owners.
+Section updates use `upsert_section` (insert or replace, byte-identical when unchanged to preserve KV-cache prefixes). Restored sessions pin their extra paths via `_saved_work_folders` so refreshes do not narrow session paths. Soul refreshes (`refresh_agents()`) rebuild `conversation[0]` from the fresh soul base while re-deriving all other sections from their live owners. A warm-reuse instance (`WARM_REUSE_INSTANCE_NAMES`) stays frozen after a soul-refresh rewrite so the reuse acquire gate (which requires a frozen prompt) stays eligible instead of permanently falling back to per-rid spawns.
 
 ---
 

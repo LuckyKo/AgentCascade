@@ -266,6 +266,25 @@ class TestEligibilityPredicate:
         engine = _make_engine(_make_pool(inst))
         assert _acquire(engine) is None
 
+    def test_restored_shape_security_guard_is_reused(self):
+        """BUG_0762: a restored-shaped Security_guard (dirty snapshot state reset by
+        _reset_restored_warm_system_agents) passes the existing reuse gates."""
+        from agent_cascade import snapshot
+        inst = _make_warm_instance()
+        inst.conversation.append(Message(role=USER, content='leftover turn'))
+        inst._system_prompt_frozen = False
+        inst._slot_key = 'stale-key'
+        inst._slot_release = lambda: None
+        with inst._state_lock:
+            inst.state = AgentState.RUNNING
+        pool = _make_pool(inst)
+        snapshot._reset_restored_warm_system_agents(pool)
+        engine = _make_engine(pool)
+        got = _acquire(engine)
+        assert got is not None, 'a restored warm Security_guard must be reusable'
+        result_inst, was_reused, name = got
+        assert result_inst is inst and was_reused is True and name == REUSE_NAME
+
     def test_claim_already_held_falls_back(self):
         inst = _make_warm_instance()
         engine = _make_engine(_make_pool(inst))

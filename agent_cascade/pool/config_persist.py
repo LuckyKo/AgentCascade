@@ -16,6 +16,7 @@ from agent_cascade.engine.system_prompt import (SECTION_SESSION_METADATA,
                                                 build_instance_system_prompt, extract_section,
                                                 parse_work_folders)
 from agent_cascade.log import logger
+from agent_cascade.settings import WARM_REUSE_INSTANCE_NAMES
 from agent_cascade.settings_registry import LLM_CFG_PERSIST_KEYS
 from agent_cascade.utils.atomic_json import atomic_write_json
 
@@ -1228,8 +1229,12 @@ class ConfigPersistMixin:
                 else:
                     m0.content = new_content
                 # Unfreeze so _refresh_system_prompt refreshes the volatile sections on
-                # the next turn's forced rebuild.
-                instance._system_prompt_frozen = False
+                # the next turn's forced rebuild. Warm-reuse system instances are the
+                # exception: the reuse acquire gate requires a frozen prompt, and they
+                # are never driven through a normal turn to re-freeze themselves, so
+                # thawing would permanently disqualify them from reuse (BUG_0762). The
+                # builder above already produced the full prompt from live sources.
+                instance._system_prompt_frozen = inst_name in WARM_REUSE_INSTANCE_NAMES
                 # Stamp the marker ONLY on a successful rewrite so it always reflects the
                 # soul body actually embedded in conv[0] (the empty-conversation `continue`
                 # above intentionally leaves it None, so the next refresh retries).

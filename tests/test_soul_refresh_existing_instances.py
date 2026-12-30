@@ -41,6 +41,7 @@ from agent_cascade.engine.system_prompt import (SECTION_ACTIVE_SKILLS,
                                                 SESSION_METADATA_TRAILER,
                                                 extract_section, parse_work_folders)  # noqa: E402
 from agent_cascade.llm.schema import Message, SYSTEM  # noqa: E402
+from agent_cascade.settings import WARM_REUSE_INSTANCE_NAMES  # noqa: E402
 
 
 _SOUL = """---
@@ -193,6 +194,28 @@ class TestApplySoulRefresh:
         assert 'OLD SOUL BODY' not in content
         assert inst._cached_messages[0].content == content
         assert inst._system_prompt_frozen is False
+
+    @pytest.mark.parametrize('warm_name', sorted(WARM_REUSE_INSTANCE_NAMES))
+    def test_warm_reuse_instance_stays_frozen(self, soul_pool, warm_name):
+        """BUG_0762: a restored warm-reuse instance (stale/None marker) is recomposed by
+        refresh_agents but must stay frozen — the reuse acquire gate requires a frozen
+        prompt and warm instances are never driven through a normal turn to re-freeze
+        themselves, so thawing would permanently disqualify them from reuse."""
+        pool, _ = soul_pool
+        key = _template_key(pool)
+        pool.templates[key].system_message = (
+            'You are SoulRefreshTest.\nMinimal test soul\n\nNEW SOUL BODY')
+
+        inst = _make_inst(warm_name, key,
+                          'You are SoulRefreshTest.\nMinimal test soul\n\nOLD SOUL BODY',
+                          frozen=True, soul_body_hash=None)
+        pool.instances[warm_name] = inst
+
+        assert pool._apply_soul_refresh_to_existing_instances() is True
+
+        assert 'NEW SOUL BODY' in inst.conversation[0].content
+        assert inst._system_prompt_frozen is True
+        assert inst._soul_body_hash == pool._compute_template_hash(key, instance=inst)
 
     def test_skips_removed_agent(self, soul_pool):
         """An instance whose agent_class is no longer in templates is left untouched."""
