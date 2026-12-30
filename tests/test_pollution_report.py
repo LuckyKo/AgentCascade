@@ -92,3 +92,26 @@ def test_cli_exit_two_on_usage_error(tmp_path):
 @pytest.mark.parametrize('outcome', ['passed', 'skipped'])
 def test_non_failed_victim_not_flagged(outcome):
     assert pollution_report.find_pollution({VICTIM: outcome}, [POLLUTER, VICTIM], _verdicts()) == []
+
+
+# Distance-N: polluter 2+ positions before victim, with fillers between.
+# find_pollution scans order[:index], so only the polluter's paired
+# failure flags it; fillers paired-pass and must not be flagged.
+FILLER1 = 'tests.x::test_filler1'
+FILLER2 = 'tests.x::test_filler2'
+
+
+def test_distance_n_polluter_flagged_only():
+    results = {POLLUTER: 'passed', FILLER1: 'passed', FILLER2: 'passed', VICTIM: 'failed'}
+    verdicts = {(None, VICTIM): 'passed', (POLLUTER, VICTIM): 'failed',
+                (FILLER1, VICTIM): 'passed', (FILLER2, VICTIM): 'passed'}
+    assert pollution_report.find_pollution(
+        results, [POLLUTER, FILLER1, FILLER2, VICTIM], verdicts) == [(POLLUTER, VICTIM)]
+
+
+def test_distance_n_victim_fails_alone_not_flagged():
+    results = {POLLUTER: 'passed', FILLER1: 'passed', FILLER2: 'passed', VICTIM: 'failed'}
+    verdicts = {(None, VICTIM): 'failed', (POLLUTER, VICTIM): 'failed',
+                (FILLER1, VICTIM): 'failed', (FILLER2, VICTIM): 'failed'}
+    assert pollution_report.find_pollution(
+        results, [POLLUTER, FILLER1, FILLER2, VICTIM], verdicts) == []

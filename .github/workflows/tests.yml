@@ -35,7 +35,10 @@ concurrency:
 # (-m serial) and tests-e2e-fullstack (single file, addopts wiped) do NOT
 # use it.
 env:
-  PYTEST_MARKERS: "not fullstack_e2e and not serial and not live_api and not skip_if_no_local and not extra_examples and not extra_tools and not extra_vl and not stress"
+  # `not pollution_canary` excludes the deliberately-leaking lane canary
+  # (tests/test_pollution_canary.py) from the 4 non-lane jobs using this
+  # filter; only tests-nightly-pollution re-includes it via `or pollution_canary`.
+  PYTEST_MARKERS: "not fullstack_e2e and not serial and not live_api and not skip_if_no_local and not extra_examples and not extra_tools and not extra_vl and not stress and not pollution_canary"
 
 jobs:
   tests-sharded:
@@ -331,12 +334,13 @@ jobs:
         run: |
           python -m pytest tests/test_agent_pool.py tests/test_async_registry_resize.py \
             tests/test_async_result_handling.py tests/test_atomic_json.py \
-            tests/test_shard_balance.py tests/test_pollution_fixture.py \
+            tests/test_shard_balance.py tests/test_pollution_fixture.py tests/test_pollution_canary.py \
             --collect-only -q -o addopts="" -p no:cacheprovider | tail -5
 
       - name: Run subset in seeded random order
         env:
           AGENT_WORKSPACE: ${{ github.workspace }}/.ci_workspace
+          POLLUTION_LANE: "1"
         run: |
           mkdir -p "$AGENT_WORKSPACE"
           SEED=$(( $(date -u +%Y%m%d) % 100000 ))
@@ -344,20 +348,30 @@ jobs:
           echo "SEED=$SEED" >> "$GITHUB_ENV"
           # -o addopts replaces the pinned -n auto: serial single-process
           # shuffle, with --timeout and the full pytest.ini marker filter.
+          # `or pollution_canary` re-includes only the canary (the shared
+          # filter excludes it everywhere else); POLLUTION_LANE=1 lifts its
+          # skipif. Honest option (b): --random-order-bucket=global can
+          # separate polluter/victim by >=2, and the rerun planner below
+          # pairs only order[i-1], so the canary is a detector-level
+          # positive (synthetic tests) plus a lane smoke: victim fails in
+          # some orders, passes alone, and is planner-flagged when adjacent.
           python -m pytest tests/test_agent_pool.py tests/test_async_registry_resize.py \
             tests/test_async_result_handling.py tests/test_atomic_json.py \
-            tests/test_shard_balance.py tests/test_pollution_fixture.py \
+            tests/test_shard_balance.py tests/test_pollution_fixture.py tests/test_pollution_canary.py \
             -o addopts="-n 0 --timeout=60" \
-            -m "${{ env.PYTEST_MARKERS }}" \
+            -m "${{ env.PYTEST_MARKERS }} or pollution_canary" \
             --random-order --random-order-bucket=global --random-order-seed="$SEED" \
             --junitxml=pollution-results.xml -p no:cacheprovider || true
 
       # Bounded rerun budget: immediate-predecessor pairing only, so a
       # polluter >=2 positions earlier is not detected by this lane.
+      # POLLUTION_LANE=1 must propagate to the rerun subprocesses or
+      # canary reruns skip (returncode 0) and produce no pair evidence.
       - name: Re-run failures alone and paired with predecessor
         if: always()
         env:
           AGENT_WORKSPACE: ${{ github.workspace }}/.ci_workspace
+          POLLUTION_LANE: "1"
         run: |
           python - <<'PY'
           import json, subprocess, sys
