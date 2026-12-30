@@ -184,6 +184,10 @@ _KNOWN_DNA_PAIRS = {
     # (analysis allowed before last JSON block; parsers take last fenced block).
     # Compressor family stays ONLY (one-turn). Skill/AFK already FINAL.
     ('1.24.0', 'c0ca9f53409ffb5f'): 'Security + compaction reviewer: ONLY -> FINAL ANSWER JSON contract',
+    # 1.24.1 (PATCH): shell_cmd TOOL_METADATA wording only — sync execution_mode
+    # clarified (blocks until exit; raise timeout for long work). TOOL_METADATA
+    # is hash-invisible, so PROMPT_HASH is UNCHANGED from 1.24.0.
+    ('1.24.1', 'c0ca9f53409ffb5f'): 'shell_cmd sync wording: blocks until exit (hash-invisible dict; hash unchanged)',
 }
 
 

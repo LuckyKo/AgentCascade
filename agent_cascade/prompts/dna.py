@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.24.0'
+DNA_VERSION: str = '1.24.1'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -1028,7 +1028,8 @@ TOOL_METADATA = {
             '60s; 0 disables auto-async — else blocking; an explicit execution_mode always wins over the '
             'threshold), sync, async, safe. Async returns a tool_id immediately and delivers the '
             'result later; control it with __help / __wait / __status / __kill / __ctrl_c / __heartbeat=N '
-            '(no justification required). Do not use async for redirects, pipes, or filters — use sync. '
+            '(no justification required). Long-running command? Use execution_mode=sync with a generous '
+            'timeout — it blocks until exit. Do not use async for redirects, pipes, or filters — use sync. '
             'Also use sync for test suites that spawn child processes themselves (E2E/managed-AC style): under '
             'async the command runs behind harness stdio pipes and a grandchild process it spawns can stall '
             'before executing any bytecode (BUG_0746). '
@@ -1052,7 +1053,8 @@ TOOL_METADATA = {
                 'in the background. Default: 30.',
             'execution_mode':
                 '"auto" (default) = background if timeout exceeds the configured auto-async threshold, else '
-                'blocking; "sync" = always blocking; "async" = always background with heartbeat updates; '
+                'blocking; "sync" = always blocking (blocks until exit — raise timeout for long work); '
+                '"async" = always background with heartbeat updates; '
                 '"safe" = sync but frees local model RAM/VRAM around the command (use for GPU/memory-heavy '
                 'work); null ≡ auto.',
             'heartbeat_interval':
