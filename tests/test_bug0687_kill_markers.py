@@ -414,25 +414,57 @@ class TestMCPShutdownFallback:
 # ─────────────────────────────────────────────────────────────────────────────
 _PKG_DIR = Path(__file__).resolve().parents[1] / 'agent_cascade'
 
-# (relative path, line) → reason. Only two legitimate non-obvious exclusions:
-# - SIGINT killpg sites are graceful interrupts, not kills (auto-detected: SIGINT arg)
+# (relative path, line) -> reason, keyed by exact line so a new kill site added
+# to the same file is never silently excused. Only legitimate exclusions:
+# - SIGINT killpg sites are graceful interrupts (auto-detected: SIGINT arg)
 # - pool/lifecycle inst.terminate() is an instance-lifecycle state transition
 #   that DELEGATES the OS kill to the marked tracker chokepoints.
+# - GenerateConsoleCtrlEvent is a graceful Ctrl+C interrupt, not a hard kill.
 _KILL_ALLOWLIST = {
-    ('pool\\lifecycle.py',): 'AgentInstance.terminate(): logical lifecycle transition; OS kills happen in the marked tracker chokepoints (delegation caller per BUG_0687 do-not-touch list)',
+    ('pool/lifecycle.py', 438): 'AgentInstance.terminate(): logical lifecycle transition; OS kills happen in the marked tracker chokepoints (delegation caller)',
+    ('pool/lifecycle.py', 590): 'AgentInstance.terminate(): logical lifecycle transition; OS kills happen in the marked tracker chokepoints (delegation caller)',
 }
 
-
 def _allowlisted(relpath: str, lineno: int) -> bool:
-    for key, reason in _KILL_ALLOWLIST.items():
-        for pat in key:
-            if relpath.replace('/', '\\') == pat:
-                return True
-    return False
+    return (relpath.replace('\\', '/'), lineno) in _KILL_ALLOWLIST
 
+
+def _is_signal_zero(node) -> bool:
+    """True when the signal argument is the literal 0 (liveness probe)."""
+    args = list(node.args) + [kw.value for kw in node.keywords if kw.arg in ('sig', 'signal')]
+    return any(isinstance(a, ast.Constant) and a.value == 0
+               and not isinstance(a.value, bool) for a in args[1:])
+
+def _subprocess_aliases(tree):
+    """Map local names to subprocess entry points.
+
+    Returns {name: 'run'|'Popen'|'subprocess'} where 'subprocess' marks a
+    module alias (``import subprocess as sp``) whose attributes are checked.
+    """
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == 'subprocess':
+            for alias in node.names:
+                if alias.name in ('run', 'Popen'):
+                    aliases[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == 'subprocess':
+                    aliases[alias.asname or 'subprocess'] = 'subprocess'
+    return aliases
+
+def _is_kill_argv(vals) -> bool:
+    if not vals:
+        return False
+    el0 = vals[0]
+    return (el0 in ('taskkill', 'pkill', 'killall')
+            or (el0 == 'docker' and 'kill' in vals)
+            or any('Stop-Process' in v or 'Kill-Process' in v for v in vals))
 
 def _classify_kill_sites(tree, lines):
-    """Yield (lineno, kind) for every kill primitive, auto-skipping SIGINT sends."""
+    """Yield (lineno, kind) for every kill primitive, auto-skipping SIGINT
+    sends and signal-0 liveness probes."""
+    aliases = _subprocess_aliases(tree)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -440,27 +472,83 @@ def _classify_kill_sites(tree, lines):
         # os.kill / os.killpg (attribute chain ending in kill/killpg on 'os')
         if isinstance(f, ast.Attribute) and f.attr in ('kill', 'killpg') \
                 and isinstance(f.value, ast.Name) and f.value.id == 'os':
-            # SIGINT arg → graceful interrupt, not a kill (e.g. tracker send_ctrl_c).
+            # SIGINT arg: graceful interrupt, not a kill (e.g. tracker send_ctrl_c).
             arg_srcs = [ast.unparse(a) for a in node.args]
-            if any('SIGINT' in s for s in arg_srcs):
+            if any('SIGINT' in s for s in arg_srcs) or _is_signal_zero(node):
                 continue
             yield node.lineno, 'os.' + f.attr
             continue
-        # subprocess.run/Popen(...) whose first argument is a literal list whose
-        # argv[0] is taskkill, or docker with a 'kill' element.
-        if isinstance(f, ast.Attribute) and f.attr in ('run', 'Popen') and node.args:
+        # Native hard kill (ctypes). GenerateConsoleCtrlEvent is a graceful
+        # Ctrl+C interrupt, not a hard kill, and is exempt by design.
+        if isinstance(f, ast.Attribute) and f.attr == 'TerminateProcess':
+            yield node.lineno, f.attr
+            continue
+        # subprocess.run/Popen, incl. `from subprocess import Popen` aliases
+        # and `import subprocess as sp` module aliases.
+        entry = None
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) \
+                and aliases.get(f.value.id) == 'subprocess' and f.attr in ('run', 'Popen'):
+            entry = f.attr
+        elif isinstance(f, ast.Name) and aliases.get(f.id) in ('run', 'Popen'):
+            entry = aliases[f.id]
+        if entry is not None and node.args:
             first = node.args[0]
             if isinstance(first, (ast.List, ast.Tuple)):
-                el0 = first.elts[0] if first.elts else None
-                if isinstance(el0, ast.Constant) and isinstance(el0.value, str):
-                    vals = [e.value for e in first.elts if isinstance(e, ast.Constant)]
-                    if el0.value == 'taskkill' or \
-                            (el0.value == 'docker' and 'kill' in vals):
-                        yield node.lineno, 'subprocess.' + f.attr
-                continue
-        # bare handle .kill() / .terminate()
-        if isinstance(f, ast.Attribute) and f.attr in ('kill', 'terminate') and not node.args:
+                vals = [e.value for e in first.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+                if _is_kill_argv(vals):
+                    yield node.lineno, 'subprocess.' + entry
+            continue
+        # Handle .kill() / .terminate(), with or without arguments.
+        if isinstance(f, ast.Attribute) and f.attr in ('kill', 'terminate'):
             yield node.lineno, f.attr
+
+def _own_body_nodes(root):
+    """AST nodes in root's own body, excluding nested function/class bodies."""
+    stack = list(getattr(root, 'body', []))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node is not root:
+            continue
+        yield node
+        stack.extend(ast.iter_child_nodes(node))
+
+def _is_marker_call(node) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    f = node.func
+    if (isinstance(f, ast.Name) and f.id == 'log_process_kill') or \
+            (isinstance(f, ast.Attribute) and f.attr == 'log_process_kill'):
+        return True
+    # unparse covers f-string markers (logger.debug(f"[ProcessKill] ...")) as
+    # well as plain string constants.
+    return any('[ProcessKill]' in ast.unparse(a)
+               for a in list(node.args) + [kw.value for kw in node.keywords])
+
+def _enclosing_function(tree, lineno):
+    best = None
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and node.lineno <= lineno <= (node.end_lineno or node.lineno):
+            if best is None or node.lineno > best.lineno:
+                best = node
+    return best
+
+def _marker_before(tree, lineno) -> bool:
+    """A marker call strictly before lineno, in the same function body only."""
+    root = _enclosing_function(tree, lineno) or tree
+    return any(isinstance(n, ast.Call) and n.lineno < lineno and _is_marker_call(n)
+               for n in _own_body_nodes(root))
+
+def _marker_in_function(tree, lineno) -> bool:
+    """A marker call anywhere in the same function body (assembly sweep).
+
+    The choke-point helpers assemble argv before emitting the marker, which
+    still precedes the dispatch, so assembly only needs same-function
+    evidence, unlike a kill primitive which needs a preceding marker.
+    """
+    root = _enclosing_function(tree, lineno) or tree
+    return any(isinstance(n, ast.Call) and _is_marker_call(n)
+               for n in _own_body_nodes(root))
 
 
 def test_every_kill_site_has_marker_evidence():
@@ -468,45 +556,96 @@ def test_every_kill_site_has_marker_evidence():
     for path in sorted(glob.glob(str(_PKG_DIR / '**' / '*.py'), recursive=True)):
         rel = os.path.relpath(path, _PKG_DIR)
         src = Path(path).read_text(encoding='utf-8')
-        lines = src.splitlines()
         try:
             tree = ast.parse(src)
         except SyntaxError as e:
             raise AssertionError(f'PIN test cannot parse {rel}: {e}')
-        for lineno, kind in _classify_kill_sites(tree, lines):
-            if _allowlisted(rel, lineno):
+        for lineno, kind in _classify_kill_sites(tree, src.splitlines()):
+            if _allowlisted(rel, lineno) or _marker_before(tree, lineno):
                 continue
-            lo = max(0, lineno - 16)           # 15-line lookback window
-            window = '\n'.join(lines[lo:lineno])
-            if '[ProcessKill]' not in window and 'log_process_kill' not in window:
-                sites.setdefault(rel, []).append((lineno, kind))
+            sites.setdefault(rel, []).append((lineno, kind))
     if sites:
         detail = '; '.join(f'{f}:{[f"{l}:{k}" for l, k in v]}' for f, v in sorted(sites.items()))
-        pytest.fail(f'BUG_0687 PIN: unmarked kill sites — add log_process_kill before the kill '
-                    f'(or an allowlisted reason): {detail}')
+        pytest.fail('kill-site PIN: unmarked kill sites - add log_process_kill '
+                    f'before the kill (or an allowlisted reason): {detail}')
 
 
-# Text-sweep supplement: the AST classifier only sees taskkill argv built with a
-# literal list, so a parameterized helper (e.g. kobold's _taskkill(args)) hides
-# its call sites from the AST PIN. This sweep catches any line that *assembles*
-# a taskkill argv (`['taskkill'...)`) regardless of how it is later dispatched,
-# requiring marker evidence in a ±15-line window. Log-message strings that merely
-# mention taskkill are not argv assembly and are intentionally not matched.
-_TASKKILL_ARGV_RE = re.compile(r"\[\s*['\"]taskkill", re.IGNORECASE)
+def test_allowlist_entries_match_classified_sites():
+    """No dead allowlist entries: every (file, line) must be a real site."""
+    for (rel, lineno), reason in sorted(_KILL_ALLOWLIST.items()):
+        path = _PKG_DIR / rel.replace('/', os.sep)
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        assert any(l == lineno for l, _ in _classify_kill_sites(tree, [])), \
+            f'allowlist entry {rel}:{lineno} ({reason}) matches no classified kill site'
 
 
-def test_every_taskkill_argv_assembly_has_marker_evidence():
+# Assembly sweep supplement: the AST classifier only sees kill argv built with
+# a literal list dispatched to subprocess directly, so a parameterized helper
+# (e.g. kobold's _taskkill(args)) hides its call sites from the AST PIN. This
+# sweep catches any line that *assembles* a kill argv (`['taskkill'...`,
+# `['pkill'...`, or a Stop-Process string) regardless of how it is dispatched,
+# requiring a marker call before it in the same function body.
+_KILL_ARGV_RE = re.compile(r"\[\s*['\"](?:taskkill|pkill|killall)|Stop-Process", re.IGNORECASE)
+
+
+def test_every_kill_argv_assembly_has_marker_evidence():
     offenders = {}
     for path in sorted(glob.glob(str(_PKG_DIR / '**' / '*.py'), recursive=True)):
         rel = os.path.relpath(path, _PKG_DIR)
-        lines = Path(path).read_text(encoding='utf-8').splitlines()
-        for i, line in enumerate(lines):
-            if not _TASKKILL_ARGV_RE.search(line):
-                continue
-            window = '\n'.join(lines[max(0, i - 15):i + 16])  # ±15-line evidence window
-            if '[ProcessKill]' not in window and 'log_process_kill' not in window:
+        src = Path(path).read_text(encoding='utf-8')
+        try:
+            tree = ast.parse(src)
+        except SyntaxError as e:
+            raise AssertionError(f'PIN test cannot parse {rel}: {e}')
+        for i, line in enumerate(src.splitlines()):
+            if _KILL_ARGV_RE.search(line) and not _marker_in_function(tree, i + 1):
                 offenders.setdefault(rel, []).append((i + 1, line.strip()))
     if offenders:
         detail = '; '.join(f'{f}:{[f"{l} ({s})" for l, s in v]}' for f, v in sorted(offenders.items()))
-        pytest.fail(f'BUG_0687 PIN supplement: taskkill argv assembled without marker '
-                    f'evidence (±15 lines): {detail}')
+        pytest.fail('kill-site PIN supplement: kill argv assembled without a '
+                    f'marker call before it in the same function: {detail}')
+
+
+class TestKillClassifierSynthetic:
+    """Non-vacuity: each primitive class is flagged, probes are exempt."""
+
+    @staticmethod
+    def _sites(src):
+        return list(_classify_kill_sites(ast.parse(src), src.splitlines()))
+
+    def test_signal_zero_probe_exempt(self):
+        assert self._sites('import os\ndef f(pid):\n    os.kill(pid, 0)\n') == []
+        assert self._sites('import os\ndef f(pid):\n    os.killpg(pid, 0)\n') == []
+
+    def test_real_kill_still_flagged(self):
+        assert self._sites('import os\ndef f(pid):\n    os.kill(pid, 9)\n') == [(3, 'os.kill')]
+
+    def test_popen_import_alias_flagged(self):
+        src = "from subprocess import Popen\ndef f():\n    Popen(['taskkill', '/F'])\n"
+        assert self._sites(src) == [(3, 'subprocess.Popen')]
+        src = "from subprocess import Popen as PP\ndef f():\n    PP(['pkill', 'x'])\n"
+        assert self._sites(src) == [(3, 'subprocess.Popen')]
+
+    def test_module_alias_flagged(self):
+        src = "import subprocess as sp\ndef f():\n    sp.run(['pkill', '-9', 'x'])\n"
+        assert self._sites(src) == [(3, 'subprocess.run')]
+
+    def test_pkill_and_stop_process_flagged(self):
+        assert self._sites("import subprocess\ndef f():\n    subprocess.run(['pkill', '-9', 'x'])\n") == [(3, 'subprocess.run')]
+        src = "import subprocess\ndef f():\n    subprocess.run(['powershell', '-Command', 'Stop-Process -Id 1'])\n"
+        assert self._sites(src) == [(3, 'subprocess.run')]
+
+    def test_terminate_process_flagged(self):
+        src = 'def f(h):\n    kernel.TerminateProcess(h, 1)\n'
+        assert self._sites(src) == [(2, 'TerminateProcess')]
+
+    def test_kill_with_argument_flagged(self):
+        assert self._sites('def f(p):\n    p.kill(9)\n') == [(2, 'kill')]
+
+    def test_marker_in_nested_function_does_not_count(self):
+        src = ('def outer(p):\n    def inner():\n        log_process_kill("x", p)\n'
+               '    p.kill()\n')
+        tree = ast.parse(src)
+        assert not _marker_before(tree, 4)
+        src2 = 'def outer(p):\n    log_process_kill("x", p)\n    p.kill()\n'
+        assert _marker_before(ast.parse(src2), 3)

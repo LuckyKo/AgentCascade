@@ -31,12 +31,24 @@ if not exist logs mkdir logs
 
 echo [%date% %time%] [WATCHDOG] watchdog started (port %PORT%, cwd=%cd%) >> "%WLOG%"
 
+REM --- self/ancestor gate: PROTECTED = this watchdog's own PID (the parent
+REM     of the PowerShell probe below) plus its ancestor chain. A port owner
+REM     in this set is never killed: killing it would kill the watchdog
+REM     itself or a process above it. Best-effort: if the probe fails,
+REM     PROTECTED is empty and the marked single-PID kill below still runs. ---
+set "PROTECTED="
+for /f "tokens=*" %%a in ('powershell -NoProfile -Command "$p=(Get-CimInstance Win32_Process | Where-Object ProcessId -eq $PID).ParentProcessId; $ids=@(); while($p -and $p -gt 0 -and $ids.Count -lt 10){ $ids+=$p; $p=(Get-CimInstance Win32_Process | Where-Object ProcessId -eq $p).ParentProcessId }; $ids -join [char]32"') do set "PROTECTED=%%a"
+
 :loop
 REM --- single-owner guard: kill any stale listener on PORT (prevents the
 REM     crash-loop where a stray/manual instance already holds the port) ---
 for /f "tokens=5" %%p in ('netstat -ano ^| findstr "LISTENING" ^| findstr ":%PORT%"') do (
-    echo [%date% %time%] [ProcessKill] watchdog: taskkill /f pid=%%p ^(single PID, no /T^) >> "%WLOG%"
-    taskkill /f /pid %%p >nul 2>&1
+    echo " %PROTECTED% " | findstr /c:" %%p " >nul 2>&1 && (
+        echo [%date% %time%] [WATCHDOG] port-owner pid=%%p is watchdog/ancestor - skipping kill >> "%WLOG%"
+    ) || (
+        echo [%date% %time%] [ProcessKill] watchdog: taskkill /f pid=%%p ^(single PID, no /T^) >> "%WLOG%"
+        taskkill /f /pid %%p >nul 2>&1
+    )
 )
 timeout /t 1 /nobreak >nul
 
