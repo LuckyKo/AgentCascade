@@ -102,6 +102,17 @@ def _expand_paths(paths) -> tuple[list[Path], bool]:
     return files, bad
 
 
+def _payload_row(record, label, path, line_no, char_cap):
+    content = record.get('content')
+    return {
+        'role': 'assistant',
+        'shape': label,
+        'content': (content[:char_cap]
+                    if isinstance(content, str) else ''),
+        'source': f'{path.stem}#{line_no}',
+    }
+
+
 def scan_logs(paths, *, max_file_bytes=DEFAULT_MAX_FILE_BYTES,
               max_total_bytes=DEFAULT_MAX_TOTAL_BYTES,
               max_payload=DEFAULT_MAX_PAYLOAD, char_cap=DEFAULT_CHAR_CAP,
@@ -130,6 +141,19 @@ def scan_logs(paths, *, max_file_bytes=DEFAULT_MAX_FILE_BYTES,
         raise ValueError(f'unknown shape: {shape!r}')
 
     files, _bad = _expand_paths(paths)
+    return _scan_files(
+        files,
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_total_bytes,
+        max_payload=max_payload,
+        char_cap=char_cap,
+        shape=shape,
+    )
+
+
+def _scan_files(files, *, max_file_bytes, max_total_bytes, max_payload,
+                char_cap, shape):
+    """Scan already-expanded ``files``; see :func:`scan_logs` for semantics."""
     counts = {name: 0 for name in SHAPES}
     payload: list[dict] = []
     bytes_scanned = 0
@@ -180,14 +204,7 @@ def scan_logs(paths, *, max_file_bytes=DEFAULT_MAX_FILE_BYTES,
                 if len(payload) >= max_payload:
                     payload_truncated = True
                     continue
-                content = record.get('content')
-                payload.append({
-                    'role': 'assistant',
-                    'shape': label,
-                    'content': (content[:char_cap]
-                                if isinstance(content, str) else ''),
-                    'source': f'{path.stem}#{line_no}',
-                })
+                payload.append(_payload_row(record, label, path, line_no, char_cap))
     return {
         'counts': counts,
         'payload': payload,
@@ -247,24 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv=None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    files, bad = _expand_paths(args.paths)
-    if bad or not files:
-        parser.error('at least one existing file or directory is required')
-    result = scan_logs(
-        args.paths,
-        max_file_bytes=int(args.max_file_mb * 1024 * 1024),
-        max_total_bytes=int(args.max_total_mb * 1024 * 1024),
-        max_payload=args.max_payload,
-        char_cap=args.char_cap,
-        shape=args.shape,
-    )
-    if args.payload:
-        with open(args.payload, 'w', encoding='utf-8') as handle:
-            for row in result['payload']:
-                handle.write(json.dumps(row, ensure_ascii=False) + '\n')
+def _print_summary(result) -> None:
     for name in SHAPES:
         print(f'{name}: {result['counts'][name]}')
     print(f'files_scanned: {result['files_scanned']}')
@@ -275,6 +275,27 @@ def main(argv=None) -> int:
     print(f'truncated: {str(result['truncated']).lower()}')
     print(f'payload_rows: {len(result['payload'])}')
     print(f'payload_truncated: {str(result['payload_truncated']).lower()}')
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    files, bad = _expand_paths(args.paths)
+    if bad or not files:
+        parser.error('at least one existing file or directory is required')
+    result = _scan_files(
+        files,
+        max_file_bytes=int(args.max_file_mb * 1024 * 1024),
+        max_total_bytes=int(args.max_total_mb * 1024 * 1024),
+        max_payload=args.max_payload,
+        char_cap=args.char_cap,
+        shape=args.shape,
+    )
+    if args.payload:
+        with open(args.payload, 'w', encoding='utf-8') as handle:
+            for row in result['payload']:
+                handle.write(json.dumps(row, ensure_ascii=False) + '\n')
+    _print_summary(result)
     return 0
 
 
