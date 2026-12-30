@@ -1466,6 +1466,13 @@ JUDGE_GUARD_LOOP_ENABLED: bool = os.getenv('AGENT_CASCADE_JUDGE_GUARD_LOOP_ENABL
 JUDGE_GUARD_INTERVAL_SECS: int = int(os.getenv('AGENT_CASCADE_JUDGE_GUARD_INTERVAL_SECS',
                                                86400))  # Seconds between judge_guard passes
 
+# ── A/B shadow-eval ──
+# Master toggle for active A/B shadow-eval (ab_shadow_eval.run_shadow_eval).
+# When off, run_shadow_eval returns the DISABLED sentinel with no executor
+# calls. Default OFF = byte-identical behavior to before the feature.
+AB_SHADOW_EVAL_ENABLED: bool = os.getenv('AGENT_CASCADE_AB_SHADOW_EVAL_ENABLED',
+                                         '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
 # Settings for LM Studio
 LM_STUDIO_KEEPALIVE_SECONDS: float = float(os.getenv('AGENT_CASCADE_LM_STUDIO_KEEPALIVE',
                                                      3.0))  # Keepalive expiry in seconds
