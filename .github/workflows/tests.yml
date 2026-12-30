@@ -18,6 +18,8 @@ on:
   schedule:
     # Nightly safety net: full single-runner suite + fresh durations file.
     - cron: '0 3 * * *'
+    # Random-order pollution lane (report-only): bounded subset, shuffled.
+    - cron: '0 4 * * *'
 
 permissions:
   contents: read
@@ -79,7 +81,7 @@ jobs:
     # file the shard jobs read from checkout (artifact download is
     # current-run only in download-artifact@v4, so committing is the
     # only cross-run path).
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' && github.event.schedule == '0 3 * * *'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -262,3 +264,89 @@ jobs:
           # documented invocation (test module docstring).
           # -s: capture the test's live [fullstack] print output in CI logs for flake debugging.
           python -m pytest tests/test_streaming_fullstack_e2e.py -s -v --timeout=540 -o addopts="" -p no:cacheprovider
+
+  tests-nightly-pollution:
+    # Report-only random-order lane: a bounded, state-heavy subset under a
+    # seeded shuffle. Never gates merge (continue-on-error, not a required
+    # check); results are uploaded as artifacts for scripts/pollution_report.py.
+    # Runs serially: shuffling is meaningless under xdist workers.
+    if: github.event_name == 'schedule' && github.event.schedule == '0 4 * * *'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Collect bounded subset count
+        run: |
+          python -m pytest tests/test_agent_pool.py tests/test_async_registry_resize.py \
+            tests/test_async_result_handling.py tests/test_atomic_json.py \
+            tests/test_shard_balance.py tests/test_pollution_fixture.py \
+            --collect-only -q -o addopts="" -p no:cacheprovider | tail -5
+
+      - name: Run subset in seeded random order
+        env:
+          AGENT_WORKSPACE: ${{ github.workspace }}/.ci_workspace
+        run: |
+          mkdir -p "$AGENT_WORKSPACE"
+          SEED=$(( $(date -u +%Y%m%d) % 100000 ))
+          echo "random-order seed: $SEED" >> "$GITHUB_STEP_SUMMARY"
+          echo "SEED=$SEED" >> "$GITHUB_ENV"
+          # -o addopts replaces the pinned -n auto: serial single-process
+          # shuffle, with --timeout and the full pytest.ini marker filter.
+          python -m pytest tests/test_agent_pool.py tests/test_async_registry_resize.py \
+            tests/test_async_result_handling.py tests/test_atomic_json.py \
+            tests/test_shard_balance.py tests/test_pollution_fixture.py \
+            -o addopts="-n 0 --timeout=60" \
+            -m "not live_api and not skip_if_no_local and not extra_examples and not extra_tools and not extra_vl and not stress and not fullstack_e2e and not serial" \
+            --random-order --random-order-bucket=global --random-order-seed="$SEED" \
+            --junitxml=pollution-results.xml -p no:cacheprovider || true
+
+      # Bounded rerun budget: immediate-predecessor pairing only, so a
+      # polluter >=2 positions earlier is not detected by this lane.
+      - name: Re-run failures alone and paired with predecessor
+        if: always()
+        env:
+          AGENT_WORKSPACE: ${{ github.workspace }}/.ci_workspace
+        run: |
+          python - <<'PY'
+          import json, subprocess, sys
+          sys.path.insert(0, "scripts")
+          from pollution_report import parse_junit
+          results, order = parse_junit("pollution-results.xml")
+          alone, paired = {}, {}
+          for i, victim in enumerate(order):
+              if results.get(victim) != "failed":
+                  continue
+              def run(*ids):
+                  return subprocess.run([sys.executable, "-m", "pytest", *ids,
+                      "-o", "addopts=-n 0 --timeout=60", "-q", "-p", "no:cacheprovider"],
+                      capture_output=True, text=True).returncode == 0
+              alone[victim] = "passed" if run(victim) else "failed"
+              if i:
+                  paired[f"{order[i-1]}|{victim}"] = "passed" if run(order[i-1], victim) else "failed"
+          json.dump({"alone": alone, "paired": paired}, open("reruns.json", "w"), indent=2)
+          PY
+
+      - name: Summarize pollution
+        if: always()
+        run: python scripts/pollution_report.py --results pollution-results.xml --reruns reruns.json --seed "$SEED" --output pollution-report.json || true
+
+      - name: Upload pollution artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pollution-lane-${{ github.run_number }}
+          path: |
+            pollution-results.xml
+            pollution-report.json
+            reruns.json
+          if-no-files-found: warn

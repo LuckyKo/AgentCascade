@@ -38,6 +38,7 @@ psutil                     # RAM/CPU read for BUG_0418 auto -n (also system_info
 py7zr                      # 7z add/extract for log + L2-spine archive (optional at runtime; sweep no-ops when absent)
 pydantic>=2.3.0            # Data validation for agent configs
 pytest-asyncio             # provides @pytest.mark.asyncio (used across tests/)
+pytest-random-order>=1.2.0,<2  # seeded random-order nightly pollution lane (report-only)
 pytest-split>=0.9,<1       # duration-balanced CI sharding: --splits K --group N
 pytest-timeout             # provides --timeout=60
 
