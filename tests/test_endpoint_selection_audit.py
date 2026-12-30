@@ -249,6 +249,36 @@ class TestChainBuilderInvariants:
         assert len(chain) == 1
         assert chain[0]['api_base'] == 'http://default-api'
 
+    def test_pool_size_empty_default_counts_all_rotating_endpoints(self, router):
+        _add_ep(router, 'a', 'http://a-api', model='model-a')
+        _add_ep(router, 'b', 'http://b-api', model='model-b')
+        router.set_agent_priorities('coder', ['ep_a', 'ep_b'])
+        router.default_llm_cfg = {}
+
+        chain = router.get_endpoint_chain('coder')
+        assert len(chain) == 2
+        assert router.get_endpoint_pool_size('inst1', 'coder') == 2
+
+    def test_pool_size_duplicate_default_counts_all_rotating_endpoints(self, router):
+        # One rotating endpoint duplicates the fixture's global default
+        # (default-api / default-model), so Tier 4 is deduped out of the chain.
+        _add_ep(router, 'a', 'http://default-api', model='default-model')
+        _add_ep(router, 'b', 'http://b-api', model='model-b')
+        router.set_agent_priorities('coder', ['ep_a', 'ep_b'])
+
+        chain = router.get_endpoint_chain('coder')
+        assert len(chain) == 2
+        assert router.get_endpoint_pool_size('inst1', 'coder') == 2
+
+    def test_pool_size_tier4_appended_excludes_default(self, router):
+        _add_ep(router, 'a', 'http://a-api', model='model-a')
+        _add_ep(router, 'b', 'http://b-api', model='model-b')
+        router.set_agent_priorities('coder', ['ep_a', 'ep_b'])
+
+        chain = router.get_endpoint_chain('coder')
+        assert len(chain) == 3
+        assert router.get_endpoint_pool_size('inst1', 'coder') == len(chain) - 1
+
     def test_single_tier_cursor_does_not_promote_default(self, router):
         _add_ep(router, 'a', 'http://a-api', model='model-a')
         router.set_agent_priorities('coder', ['ep_a'])

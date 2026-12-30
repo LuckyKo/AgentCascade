@@ -1958,9 +1958,11 @@ class APIRouter:
     def get_endpoint_pool_size(self, instance_name: str, agent_type: str = 'Compressor') -> int:
         """Number of DISTINCT rotating endpoints available to an instance's class.
 
-        The rotating pool is the endpoint chain minus the always-last general default
-        (Tier 4), floored at 1 (an agent with only the default still has one endpoint to
-        use). Callers such as the compressor retry loop use this to know how many endpoints
+        The rotating pool is the endpoint chain minus the Tier-4 general default,
+        when the chain's last entry actually is that default (it is appended only
+        when configured and not already represented in the chain), floored at 1
+        (an agent with only the default still has one endpoint to use). Callers
+        such as the compressor retry loop use this to know how many endpoints
         they may cycle through before the pool is exhausted — the compressor retries the
         SAME endpoint N times per round and only advances once a round is spent, so it needs
         the pool size up front to decide when to stop advancing.
@@ -1978,7 +1980,7 @@ class APIRouter:
             logger.debug(f"[APIRouter] get_endpoint_pool_size for '{instance_name}': "
                          f"could not build chain for '{agent_type}' ({exc}); defaulting to 1.")
             return 1
-        return max(1, len(chain) - 1)
+        return max(1, len(chain) - 1 if chain and self._matches_global_default(chain[-1]) else len(chain))
 
     @staticmethod
     def _is_context_exceeded_error(error: Exception) -> bool:
