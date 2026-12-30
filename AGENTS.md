@@ -84,6 +84,13 @@ actionable — it is read by agents with limited context.
   way: the agent re-reads the source for the elided middle.)
 
 ## Test discipline
+- **Before writing any test (unit, integration, E2E, or regression), read the
+  `testing-best-practices` skill first** — `agents/global/skills/testing-best-practices/SKILL.md`
+  (external agents without the skill loader: read the file directly). It is
+  mandatory, not a suggestion: tests are black-box (input → output, correct
+  rejection for wrong input), never mirror internal behavior or pin exact
+  serialization, and regression tests must fail on the broken code first.
+  A test that needs fixing every time the code changes is wrong, not the code.
 - Coder: run scoped tests for the files touched.
 - Orchestrator: run the full suite at milestones (not a re-run of the coder's scoped
   files).
