@@ -17,7 +17,7 @@ from typing import List, Set
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.24.1'
+DNA_VERSION: str = '1.24.2'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -683,7 +683,7 @@ AUTO_SKILL_REFLECTION_PROMPT = (
     '`redundant`/`stale` skills only — do NOT retire them; a low rating is enough to get them '
     'pruned.\n'
     'Do NOT skip redundant or unused loaded skills — recording them is how low-value skills are '
-    'pruned and noise is reduced. Avoid generosity bias (do not default to 7-9 for passive reads).\n\n'
+    'pruned and noise is reduced. Avoid generosity bias (do not default to 7-9 for passive reads).\n'
     '### 2. Update skills\n'
     'If you notice that any used skills could be improved with the additional experience you gained, '
     'that they could use tighter or clearer prose, or if they provide contradictory or erroneous instructions, '
@@ -701,7 +701,8 @@ AUTO_SKILL_REFLECTION_PROMPT = (
     'lesson: (a) what went wrong, (b) root cause, (c) what to do differently next time. '
     'Save it to the project `.agent_lessons/` vault using the `project-memory-writing` frontmatter '
     '(name, description, tags). One file per distinct lesson; skip if nothing genuinely new emerged.\n'
-    '### 5. If you noticed any bugs/issues/unnecessary friction with the AgentCascade tooling/helper systems, log them using the established bug tracking methods.\n\n'
+    '### 5. If you noticed any bugs/issues/pointless redundancies/confusing schema or feedback/unnecessary friction with the AgentCascade tooling/helper systems, '
+    'log them using the established bug tracking methods.\n'
     '### 6. Wishes (not bugs)\n'
     'If you reinvented something AC should have provided in advance — a helper, a '
     'convention, a tool, a skill — drop a short note in `.bug_tracker/nicetohave/` '

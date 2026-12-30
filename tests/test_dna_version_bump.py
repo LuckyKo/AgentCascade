@@ -188,6 +188,10 @@ _KNOWN_DNA_PAIRS = {
     # clarified (blocks until exit; raise timeout for long work). TOOL_METADATA
     # is hash-invisible, so PROMPT_HASH is UNCHANGED from 1.24.0.
     ('1.24.1', 'c0ca9f53409ffb5f'): 'shell_cmd sync wording: blocks until exit (hash-invisible dict; hash unchanged)',
+    # 1.24.2 (PATCH): AUTO_SKILL_REFLECTION_PROMPT wording only — skill-reflection
+    # section 5 now names pointless redundancies / confusing schema or feedback as
+    # loggable friction; blank-line tidy. Hash changes (uppercase constant).
+    ('1.24.2', '847de31c84e3615a'): 'skill-reflection section 5 wording: redundancies/schema/feedback friction',
 }
 
 

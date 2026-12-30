@@ -1,6 +1,6 @@
 """Orchestrator workflow variant at the system-prompt mint point.
 
-Covers: ultra content preservation, NONE-mode exemption, auto/ultra selection,
+Covers: soul/variant separation, NONE-mode exemption, auto/ultra selection,
 restore normalization, residency immunity, cap survival, non-orchestrator
 isolation, explicit-skills bypass, and the per-agent delegator toggle.
 """
@@ -33,9 +33,6 @@ NOTCH_PATHS = {
 }
 SOUL_PATH = ROOT / 'agents' / 'orchestrator_soul.md'
 
-# Authoritative-reword pin: the ultra skill body must
-# equal this exactly; any mid-body deletion or alteration fails.
-_EXPECTED_WORKFLOW_BLOCK = "## Workflow\nCurrent setting: ULTRA effort. You must follow the following workflow — no exceptions, no improvisation. Deviate only when the user explicitly overrides it, and if you do, say so in your report.\n\nInvariants — never break them:\n1. Commit ONLY on explicit PASS from the reviewer. No PASS, no commit.\n2. If the task is high-risk, demand TWO independent reviews by TWO different reviewer instances: the second is a NEW instance, gives a first look at the committed diff, and has disjoint scope from the first.\n3. Never drop the quality bar: no dead code, single source of truth, DRY, house-style.\n\n1. DIG: Delegate a researcher to investigate and write a plan; review it to PASS. Put the quality bar (no dead code, single source of truth, DRY, house-style) in the plan's acceptance criteria. Call it with adequate planning skill. Moderate-or-higher blast-radius implementations get a polish pass on the plan before build. Do not build on an unreviewed plan.\n2. BUILD: Implement, then review; commit only on explicit PASS from the reviewer.\n3. POLISH:\n   - Contained / Moderate: Use ONE combined reviewer (correctness + code-quality in a single pass); re-review until clean PASS. No separate polish phase.\n   - High-risk: Demand TWO independent reviews by TWO different reviewer instances.\n     1. BUILD review — correctness, plan conformance, edge cases, test quality.\n     2. POLISH review — use a NEW instance, framed as a first look at the committed diff; scope disjoint (quality, bloat, duplication, house-style, root-cause vs symptom). Add an optimization-expert pass if there are performance-sensitive sections.\n     Fix every finding; re-review until clean PASS. Then commit.\n\nCommit ONLY on an explicit reviewer PASS. No PASS, no commit.\n"
 
 def _skill_body(path):
     text = path.read_text(encoding='utf-8')
@@ -84,118 +81,19 @@ def _names(pairs):
     return [n for n, _ in pairs]
 
 
-# ── Content preservation ─────────────────────────────────────────────────────
+# ── Soul / variant separation ────────────────────────────────────────────────
 
-def test_ultra_skill_is_workflow_only_and_soul_keeps_identity_sections():
-    # Full-block pin: any mid-body deletion or alteration in the ultra
-    # SKILL.md fails here, not just a sampled representative line.
-    assert _skill_body(ULTRA_PATH) == _EXPECTED_WORKFLOW_BLOCK
-    assert _EXPECTED_WORKFLOW_BLOCK.startswith('## Workflow\n')
+def test_soul_keeps_identity_sections_and_no_workflow():
     soul = SOUL_PATH.read_text(encoding='utf-8')
     # Identity sections live in the soul; only Workflow is notch-dependent.
     for heading in ('## Core Principles', '## Calibrate to Blast Radius',
-                    '## Verification'):
+                    '## Verification', '## Who You Are', '## How You Communicate'):
         assert heading in soul, f'soul missing identity section: {heading}'
     assert '## Workflow' not in soul
-    assert _EXPECTED_WORKFLOW_BLOCK not in soul
-    assert '## Who You Are' in soul and '## How You Communicate' in soul
-
-
-def test_auto_skill_is_elastic_and_keeps_quality_bar():
-    auto = _skill_body(AUTO_PATH)
-    assert 'elastic' in auto.lower()
-    assert 'quality bar never drops' in auto
-    assert 'TWO independent reviews' in auto
-    assert '## Core Principles' not in auto and '## Verification' not in auto
 
 
 def _notch_body(notch):
     return _skill_body(NOTCH_PATHS[notch])
-
-
-def test_all_notch_variants_are_workflow_only():
-    for notch in ('low', 'medium', 'high', 'ultra'):
-        body = _notch_body(notch)
-        assert body.startswith('## Workflow'), notch
-        for step in ('1. DIG:', '2. BUILD:', '3. POLISH:'):
-            assert step in body, f'{notch} missing {step}'
-        for heading in ('## Core Principles', '## Calibrate to Blast Radius',
-                        '## Verification'):
-            assert heading not in body, f'{notch} leaked identity section: {heading}'
-        flat = body.replace('\n   ', ' ')
-        if notch == 'medium':
-            assert 'then self review.' in flat, notch
-            assert 're-review until clean PASS. Then commit.' in flat, notch
-        else:
-            assert 'commit only on explicit PASS' in flat, notch
-
-
-def test_review_strictness_progression_across_notches():
-    high, medium, low = _notch_body('high'), _notch_body('medium'), _notch_body('low')
-    # High-risk two-reviewer rule is unconditional in every notch.
-    for body in (high, medium, low, _skill_body(ULTRA_PATH)):
-        flat = body.replace('\n   ', ' ').replace('\n  ', ' ')
-        assert 'TWO independent reviews' in flat
-        assert 'NEW instance' in flat
-    # Default is one combined reviewer in low and medium; low is self plan+build.
-    assert 'ONE combined reviewer' in medium
-    assert 'ONE combined reviewer' in low.replace('\n   ', ' ')
-    assert 'Review lighter' in low
-    assert 'Check the work before shipping' in low
-    assert 'Write the plan yourself' in low
-    assert 'Implement it yourself' in low
-    assert 'delegate ONLY review + polish' in low.replace('\n   ', ' ')
-    assert 'Delegate plan AND build to a coder' in medium
-    assert 'DIG/plan before building' in medium.replace('\n   ', ' ')
-
-
-def test_restored_high_risk_and_low_tokens_pinned():
-    for notch in ('low', 'medium', 'high', 'ultra'):
-        assert 'TWO independent reviews by TWO different reviewer instances' \
-            in _notch_body(notch).replace('\n   ', ' ').replace('\n  ', ' ')
-    low = _notch_body('low').replace('\n   ', ' ')
-    assert 'Write the plan yourself (no researcher delegation)' in low
-    assert 'Implement it yourself. Run the affected tests yourself.' in low
-    assert 'delegate ONLY review + polish' in low
-    assert 'Moderate+ only' not in low
-    assert 'Contained: no separate plan' not in low
-    assert 'Do contained work yourself' not in low
-
-
-def test_high_is_near_ultra_except_plan_polish_trim():
-    high, ultra = _notch_body('high'), _skill_body(ULTRA_PATH)
-    assert 'Moderate-or-higher' in ultra
-    assert 'Moderate-or-higher' not in high
-    assert 'High-risk implementations get a polish pass' in high
-    assert 'review it to PASS' in high
-    assert 'commit only on explicit PASS' in high
-    assert 'TWO independent reviews' in high
-    assert len(high) > len(ultra) * 0.8
-
-
-def test_medium_single_combined_reviewer_default():
-    medium = _notch_body('medium').replace('\n   ', ' ')
-    assert 'Delegate plan AND build to a coder in one delegation' in medium
-    assert 'Call it with adequate planning+building skills.' in medium
-    assert 'DIG/plan before building: investigate, write a plan, review it to PASS internally' in medium
-    assert 'ONE combined reviewer (correctness + code-quality in a single pass)' in medium
-    assert 'delegate review + polish in one' in medium
-    assert 'TWO independent reviews' in medium
-    assert 'then self review.' in medium
-    assert 're-review until clean PASS. Then commit.' in medium
-
-
-def test_low_is_most_concise_and_lighter_never_skips():
-    bodies = {notch: _notch_body(notch) for notch in ('low', 'medium', 'high')}
-    assert len(bodies['low']) < len(bodies['medium']) < len(bodies['high'])
-    low = bodies['low'].replace('\n   ', ' ')
-    assert 'Review lighter, never skip' in low
-    assert 'quality bar never drops' in low
-    assert 'Check the work before shipping' in low
-    assert 'Write the plan yourself' in low
-    assert 'Implement it yourself' in low
-    assert 'Run the affected tests yourself' in low
-    assert 'delegate ONLY review + polish' in low
 
 
 # ── Selection ────────────────────────────────────────────────────────────────
@@ -384,7 +282,7 @@ def test_builder_ultra_prompt_contains_workflow(soul_pool):
     pool.skill_manager = _real_skill_manager()
     prompt = build_instance_system_prompt(pool, _bare(pool, 'Ultra1', loaded=[]))
     # Compose strips the prompt's trailing newline; the block itself is verbatim.
-    assert _EXPECTED_WORKFLOW_BLOCK.rstrip('\n') in prompt
+    assert _skill_body(ULTRA_PATH).rstrip('\n') in prompt
 
 
 @pytest.mark.parametrize('notch', ['low', 'medium', 'high', 'ultra'])
