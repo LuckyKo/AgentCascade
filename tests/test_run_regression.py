@@ -1,6 +1,7 @@
 """Unit tests for scripts/run_regression.py (mocked git and subprocess)."""
 
 import importlib.util
+import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -255,6 +256,12 @@ def _resume_main(tmp_path, monkeypatch, argv, prev_text, capsys):
 
     def fake_popen(command, **kwargs):
         captured['command'] = command
+        captured['env'] = kwargs.get('env')
+        deselect_path = captured['env'].get('RUN_REGRESSION_DESELECT_FILE') if captured['env'] else None
+        captured['deselect_path'] = deselect_path
+        captured['deselect_contents'] = (
+            Path(deselect_path).read_text(encoding='utf-8') if deselect_path else None
+        )
         return _FakeProc(['1 passed\n'], 0)
 
     monkeypatch.setattr(rr.subprocess, 'Popen', fake_popen)
@@ -273,10 +280,17 @@ def test_main_resume_deselects_green_and_enforces_verbose(tmp_path, monkeypatch)
     assert code == 0
     assert captured['command'] == [
         rr.sys.executable, '-m', 'pytest', 'tests/foo.py', '-v',
-        '--deselect', 'tests/foo.py::test_a',
+        '-p', 'regression_deselect_plugin',
     ]
+    assert '--deselect' not in captured['command']
+    assert captured['deselect_contents'] == 'tests/foo.py::test_a\n'
+    assert captured['env']['PYTHONPATH'].split(os.pathsep)[0] == str(
+        Path(__file__).resolve().parents[1] / 'scripts')
     logs = sorted(p for p in log_dir.glob('*.log') if p != previous)
     assert len(logs) == 1
+    assert Path(captured['deselect_path']).name == f"{logs[0].stem}.deselect.txt"
+    assert not Path(captured['deselect_path']).exists()
+    assert list(log_dir.glob('*.deselect.txt')) == []
     text = logs[0].read_text(encoding='utf-8')
     assert f'resumed_from: {previous}' in text
     assert 'resumed_deselected: 1' in text
@@ -288,6 +302,12 @@ def test_main_resume_explicit_path_appends_v(tmp_path, monkeypatch):
 
     def fake_popen(command, **kwargs):
         captured['command'] = command
+        captured['env'] = kwargs.get('env')
+        deselect_path = captured['env'].get('RUN_REGRESSION_DESELECT_FILE') if captured['env'] else None
+        captured['deselect_path'] = deselect_path
+        captured['deselect_contents'] = (
+            Path(deselect_path).read_text(encoding='utf-8') if deselect_path else None
+        )
         return _FakeProc(['0 passed\n'], 5)
 
     monkeypatch.setattr(rr.subprocess, 'Popen', fake_popen)
@@ -297,8 +317,13 @@ def test_main_resume_explicit_path_appends_v(tmp_path, monkeypatch):
     assert code == 5
     assert captured['command'] == [
         rr.sys.executable, '-m', 'pytest', 'tests/foo.py', '-v',
-        '--deselect', 'tests/foo.py::test_a',
+        '-p', 'regression_deselect_plugin',
     ]
+    assert captured['deselect_contents'] == 'tests/foo.py::test_a\n'
+    logs = list((tmp_path / 'r').glob('*.log'))
+    assert len(logs) == 1
+    assert Path(captured['deselect_path']).name == f"{logs[0].stem}.deselect.txt"
+    assert not Path(captured['deselect_path']).exists()
 
 
 def test_main_resume_no_log_returns_2(tmp_path, monkeypatch):

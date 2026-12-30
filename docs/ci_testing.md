@@ -253,7 +253,13 @@ log with no completed-green entries (for example a `-q` log) is an
 error (exit 2, no pytest run). The resumed run is forced to `-v` (a
 `-q` is replaced, `-v` appended if absent) so a further resume can
 parse it, and its header records `resumed_from` / `resumed_deselected`.
-If every test already completed green, pytest collects nothing and
+Completed-green node IDs are written, one per line, to a
+`<log-stem>.deselect.txt` file beside the new log and dropped by the
+`regression_deselect_plugin` pytest plugin (`-p
+regression_deselect_plugin`, fed via the
+`RUN_REGRESSION_DESELECT_FILE` environment variable); the file is
+deleted after the run, so the command line stays short at full-suite
+scale. If every test already completed green, pytest collects nothing and
 exits 5 — that is the expected "nothing left" outcome:
 
 ```bash

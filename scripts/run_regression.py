@@ -16,7 +16,11 @@ previous log (the newest wrapper-pattern log in the log dir by default,
 or ``--resume=PATH``) for per-test ``-v`` result lines and re-runs only
 the tests not yet completed-green (PASSED / SKIPPED / XFAIL / XPASS);
 FAILED / ERROR tests re-run. The resumed run is forced to ``-v`` so a
-further resume can parse it. A previous log with no per-test lines (for
+further resume can parse it. Completed-green node IDs are written, one
+per line, to a ``<log-stem>.deselect.txt`` file beside the new log and
+dropped by the ``regression_deselect_plugin`` pytest plugin (fed via
+the ``RUN_REGRESSION_DESELECT_FILE`` environment variable); the file is
+deleted after the run. A previous log with no per-test lines (for
 example a ``-q`` run) is a resume error (exit 2).
 
 ``--auto`` runs two passes and is mutually exclusive with ``--resume``:
@@ -39,6 +43,7 @@ the wrapper's own naming pattern are pruned to the newest ``--keep``
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -303,7 +308,7 @@ def parse_args(argv: list[str]) -> tuple[int, list[str], bool, str | None, bool]
     return keep, pytest_args, False, resume_path, auto
 
 
-def _tee_run(command: list[str], log_handle) -> int:
+def _tee_run(command: list[str], log_handle, env=None) -> int:
     """Run ``command`` streaming stdout+stderr to console and log, flush per line."""
     proc = subprocess.Popen(
         command,
@@ -311,6 +316,7 @@ def _tee_run(command: list[str], log_handle) -> int:
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        env=env,
     )
     assert proc.stdout is not None
     for line in proc.stdout:
@@ -344,6 +350,7 @@ def main(
 
     resumed_from: Path | None = None
     resumed_deselected: int | None = None
+    resume_deselected: set[str] | None = None
     if resume_path is not None:
         if resume_path == '':
             previous = _newest_log(logs_dir)
@@ -370,8 +377,7 @@ def main(
             )
             return 2
         pytest_args = _ensure_verbose(pytest_args)
-        for node_id in sorted(completed):
-            pytest_args.extend(['--deselect', node_id])
+        resume_deselected = completed
         resumed_deselected = len(completed)
 
     if auto:
@@ -384,7 +390,7 @@ def main(
         [sys.executable, '-m', 'pytest', *pytest_args],
         info=info, repo_root=root, logs_dir=logs_dir, keep=keep,
         resumed_from=resumed_from, resumed_deselected=resumed_deselected,
-        auto=auto,
+        auto=auto, deselect_nodeids=resume_deselected,
     )
     if not auto or exit_code == 0:
         return exit_code
@@ -416,31 +422,60 @@ def _run_pass(command: list[str], *, info: dict[str, str], repo_root: Path,
               logs_dir: Path, keep: int, resumed_from: Path | None = None,
               resumed_deselected: int | None = None, auto: bool = False,
               auto_retest_of: Path | None = None,
-              retest_nodeids: int | None = None) -> tuple[int, Path]:
-    """Run one pytest pass, tee to a fresh SHA-stamped log, prune, return (exit, log)."""
+              retest_nodeids: int | None = None,
+              deselect_nodeids: set[str] | None = None) -> tuple[int, Path]:
+    """Run one pytest pass, tee to a fresh SHA-stamped log, prune, return (exit, log).
+
+    With ``deselect_nodeids``, the sorted node IDs are written to a
+    ``<log-stem>.deselect.txt`` file beside the new log and passed to
+    pytest via the ``regression_deselect_plugin`` plugin and the
+    ``RUN_REGRESSION_DESELECT_FILE`` environment variable, instead of
+    one ``--deselect`` per node ID. The deselect file is always deleted
+    after the run.
+    """
     logs_dir.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc)
     log_path = unique_log_path(logs_dir, now, info['short_sha'])
+    deselect_path: Path | None = None
+    env: dict[str, str] | None = None
+    effective_command = list(command)
+    if deselect_nodeids is not None:
+        deselect_path = log_path.with_name(f"{log_path.stem}.deselect.txt")
+        effective_command = [*effective_command, '-p', 'regression_deselect_plugin']
+        scripts_dir = str(Path(__file__).resolve().parent)
+        env = dict(os.environ)
+        env['RUN_REGRESSION_DESELECT_FILE'] = str(deselect_path)
+        existing = env.get('PYTHONPATH')
+        env['PYTHONPATH'] = f"{scripts_dir}{os.pathsep}{existing}" if existing else scripts_dir
     started = time.monotonic()
-    with log_path.open('w', encoding='utf-8') as log_handle:
-        log_handle.write(build_header(now=now, info=info, command=command,
-                                      repo_root=repo_root, log_path=log_path,
-                                      resumed_from=resumed_from,
-                                      resumed_deselected=resumed_deselected,
-                                      auto=auto, auto_retest_of=auto_retest_of,
-                                      retest_nodeids=retest_nodeids))
-        log_handle.flush()
-        try:
-            exit_code = _tee_run(command, log_handle)
-        except OSError as exc:
-            print(f"run_regression: failed to start pytest: {exc}", file=sys.stderr)
-            exit_code = 1
-        elapsed = time.monotonic() - started
-        log_handle.write(
-            f"--- pytest output end ---\nexit_code: {exit_code}\n"
-            f"wall_clock_seconds: {elapsed:.2f}\n"
-        )
-    prune_logs(logs_dir, keep)
+    try:
+        if deselect_path is not None and deselect_nodeids is not None:
+            deselect_path.write_text(
+                ''.join(f"{node_id}\n" for node_id in sorted(deselect_nodeids)),
+                encoding='utf-8',
+            )
+        with log_path.open('w', encoding='utf-8') as log_handle:
+            log_handle.write(build_header(now=now, info=info, command=effective_command,
+                                          repo_root=repo_root, log_path=log_path,
+                                          resumed_from=resumed_from,
+                                          resumed_deselected=resumed_deselected,
+                                          auto=auto, auto_retest_of=auto_retest_of,
+                                          retest_nodeids=retest_nodeids))
+            log_handle.flush()
+            try:
+                exit_code = _tee_run(effective_command, log_handle, env=env)
+            except OSError as exc:
+                print(f"run_regression: failed to start pytest: {exc}", file=sys.stderr)
+                exit_code = 1
+            elapsed = time.monotonic() - started
+            log_handle.write(
+                f"--- pytest output end ---\nexit_code: {exit_code}\n"
+                f"wall_clock_seconds: {elapsed:.2f}\n"
+            )
+        prune_logs(logs_dir, keep)
+    finally:
+        if deselect_path is not None:
+            deselect_path.unlink(missing_ok=True)
     return exit_code, log_path
 
 
