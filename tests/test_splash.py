@@ -58,7 +58,7 @@ def _capture(monkeypatch, tty=True, cols=120, env=None):
     monkeypatch.setattr(
         splash_module.shutil,
         'get_terminal_size',
-        lambda d=(80, 24): _Size(cols),
+        lambda *args, **kwargs: _Size(cols),
     )
     if env is not None:
         monkeypatch.setenv('AGENT_CASCADE_NO_BANNER', env)
@@ -100,7 +100,7 @@ class TestExplicitVersion:
         fake = _FakeStream(True)
         monkeypatch.setattr(splash_module, '_terminal_stream', lambda: fake)
         monkeypatch.setattr(splash_module.sys, 'stdout', fake, raising=False)
-        monkeypatch.setattr(splash_module.shutil, 'get_terminal_size', lambda d=(80, 24): _Size(120))
+        monkeypatch.setattr(splash_module.shutil, 'get_terminal_size', lambda *args, **kwargs: _Size(120))
         monkeypatch.delenv('AGENT_CASCADE_NO_BANNER', raising=False)
         splash_module.print_startup_banner(mode='API Server', port=1, host='h', version='9.9.9')
         assert 'Version  9.9.9' in fake.value
@@ -172,7 +172,7 @@ class TestRobustness:
         fake = _FakeStream(True)
         monkeypatch.setattr(splash_module, '_terminal_stream', lambda: fake)
         monkeypatch.setattr(splash_module.sys, 'stdout', fake, raising=False)
-        monkeypatch.setattr(splash_module.shutil, 'get_terminal_size', lambda d=(80, 24): _Size(120))
+        monkeypatch.setattr(splash_module.shutil, 'get_terminal_size', lambda *args, **kwargs: _Size(120))
         monkeypatch.delenv('AGENT_CASCADE_NO_BANNER', raising=False)
         # Should not raise; output is best-effort.
         splash_module.print_startup_banner(mode='X', port='not-a-port', host='h')
