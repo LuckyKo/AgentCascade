@@ -90,10 +90,23 @@ def _inner_loop_endpoint_head(router, agent_type: str, inst_name: str,
             with router._lock:
                 _cursor = router._instance_endpoint_position.get(inst_name, 0)
             if _cursor <= 0:
-                _pe = router.get_endpoint(preferred_endpoint_id)
-                if _pe is not None:
-                    return _endpoint_cfg_label(_pe.to_llm_cfg())
-                # Unknown id → router.py falls back to the resolved chain unchanged.
+                _pe_cfg = None
+                _resolved_by_helper = False
+                if hasattr(router, 'get_preferred_endpoint_cfg'):
+                    _cand = router.get_preferred_endpoint_cfg(preferred_endpoint_id)
+                    # Real router returns dict or None; a bare MagicMock returns a
+                    # MagicMock, so fall back to get_endpoint in that case.
+                    if isinstance(_cand, dict) or _cand is None:
+                        _pe_cfg = _cand
+                        _resolved_by_helper = True
+                if not _resolved_by_helper:
+                    _pe = router.get_endpoint(preferred_endpoint_id)
+                    if _pe is not None and getattr(_pe, 'enabled', True):
+                        _pe_cfg = _pe.to_llm_cfg()
+                if _pe_cfg is not None:
+                    return _endpoint_cfg_label(_pe_cfg)
+                # Unknown or ineligible id -> router.py falls back to the
+                # resolved chain unchanged.
         return _endpoint_cfg_label(
             router.get_endpoint_chain(agent_type, instance_name=inst_name)[0])
     except Exception as _head_exc:  # noqa: BLE001 — notice-only helper, never raise

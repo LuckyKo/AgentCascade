@@ -476,19 +476,57 @@ class APIRouter:
             self._save()
             return endpoint.id
 
+    @staticmethod
+    def _cfg_identity(cfg: dict) -> Tuple[str, str]:
+        """Normalized identity key ``(normalized_base, model)`` for a llm_cfg dict."""
+        base = cfg.get('api_base') or cfg.get('model_server', '')
+        return ((normalize_api_base(base) if base else ''), (cfg.get('model') or ''))
+
+    def _endpoint_identity(self, ep: APIEndpoint) -> Tuple[str, str]:
+        """Normalized identity key ``(normalized_base, model)`` for an APIEndpoint."""
+        return (normalize_api_base(ep.api_base), ep.model or '')
+
+    def _purge_endpoint_health_state(self, identities, api_bases) -> None:
+        """Drop health/rate-limit/Tier-3/committed state keyed to endpoint identities.
+
+        Caller MUST already hold ``self._lock``. Used by update_endpoint/remove_endpoint so
+        a removed or edited endpoint (old and new identities) does not inherit stale
+        blacklist/cooldown/failure counts, fleet limiter state, Tier-3 last-successful cfg,
+        or per-instance committed/held markers.
+        """
+        identities = set(identities)
+        if identities:
+            for store in (self._endpoint_blacklist, self._endpoint_failure_times,
+                          self._endpoint_deterministic_failures):
+                for key in list(store):
+                    if key in identities:
+                        del store[key]
+            if self._last_successful_endpoint_cfg is not None:
+                if self._cfg_identity(self._last_successful_endpoint_cfg) in identities:
+                    self._last_successful_endpoint_cfg = None
+            for marker in (self._instance_committed_endpoint, self._instance_held_endpoint):
+                for inst_name, key in list(marker.items()):
+                    if key in identities:
+                        del marker[inst_name]
+        for base in api_bases:
+            if not base:
+                continue
+            if base in self._endpoint_call_history:
+                del self._endpoint_call_history[base]
+            self._fleet_limiter.clear(base)
+
     def remove_endpoint(self, endpoint_id: str) -> bool:
         """Remove an endpoint by ID. Returns True if removed."""
         with self._lock:
             if endpoint_id not in self.endpoints:
                 return False
-            # Get the api_base before deleting to clean up related state
-            endpoint_api_base = self.endpoints[endpoint_id].api_base
+            ep = self.endpoints[endpoint_id]
+            identity = self._endpoint_identity(ep)
+            endpoint_api_base = ep.api_base
             del self.endpoints[endpoint_id]
 
-            # Clean up rate limit history for this endpoint's api_base
-            if endpoint_api_base in self._endpoint_call_history:
-                del self._endpoint_call_history[endpoint_api_base]
-            self._fleet_limiter.clear(endpoint_api_base)
+            # Clean up health/rate-limit/Tier-3/committed state for this endpoint identity.
+            self._purge_endpoint_health_state({identity}, {endpoint_api_base})
 
             # Also clean up any agent_priorities referencing this endpoint
             for agent_type in list(self.agent_priorities.keys()):
@@ -529,9 +567,19 @@ class APIRouter:
             ep = self.endpoints.get(endpoint_id)
             if not ep:
                 return False
+            old_identity = self._endpoint_identity(ep)
+            old_base = ep.api_base
             for k, v in updates.items():
                 if hasattr(ep, k) and k != 'id':
                     setattr(ep, k, v)
+            new_identity = self._endpoint_identity(ep)
+            new_base = ep.api_base
+
+            # Any endpoint mutation is an explicit config edit: clear health/Tier-3 state
+            # tied to the old and new identities so the edited endpoint (or its replacement
+            # identity) starts clean instead of inheriting a stale blacklist/cooldown.
+            self._purge_endpoint_health_state(
+                {old_identity, new_identity}, {old_base, new_base})
 
             # FIX (priority-swap cursor): any endpoint mutation (enable/disable toggle, api_base/
             # model change, ...) can change the tier chain an instance is rotating through — a stale
@@ -688,119 +736,93 @@ class APIRouter:
 
         return result, has_enabled_endpoints
 
-    def get_effective_concurrency(self, agent_type: str) -> int:
-        """
-        Returns the concurrency limit of the actual endpoint that will be used
-        for the given agent type. Falls back to default config if no endpoints match.
-
-        Returns -1 only if truly unlimited (no endpoint config found at all).
-        Returns 0 as a conservative default when the default config specifies an
-        api_base but no matching endpoint exists in self.endpoints — this prevents
-        unexpected parallel launches on unknown endpoints.
-
-        Args:
-            agent_type: The agent type to resolve concurrency for
-        """
-        defaults = self.default_llm_cfg or {}
+    def _endpoint_for_cfg(self, cfg: dict) -> Optional[APIEndpoint]:
+        """Resolve the enabled endpoint matching *cfg* on normalized base + model."""
+        base, model = self._cfg_identity(cfg)
+        if not base:
+            return None
         with self._lock:
-            own_endpoints, _had_own = self._resolve_own_endpoints(agent_type)
-
-            if own_endpoints:
-                _, ep = own_endpoints[0]
-                return ep.concurrency_limit
-
-            # Tier 3+: Fall back to default endpoint by api_base
-            default_base = defaults.get('api_base') or defaults.get('model_server', '')
             for ep in self.endpoints.values():
-                if ep.api_base == default_base:
-                    return ep.concurrency_limit
-        # Default config exists with an api_base but no matching endpoint found.
-        # Return 0 (sequential) as a conservative safety measure rather than -1,
-        # because the user has configured an endpoint — we just can't find it.
-        if defaults.get('api_base') or defaults.get('model_server'):
-            return 0
-        # Truly no config at all — unlimited
-        return -1
+                if ep.enabled and normalize_api_base(ep.api_base) == base \
+                        and (ep.model or '') == model:
+                    return ep
+        return None
 
-    def get_agent_slot_info(self, agent_class: str) -> dict:
-        """Get the slot type that an agent_class would use.
+    def get_preferred_endpoint_cfg(self, endpoint_id: Optional[str]) -> Optional[dict]:
+        """Return *endpoint_id*'s cfg when it is eligible for a preferred prepend.
 
-        Args:
-            agent_class: The class name of the agent
-
-        Returns:
-            Dict with keys: slot_key, is_sequential, concurrency_limit, api_base, needs_slot.
-            When concurrency_limit is -1 (unlimited), slot_key and api_base will be None.
+        Eligible means: exists, enabled, not blacklisted, not in cooldown. The returned
+        cfg has the general max_input_tokens injected when the endpoint has no limit,
+        mirroring Tier-1 chain construction. Shared by call_with_fallback and the
+        inner-loop head helper so label and actual routing agree.
         """
-        concurrency = self.get_effective_concurrency(agent_class)
-        if concurrency == -1:
-            return {
-                'slot_key': None,
-                'is_sequential': False,
-                'concurrency_limit': -1,
-                'api_base': None,
-                'needs_slot': False,
-            }
+        if not endpoint_id:
+            return None
+        now = time.time()
+        with self._lock:
+            ep = self.endpoints.get(endpoint_id)
+            if ep is None or not ep.enabled:
+                return None
+            key = self._endpoint_identity(ep)
+            if self._endpoint_blacklist.get(key, 0) > now:
+                return None
+            if ENDPOINT_COOLDOWN_SECONDS > 0 and ep.api_base:
+                last_fail = self._endpoint_failure_times.get(key, 0)
+                if (now - last_fail) < ENDPOINT_COOLDOWN_SECONDS:
+                    return None
+            cfg = ep.to_llm_cfg()
+            general_limit = (self.default_llm_cfg or {}).get('max_input_tokens', 0)
+            if ep.max_input_tokens <= 0 and general_limit > 0:
+                cfg['max_input_tokens'] = general_limit
+            return cfg
 
-        llm_cfg = self.get_llm_config(agent_class)
-        api_base = llm_cfg.get('api_base') or llm_cfg.get('model_server', 'unknown')
-
-        slot_info = self.scheduler.get_slot_info(api_base, concurrency)
-        slot_info['api_base'] = api_base
-        slot_info['needs_slot'] = True
-
-        return slot_info
-
-    def get_effective_slot_info(self, agent_class: str, instance_name: Optional[str] = None) -> dict:
-        """Cursor-aware variant of :meth:`get_agent_slot_info`.
-
-        Resolves the slot info for the endpoint the router will ACTUALLY call next
-        for this instance (chain rotated by the per-instance cursor), instead of the
-        raw chain head. Used by sticky-slot acquisition paths so a lifecycle slot
-        follows the agent's current allocation, not its primary endpoint.
-
-        Args:
-            agent_class: The class name of the agent
-            instance_name: Optional instance name; when given, the per-instance
-                endpoint cursor rotates the chain before resolution.
-
-        Returns:
-            Same dict shape as get_agent_slot_info().
-        """
+    def _instance_preferred_endpoint_id(self, instance_name: Optional[str]) -> Optional[str]:
+        """Best-effort read of the instance's memoized preferred endpoint id."""
+        if not instance_name or self._pool is None:
+            return None
         try:
-            chain = self.get_endpoint_chain(agent_class, instance_name=instance_name)
+            inst = self._pool.get_instance(instance_name)
+            pref = getattr(inst, '_preferred_endpoint_id', None) if inst is not None else None
+            return pref if isinstance(pref, str) and pref else None
+        except Exception:
+            return None
+
+    def _resolve_effective_chain_head(
+        self,
+        agent_type: str,
+        instance_name: Optional[str] = None,
+        preferred_endpoint_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Return the cfg the router will actually try first for this agent/instance.
+
+        Mirrors call_with_fallback: chain head (rotated by the instance cursor when
+        supplied), overridden by an eligible preferred endpoint when cursor <= 0.
+        Returns None when no endpoint is configured (chain raises ValueError).
+        """
+        cursor = 0
+        if instance_name:
+            with self._lock:
+                cursor = self._instance_endpoint_position.get(instance_name, 0)
+        pref_id = preferred_endpoint_id
+        if not pref_id and instance_name:
+            pref_id = self._instance_preferred_endpoint_id(instance_name)
+        if pref_id and cursor <= 0:
+            pref_cfg = self.get_preferred_endpoint_cfg(pref_id)
+            if pref_cfg is not None:
+                return pref_cfg
+        try:
+            chain = self.get_endpoint_chain(agent_type, instance_name=instance_name)
         except ValueError:
-            # No endpoint configured at all — same unlimited outcome as the
-            # chain-head resolver.
-            return {
-                'slot_key': None,
-                'is_sequential': False,
-                'concurrency_limit': -1,
-                'api_base': None,
-                'needs_slot': False,
-            }
+            return None
+        if chain:
+            return chain[0]
+        return None
 
-        llm_cfg = chain[0] if chain else (self.default_llm_cfg or {})
-        api_base = llm_cfg.get('api_base') or llm_cfg.get('model_server', '')
-
-        # Match the rotated endpoint against self.endpoints to get its concurrency
-        # limit. Identity key: (normalized base, model) — same matching rule as
-        # call_with_fallback's per-endpoint resolution.
-        _norm_endpoint_base = normalize_api_base(api_base) if api_base else ''
-        _ep_name: Optional[str] = None
-        with self._lock:
-            for ep in self.endpoints.values():
-                if ep.enabled and normalize_api_base(ep.api_base) == _norm_endpoint_base \
-                        and ep.model == llm_cfg.get('model'):
-                    concurrency = ep.concurrency_limit
-                    _ep_name = ep.name
-                    break
-            else:
-                # Unmatched (e.g. Tier-4 default cfg not in self.endpoints):
-                # conservative sequential, mirroring get_effective_concurrency.
-                concurrency = 0
-
-        if concurrency == -1:
+    def _slot_info_for_endpoint_cfg(self, cfg: dict, concurrency_limit: int,
+                                    endpoint: Optional[APIEndpoint] = None) -> dict:
+        """Build the slot-info dict for an actual endpoint cfg + concurrency limit."""
+        api_base = cfg.get('api_base') or cfg.get('model_server', '')
+        if concurrency_limit == -1:
             return {
                 'slot_key': None,
                 'is_sequential': False,
@@ -808,13 +830,60 @@ class APIRouter:
                 'api_base': api_base or None,
                 'needs_slot': False,
             }
-
-        slot_info = self.scheduler.get_slot_info(api_base, concurrency)
+        slot_info = self.scheduler.get_slot_info(api_base, concurrency_limit)
         slot_info['api_base'] = api_base
         slot_info['needs_slot'] = True
-        slot_info['model'] = llm_cfg.get('model')
-        slot_info['endpoint_name'] = _ep_name
+        slot_info['model'] = cfg.get('model')
+        slot_info['endpoint_name'] = getattr(endpoint, 'name', None)
         return slot_info
+
+    def get_effective_concurrency(self, agent_type: str,
+                                  instance_name: Optional[str] = None,
+                                  preferred_endpoint_id: Optional[str] = None) -> int:
+        """Return the concurrency limit of the endpoint the router will actually use next.
+
+        Canonical chain/cursor/preferred-aware resolution shared with slot info and
+        max-token resolution. Returns -1 when no endpoint config exists at all; 0 as the
+        conservative sequential default when a default cfg is configured but no enabled
+        registered endpoint matches it.
+        """
+        info = self.get_effective_slot_info(
+            agent_type, instance_name=instance_name,
+            preferred_endpoint_id=preferred_endpoint_id)
+        return info.get('concurrency_limit', -1)
+
+    def get_agent_slot_info(self, agent_class: str,
+                            instance_name: Optional[str] = None,
+                            preferred_endpoint_id: Optional[str] = None) -> dict:
+        """Get the slot type that an agent_class would use (canonical resolver)."""
+        return self.get_effective_slot_info(
+            agent_class, instance_name=instance_name,
+            preferred_endpoint_id=preferred_endpoint_id)
+
+    def get_effective_slot_info(self, agent_class: str,
+                                instance_name: Optional[str] = None,
+                                preferred_endpoint_id: Optional[str] = None) -> dict:
+        """Cursor/preferred-aware slot info for the endpoint the router will call next.
+
+        Single canonical resolver: resolves the effective chain head (rotated by the
+        per-instance cursor and optionally overridden by an eligible preferred endpoint),
+        then matches only enabled endpoints on normalized base + model.
+        """
+        llm_cfg = self._resolve_effective_chain_head(
+            agent_class, instance_name=instance_name,
+            preferred_endpoint_id=preferred_endpoint_id)
+        if llm_cfg is None:
+            return {
+                'slot_key': None,
+                'is_sequential': False,
+                'concurrency_limit': -1,
+                'api_base': None,
+                'needs_slot': False,
+            }
+        ep = self._endpoint_for_cfg(llm_cfg)
+        concurrency = ep.concurrency_limit if ep is not None else 0
+        return self._slot_info_for_endpoint_cfg(llm_cfg, concurrency, ep)
+
 
     def note_held_endpoint(self, agent_class: str, instance_name: Optional[str]) -> None:
         """Record the endpoint an instance is about to call as its currently-held endpoint.
@@ -879,6 +948,8 @@ class APIRouter:
         instance: 'AgentInstance',
         desired_key: Optional[str] = None,
         origin: str = 'sticky',
+        target_cfg: Optional[dict] = None,
+        concurrency_limit: Optional[int] = None,
     ) -> bool:
         """Keep an agent's lifecycle slot in sync with the endpoint it is about to call.
 
@@ -909,6 +980,10 @@ class APIRouter:
             desired_key: Slot key to sync against. When None, resolved from the
                 instance's cursor-aware effective endpoint.
             origin: Log label for the event lines ("sticky" or "sidecall:<path>").
+            target_cfg: Optional actual endpoint cfg the caller is about to use
+                (call_with_fallback passes the currently attempted/preferred cfg so
+                the slot matches the real call, not just the chain head).
+            concurrency_limit: Concurrency limit for ``target_cfg`` (used with it).
 
         Returns:
             True if a slot is held after the call (or none was needed), False if the
@@ -920,8 +995,13 @@ class APIRouter:
         agent_class = getattr(instance, 'agent_class', '') or ''
         inst_name = getattr(instance, 'instance_name', '') or 'unknown'
 
-        # Resolve the desired key (explicit for side-calls, cursor-aware otherwise).
-        resolved = self._resolve_sticky_target(agent_class, inst_name, desired_key)
+        # Resolve the desired key: an explicit target cfg is authoritative (actual
+        # pending/preferred endpoint); otherwise explicit side-call key or cursor-aware
+        # effective-endpoint resolution.
+        if target_cfg is not None:
+            resolved = self._resolve_sticky_target_for_cfg(target_cfg, concurrency_limit)
+        else:
+            resolved = self._resolve_sticky_target(agent_class, inst_name, desired_key)
         needs_slot = resolved['needs_slot']
         desired_key = resolved['desired_key']
 
@@ -985,6 +1065,31 @@ class APIRouter:
 
         return self._acquire_and_store_sticky_slot(instance, inst_name, agent_class, desired_key, resolved,
                                                    origin_suffix)
+
+    def _resolve_sticky_target_for_cfg(
+        self,
+        cfg: dict,
+        concurrency_limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Resolve sticky-slot target info from an actual endpoint cfg/limit."""
+        api_base = cfg.get('api_base') or cfg.get('model_server', '') or ''
+        if concurrency_limit is None:
+            ep = self._endpoint_for_cfg(cfg)
+            concurrency_limit = ep.concurrency_limit if ep is not None else 0
+        if concurrency_limit == -1:
+            return {
+                'needs_slot': False,
+                'desired_key': None,
+                'api_base': api_base,
+                'concurrency_limit': -1,
+            }
+        slot_info = self.scheduler.get_slot_info(api_base, concurrency_limit)
+        return {
+            'needs_slot': bool(slot_info.get('slot_key')),
+            'desired_key': slot_info.get('slot_key'),
+            'api_base': api_base,
+            'concurrency_limit': concurrency_limit,
+        }
 
     def _resolve_sticky_target(
         self,
@@ -1204,40 +1309,27 @@ class APIRouter:
             return chain[0]
         return copy.deepcopy(self.default_llm_cfg)
 
-    def get_effective_max_tokens(self, agent_type: str) -> int:
-        """
-        Returns the effective max_input_tokens for an agent type.
+    def get_effective_max_tokens(self, agent_type: str,
+                                  instance_name: Optional[str] = None,
+                                  preferred_endpoint_id: Optional[str] = None) -> int:
+        """Return the effective max_input_tokens for the endpoint actually selected next.
 
-        Uses the per-endpoint value if configured, otherwise falls back to
-        the general settings value. The general settings is a fallback only,
-        not a hard cap — each agent type keeps its own configured limit.
+        Uses the same canonical chain/cursor/preferred resolution as slot and call
+        routing so the limit agrees with the endpoint the call will land on. The
+        per-endpoint value wins; otherwise the general default limit is used; 0 means
+        no configured limit.
         """
-        # The lock protects the read of self.default_llm_cfg, self.agent_priorities,
-        # and self.endpoints from concurrent modification (e.g. a config reload or
-        # priority update racing this lookup). It does NOT make the whole resolution
-        # atomic: agent_priorities and endpoints can still change after the lock is
-        # released, so the resolved value is a best-effort snapshot, not a guarantee.
-        ep_limit = 0
-        general_limit = 0
+        cfg = self._resolve_effective_chain_head(
+            agent_type, instance_name=instance_name,
+            preferred_endpoint_id=preferred_endpoint_id)
         with self._lock:
-            defaults = self.default_llm_cfg or {}
-            general_limit = defaults.get('max_input_tokens', 0)
+            general_limit = (self.default_llm_cfg or {}).get('max_input_tokens', 0)
+        if cfg is not None:
+            val = cfg.get('max_input_tokens', 0)
+            if isinstance(val, int) and val > 0:
+                return val
+        return general_limit if isinstance(general_limit, int) and general_limit > 0 else 0
 
-            # Normalize agent_type for case-insensitive lookup
-            normalized_agent_type = self._normalize_agent_type(agent_type)
-
-            for eid in self.agent_priorities.get(normalized_agent_type, []):
-                ep = self.endpoints.get(eid)
-                if ep and ep.enabled:
-                    ep_limit = ep.max_input_tokens
-                    break
-
-        # Use endpoint-specific limit; fall back to general settings only when endpoint has none configured
-        if ep_limit > 0:
-            return ep_limit
-        if general_limit > 0:
-            return general_limit
-        return 0
 
     def _normalize_agent_type(self, agent_type: str) -> str:
         """
@@ -1452,11 +1544,17 @@ class APIRouter:
                         self._tier3_skip_logged.add(normalized_agent_type)
                 else:
                     last_success_cfg = self._last_successful_endpoint_cfg
-                    # Validate last successful endpoint still exists and is enabled
-                    # (compare NORMALIZED bases — raw strings may differ cosmetically).
+                    # Validate last successful endpoint still exists, is enabled, and matches
+                    # the full endpoint identity (normalized base + model + api_key). An old
+                    # model/key must not be offered against an edited endpoint.
                     api_base = last_success_cfg.get('api_base') or last_success_cfg.get('model_server', '')
+                    last_model = last_success_cfg.get('model') or ''
+                    last_api_key = last_success_cfg.get('api_key') or ''
                     for ep in self.endpoints.values():
-                        if normalize_api_base(ep.api_base) == normalize_api_base(api_base) and ep.enabled:
+                        if (normalize_api_base(ep.api_base) == normalize_api_base(api_base)
+                                and (ep.model or '') == last_model
+                                and (ep.api_key or '') == last_api_key
+                                and ep.enabled):
                             cfg = copy.deepcopy(last_success_cfg)
                             ep_limit = ep.max_input_tokens
                             if ep_limit <= 0 and general_limit > 0:
@@ -1466,6 +1564,18 @@ class APIRouter:
                             endpoint_configs.append(cfg)
                             logger.debug(f"[APIRouter] Using Tier 3 fallback for '{normalized_agent_type}': {api_base}")
                             break
+
+            # Per-instance cursor rotation: rotate the NON-default tier list from the tracked
+            # position BEFORE cooldown/blacklist filtering. Positional cursors index the
+            # configured tier list; rotating after filtering would shift indices and skip
+            # endpoints that were originally before the cursor. Tier-4 (the global default)
+            # is appended afterward and is never rotated or promoted.
+            if instance_name and len(endpoint_configs) > 1:
+                cursor = self._instance_endpoint_position.get(instance_name, 0)
+                effective_cursor = cursor % len(endpoint_configs)
+                if effective_cursor > 0:
+                    endpoint_configs = (endpoint_configs[effective_cursor:]
+                                        + endpoint_configs[:effective_cursor])
 
             # Filter out endpoints currently in cooldown period.
             # Default endpoint is appended after filtering, so it's always available as last resort.
@@ -1497,8 +1607,10 @@ class APIRouter:
                     logger.debug(f"[APIRouter] Endpoint cooldown: skipped {skipped_count} endpoint(s), "
                                 f"{len(endpoint_configs)} available for '{normalized_agent_type}'")
 
-            # Tier 4: Always append the default as last resort — inside lock so cursor rotation reads atomically
-            if self.default_llm_cfg is not None:
+            # Tier 4: append the global default as last resort only when it is configured
+            # (non-empty) and not already represented in the surviving chain (normalized
+            # base + model, deduping against Tier-1/1.5/3 entries).
+            if self.default_llm_cfg:
                 default_cfg = copy.deepcopy(self.default_llm_cfg)
                 # Guarantee the cfg carries max_input_tokens (mirrors the Tier-1 injection above):
                 # a keyless/0 limit would otherwise reach llm/base.py's pre-check and silently
@@ -1507,35 +1619,13 @@ class APIRouter:
                 # general limit or 0 keeps behavior explicit.
                 if not isinstance(default_cfg.get('max_input_tokens'), int) or default_cfg['max_input_tokens'] <= 0:
                     default_cfg['max_input_tokens'] = general_limit if general_limit > 0 else 0
-                endpoint_configs.append(default_cfg)
+                default_identity = self._cfg_identity(default_cfg)
+                if not any(self._cfg_identity(cfg) == default_identity for cfg in endpoint_configs):
+                    endpoint_configs.append(default_cfg)
 
             # NOTE: every cfg in the returned chain carries an int max_input_tokens
             # (injected above for Tier-4; set by to_llm_cfg() for tiers 1/3). The default's
             # limit is intentionally NOT inflated with allocated_tokens (see Tier-1 note above).
-
-            # Per-instance cursor rotation: rotate chain from tracked position to skip previously-failed endpoints.
-            # Done inside lock to atomically read cursor and return a consistent rotated view.
-            if instance_name and len(endpoint_configs) > 1:
-                tier_count = len(endpoint_configs) - 1  # Everything except the default (Tier 1/1.5, or Tier 3 fallback when no own endpoints)
-                cursor = self._instance_endpoint_position.get(instance_name, 0)
-                default_cfg = endpoint_configs[-1]
-                tier_configs = endpoint_configs[:tier_count]
-
-                if tier_count == 1:
-                    if cursor > 0:
-                        endpoint_configs = [default_cfg] + tier_configs
-                else:
-                    effective_cursor = cursor % tier_count
-                    if effective_cursor > 0:
-                        # Simple positional rotation. Robustness against mid-flight endpoint reorders
-                        # relies on from_dict() clearing ALL instance cursors on every config change
-                        # (the FIX-2a reset is the real protection). A full identity-keyed cursor —
-                        # recording WHICH endpoint was current at advance_instance_endpoint() time so
-                        # rotation survives a mid-turn reorder that does NOT go through from_dict — is a
-                        # documented follow-up. Do not reintroduce a "defensive" head-identity check here:
-                        # rotated_tiers is a permutation of tier_configs, so any such check is a no-op.
-                        rotated_tiers = tier_configs[effective_cursor:] + tier_configs[:effective_cursor]
-                        endpoint_configs = rotated_tiers + [default_cfg]
 
         # Validate: no endpoint configured at all
         if not endpoint_configs:
@@ -2353,17 +2443,20 @@ class APIRouter:
                             f"prepend suppressed (instance '{_inst_name}' cursor={_cursor}); "
                             f"rotated chain heads failover retry")
             else:
-                _pe = self.get_endpoint(preferred_endpoint_id)
-                if _pe is not None:
-                    _pe_cfg = _pe.to_llm_cfg()
-                    _pe_base = _pe_cfg.get('api_base') or ''
-                    _pe_model = _pe_cfg.get('model')
+                _pe_cfg = self.get_preferred_endpoint_cfg(preferred_endpoint_id)
+                if _pe_cfg is not None:
+                    _pe_identity = self._cfg_identity(_pe_cfg)
                     chain = [_pe_cfg] + [
                         c for c in chain
-                        if (c.get('api_base') or '') != _pe_base or c.get('model') != _pe_model
+                        if self._cfg_identity(c) != _pe_identity
                     ]
+                    _pe_base = _pe_cfg.get('api_base') or _pe_cfg.get('model_server', '')
                     logger.info(f"[APIRouter] {agent_type}: preferred endpoint '{preferred_endpoint_id}' "
                                 f"prepended to chain ({_pe_cfg.get('model')} @ {_pe_base})")
+                elif self.get_endpoint(preferred_endpoint_id) is not None:
+                    logger.warning(f"[APIRouter] {agent_type}: preferred endpoint "
+                                   f"'{preferred_endpoint_id}' not eligible "
+                                   f"(disabled/blacklisted/cooling); using resolved chain unchanged")
                 else:
                     logger.warning(f"[APIRouter] {agent_type}: preferred_endpoint_id "
                                    f"'{preferred_endpoint_id}' not found; using resolved chain unchanged")
@@ -2381,7 +2474,7 @@ class APIRouter:
         # entry inside a multi-endpoint chain is normal last-resort fallback and is never logged.
         _tier4_only_logged = False
 
-        if len(chain) == 1:
+        if len(chain) == 1 and self._matches_global_default(chain[0]):
             _t4_cfg = chain[0]
             _t4_model = _t4_cfg.get('model', 'unknown')
             _t4_base = _t4_cfg.get('api_base') or _t4_cfg.get('model_server', 'unknown')
@@ -2454,10 +2547,10 @@ class APIRouter:
                         with self._lock:
                             self._cleanup_stale_failure_records(time.time())
                             self._endpoint_failure_times[_probe_key] = time.time()
-                    # Tier-4 visibility (mirrors probe-failure branch): if this is the last
-                    # non-default endpoint, log that only the global default remains.
-                    if not _tier4_only_logged and cfg_idx == len(chain) - 2:
-                        _t4 = chain[-1]
+                    # Tier-4 visibility (mirrors probe-failure branch): if the ONLY
+                    # remaining entry is the actual global default, log that fact.
+                    _t4 = self._tier4_default_after(chain, cfg_idx)
+                    if not _tier4_only_logged and _t4 is not None:
                         logger.info(f"[APIRouter] {agent_type}: no effective endpoints "
                                     f"(all filtered/exhausted), using global default "
                                     f"'{_t4.get('model', 'unknown')}' @ "
@@ -2568,17 +2661,13 @@ class APIRouter:
                                 _probe_failed_bases.add(normalize_api_base(_probe_base))
 
                             # Tier-4 visibility (case 2): this was a NON-default endpoint that
-                            # just failed its probe. Log "using global default" ONLY when it is
-                            # the LAST non-default in the chain — i.e. second-to-last, so only
-                            # the Tier-4 default (chain[-1]) remains to be tried. A positional
-                            # check (cfg_idx == len(chain) - 2) is used rather than a base
-                            # comparison: a base match would fire prematurely when other
-                            # non-default endpoints on the same base still sit between here and
-                            # the default and have not been tried yet. The early len(chain)==1
+                            # just failed its probe. Log "using global default" ONLY when the
+                            # ONLY remaining entry is the actual Tier-4 default (identity
+                            # check, not a positional assumption). The early len(chain)==1
                             # check cannot see this (probing is lazy, inside the loop). Guarded
                             # by _tier4_only_logged so a single call attempt logs at most once.
-                            if not _tier4_only_logged and cfg_idx == len(chain) - 2:
-                                _t4 = chain[-1]
+                            _t4 = self._tier4_default_after(chain, cfg_idx)
+                            if not _tier4_only_logged and _t4 is not None:
                                 logger.info(f"[APIRouter] {agent_type}: no effective endpoints "
                                             f"(all filtered/exhausted), using global default "
                                             f"'{_t4.get('model', 'unknown')}' @ "
@@ -2615,7 +2704,8 @@ class APIRouter:
             _norm_endpoint_base = normalize_api_base(endpoint_base)
             with self._lock:
                 for ep in self.endpoints.values():
-                    if normalize_api_base(ep.api_base) == _norm_endpoint_base and ep.model == llm_cfg.get('model'):
+                    if (ep.enabled and normalize_api_base(ep.api_base) == _norm_endpoint_base
+                            and ep.model == llm_cfg.get('model')):
                         max_retries = ep.max_retries
                         concurrency_limit = ep.concurrency_limit
                         rate_limit_rpm = ep.rate_limit_rpm
@@ -2680,8 +2770,9 @@ class APIRouter:
                 try:
                     self.sync_sticky_slot(
                         self._pool.get_instance(_inst_name),
-                        desired_key=('_shared_sequential_slot_' if concurrency_limit == 0 else None),
                         origin='sticky',
+                        target_cfg=llm_cfg,
+                        concurrency_limit=concurrency_limit,
                     )
                 except AgentTerminatedError:
                     raise
@@ -3294,6 +3385,18 @@ class APIRouter:
         cfg_base = normalize_api_base(cfg.get('api_base') or cfg.get('model_server', ''))
         def_base = normalize_api_base(defaults.get('api_base') or defaults.get('model_server', ''))
         return cfg_base == def_base and cfg.get('model', '') == defaults.get('model', '')
+
+    def _tier4_default_after(self, chain: List[dict], cfg_idx: int) -> Optional[dict]:
+        """Return the global-default cfg when it is the only remaining chain entry.
+
+        Used by the probe-failure / per-host-dedup visibility logs: the "only the
+        global default remains" message may fire only when the remaining entry is
+        the ACTUAL Tier-4 default (identity check, not a positional assumption).
+        """
+        remaining = chain[cfg_idx + 1:]
+        if len(remaining) == 1 and self._matches_global_default(remaining[0]):
+            return remaining[0]
+        return None
 
     def _is_active_endpoint_capable(self,
                                     instance_name: Optional[str],
@@ -3935,6 +4038,39 @@ class APIRouter:
 
         return normalized
 
+    def _filter_valid_priorities(self, priorities: dict) -> dict:
+        """Drop invalid endpoint IDs from normalized priorities; drop empty lists.
+
+        Shared by ``_load()`` and ``from_dict()`` so both config-load paths apply the same
+        validation as ``set_agent_priorities()``: only live endpoint IDs or the
+        ``USE_LAST_ENDPOINT`` sentinel survive.
+        """
+        filtered = {}
+        dropped = 0
+        for agent_type, ids in priorities.items():
+            valid_ids = [
+                eid for eid in ids
+                if isinstance(eid, str) and (eid in self.endpoints or eid == USE_LAST_ENDPOINT)
+            ]
+            dropped += len(ids) - len(valid_ids)
+            if valid_ids:
+                filtered[agent_type] = valid_ids
+        if dropped:
+            logger.warning(f"[APIRouter] Dropped {dropped} invalid endpoint ID(s) from "
+                           f"agent_priorities while loading config")
+        return filtered
+
+    def _types_with_real_priorities(self) -> set:
+        """Agent types whose priority list contains at least one real endpoint.
+
+        Sentinel-only ("Use Last Endpoint") lists opt into Tier 1.5 only and must not be
+        Tier-3 (last-successful) eligible.
+        """
+        return {
+            at for at, ids in self.agent_priorities.items()
+            if any(eid != USE_LAST_ENDPOINT for eid in ids)
+        }
+
     def _load(self):
         """Load config from disk if available.
 
@@ -3993,30 +4129,22 @@ class APIRouter:
                 except Exception as e:
                     logger.error(f"[APIRouter] Failed to parse endpoint data: {e}")
 
-            # Normalize agent_priorities to remove case-insensitive duplicates
+            # Normalize agent_priorities to remove case-insensitive duplicates, then prune
+            # invalid endpoint IDs via the shared helper (same rule as from_dict / set_agent_priorities).
             raw_priorities = data.get('agent_priorities', {})
-            self.agent_priorities = self._normalize_agent_priorities(raw_priorities)
+            self.agent_priorities = self._filter_valid_priorities(
+                self._normalize_agent_priorities(raw_priorities))
+            real_priority_types = self._types_with_real_priorities()
 
             # Load tracking set for agent types that ever had endpoints configured.
             # This gates the Tier 3 (last-successful) fallback: agents with no configuration should go straight to global default.
             # For backward compatibility, if the field is missing (old config), we infer it from current priorities.
             raw_tracked = data.get('agent_types_with_priorities', [])
-            if raw_tracked:
-                self._agent_types_with_priorities = set(raw_tracked)
+            if isinstance(raw_tracked, list) and raw_tracked:
+                self._agent_types_with_priorities = set(raw_tracked) & real_priority_types
             else:
-                # Backward compat: any agent type with current priorities was clearly configured at some point
-                self._agent_types_with_priorities = set(self.agent_priorities.keys())
-
-            # Sync tracking set with actual priorities — remove any stale entries from old configs.
-            # Prevents incorrect Tier 3 (last-successful) fallback if config has tracked types without actual priorities.
-            self._agent_types_with_priorities &= set(self.agent_priorities.keys())
-            # TODO 90: a sentinel-only entry opts into Tier 1.5 only and has NO real endpoint, so it must
-            # not be Tier-3 (last-successful) eligible — same rule set_agent_priorities applies. Prune such
-            # types so a reload never resurrects the [last-active, last-successful, default] divergence.
-            self._agent_types_with_priorities = {
-                at for at in self._agent_types_with_priorities
-                if any(eid != USE_LAST_ENDPOINT for eid in self.agent_priorities.get(at, []))
-            }
+                # Backward compat: any agent type with current real priorities was configured
+                self._agent_types_with_priorities = set(real_priority_types)
 
             # Restore the persisted General Settings LLM config so a restart recovers the
             # exact model/api_base/api_key/sampling/log_api_post the UI last saved.
@@ -4132,10 +4260,12 @@ class APIRouter:
                             f"{n_failures} failure counters" +
                             (', last-successful endpoint' if had_last_success else ''))
 
-            # Normalize agent_priorities to remove case-insensitive duplicates
+            # Normalize/prune agent_priorities via the shared helper; only agent types with
+            # at least one REAL endpoint are Tier-3 (last-successful) eligible.
             raw_priorities = data.get('agent_priorities', {})
-            self.agent_priorities = self._normalize_agent_priorities(raw_priorities)
-            self._agent_types_with_priorities = set(self.agent_priorities.keys())
+            self.agent_priorities = self._filter_valid_priorities(
+                self._normalize_agent_priorities(raw_priorities))
+            self._agent_types_with_priorities = self._types_with_real_priorities()
 
             # BUG_0570: the whole priority map was just replaced by a bulk config reload —
             # re-arm the edge-triggered Tier-3 skip log for all agent types.

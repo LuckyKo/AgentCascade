@@ -245,6 +245,7 @@ class TestFromDictClearsHealthState:
             router._last_successful_endpoint_cfg = {
                 'api_base': 'http://a-api',
                 'model': 'model-a',
+                'api_key': 'EMPTY',
             }
         assert router._last_successful_endpoint_cfg is not None
 

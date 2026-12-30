@@ -177,7 +177,8 @@ class TestUseLastEndpoint:
         _add_endpoint(router, 'ls', 'http://ls-api', model='model-ls')  # enabled real endpoint
         with router._lock:
             router._last_successful_endpoint_cfg = {
-                'api_base': 'http://ls-api', 'model': 'model-ls', 'max_input_tokens': 1024,
+                'api_base': 'http://ls-api', 'model': 'model-ls',
+                'api_key': 'EMPTY', 'max_input_tokens': 1024,
             }
         # No _last_active_endpoint / _last_released_endpoint → Tier 1.5 does not append.
         router.set_agent_priorities('security', [USE_LAST_ENDPOINT])
@@ -199,7 +200,8 @@ class TestUseLastEndpoint:
         with router._lock:
             router._last_active_endpoint = 'ep_la'
             router._last_successful_endpoint_cfg = {
-                'api_base': 'http://ls-api', 'model': 'model-ls', 'max_input_tokens': 1024,
+                'api_base': 'http://ls-api', 'model': 'model-ls',
+                'api_key': 'EMPTY', 'max_input_tokens': 1024,
             }
         router.set_agent_priorities('security', [USE_LAST_ENDPOINT])
 

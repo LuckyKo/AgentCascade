@@ -66,7 +66,20 @@ def _resolve_max_tokens(pool, instance=None):
     if pool and hasattr(pool, 'api_router') and pool.api_router:
         try:
             agent_class = instance.agent_class.lower() if instance else 'orchestrator'
-            router_limit = pool.api_router.get_effective_max_tokens(agent_class)
+            _kwargs = {}
+            if instance is not None:
+                _inst_name = getattr(instance, 'instance_name', None)
+                if _inst_name:
+                    _kwargs['instance_name'] = _inst_name
+                _pref = getattr(instance, '_preferred_endpoint_id', None)
+                if _pref:
+                    _kwargs['preferred_endpoint_id'] = _pref
+            try:
+                router_limit = pool.api_router.get_effective_max_tokens(agent_class, **_kwargs)
+            except TypeError:
+                if not _kwargs:
+                    raise
+                router_limit = pool.api_router.get_effective_max_tokens(agent_class)
         except Exception as e:
             logger.debug(f"API Router lookup failed for {agent_class}: {e}")
 

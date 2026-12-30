@@ -1925,7 +1925,19 @@ class LLMCallMixin:
             # max_tokens not updating on live config changes)
             if allocated_tokens is None:
                 try:
-                    val = self.pool.api_router.get_effective_max_tokens(agent_type)
+                    _tok_kwargs = {}
+                    _inst_name = getattr(instance, 'instance_name', None)
+                    if _inst_name:
+                        _tok_kwargs['instance_name'] = _inst_name
+                    _pref_id = getattr(instance, '_preferred_endpoint_id', None)
+                    if _pref_id:
+                        _tok_kwargs['preferred_endpoint_id'] = _pref_id
+                    try:
+                        val = self.pool.api_router.get_effective_max_tokens(agent_type, **_tok_kwargs)
+                    except TypeError:
+                        if not _tok_kwargs:
+                            raise
+                        val = self.pool.api_router.get_effective_max_tokens(agent_type)
                     if isinstance(val, int) and val > 0:
                         allocated_tokens = val
 

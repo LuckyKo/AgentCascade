@@ -161,7 +161,8 @@ class TestFourTierFallbackChain:
     def test_tier3_last_successful_endpoint(self, router):
         """Last successful endpoint (Tier 3) is used when agent-specific endpoints are exhausted."""
         _add_endpoint(router, 'coder_ep', 'http://coder-api')
-        _add_endpoint(router, 'recovery_ep', 'http://recovery-api')  # The recovery endpoint must exist
+        _add_endpoint(router, 'recovery_ep', 'http://recovery-api',
+                      model='recovery-model')  # The recovery endpoint must exist
         _set_agent_priorities(router, 'Coder', ['ep_coder_ep'])
 
         # Simulate: agent_ep fails, last-successful was the recovery endpoint
@@ -169,6 +170,7 @@ class TestFourTierFallbackChain:
             router._last_successful_endpoint_cfg = {
                 'api_base': 'http://recovery-api',
                 'model': 'recovery-model',
+                'api_key': 'EMPTY',
             }
 
         # Disable the agent-specific endpoint so Tier 3 kicks in

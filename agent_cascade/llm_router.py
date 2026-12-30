@@ -240,15 +240,43 @@ def _history_component(messages: List[Any]) -> float:
 
 
 def _weak_endpoint(pool: Any, endpoint_id: str) -> Optional[Any]:
-    """Resolve a weak-endpoint APIEndpoint for capability/fit checks (None if absent)."""
+    """Resolve an enabled APIEndpoint for routing checks (None if absent/disabled)."""
     router = getattr(pool, 'api_router', None)
     if not router or not hasattr(router, 'get_endpoint'):
         return None
     try:
-        return router.get_endpoint(endpoint_id)
+        ep = router.get_endpoint(endpoint_id)
     except Exception:
         logger.debug('llm_router: endpoint lookup failed for %r', endpoint_id, exc_info=True)
         return None
+    if ep is None or not getattr(ep, 'enabled', True):
+        return None
+    return ep
+
+
+def _endpoint_target_usable(pool: Any, endpoint_id: str) -> bool:
+    """True when an endpoint target can be validated and is enabled.
+
+    When the router exposes no lookup (bare test doubles), preserve the existing
+    contract and treat the target as usable.
+    """
+    router = getattr(pool, 'api_router', None)
+    if not router or not hasattr(router, 'get_endpoint'):
+        return True
+    return _weak_endpoint(pool, endpoint_id) is not None
+
+
+def _resolve_strong_targets(pool: Any, settings: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve strong-tier targets, degrading a disabled/missing strong endpoint.
+
+    A configured but unusable strong endpoint falls back to the strong model swap
+    (if any) or the normal chain (no endpoint override).
+    """
+    model_override, endpoint_id = _resolve_targets(pool, settings, STRONG)
+    if endpoint_id and not _endpoint_target_usable(pool, endpoint_id):
+        endpoint_id = None
+        model_override = getattr(settings, 'strong_model', '') or None
+    return model_override, endpoint_id
 
 
 def _resolve_targets(pool: Any, settings: Any, tier: str) -> Tuple[Optional[str], Optional[str]]:
@@ -288,7 +316,7 @@ def decide(instance: Any, messages: List[Any], pool: Any) -> TierDecision:
 
     # Sticky: once escalated to strong, stay strong until compression / lifecycle reset.
     if getattr(instance, 'routed_tier', None) == STRONG:
-        model_override, endpoint_id = _resolve_targets(pool, settings, STRONG)
+        model_override, endpoint_id = _resolve_strong_targets(pool, settings)
         return TierDecision(STRONG, 'sticky', 1.0, model_override=model_override, endpoint_id=endpoint_id)
 
     # Hard gates — any forces strong (correctness before savings).
@@ -299,7 +327,7 @@ def decide(instance: Any, messages: List[Any], pool: Any) -> TierDecision:
 
     if _is_retry_signal(messages):
         instance.routed_tier = STRONG  # arm sticky so subsequent turns stay strong
-        model_override, endpoint_id = _resolve_targets(pool, settings, STRONG)
+        model_override, endpoint_id = _resolve_strong_targets(pool, settings)
         return TierDecision(STRONG, 'user_retry', 1.0, model_override=model_override, endpoint_id=endpoint_id)
 
     score = (
@@ -323,5 +351,8 @@ def decide(instance: Any, messages: List[Any], pool: Any) -> TierDecision:
         if max_in > 0 and _estimate_input_tokens(messages) > max_in:
             return TierDecision(STRONG, 'token_fit', score)
 
-    model_override, endpoint_id = _resolve_targets(pool, settings, tier)
+    if tier == STRONG:
+        model_override, endpoint_id = _resolve_strong_targets(pool, settings)
+    else:
+        model_override, endpoint_id = _resolve_targets(pool, settings, tier)
     return TierDecision(tier, 'score', round(score, 4), model_override=model_override, endpoint_id=endpoint_id)

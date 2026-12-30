@@ -178,7 +178,8 @@ class TestChainOrdering:
 
     def test_chain_includes_own_and_last_successful(self, router):
         _add_endpoint(router, 'agent_ep', 'http://agent-api')
-        _add_endpoint(router, 'recovery_ep', 'http://recovery-api')
+        _add_endpoint(router, 'recovery_ep', 'http://recovery-api',
+                      model='recovery-model')
         router.set_agent_priorities('coder', ['ep_agent_ep'])
 
         # Agent had priorities; its own endpoint is disabled so Tier 3 kicks in
@@ -187,6 +188,7 @@ class TestChainOrdering:
             router._last_successful_endpoint_cfg = {
                 'api_base': 'http://recovery-api',
                 'model': 'recovery-model',
+                'api_key': 'EMPTY',
             }
 
         chain = router.get_endpoint_chain('coder')
