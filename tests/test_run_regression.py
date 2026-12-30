@@ -117,16 +117,24 @@ def test_prune_logs_noop_when_under_keep_and_missing_dir(tmp_path):
 
 
 def test_parse_args_defaults_and_passthrough():
-    assert rr.parse_args([]) == (20, [], False)
-    assert rr.parse_args(['--', 'tests/x.py', '-q']) == (20, ['tests/x.py', '-q'], False)
-    assert rr.parse_args(['tests/x.py', '-q']) == (20, ['tests/x.py', '-q'], False)
+    assert rr.parse_args([]) == (20, [], False, None)
+    assert rr.parse_args(['--', 'tests/x.py', '-q']) == (20, ['tests/x.py', '-q'], False, None)
+    assert rr.parse_args(['tests/x.py', '-q']) == (20, ['tests/x.py', '-q'], False, None)
 
 
 def test_parse_args_keep_before_separator_only():
-    assert rr.parse_args(['--keep', '5', '--', 'tests/x.py']) == (5, ['tests/x.py'], False)
-    assert rr.parse_args(['--keep=3', '-q']) == (3, ['-q'], False)
+    assert rr.parse_args(['--keep', '5', '--', 'tests/x.py']) == (5, ['tests/x.py'], False, None)
+    assert rr.parse_args(['--keep=3', '-q']) == (3, ['-q'], False, None)
     # After --, --keep is pytest's, forwarded verbatim.
-    assert rr.parse_args(['--', '--keep', '1']) == (20, ['--keep', '1'], False)
+    assert rr.parse_args(['--', '--keep', '1']) == (20, ['--keep', '1'], False, None)
+
+
+def test_parse_args_resume_before_separator_only():
+    assert rr.parse_args(['--resume', '--', 'tests/x.py']) == (20, ['tests/x.py'], False, '')
+    assert rr.parse_args(['--resume=prev.log', '-q']) == (20, ['-q'], False, 'prev.log')
+    # After --, --resume is pytest's, forwarded verbatim.
+    assert rr.parse_args(['--', '--resume']) == (20, ['--resume'], False, None)
+    assert rr.parse_args(['--', '--resume=x.log']) == (20, ['--resume=x.log'], False, None)
 
 
 def test_parse_args_help_and_bad_keep():
@@ -191,3 +199,113 @@ def test_main_help_runs_nothing(tmp_path, monkeypatch):
 
 def test_main_bad_keep_returns_2(tmp_path):
     assert rr.main(['--keep', 'x'], repo_root=tmp_path, log_dir=tmp_path / 'r') == 2
+
+
+def _write_log(path, text):
+    path.write_text(text, encoding='utf-8')
+    return path
+
+
+def test_parse_completed_green_both_line_formats(tmp_path):
+    log = _write_log(tmp_path / 'prev.log', '\n'.join([
+        'tests/foo.py::test_a PASSED [ 12%]',
+        'tests/foo.py::test_b SKIPPED [ 25%]',
+        '[gw0] [ 37%] PASSED tests/foo.py::test_c',
+        '[gw1] [ 50%] XFAIL tests/foo.py::test_d',
+        '[gw0] [ 62%] XPASS tests/foo.py::test_e',
+        '',
+    ]))
+    assert rr.parse_completed_green(log) == {
+        'tests/foo.py::test_a', 'tests/foo.py::test_b', 'tests/foo.py::test_c',
+        'tests/foo.py::test_d', 'tests/foo.py::test_e',
+    }
+
+
+def test_parse_completed_green_excludes_failed_error_and_summary(tmp_path):
+    log = _write_log(tmp_path / 'prev.log', '\n'.join([
+        'tests/foo.py::test_a PASSED [ 12%]',
+        'tests/foo.py::test_bad FAILED [ 25%]',
+        '[gw0] [ 37%] ERROR tests/foo.py::test_err',
+        'short test summary info',
+        'FAILED tests/foo.py::test_bad - AssertionError',
+        'FAILED tests/foo.py::test_a - AssertionError',
+        '',
+    ]))
+    assert rr.parse_completed_green(log) == {'tests/foo.py::test_a'}
+
+
+def test_parse_completed_green_q_log_is_empty(tmp_path):
+    log = _write_log(tmp_path / 'prev.log', 'collected 3 items\n\n3 passed in 0.42s\n')
+    assert rr.parse_completed_green(log) == set()
+
+
+def _resume_main(tmp_path, monkeypatch, argv, prev_text, capsys):
+    captured = {}
+
+    def fake_popen(command, **kwargs):
+        captured['command'] = command
+        return _FakeProc(['1 passed\n'], 0)
+
+    monkeypatch.setattr(rr.subprocess, 'Popen', fake_popen)
+    log_dir = tmp_path / 'regression'
+    log_dir.mkdir()
+    previous = _write_log(log_dir / '20261230_160000_abcdef0.log', prev_text)
+    code = rr.main(argv, repo_root=tmp_path, log_dir=log_dir, run_git=_fake_git())
+    return code, captured, log_dir, previous
+
+
+def test_main_resume_deselects_green_and_enforces_verbose(tmp_path, monkeypatch):
+    prev = ('tests/foo.py::test_a PASSED [ 12%]\n'
+            'tests/foo.py::test_b FAILED [ 25%]\n')
+    code, captured, log_dir, previous = _resume_main(
+        tmp_path, monkeypatch, ['--resume', '--', 'tests/foo.py', '-q'], prev, None)
+    assert code == 0
+    assert captured['command'] == [
+        rr.sys.executable, '-m', 'pytest', 'tests/foo.py', '-v',
+        '--deselect', 'tests/foo.py::test_a',
+    ]
+    logs = sorted(p for p in log_dir.glob('*.log') if p != previous)
+    assert len(logs) == 1
+    text = logs[0].read_text(encoding='utf-8')
+    assert f'resumed_from: {previous}' in text
+    assert 'resumed_deselected: 1' in text
+
+
+def test_main_resume_explicit_path_appends_v(tmp_path, monkeypatch):
+    prev = '[gw0] [ 12%] PASSED tests/foo.py::test_a\n'
+    captured = {}
+
+    def fake_popen(command, **kwargs):
+        captured['command'] = command
+        return _FakeProc(['0 passed\n'], 5)
+
+    monkeypatch.setattr(rr.subprocess, 'Popen', fake_popen)
+    previous = _write_log(tmp_path / 'old.log', prev)
+    code = rr.main(['--resume=' + str(previous), 'tests/foo.py'],
+                   repo_root=tmp_path, log_dir=tmp_path / 'r', run_git=_fake_git())
+    assert code == 5
+    assert captured['command'] == [
+        rr.sys.executable, '-m', 'pytest', 'tests/foo.py', '-v',
+        '--deselect', 'tests/foo.py::test_a',
+    ]
+
+
+def test_main_resume_no_log_returns_2(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError('Popen must not run on resume error')
+
+    monkeypatch.setattr(rr.subprocess, 'Popen', boom)
+    assert rr.main(['--resume'], repo_root=tmp_path, log_dir=tmp_path / 'missing') == 2
+    assert rr.main(['--resume=nope.log'], repo_root=tmp_path, log_dir=tmp_path / 'r') == 2
+
+
+def test_main_resume_empty_completed_set_returns_2(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError('Popen must not run on resume error')
+
+    monkeypatch.setattr(rr.subprocess, 'Popen', boom)
+    log_dir = tmp_path / 'regression'
+    log_dir.mkdir()
+    _write_log(log_dir / '20261230_160000_abcdef0.log',
+               'collected 3 items\n\n3 passed in 0.42s\n')  # -q log: no per-test lines
+    assert rr.main(['--resume'], repo_root=tmp_path, log_dir=log_dir) == 2

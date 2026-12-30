@@ -243,6 +243,24 @@ it prunes the log directory to the newest N logs matching the
 wrapper's own `<YYYYMMDD_HHMMSS>_<short-sha>[-N].log` pattern; other
 files there are never deleted. Use `--help` for the full contract.
 
+**Resuming an aborted run** — `--resume` (before `--`, like `--keep`)
+re-runs only the tests not yet completed-green in a previous log:
+`--resume` uses the newest wrapper-pattern log in the log directory,
+`--resume=PATH` uses that log. The previous run must have been a `-v`
+run — the per-test result lines are parsed for PASSED / SKIPPED /
+XFAIL / XPASS (completed-green); FAILED / ERROR tests re-run, and a
+log with no completed-green entries (for example a `-q` log) is an
+error (exit 2, no pytest run). The resumed run is forced to `-v` (a
+`-q` is replaced, `-v` appended if absent) so a further resume can
+parse it, and its header records `resumed_from` / `resumed_deselected`.
+If every test already completed green, pytest collects nothing and
+exits 5 — that is the expected "nothing left" outcome:
+
+```bash
+python scripts/run_regression.py --resume -- tests/test_shard_balance.py
+python scripts/run_regression.py --resume=AgentWorkspace/logs/regression/20261230_180000_2f7ed0cf.log -- tests/test_shard_balance.py -q
+```
+
 **Checking a previous run** — no re-run needed. The newest log is the
 last run; its header names the SHA it belongs to, and its trailer
 records the exit code:
