@@ -261,6 +261,26 @@ python scripts/run_regression.py --resume -- tests/test_shard_balance.py
 python scripts/run_regression.py --resume=AgentWorkspace/logs/regression/20261230_180000_2f7ed0cf.log -- tests/test_shard_balance.py -q
 ```
 
+**Two-pass auto retest** — `--auto` (before `--`, like `--keep`; mutually
+exclusive with `--resume`) first runs at max speed: any `-n` /
+`--numprocesses` form is normalized to `-n auto` and the run is forced
+to `-v` so failures are parseable. If pass 1 is green, that is the whole
+run. If pass 1 fails, only the FAILED / ERROR node IDs parsed from the
+pass-1 log are re-run serially in pass 2 (`-n 0` last, so it overrides
+the `addopts` `-n auto`; `-p no:cacheprovider`; `addopts` itself is not
+overridden, so marker exclusions and `--timeout` still apply — including
+the exclusion of serial-marked tests from pass 1). Pass 2 gets its own
+log with `auto_retest_of` / `retest_nodeids` header lines. The wrapper
+exits with pass 2's exit code when pass 2 ran (all flakes retested green
+→ exit 0), else pass 1's. A failing pass 1 with no parseable failures
+(collection error, worker crash, `-q`-style log) gets no pass 2. Do not
+use `--auto` when you need one deterministic serial verdict in a single
+pass — run the serial form directly instead.
+
+```bash
+python scripts/run_regression.py --auto -- tests/test_shard_balance.py
+```
+
 **Checking a previous run** — no re-run needed. The newest log is the
 last run; its header names the SHA it belongs to, and its trailer
 records the exit code:

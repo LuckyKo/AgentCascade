@@ -117,24 +117,35 @@ def test_prune_logs_noop_when_under_keep_and_missing_dir(tmp_path):
 
 
 def test_parse_args_defaults_and_passthrough():
-    assert rr.parse_args([]) == (20, [], False, None)
-    assert rr.parse_args(['--', 'tests/x.py', '-q']) == (20, ['tests/x.py', '-q'], False, None)
-    assert rr.parse_args(['tests/x.py', '-q']) == (20, ['tests/x.py', '-q'], False, None)
+    assert rr.parse_args([]) == (20, [], False, None, False)
+    assert rr.parse_args(['--', 'tests/x.py', '-q']) == (20, ['tests/x.py', '-q'], False, None, False)
+    assert rr.parse_args(['tests/x.py', '-q']) == (20, ['tests/x.py', '-q'], False, None, False)
 
 
 def test_parse_args_keep_before_separator_only():
-    assert rr.parse_args(['--keep', '5', '--', 'tests/x.py']) == (5, ['tests/x.py'], False, None)
-    assert rr.parse_args(['--keep=3', '-q']) == (3, ['-q'], False, None)
+    assert rr.parse_args(['--keep', '5', '--', 'tests/x.py']) == (5, ['tests/x.py'], False, None, False)
+    assert rr.parse_args(['--keep=3', '-q']) == (3, ['-q'], False, None, False)
     # After --, --keep is pytest's, forwarded verbatim.
-    assert rr.parse_args(['--', '--keep', '1']) == (20, ['--keep', '1'], False, None)
+    assert rr.parse_args(['--', '--keep', '1']) == (20, ['--keep', '1'], False, None, False)
 
 
 def test_parse_args_resume_before_separator_only():
-    assert rr.parse_args(['--resume', '--', 'tests/x.py']) == (20, ['tests/x.py'], False, '')
-    assert rr.parse_args(['--resume=prev.log', '-q']) == (20, ['-q'], False, 'prev.log')
+    assert rr.parse_args(['--resume', '--', 'tests/x.py']) == (20, ['tests/x.py'], False, '', False)
+    assert rr.parse_args(['--resume=prev.log', '-q']) == (20, ['-q'], False, 'prev.log', False)
     # After --, --resume is pytest's, forwarded verbatim.
-    assert rr.parse_args(['--', '--resume']) == (20, ['--resume'], False, None)
-    assert rr.parse_args(['--', '--resume=x.log']) == (20, ['--resume=x.log'], False, None)
+    assert rr.parse_args(['--', '--resume']) == (20, ['--resume'], False, None, False)
+    assert rr.parse_args(['--', '--resume=x.log']) == (20, ['--resume=x.log'], False, None, False)
+
+
+def test_parse_args_auto_before_separator_only():
+    assert rr.parse_args(['--auto', '--', 'tests/x.py']) == (20, ['tests/x.py'], False, None, True)
+    assert rr.parse_args(['--auto', '-q']) == (20, ['-q'], False, None, True)
+    # After --, --auto is pytest's, forwarded verbatim.
+    assert rr.parse_args(['--', '--auto']) == (20, ['--auto'], False, None, False)
+    with pytest.raises(ValueError, match='mutually exclusive'):
+        rr.parse_args(['--auto', '--resume'])
+    with pytest.raises(ValueError, match='mutually exclusive'):
+        rr.parse_args(['--resume=prev.log', '--auto'])
 
 
 def test_parse_args_help_and_bad_keep():
@@ -309,3 +320,114 @@ def test_main_resume_empty_completed_set_returns_2(tmp_path, monkeypatch):
     _write_log(log_dir / '20261230_160000_abcdef0.log',
                'collected 3 items\n\n3 passed in 0.42s\n')  # -q log: no per-test lines
     assert rr.main(['--resume'], repo_root=tmp_path, log_dir=log_dir) == 2
+
+
+def test_parse_failed_nodeids_both_formats_deduped_sorted(tmp_path):
+    log = _write_log(tmp_path / 'run.log', '\n'.join([
+        'tests/foo.py::test_b FAILED [ 25%]',
+        '[gw0] [ 37%] ERROR tests/foo.py::test_err',
+        'tests/foo.py::test_b FAILED [ 25%]',
+        '[gw1] [ 50%] FAILED tests/foo.py::test_a',
+        'tests/foo.py::test_ok PASSED [ 62%]',
+        '',
+    ]))
+    assert rr.parse_failed_nodeids(log) == [
+        'tests/foo.py::test_a', 'tests/foo.py::test_b', 'tests/foo.py::test_err',
+    ]
+
+
+def test_parse_failed_nodeids_excludes_summary_and_green(tmp_path):
+    log = _write_log(tmp_path / 'run.log', '\n'.join([
+        'tests/foo.py::test_a PASSED [ 12%]',
+        'short test summary info',
+        'FAILED tests/foo.py::test_a - AssertionError',
+        'ERROR tests/foo.py::test_err - boom',
+        '',
+    ]))
+    assert rr.parse_failed_nodeids(log) == []
+
+
+@pytest.mark.parametrize('args,expected', [
+    (['-n', '2'], ['-n', 'auto']),
+    (['-n=2'], ['-n', 'auto']),
+    (['--numprocesses', '4'], ['-n', 'auto']),
+    (['--numprocesses=4'], ['-n', 'auto']),
+    (['tests/x.py', '-n', '2', '-q'], ['tests/x.py', '-q', '-n', 'auto']),
+    (['-n', '2', '--numprocesses=3'], ['-n', 'auto']),
+    ([], ['-n', 'auto']),
+])
+def test_normalize_auto_parallel(args, expected):
+    assert rr._normalize_auto_parallel(args) == expected
+
+
+def test_strip_numprocesses():
+    assert rr._strip_numprocesses(['-n', '2', 'x', '--numprocesses=3', '--numprocesses', '1']) == ['x']
+
+
+def _auto_main(tmp_path, monkeypatch, argv, pass1_lines, pass1_rc, pass2_rc=0):
+    """Mock Popen: first call emits pass1_lines/rc, second rc=pass2_rc."""
+    calls = []
+
+    def fake_popen(command, **kwargs):
+        calls.append(list(command))
+        if len(calls) == 1:
+            return _FakeProc(pass1_lines, pass1_rc)
+        return _FakeProc(['2 passed\n'], pass2_rc)
+
+    monkeypatch.setattr(rr.subprocess, 'Popen', fake_popen)
+    log_dir = tmp_path / 'regression'
+    code = rr.main(argv, repo_root=tmp_path, log_dir=log_dir, run_git=_fake_git())
+    return code, calls, sorted(log_dir.glob('*.log'))
+
+
+def test_main_auto_retests_failures_serially(tmp_path, monkeypatch, capsys):
+    pass1 = [
+        'tests/foo.py::test_b FAILED [ 25%]\n',
+        '[gw0] [ 37%] ERROR tests/foo.py::test_err\n',
+        'FAILED tests/foo.py::test_b - AssertionError\n',
+    ]
+    code, calls, logs = _auto_main(
+        tmp_path, monkeypatch, ['--auto', '--', 'tests/foo.py', '-n', '2', '-q'],
+        pass1, 1, pass2_rc=0)
+    assert code == 0  # pass 2 green wins
+    assert len(calls) == 2
+    assert calls[0] == [rr.sys.executable, '-m', 'pytest', 'tests/foo.py', '-v', '-n', 'auto']
+    assert calls[1] == [
+        rr.sys.executable, '-m', 'pytest', 'tests/foo.py', '-v',
+        '-n', '0', '-p', 'no:cacheprovider', '-v',
+        'tests/foo.py::test_b', 'tests/foo.py::test_err',
+    ]
+    assert len(logs) == 2
+    retest = [p for p in logs if 'auto_retest_of:' in p.read_text(encoding='utf-8')]
+    assert len(retest) == 1
+    second = retest[0]
+    first = [p for p in logs if p != second][0]
+    assert 'auto: True' in first.read_text(encoding='utf-8')
+    text2 = second.read_text(encoding='utf-8')
+    assert f'auto_retest_of: {first}' in text2
+    assert 'retest_nodeids: 2' in text2
+    assert 'auto: True' in text2
+    assert 'exit_code: 0' in text2
+
+
+def test_main_auto_pass2_exit_code_wins(tmp_path, monkeypatch):
+    code, calls, _ = _auto_main(
+        tmp_path, monkeypatch, ['--auto', '--', 'tests/foo.py'],
+        ['tests/foo.py::test_a FAILED [ 12%]\n'], 1, pass2_rc=1)
+    assert code == 1 and len(calls) == 2
+
+
+def test_main_auto_green_pass1_no_pass2(tmp_path, monkeypatch):
+    code, calls, logs = _auto_main(
+        tmp_path, monkeypatch, ['--auto', '--', 'tests/foo.py'],
+        ['tests/foo.py::test_a PASSED [ 12%]\n'], 0)
+    assert code == 0 and len(calls) == 1 and len(logs) == 1
+    assert 'auto: True' in logs[0].read_text(encoding='utf-8')
+
+
+def test_main_auto_no_parseable_failures_no_pass2(tmp_path, monkeypatch, capsys):
+    code, calls, logs = _auto_main(
+        tmp_path, monkeypatch, ['--auto', '--', 'tests/foo.py'],
+        ['collected 0 items\nno tests ran\n'], 5)
+    assert code == 5 and len(calls) == 1 and len(logs) == 1
+    assert 'no parseable' in capsys.readouterr().err

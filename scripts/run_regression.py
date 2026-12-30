@@ -1,15 +1,15 @@
 """Standard test runner: run pytest and save a SHA-stamped log of the run.
 
 Usage:
-    python scripts/run_regression.py [--keep N] [--resume[=PATH]] [--] [pytest args...]
+    python scripts/run_regression.py [--keep N] [--auto] [--resume[=PATH]] [--] [pytest args...]
 
 With no pytest args this is the basic run (the ``pytest.ini`` addopts
 apply as usual). All arguments are forwarded verbatim to
-``python -m pytest``, except the wrapper's own ``--keep N`` / ``--keep=N``
-and ``--resume`` / ``--resume=PATH`` flags, which are parsed only before
-an optional ``--`` separator (so pytest flags after ``--`` pass through
-untouched). ``-h`` / ``--help`` (before ``--``) prints this help and exits
-0 without running pytest.
+``python -m pytest``, except the wrapper's own ``--keep N`` / ``--keep=N``,
+``--resume`` / ``--resume=PATH`` and ``--auto`` flags, which are parsed
+only before an optional ``--`` separator (so pytest flags after ``--``
+pass through untouched). ``-h`` / ``--help`` (before ``--``) prints this
+help and exits 0 without running pytest.
 
 ``--resume`` continues a previous (killed/aborted) run: it parses the
 previous log (the newest wrapper-pattern log in the log dir by default,
@@ -18,6 +18,14 @@ the tests not yet completed-green (PASSED / SKIPPED / XFAIL / XPASS);
 FAILED / ERROR tests re-run. The resumed run is forced to ``-v`` so a
 further resume can parse it. A previous log with no per-test lines (for
 example a ``-q`` run) is a resume error (exit 2).
+
+``--auto`` runs two passes and is mutually exclusive with ``--resume``:
+pass 1 runs at max speed (``-n auto``, forced ``-v``); if it fails, only
+the FAILED / ERROR node IDs parsed from the pass-1 log are re-run
+serially in pass 2 (``-n 0``, ``addopts`` preserved). The wrapper exits
+with pass 2's exit code when pass 2 ran, else pass 1's. A failing pass 1
+with no parseable failures (collection error, worker crash) gets no
+pass 2.
 
 Every run writes a log to ``<repo-root-parent>/AgentWorkspace/logs/
 regression/<YYYYMMDD_HHMMSS>_<short-sha>.log`` (the repo root is the
@@ -92,6 +100,9 @@ def build_header(
     log_path: Path,
     resumed_from: Path | None = None,
     resumed_deselected: int | None = None,
+    auto: bool = False,
+    auto_retest_of: Path | None = None,
+    retest_nodeids: int | None = None,
 ) -> str:
     lines = [
         '=== regression run ===',
@@ -103,6 +114,12 @@ def build_header(
         f"log_file: {log_path}",
         f"command: {' '.join(command)}",
     ]
+    if auto:
+        lines.append('auto: True')
+    if auto_retest_of is not None:
+        lines.append(f"auto_retest_of: {auto_retest_of}")
+    if retest_nodeids is not None:
+        lines.append(f"retest_nodeids: {retest_nodeids}")
     if resumed_from is not None:
         lines.append(f"resumed_from: {resumed_from}")
     if resumed_deselected is not None:
@@ -164,6 +181,59 @@ def parse_completed_green(log_path: Path) -> set[str]:
     return completed
 
 
+# Same bracket-anchored shape as _COMPLETED_GREEN_RE, FAILED / ERROR only.
+_FAILED_NODEID_RE = re.compile(
+    r'(?:(?P<node1>\S+::\S+)\s+(?P<status1>FAILED|ERROR)\s+\[\s*\d+%\]'
+    r'|\[\s*\d+%\]\s+(?P<status2>FAILED|ERROR)\s+(?P<node2>\S+::\S+))'
+)
+
+
+def parse_failed_nodeids(log_path: Path) -> list[str]:
+    """Sorted, deduped FAILED / ERROR node IDs from ``-v`` result lines.
+
+    Short-summary lines have no ``[...]`` bracket, so they never match.
+    An empty result means no parseable failures (e.g. a collection
+    error or a ``-q`` log), not necessarily a green run.
+    """
+    failed: set[str] = set()
+    for line in Path(log_path).read_text(encoding='utf-8', errors='replace').splitlines():
+        match = _FAILED_NODEID_RE.search(line)
+        if match:
+            failed.add(match.group('node1') or match.group('node2'))
+    return sorted(failed)
+
+
+def _strip_numprocesses(args: list[str]) -> list[str]:
+    """Drop every ``-n``/``--numprocesses`` form (separate or ``=`` value)."""
+    stripped: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ('-n', '--numprocesses'):
+            i += 2 if i + 1 < len(args) else 1
+            continue
+        if arg.startswith(('-n=', '--numprocesses=')):
+            i += 1
+            continue
+        stripped.append(arg)
+        i += 1
+    return stripped
+
+
+def _ensure_verbose(args: list[str]) -> list[str]:
+    """Replace ``-q`` with ``-v``; append ``-v`` if absent."""
+    if '-q' in args:
+        return ['-v' if a == '-q' else a for a in args]
+    if '-v' not in args:
+        return [*args, '-v']
+    return list(args)
+
+
+def _normalize_auto_parallel(args: list[str]) -> list[str]:
+    """Canonical ``-n auto`` pair: strip any existing ``-n`` forms, append it."""
+    return [*_strip_numprocesses(args), '-n', 'auto']
+
+
 def _newest_log(log_dir: Path) -> Path | None:
     """Newest wrapper-pattern log in ``log_dir``, or None if there is none."""
     if not log_dir.is_dir():
@@ -172,19 +242,20 @@ def _newest_log(log_dir: Path) -> Path | None:
     return max(matches, key=lambda p: p.name) if matches else None
 
 
-def parse_args(argv: list[str]) -> tuple[int, list[str], bool, str | None]:
-    """Return ``(keep, pytest_args, help_requested, resume_path)``.
+def parse_args(argv: list[str]) -> tuple[int, list[str], bool, str | None, bool]:
+    """Return ``(keep, pytest_args, help_requested, resume_path, auto)``.
 
-    ``--keep``/``--keep=N``, ``--resume``/``--resume=PATH`` and
-    ``-h``/``--help`` are consumed only before an optional ``--``;
+    ``--keep``/``--keep=N``, ``--resume``/``--resume=PATH``, ``--auto``
+    and ``-h``/``--help`` are consumed only before an optional ``--``;
     everything else (before or after ``--``) is forwarded to pytest
     verbatim, in order. ``resume_path`` is None for a fresh run, ``''``
     for bare ``--resume`` (newest log in the log dir), else the explicit
-    path.
+    path. ``--auto`` and ``--resume`` are mutually exclusive.
     """
     keep = DEFAULT_KEEP
     pytest_args: list[str] = []
     resume_path: str | None = None
+    auto = False
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -192,7 +263,11 @@ def parse_args(argv: list[str]) -> tuple[int, list[str], bool, str | None]:
             pytest_args.extend(argv[i + 1:])
             break
         if arg in ('-h', '--help'):
-            return keep, pytest_args, True, resume_path
+            return keep, pytest_args, True, resume_path, auto
+        if arg == '--auto':
+            auto = True
+            i += 1
+            continue
         if arg == '--resume':
             resume_path = ''
             i += 1
@@ -223,7 +298,9 @@ def parse_args(argv: list[str]) -> tuple[int, list[str], bool, str | None]:
             continue
         pytest_args.append(arg)
         i += 1
-    return keep, pytest_args, False, resume_path
+    if auto and resume_path is not None:
+        raise ValueError('--auto and --resume are mutually exclusive')
+    return keep, pytest_args, False, resume_path, auto
 
 
 def _tee_run(command: list[str], log_handle) -> int:
@@ -252,7 +329,7 @@ def main(
     run_git=None,
 ) -> int:
     try:
-        keep, pytest_args, help_requested, resume_path = parse_args(
+        keep, pytest_args, help_requested, resume_path, auto = parse_args(
             sys.argv[1:] if argv is None else argv
         )
     except ValueError as exc:
@@ -292,27 +369,66 @@ def main(
                 file=sys.stderr,
             )
             return 2
-        if '-q' in pytest_args:
-            pytest_args = ['-v' if a == '-q' else a for a in pytest_args]
-        elif '-v' not in pytest_args:
-            pytest_args.append('-v')
+        pytest_args = _ensure_verbose(pytest_args)
         for node_id in sorted(completed):
             pytest_args.extend(['--deselect', node_id])
         resumed_deselected = len(completed)
 
+    if auto:
+        pytest_args = _ensure_verbose(_normalize_auto_parallel(pytest_args))
+
     logs_dir.mkdir(parents=True, exist_ok=True)
-
-    now = datetime.now(timezone.utc)
     info = git_info(root, run_git=run_git)
-    log_path = unique_log_path(logs_dir, now, info['short_sha'])
-    command = [sys.executable, '-m', 'pytest', *pytest_args]
 
+    exit_code, first_log = _run_pass(
+        [sys.executable, '-m', 'pytest', *pytest_args],
+        info=info, repo_root=root, logs_dir=logs_dir, keep=keep,
+        resumed_from=resumed_from, resumed_deselected=resumed_deselected,
+        auto=auto,
+    )
+    if not auto or exit_code == 0:
+        return exit_code
+
+    failed = parse_failed_nodeids(first_log)
+    if not failed:
+        print(
+            'run_regression: --auto: pass 1 failed with no parseable '
+            'FAILED/ERROR node IDs; no serial retest pass',
+            file=sys.stderr,
+        )
+        return exit_code
+
+    # Serial retest: -n 0 last overrides addopts' -n auto; addopts
+    # (marker exclusions, --timeout) are deliberately not overridden.
+    retest_command = [
+        sys.executable, '-m', 'pytest', *_strip_numprocesses(pytest_args),
+        '-n', '0', '-p', 'no:cacheprovider', '-v', *failed,
+    ]
+    exit_code, _ = _run_pass(
+        retest_command,
+        info=info, repo_root=root, logs_dir=logs_dir, keep=keep,
+        auto=True, auto_retest_of=first_log, retest_nodeids=len(failed),
+    )
+    return exit_code
+
+
+def _run_pass(command: list[str], *, info: dict[str, str], repo_root: Path,
+              logs_dir: Path, keep: int, resumed_from: Path | None = None,
+              resumed_deselected: int | None = None, auto: bool = False,
+              auto_retest_of: Path | None = None,
+              retest_nodeids: int | None = None) -> tuple[int, Path]:
+    """Run one pytest pass, tee to a fresh SHA-stamped log, prune, return (exit, log)."""
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    log_path = unique_log_path(logs_dir, now, info['short_sha'])
     started = time.monotonic()
     with log_path.open('w', encoding='utf-8') as log_handle:
         log_handle.write(build_header(now=now, info=info, command=command,
-                                      repo_root=root, log_path=log_path,
+                                      repo_root=repo_root, log_path=log_path,
                                       resumed_from=resumed_from,
-                                      resumed_deselected=resumed_deselected))
+                                      resumed_deselected=resumed_deselected,
+                                      auto=auto, auto_retest_of=auto_retest_of,
+                                      retest_nodeids=retest_nodeids))
         log_handle.flush()
         try:
             exit_code = _tee_run(command, log_handle)
@@ -325,7 +441,7 @@ def main(
             f"wall_clock_seconds: {elapsed:.2f}\n"
         )
     prune_logs(logs_dir, keep)
-    return exit_code
+    return exit_code, log_path
 
 
 if __name__ == '__main__':
