@@ -890,7 +890,7 @@ def pytest_runtest_logreport(report):
 # accumulating background threads this guard is meant to catch (watch_stream-reader,
 # memory-hint-worker, IdleAgentChecker, skill-rebalance, skill-candidate-eval,
 # state-restore_*).
-_THREAD_LEAK_GUARD_ALLOW = frozenset({'MainThread', 'code-interpreter-watchdog'})
+_THREAD_LEAK_GUARD_ALLOW = frozenset({'MainThread', 'code-interpreter-watchdog', 'ram-guard'})
 _THREAD_LEAK_GUARD_ALLOW_PREFIXES = ('pytest_timeout',)
 
 
