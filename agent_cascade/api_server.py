@@ -2445,6 +2445,10 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         # default OFF (idles), long-interval, runs the scan off-loop via to_thread and
         # only PREPARES human-approve cut artifacts. Never commits/reloads/edits dna.py.
         asyncio.create_task(_dna_cohort_loop())
+        # Periodic judge-guard measurement pass — settings-gated, default OFF
+        # (idles), long-interval, runs the LLM-calling measurement off-loop
+        # via to_thread. Never on the turn hot path.
+        asyncio.create_task(_judge_guard_loop())
 
         # Start-on-boot: if the Telegram bridge toggle was persisted ON, start the
         # in-process daemon thread now (uvicorn is serving, so the client can reach AC).
@@ -3132,6 +3136,31 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 break
             except Exception as e:  # noqa: BLE001 - the loop must never die
                 logger.debug(f'dna_cohort loop tick failed (non-critical): {e}')
+
+    async def _judge_guard_loop():
+        """Periodic judge-guard measurement pass.
+
+        Settings-gated + default OFF (the loop idles when disabled),
+        long-interval tick. Calls the sync measurement off the event loop via
+        asyncio.to_thread so the LLM-calling gold-set scan never stalls the
+        loop. Re-reads the settings each tick so a live change takes effect
+        without a restart. Single-flight guarded by judge_guard._GUARD_LOCK.
+        """
+        from . import judge_guard
+        while True:
+            try:
+                interval = settings.JUDGE_GUARD_INTERVAL_SECS
+                if settings.JUDGE_GUARD_LOOP_ENABLED:
+                    telemetry_dir, _workspace_root = _dna_cohort_dirs()
+                    if telemetry_dir:
+                        await asyncio.to_thread(
+                            judge_guard.run_judge_guard, telemetry_dir,
+                            pool=agent_pool)
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:  # noqa: BLE001 - the loop must never die
+                logger.debug(f'judge guard loop tick failed (non-critical): {e}')
 
     # ── Agent execution thread ────────────────────────────────────────────
 

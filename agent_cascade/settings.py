@@ -1454,6 +1454,18 @@ DNA_COHORT_LOOP_ENABLED: bool = os.getenv('AGENT_CASCADE_DNA_COHORT_LOOP_ENABLED
 DNA_COHORT_INTERVAL_SECS: int = int(os.getenv('AGENT_CASCADE_DNA_COHORT_INTERVAL_SECS',
                                               3600))  # Seconds between dna_cohort passes
 
+# ── Judge guard loop ──
+# Master toggle for the periodic judge_guard measurement loop. When enabled, a
+# long-interval server-lifetime task measures the completion judge against the
+# frozen gold set off the turn hot path and appends a health row. Default OFF
+# = the loop idles (no LLM calls, no rows, byte-identical turn behavior).
+JUDGE_GUARD_LOOP_ENABLED: bool = os.getenv('AGENT_CASCADE_JUDGE_GUARD_LOOP_ENABLED',
+                                           '0').strip().lower() in ('1', 'true', 'yes', 'on')
+# Tick interval between judge_guard passes (seconds); re-read every tick so a
+# live settings change takes effect without a restart. Only used when enabled.
+JUDGE_GUARD_INTERVAL_SECS: int = int(os.getenv('AGENT_CASCADE_JUDGE_GUARD_INTERVAL_SECS',
+                                               86400))  # Seconds between judge_guard passes
+
 # Settings for LM Studio
 LM_STUDIO_KEEPALIVE_SECONDS: float = float(os.getenv('AGENT_CASCADE_LM_STUDIO_KEEPALIVE',
                                                      3.0))  # Keepalive expiry in seconds
