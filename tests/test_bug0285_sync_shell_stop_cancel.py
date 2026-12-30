@@ -248,8 +248,11 @@ class TestTreeKillTaskkillFlags:
         om = _make_om(_FakePool())
         om._terminate_process_tree_windows(100)
 
-        # Root kill carries /T so cmd.exe children die with it.
-        assert calls[0] == ['taskkill', '/F', '/T', '/PID', '100']
+        # Root kill carries /T so cmd.exe children die with it. The
+        # protected-closure gate queries WMIC before the first kill, so the
+        # /T call is the first *taskkill*, not calls[0].
+        taskkills = [c for c in calls if c and c[0] == 'taskkill']
+        assert taskkills[0] == ['taskkill', '/F', '/T', '/PID', '100']
         leaf_kills = [c for c in calls if '/PID' in c and c[-1] != '100']
         assert leaf_kills, 'expected WMIC-discovered leaf kills'
         # Leaf PIDs are killed WITHOUT /T (adopted children must not be swept).

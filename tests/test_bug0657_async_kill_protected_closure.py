@@ -200,5 +200,27 @@ class TestPpidClosureHelper:
         assert AsyncShellTracker._ppid_closure_contains_any(ppid_map, ROOT, {9999}) is False
 
 
+class TestTreeFlagSafe:
+    """Discriminator: the shared gate must be True only on a proven-clean
+    closure, False (fail-safe) on protected hits and unanswerable maps."""
+
+    @staticmethod
+    def _drive(monkeypatch, ppid_map):
+        monkeypatch.setattr(AsyncShellTracker, '_get_windows_ppid_map',
+                            staticmethod(lambda: ppid_map))
+        return AsyncShellTracker._tree_flag_safe(ROOT)
+
+    def test_clean_closure_is_safe(self, monkeypatch):
+        assert self._drive(monkeypatch, {ROOT: 4, 4: 0, LEGIT: ROOT}) is True
+
+    def test_protected_pid_in_closure_is_unsafe(self, monkeypatch):
+        assert self._drive(monkeypatch, {ROOT: 4, ME: ROOT, LEGIT: ROOT}) is False
+        assert self._drive(monkeypatch, {ROOT: 4, LEGIT: ROOT, ME: LEGIT}) is False
+
+    def test_unanswerable_or_rootless_map_is_unsafe(self, monkeypatch):
+        assert self._drive(monkeypatch, {}) is False
+        assert self._drive(monkeypatch, {LEGIT: ROOT}) is False
+
+
 if __name__ == '__main__':
     sys.exit(pytest.main([__file__, '-q']))

@@ -381,8 +381,12 @@ class AsyncShellTracker:
                         continue  # already finished
                     logger.debug(f"[ProcessKill] atexit: killing pid={proc.pid}")
                     if ON_WINDOWS:
+                        # ``/T`` has no exclusion support: plain ``/F`` when a
+                        # protected PID is in the closure (gate is best-effort
+                        # at shutdown; /F on the root only is the safe fallback).
+                        tree_args = (['taskkill', '/F', '/T', '/PID', str(proc.pid)] if AsyncShellTracker._tree_flag_safe(proc.pid) else ['taskkill', '/F', '/PID', str(proc.pid)])
                         subprocess.run(
-                            ['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                            tree_args,
                             capture_output=True, timeout=2, text=True,
                         )
                     else:
@@ -1311,8 +1315,11 @@ class AsyncShellTracker:
         try:
             logger.debug(f"[ProcessKill] viewer: killing pid={viewer.pid}")
             if ON_WINDOWS:
+                # ``/T`` has no exclusion support: fall back to a plain ``/F``
+                # on the viewer itself when a protected PID is in its closure.
+                tree_args = (['taskkill', '/F', '/T', '/PID', str(viewer.pid)] if AsyncShellTracker._tree_flag_safe(viewer.pid) else ['taskkill', '/F', '/PID', str(viewer.pid)])
                 subprocess.run(
-                    ['taskkill', '/F', '/T', '/PID', str(viewer.pid)],
+                    tree_args,
                     capture_output=True,
                     timeout=5,
                     text=True,
@@ -1462,7 +1469,27 @@ class AsyncShellTracker:
                 to_visit.append(child)
         return False
 
-    def _get_windows_ppid_map(self) -> Dict[int, int]:
+    @staticmethod
+    def _tree_flag_safe(root_pid: int) -> bool:
+        """True only when a live PPID map including ``root_pid`` proves no
+        protected PID (this process or an ancestor) sits in its closure.
+
+        ``taskkill /T`` resolves the tree internally with no exclusion support,
+        so callers use this before any ``/T``; on False they fall back to
+        individual guarded ``/F`` kills. An empty/unanswerable map is False.
+        """
+        try:
+            ppid_map = AsyncShellTracker._get_windows_ppid_map()
+        except Exception:
+            return False
+        if root_pid not in ppid_map:
+            return False
+        protected_pids = build_protected_kill_pids(root_pid, ppid_map.get) - {root_pid}
+        return not AsyncShellTracker._ppid_closure_contains_any(
+            ppid_map, root_pid, protected_pids)
+
+    @staticmethod
+    def _get_windows_ppid_map() -> Dict[int, int]:
         """Map every live PID to its parent PID (PowerShell/CIM); empty on failure.
 
         Single query, used to build the never-kill protected set for the Windows
@@ -1471,7 +1498,7 @@ class AsyncShellTracker:
         mocked-by-tests behavior must not shift.
         """
         try:
-            stdout = self._query_windows_processes_csv(
+            stdout = AsyncShellTracker._query_windows_processes_csv(
                 'Get-CimInstance Win32_Process | '
                 'Select-Object ProcessId, ParentProcessId | '
                 'ConvertTo-Csv -NoTypeInformation')

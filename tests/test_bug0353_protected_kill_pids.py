@@ -341,5 +341,36 @@ class TestGuardIsLoadBearing:
             f'unguarded survivor sweep did not reproduce the unsafe kill: {killed}'
 
 
+class TestSyncTreeFlagGateDiscriminator:
+    """Live-root /T gate: a protected PID in the closure must suppress /T
+    (and only /T) while the guarded sweep still reaps the legit orphan."""
+
+    def test_dirty_closure_skips_tree_flag(self, monkeypatch):
+        calls = []
+        children_by_parent = {ROOT: [ME, LEGIT], LEGIT: []}
+        parent_of = {ROOT: ANCESTOR, ANCESTOR: 4, 4: 0}
+        monkeypatch.setattr(shell_mod.subprocess, 'run',
+                            _fake_shell_killer_run(calls, children_by_parent, parent_of))
+        monkeypatch.setattr(shell_mod.time, 'sleep', lambda s: None)
+        _make_om()._terminate_process_tree_windows(ROOT, expect_root_exited=False)
+        taskkills = [c for c in calls if c and c[0] == 'taskkill']
+        assert taskkills, 'expected guarded fallback kills'
+        assert all('/T' not in c for c in taskkills), \
+            f'/T issued despite protected PID in closure: {taskkills}'
+        assert LEGIT in {int(c[-1]) for c in taskkills}, 'legit orphan must be reaped'
+        assert ME not in {int(c[-1]) for c in taskkills}
+
+    def test_clean_closure_keeps_tree_flag(self, monkeypatch):
+        calls = []
+        children_by_parent = {ROOT: [LEGIT], LEGIT: []}
+        parent_of = {ROOT: ANCESTOR, ANCESTOR: 4, 4: 0}
+        monkeypatch.setattr(shell_mod.subprocess, 'run',
+                            _fake_shell_killer_run(calls, children_by_parent, parent_of))
+        monkeypatch.setattr(shell_mod.time, 'sleep', lambda s: None)
+        _make_om()._terminate_process_tree_windows(ROOT, expect_root_exited=False)
+        taskkills = [c for c in calls if c and c[0] == 'taskkill']
+        assert taskkills[0] == ['taskkill', '/F', '/T', '/PID', str(ROOT)], taskkills
+
+
 if __name__ == '__main__':
     sys.exit(pytest.main([__file__, '-q']))

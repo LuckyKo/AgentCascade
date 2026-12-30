@@ -34,7 +34,7 @@ import httpx
 
 from .base import _project_root
 from agent_cascade.log import _AppLoggerProxy
-from agent_cascade.shell_utils import log_process_kill
+from agent_cascade.shell_utils import guarded_windows_descendants, log_process_kill
 
 logger = _AppLoggerProxy()
 
@@ -145,9 +145,15 @@ def _kill_process_tree(pid: int) -> None:
     """
     if os.name == 'nt':
         try:
-            log_process_kill('comfyui', pid, action='taskkill /F /T')
+            # ``/T`` has no exclusion support: plain ``/F`` on the root when a
+            # protected PID is in the closure or the closure is unprovable.
+            _killable, _skipped, _ok = guarded_windows_descendants(pid, 'comfyui')
+            tree_args = (['taskkill', '/F', '/T', '/PID', str(pid)]
+                         if _ok and not _skipped
+                         else ['taskkill', '/F', '/PID', str(pid)])
+            log_process_kill('comfyui', pid, action='taskkill /F /T' if '/T' in tree_args else 'taskkill /F')
             subprocess.run(
-                ['taskkill', '/F', '/T', '/PID', str(pid)],
+                tree_args,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

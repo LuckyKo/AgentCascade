@@ -1593,14 +1593,64 @@ class ShellMixin:
         wrapper. ``None`` (default) leaves the sweep ungated — used by callers
         that have no reliable launch baseline (e.g. foreground-handle kills).
         """
+        def _get_child_pids(parent_pid):
+            """Query child PIDs of a given parent via WMIC."""
+            res = subprocess.run(
+                ['wmic', 'process', 'where', f'ParentProcessId={parent_pid}', 'get', 'ProcessId'],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                encoding='utf-8',
+                errors='replace',
+            )
+            pids = []
+            for line in res.stdout.strip().split('\n'):
+                line = line.strip()
+                if line.isdigit():
+                    pids.append(int(line))
+            return pids
+
         if not expect_root_exited:
-            # First pass: taskkill with tree flag
+            # Closure gate: ``taskkill /T`` resolves the tree internally with no
+            # exclusion support, so a protected PID (this process or an ancestor)
+            # exposed in the root's closure by PID reuse would be killed along
+            # with it. Only use /T when the closure walk proves no protected PID
+            # is inside; on intersection (or an unanswerable query) fall through
+            # to the individual guarded /F passes below.
             try:
-                result = _run_taskkill(pid, tree=True)
-                if result.returncode != 0:
-                    logger.warning(f"taskkill returned code {result.returncode} for PID {pid}")
+                protected_pids = build_protected_kill_pids(
+                    pid, _get_parent_pid_windows, max_depth=MAX_PROCESS_TREE_DEPTH)
+                closure = set()
+                to_check = [pid]
+                depth = 0
+                while to_check and depth < MAX_PROCESS_TREE_DEPTH:
+                    next_level = []
+                    for check_pid in to_check:
+                        for cpid in _get_child_pids(check_pid):
+                            if cpid not in closure and cpid != pid:
+                                closure.add(cpid)
+                                # Never descend into a protected PID: its
+                                # subtree is not ours and must not be queried.
+                                if cpid not in protected_pids:
+                                    next_level.append(cpid)
+                    to_check = next_level
+                    depth += 1
+                tree_flag_safe = not (closure & (protected_pids - {pid}))
             except Exception as e:
-                logger.warning(f"taskkill failed for PID {pid}: {e}")
+                logger.debug(f"[ProcessKill] shell: closure gate failed for PID {pid}: {e}")
+                tree_flag_safe = False
+            if tree_flag_safe:
+                # First pass: taskkill with tree flag
+                try:
+                    result = _run_taskkill(pid, tree=True)
+                    if result.returncode != 0:
+                        logger.warning(f"taskkill returned code {result.returncode} for PID {pid}")
+                except Exception as e:
+                    logger.warning(f"taskkill failed for PID {pid}: {e}")
+            else:
+                logger.debug(
+                    f"[ProcessKill] shell: skipping taskkill /T for PID {pid} "
+                    f"(protected PID in closure or closure unprovable)")
 
             # Second pass: retry taskkill after brief delay
             time.sleep(TASKKILL_RETRY_DELAY)
@@ -1616,24 +1666,6 @@ class ShellMixin:
         # stage that reaches the still-running grandchildren. ``wmic`` is a deprecated
         # Windows 11 dependency: the sweep is best-effort and a no-op if it is absent.
         try:
-
-            def _get_child_pids(parent_pid):
-                """Query child PIDs of a given parent via WMIC."""
-                res = subprocess.run(
-                    ['wmic', 'process', 'where', f'ParentProcessId={parent_pid}', 'get', 'ProcessId'],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    encoding='utf-8',
-                    errors='replace',
-                )
-                pids = []
-                for line in res.stdout.strip().split('\n'):
-                    line = line.strip()
-                    if line.isdigit():
-                        pids.append(int(line))
-                return pids
-
             # Kill-safety guard: build the never-kill set BEFORE the closure runs.
             # Windows PID reuse can hand the (recently exited) wrapper's PID slot —
             # or a query race can report — a process that is actually ours (the

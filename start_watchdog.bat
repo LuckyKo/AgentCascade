@@ -35,6 +35,7 @@ echo [%date% %time%] [WATCHDOG] watchdog started (port %PORT%, cwd=%cd%) >> "%WL
 REM --- single-owner guard: kill any stale listener on PORT (prevents the
 REM     crash-loop where a stray/manual instance already holds the port) ---
 for /f "tokens=5" %%p in ('netstat -ano ^| findstr "LISTENING" ^| findstr ":%PORT%"') do (
+    echo [%date% %time%] [ProcessKill] watchdog: taskkill /f pid=%%p ^(single PID, no /T^) >> "%WLOG%"
     taskkill /f /pid %%p >nul 2>&1
 )
 timeout /t 1 /nobreak >nul
