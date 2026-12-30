@@ -11,13 +11,12 @@ triggers:
 ---
 
 ## Workflow
-1. DIG: Delegate plan AND build to a coder in one delegation (no separate
-   researcher delegation), with explicit instructions to DIG/plan before
+1. DIG: Delegate plan AND build to a coder in one delegation, with explicit instructions to DIG/plan before
    building: investigate, write a plan, review it to PASS internally, and put
    the quality bar (no dead code, single source of truth, DRY, house-style) in
-   the plan's acceptance criteria. The quality bar never drops.
+   the plan's acceptance criteria. The quality bar never drops. Call it with adequate planning+building skills.
 2. BUILD: In the same delegation, the coder builds only after the plan passes
-   internally, then review; commit only on explicit PASS from the reviewer.
+   internally, then self review.
 3. POLISH: delegate review + polish in one — ONE combined reviewer
    (correctness + code-quality in a single pass), re-review until clean PASS.
    High-risk: TWO independent reviews by TWO different reviewer instances

@@ -13,7 +13,7 @@ triggers:
 ## Workflow
 1. DIG: Delegate a researcher to investigate and write a plan; review it to PASS. Put the
    quality bar (no dead code, single source of truth, DRY, house-style) in the plan's
-   acceptance criteria. High-risk implementations get a polish pass on the plan before build.
+   acceptance criteria. Call it with adequate planning skill. High-risk implementations get a polish pass on the plan before build.
 2. BUILD: Implement, then review; commit only on explicit PASS from the reviewer.
 3. POLISH:
    - Contained / Moderate: ONE combined reviewer (correctness + code-quality in a single
