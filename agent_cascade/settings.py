@@ -1217,6 +1217,13 @@ STACK_RESTORE_ON_BOOT: bool = True
 SNAPSHOT_AUTOSAVE_ENABLED: bool = os.getenv('AGENT_CASCADE_SNAPSHOT_AUTOSAVE',
                                             'true').strip().lower() in ('true', '1', 'yes')
 
+# Task-end autosave only: a session save when a root run() ends. Off by default
+# (muted); set AGENT_CASCADE_SNAPSHOT_TASK_END_AUTOSAVE=true to restore it.
+# Independent of SNAPSHOT_AUTOSAVE_ENABLED, which still gates cadence and
+# restart/shutdown saves.
+SNAPSHOT_TASK_END_AUTOSAVE_ENABLED: bool = os.getenv(
+    'AGENT_CASCADE_SNAPSHOT_TASK_END_AUTOSAVE', 'false').strip().lower() in ('true', '1', 'yes')
+
 # Per-instance grace window (seconds) granted to an in-flight turn when the pool
 # parks the active stack for a swap. The turn is given this much time to reach its
 # next turn boundary and stop cooperatively (work preserved); if it is still wedged

@@ -3351,7 +3351,8 @@ def maybe_autosave_on_task_end(pool, instance_name: str) -> None:
     blocked on a ``call_agent`` child — are not saved; their sessions are no longer
     retained, so the save would either be refused or race the live stream.
     """
-    if not (settings.ENABLE_STACK_SWAP and settings.SNAPSHOT_AUTOSAVE_ENABLED):
+    if not (settings.ENABLE_STACK_SWAP and settings.SNAPSHOT_AUTOSAVE_ENABLED
+            and settings.SNAPSHOT_TASK_END_AUTOSAVE_ENABLED):
         return
     lock = _autosave_guard(pool, instance_name)
     if lock is None:

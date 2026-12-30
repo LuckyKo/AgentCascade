@@ -66,6 +66,7 @@ def _enable_swap(monkeypatch):
     """The whole suite exercises the gated swap backend; turn the gate on per test."""
     monkeypatch.setattr('agent_cascade.settings.ENABLE_STACK_SWAP', True)
     monkeypatch.setattr('agent_cascade.settings.SNAPSHOT_AUTOSAVE_ENABLED', True)
+    monkeypatch.setattr('agent_cascade.settings.SNAPSHOT_TASK_END_AUTOSAVE_ENABLED', True)
 
 
 @pytest.fixture(autouse=True)
@@ -279,6 +280,44 @@ def test_task_end_autosave_on_suspension(tmp_path, monkeypatch):
     calls = _spy_snapshot_stack(monkeypatch)
     maybe_autosave_on_task_end(p, ROOT)
     assert len(calls) == 1
+
+
+def test_task_end_autosave_muted_by_default(tmp_path, monkeypatch):
+    """task-end gate off (the default) -> no save, even with swap + autosave on."""
+    monkeypatch.setattr(settings, 'SNAPSHOT_TASK_END_AUTOSAVE_ENABLED', False)
+    p = _autosave_pool(tmp_path)
+    calls = _spy_snapshot_stack(monkeypatch)
+    maybe_autosave_on_task_end(p, ROOT)
+    assert calls == []
+
+
+def test_task_end_autosave_fires_when_task_end_gate_on(tmp_path, monkeypatch):
+    """task-end gate on + swap + autosave on -> one save with trigger='task_end'."""
+    monkeypatch.setattr(settings, 'SNAPSHOT_TASK_END_AUTOSAVE_ENABLED', True)
+    p = _autosave_pool(tmp_path)
+    calls = _spy_snapshot_stack(monkeypatch)
+    maybe_autosave_on_task_end(p, ROOT)
+    assert len(calls) == 1
+    assert calls[0].get('trigger') == 'task_end'
+
+
+def test_task_end_autosave_needs_general_autosave_gate(tmp_path, monkeypatch):
+    """task-end gate on but general autosave off -> no save."""
+    monkeypatch.setattr(settings, 'SNAPSHOT_TASK_END_AUTOSAVE_ENABLED', True)
+    monkeypatch.setattr(settings, 'SNAPSHOT_AUTOSAVE_ENABLED', False)
+    p = _autosave_pool(tmp_path)
+    calls = _spy_snapshot_stack(monkeypatch)
+    maybe_autosave_on_task_end(p, ROOT)
+    assert calls == []
+
+
+def test_task_end_autosave_child_instance_not_saved(tmp_path, monkeypatch):
+    """all gates on but the finishing instance is a child -> no save (root-only)."""
+    monkeypatch.setattr(settings, 'SNAPSHOT_TASK_END_AUTOSAVE_ENABLED', True)
+    p = _autosave_pool(tmp_path)
+    calls = _spy_snapshot_stack(monkeypatch)
+    maybe_autosave_on_task_end(p, 'coder_w')
+    assert calls == []
 
 
 def test_task_end_autosave_never_raises(tmp_path, monkeypatch):
