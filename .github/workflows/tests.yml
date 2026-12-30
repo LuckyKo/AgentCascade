@@ -363,6 +363,26 @@ jobs:
             --random-order --random-order-bucket=global --random-order-seed="$SEED" \
             --junitxml=pollution-results.xml -p no:cacheprovider || true
 
+      - name: Run subset in second seeded random order
+        env:
+          AGENT_WORKSPACE: ${{ github.workspace }}/.ci_workspace
+          POLLUTION_LANE: "1"
+        run: |
+          mkdir -p "$AGENT_WORKSPACE"
+          # (date + 1) % 100000 is always distinct from seed 1
+          # (date % 100000) by exactly 1 modulo 100000, so the two
+          # seeds can never collide. Both seeds are recorded below.
+          PRIOR_SEED=$(( ($(date -u +%Y%m%d) + 1) % 100000 ))
+          echo "random-order seed (second): $PRIOR_SEED" >> "$GITHUB_STEP_SUMMARY"
+          echo "PRIOR_SEED=$PRIOR_SEED" >> "$GITHUB_ENV"
+          python -m pytest tests/test_agent_pool.py tests/test_async_registry_resize.py \
+            tests/test_async_result_handling.py tests/test_atomic_json.py \
+            tests/test_shard_balance.py tests/test_pollution_fixture.py tests/test_pollution_canary.py \
+            -o addopts="-n 0 --timeout=60" \
+            -m "${{ env.PYTEST_MARKERS }} or pollution_canary" \
+            --random-order --random-order-bucket=global --random-order-seed="$PRIOR_SEED" \
+            --junitxml=pollution-results-seed2.xml -p no:cacheprovider || true
+
       # Bounded rerun budget: immediate-predecessor pairing only, so a
       # polluter >=2 positions earlier is not detected by this lane.
       # POLLUTION_LANE=1 must propagate to the rerun subprocesses or
@@ -394,7 +414,7 @@ jobs:
 
       - name: Summarize pollution
         if: always()
-        run: python scripts/pollution_report.py --results pollution-results.xml --reruns reruns.json --seed "$SEED" --output pollution-report.json || true
+        run: python scripts/pollution_report.py --results pollution-results.xml --prior-results pollution-results-seed2.xml --reruns reruns.json --seed "$SEED" --prior-seed "$PRIOR_SEED" --output pollution-report.json || true
 
       - name: Upload pollution artifacts
         if: always()
@@ -403,6 +423,7 @@ jobs:
           name: pollution-lane-${{ github.run_number }}
           path: |
             pollution-results.xml
+            pollution-results-seed2.xml
             pollution-report.json
             reruns.json
           if-no-files-found: warn

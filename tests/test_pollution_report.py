@@ -109,6 +109,84 @@ def test_distance_n_polluter_flagged_only():
         results, [POLLUTER, FILLER1, FILLER2, VICTIM], verdicts) == [(POLLUTER, VICTIM)]
 
 
+def test_narrow_candidates_fails_one_passes_other_prefix_difference():
+    # Failing order: polluter, filler, victim. Passing order: filler, victim.
+    out = pollution_report.narrow_candidates(
+        {1: {POLLUTER: 'passed', FILLER1: 'passed', VICTIM: 'failed'},
+         2: {FILLER1: 'passed', VICTIM: 'passed'}},
+        {1: [POLLUTER, FILLER1, VICTIM], 2: [FILLER1, VICTIM]})
+    assert out == {'candidates': [{'victim': VICTIM, 'failing_seed': 1, 'passing_seed': 2,
+                                  'candidates': [POLLUTER]}], 'real_failures': []}
+
+
+def test_narrow_candidates_fails_both_is_real_failure_not_candidate():
+    out = pollution_report.narrow_candidates(
+        {1: {VICTIM: 'failed'}, 2: {VICTIM: 'failed'}},
+        {1: [POLLUTER, VICTIM], 2: [FILLER1, VICTIM]})
+    assert out == {'candidates': [], 'real_failures': [VICTIM]}
+
+
+def test_narrow_candidates_passes_both_nothing():
+    out = pollution_report.narrow_candidates(
+        {1: {VICTIM: 'passed'}, 2: {VICTIM: 'passed'}},
+        {1: [VICTIM], 2: [VICTIM]})
+    assert out == {'candidates': [], 'real_failures': []}
+
+
+def test_narrow_candidates_empty_prefix_difference_honest():
+    # Polluter ran before victim in BOTH prefixes: difference is empty.
+    out = pollution_report.narrow_candidates(
+        {1: {POLLUTER: 'passed', VICTIM: 'failed'},
+         2: {POLLUTER: 'passed', VICTIM: 'passed'}},
+        {1: [POLLUTER, VICTIM], 2: [POLLUTER, VICTIM]})
+    assert out['candidates'] == [{'victim': VICTIM, 'failing_seed': 1, 'passing_seed': 2,
+                                 'candidates': []}]
+    assert out['real_failures'] == []
+
+
+def test_cli_prior_results_narrowing_sections(tmp_path):
+    first = tmp_path / 'first.xml'
+    first.write_text('<testsuites><testsuite>'
+                     '<testcase classname="tests.x" name="test_polluter"/>'
+                     '<testcase classname="tests.x" name="test_victim"><failure/></testcase>'
+                     '<testcase classname="tests.x" name="test_broken"><failure/></testcase>'
+                     '</testsuite></testsuites>', encoding='utf-8')
+    second = tmp_path / 'second.xml'
+    second.write_text('<testsuites><testsuite>'
+                      '<testcase classname="tests.x" name="test_victim"/>'
+                      '<testcase classname="tests.x" name="test_broken"><failure/></testcase>'
+                      '</testsuite></testsuites>', encoding='utf-8')
+    out_json = tmp_path / 'report.json'
+    proc = _run_cli('--results', first, '--prior-results', second,
+                    '--seed', 11, '--prior-seed', 12, '--output', out_json)
+    assert proc.returncode == 0, proc.stderr
+    assert 'Narrowed candidates' in proc.stdout
+    assert f"{VICTIM}: {POLLUTER}" in proc.stdout
+    assert 'Real failures (both seeds): 1' in proc.stdout
+    assert 'tests.x::test_broken' in proc.stdout
+    summary = json.loads(out_json.read_text(encoding='utf-8'))
+    assert summary['narrowed_candidates'] == [
+        {'victim': VICTIM, 'failing_seed': 11, 'passing_seed': 12, 'candidates': [POLLUTER]}]
+    assert summary['real_failures'] == ['tests.x::test_broken']
+    assert summary['prior_seed'] == 12
+
+
+def test_cli_prior_results_empty_difference_honest(tmp_path):
+    first = tmp_path / 'first.xml'
+    first.write_text('<testsuites><testsuite>'
+                     '<testcase classname="tests.x" name="test_polluter"/>'
+                     '<testcase classname="tests.x" name="test_victim"><failure/></testcase>'
+                     '</testsuite></testsuites>', encoding='utf-8')
+    second = tmp_path / 'second.xml'
+    second.write_text('<testsuites><testsuite>'
+                      '<testcase classname="tests.x" name="test_polluter"/>'
+                      '<testcase classname="tests.x" name="test_victim"/>'
+                      '</testsuite></testsuites>', encoding='utf-8')
+    proc = _run_cli('--results', first, '--prior-results', second, '--seed', 1, '--prior-seed', 2)
+    assert proc.returncode == 0, proc.stderr
+    assert f"{VICTIM}: (no candidates:" in proc.stdout
+
+
 def test_distance_n_victim_fails_alone_not_flagged():
     results = {POLLUTER: 'passed', FILLER1: 'passed', FILLER2: 'passed', VICTIM: 'failed'}
     verdicts = {(None, VICTIM): 'failed', (POLLUTER, VICTIM): 'failed',
