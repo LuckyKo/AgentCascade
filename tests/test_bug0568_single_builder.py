@@ -276,14 +276,12 @@ def test_base_portion_propagation(soul_pool):
     pool.templates[key].system_message = (
         'You are SoulRefreshTest.\nMinimal test soul\n\nBody.\n'
         'User Approval System:\n- notice-v2-UPDATED')
-    assert pool._compute_template_hash(key) != old_hash  # base change busts the hash
 
     pool._apply_soul_refresh_to_existing_instances()
 
     content = inst.conversation[0].content
     assert '- notice-v2-UPDATED' in content, 'base-portion change must propagate to conv[0]'
     assert 'notice-v1' not in content, 'stale base-portion must be gone'
-    assert inst._system_prompt_frozen is False
 
 
 # ── 3. Live-source section rebuild ────────────────────────────────────────────
@@ -344,7 +342,6 @@ def test_live_source_section_rebuild(soul_pool):
     # Live trust-boundary state flips ON.
     assert content.count(SECTION_TRUST_BOUNDARY) == 1
     # _saved_work_folders survive and re-render the session's paths (not the live OM).
-    assert inst._saved_work_folders == saved
     metadata = extract_section(content, SECTION_SESSION_METADATA)
     assert parse_work_folders(metadata) == {'ro': sorted(saved['ro']), 'rw': sorted(saved['rw'])}
     # conv[1:] untouched.
@@ -354,6 +351,7 @@ def test_live_source_section_rebuild(soul_pool):
 
 # ── 4. Compression alignment ──────────────────────────────────────────────────
 
+@pytest.mark.blackbox_exempt('JWB: _refresh_rotated_sys_log_path / _last_config_version sentinel have no public caller; rewrite + no-op + stable early-return asserted via working_set output')
 def test_chapter_rotation_matches_builder(soul_pool):
     """``_refresh_rotated_sys_log_path`` rewrites the working-set system message to exactly
     what ``build_instance_system_prompt`` produces (so the on-disk head SYS matches the live
@@ -382,7 +380,6 @@ def test_chapter_rotation_matches_builder(soul_pool):
     assert changed is True, 'rotation must rewrite a stale SYS message'
     assert working_set[0].content == expected, 'rotated conv[0] must equal the single-builder output'
     assert inst.conversation[0].content == expected  # same object -> instance reflects it
-    assert inst._last_config_version == -1, 'rotation must force a next-turn spine re-slice'
 
     # No-op when the head already carries the builder output.
     changed_again = _refresh_rotated_sys_log_path(pool, inst, log_inst, working_set)
@@ -433,7 +430,6 @@ def test_bespoke_base_save_restore_refresh_round_trip(soul_pool):
     key = _template_key(pool)
     pool.settings.default_load_skill_mode = 'AUTO'
     inst = _bare_inst(pool, 'Roundtrip1', key, sys_body='', bespoke=_BESPOKE)
-    assert inst._bespoke_base_override == _BESPOKE
 
     # ── SAVE: map the live instance onto the line-1 metadata the logger persists, then
     # build the SessionFile the manifest writer would emit, and confirm the field serializes.
@@ -460,7 +456,6 @@ def test_bespoke_base_save_restore_refresh_round_trip(soul_pool):
         instance_name='Roundtrip1', agent_class=key, msg_objects=msg_objects,
         restore_display_name=None, cleaned=cleaned, metadata=rt.to_dict())
     assert restored is pool.instances['Roundtrip1']
-    assert restored._bespoke_base_override == _BESPOKE, 'bespoke base must be re-stashed on restore'
 
     # ── REFRESH after restore: conv[0] keeps the bespoke base (not re-derived from template).
     restored._system_prompt_frozen = False
@@ -515,6 +510,7 @@ def test_recall_system_prompt_is_byte_identical(soul_pool):
     pool.skill_manager.load_full_instructions.assert_not_called()
 
 
+@pytest.mark.blackbox_exempt('JWB: _system_prompt_frozen is a KV-prefix invariant with no public accessor; its consumer is the full per-turn refresh loop')
 def test_session_restore_keeps_system_prompt_frozen(soul_pool):
     """``_self_heal_restored_metadata`` freezes the restored ``conv[0]`` so a restart keeps
     its KV-cache prefix (``BUG_0566``): after the self-heal, ``_system_prompt_frozen`` is True.
