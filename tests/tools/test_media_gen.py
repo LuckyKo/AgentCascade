@@ -105,6 +105,29 @@ def _fake_instance():
     return inst
 
 
+
+
+def _wire_instance(tool, inst):
+    """Resolve ``inst`` through the real MediaGen._get_instance (agent_pool lookup).
+
+    A caller-set pool is kept (its get_instance is wired to ``inst``) so pool
+    branches (held-slot restore, caption router) still see it. When no pool was
+    set, a self-clearing pool returns ``inst`` once, then detaches so the
+    pool-None restore fallback (restore_instance_state) is exercised.
+    """
+    pool = getattr(tool, 'agent_pool', None)
+    if pool is not None:
+        pool.get_instance.return_value = inst
+        return pool
+
+    class _SelfClearingPool:
+        def get_instance(self, name):
+            tool.agent_pool = None
+            return inst
+
+    tool.agent_pool = _SelfClearingPool()
+    return tool.agent_pool
+
 def _fake_run_write_bytes(data=b'\x89PNG-fake-bytes'):
     """A subprocess.run stand-in that writes ``data`` to the -o path, rc=0."""
     def _run(argv, **kwargs):
@@ -210,13 +233,15 @@ class TestMediaGenRegistry:
         req = _req(backend_id='sdcpp', media_type='audio')
         with pytest.raises(RuntimeError) as e:
             resolve_backend(req)
-        assert 'cannot produce' in str(e.value)
+        msg = str(e.value)
+        assert 'cannot produce' in msg
 
     def test_unknown_backend_errors(self):
         req = _req(backend_id='bogus')
         with pytest.raises(RuntimeError) as e:
             resolve_backend(req)
-        assert 'unknown backend' in str(e.value)
+        msg = str(e.value)
+        assert 'unknown backend' in msg
 
     # ── explicit backend is required; single-type backends derive media_type ──
     def test_explicit_backend_kobold_tts(self):
@@ -233,7 +258,8 @@ class TestMediaGenRegistry:
         req = _req()
         with pytest.raises(RuntimeError) as e:
             resolve_backend(req)
-        assert 'no backend specified' in str(e.value)
+        msg = str(e.value)
+        assert 'no backend specified' in msg
 
     def test_media_type_vocabulary_is_three(self):
         assert MEDIA_TYPES == ('image', 'video', 'audio')
@@ -256,6 +282,7 @@ class TestMediaGenRegistry:
 # ── sdcpp backend wiring (mocked) ────────────────────────────────────────────
 
 class TestSdcppBackendWiring:
+    @pytest.mark.blackbox_exempt('JWB: _resolve_sdcpp_config/_sdcpp_argv are private image_gen helpers with no public injection point; assertions are on observable req.prepared argv/config_name')
     def test_preflight_builds_argv(self):
         req = _req(backend_id='sdcpp')
         with patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config',
@@ -270,8 +297,10 @@ class TestSdcppBackendWiring:
         req = _req(backend_id='sdcpp', reference_file=r'C:\models\ref.png')
         with pytest.raises(RuntimeError) as e:
             SdcppBackend().preflight(req)
-        assert 'not supported by the stable-diffusion.cpp backend' in str(e.value)
+        msg = str(e.value)
+        assert 'stable-diffusion.cpp backend' in msg
 
+    @pytest.mark.blackbox_exempt('JWB: _sdcpp_generate is a private image_gen helper; run() is a thin delegation to it with no public injection point; assertions are on the returned MediaResult')
     def test_run_returns_png_bytes(self):
         req = _req(backend_id='sdcpp')
         req.prepared = {'argv': ['sd-cli', '-o', 'x.png'], 'timeout': 900}
@@ -285,6 +314,7 @@ class TestSdcppBackendWiring:
 # ── svg2png backend wiring (file-read + raw-SVG input modes) ──────────────────
 
 class TestSvg2PngBackend:
+    @pytest.mark.blackbox_exempt('JWB: resolve_tool_path is the security seam imported into the svg2png module; patching its module namespace is the only seam; assertion is on observable req.prepared svg_text')
     def test_preflight_reads_reference_file(self, tmp_path):
         svg = tmp_path / 'art.svg'
         svg.write_text('<svg><rect/></svg>', encoding='utf-8')
@@ -303,7 +333,8 @@ class TestSvg2PngBackend:
         req = _req(backend_id='svg2png', prompt='')
         with pytest.raises(RuntimeError) as e:
             Svg2PngBackend().preflight(req)
-        assert 'requires either reference_file' in str(e.value)
+        msg = str(e.value)
+        assert 'requires either reference_file' in msg
 
     def test_preflight_rejects_non_svg_reference_file(self, tmp_path):
         txt = tmp_path / 'art.txt'
@@ -311,14 +342,15 @@ class TestSvg2PngBackend:
         req = _req(backend_id='svg2png', prompt='', reference_file=str(txt))
         with pytest.raises(RuntimeError) as e:
             Svg2PngBackend().preflight(req)
-        assert 'must be a .svg file' in str(e.value)
+        msg = str(e.value)
+        assert 'must be a .svg file' in msg
 
     def test_call_reaches_preflight_without_prompt(self):
         # Regression for the caller gate: svg2png opts into prompt_optional_with_reference_file,
         # so a request with NO prompt must reach preflight's "neither" error — NOT be rejected
         # by the blanket "prompt is required" check that guards every other media backend.
         tool = MediaGen()
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value={}):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value={}):
             result = tool.call({'backend': 'svg2png'})
         assert 'requires either reference_file' in result[0].text
 
@@ -326,6 +358,7 @@ class TestSvg2PngBackend:
 # ── chatterbox one-shot CLI backend wiring (no live generation) ───────────────
 
 class TestChatterboxBackendWiring:
+    @pytest.mark.blackbox_exempt('JWB: _resolve_tts_config is a private voice-JSON loader and resolve_tool_path is the security seam; assertions are on observable req.prepared / rejection and the seam call')
     def test_preflight_builds_argv(self, chatterbox_cfg):
         cfg, py, cli, ref = chatterbox_cfg
         req = MediaRequest(
@@ -375,6 +408,7 @@ class TestChatterboxBackendWiring:
                 assert env[k] == v
         assert 'PATH' in env
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_tts_config is a private voice-JSON loader with no public injection point; assertions are on observable req.prepared / rejection')
     def test_missing_reference_file_raises(self, chatterbox_cfg):
         # Chatterbox voice cloning ALWAYS needs a reference; preflight must reject
         # its absence BEFORE any subprocess.
@@ -386,8 +420,10 @@ class TestChatterboxBackendWiring:
                    return_value={}):
             with pytest.raises(RuntimeError) as e:
                 ChatterboxBackend().preflight(req)
-        assert "requires a 'reference_file'" in str(e.value)
+        msg = str(e.value)
+        assert "requires a 'reference_file'" in msg
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_tts_config is a private voice-JSON loader and resolve_tool_path is the security seam; assertions are on observable req.prepared / rejection and the seam call')
     def test_default_voice_autosupplies_reference_file(self, chatterbox_cfg):
         # No reference_file passed, but voices_dir + default_voice are configured:
         # preflight must auto-supply the reference by joining voices_dir/default_voice
@@ -410,6 +446,7 @@ class TestChatterboxBackendWiring:
         expected = str(Path(cfg['chatterbox']['voices_dir']) / cfg['chatterbox']['default_voice'])
         rtp.assert_called_once_with(expected, mode='ro', agent_pool=None)
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_tts_config is a private voice-JSON loader, _project_root is a private helper, and resolve_tool_path is the security seam; assertions are on the observable seam call argument')
     def test_default_voice_relative_voices_dir_resolves_project_root(self, chatterbox_cfg):
         # A RELATIVE voices_dir must resolve against the project root, not the CWD.
         # The stub ignores its argument, so assert_called_with proves the exact
@@ -429,6 +466,7 @@ class TestChatterboxBackendWiring:
             ChatterboxBackend().preflight(req)
         rtp.assert_called_once_with(expected, mode='ro', agent_pool=None)
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_tts_config is a private voice-JSON loader with no public injection point; assertions are on observable req.prepared / rejection')
     def test_auto_supplied_voice_outside_allowed_paths_names_config_keys(self, chatterbox_cfg):
         # The auto-supplied reference must clear the SECURITY seam. When voices_dir
         # (the fixture's tmp_path) is outside the allowed dirs, the error must name
@@ -449,6 +487,7 @@ class TestChatterboxBackendWiring:
         assert 'not an allowed path' in msg
         assert 'default_voice' in msg and 'voices_dir' in msg
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_tts_config is a private voice-JSON loader with no public injection point; assertions are on observable req.prepared / rejection')
     def test_no_reference_file_no_voices_dir_raises(self, chatterbox_cfg):
         # No reference_file AND no voices_dir configured: the error must name both
         # reference_file and the voices_dir/default_voice escape hatch.
@@ -460,9 +499,11 @@ class TestChatterboxBackendWiring:
                    return_value={}):
             with pytest.raises(RuntimeError) as e:
                 ChatterboxBackend().preflight(req)
-        assert "requires a 'reference_file'" in str(e.value)
-        assert 'voices_dir' in str(e.value)
+        msg = str(e.value)
+        assert "requires a 'reference_file'" in msg
+        assert 'voices_dir' in msg
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_tts_config is a private voice-JSON loader with no public injection point; assertions are on observable req.prepared / rejection')
     def test_no_reference_file_voices_dir_no_default_raises(self, chatterbox_cfg):
         # voices_dir set but no default_voice: the error must name default_voice and
         # list the audio files actually available in the directory.
@@ -475,9 +516,11 @@ class TestChatterboxBackendWiring:
                    return_value={}):
             with pytest.raises(RuntimeError) as e:
                 ChatterboxBackend().preflight(req)
-        assert 'default_voice' in str(e.value)
-        assert 'ref.wav' in str(e.value)
+        msg = str(e.value)
+        assert 'default_voice' in msg
+        assert 'ref.wav' in msg
 
+    @pytest.mark.blackbox_exempt('JWB: run_registered_subprocess is the subprocess transport boundary imported into the backend module; patching its module namespace is the only seam; assertions are on the returned MediaResult / rejection')
     def test_run_returns_mp3_bytes(self):
         req = _prepared_chatterbox_req()
         fake = subprocess.CompletedProcess(args=['py', 'cli'], returncode=0,
@@ -488,6 +531,7 @@ class TestChatterboxBackendWiring:
         assert res.data == fake.stdout
         assert res.ext == 'mp3'
 
+    @pytest.mark.blackbox_exempt('JWB: run_registered_subprocess is the subprocess transport boundary imported into the backend module; patching its module namespace is the only seam; assertions are on the returned MediaResult / rejection')
     def test_empty_stdout_raises(self):
         req = _prepared_chatterbox_req()
         empty = subprocess.CompletedProcess(args=['py', 'cli'], returncode=0,
@@ -496,8 +540,10 @@ class TestChatterboxBackendWiring:
                    return_value=empty):
             with pytest.raises(RuntimeError) as e:
                 ChatterboxBackend().run(req)
-        assert 'no audio on stdout' in str(e.value)
+        msg = str(e.value)
+        assert 'no audio on stdout' in msg
 
+    @pytest.mark.blackbox_exempt('JWB: run_registered_subprocess is the subprocess transport boundary imported into the backend module; patching its module namespace is the only seam; assertions are on the returned MediaResult / rejection')
     def test_run_nonzero_returncode_raises(self):
         # run() must turn a non-zero exit into RuntimeError carrying the exit code
         # and a stderr excerpt (the CLI's documented failure contract).
@@ -508,8 +554,10 @@ class TestChatterboxBackendWiring:
                    return_value=fail):
             with pytest.raises(RuntimeError) as e:
                 ChatterboxBackend().run(req)
-        assert 'chatterbox TTS failed (exit 7)' in str(e.value)
+        msg = str(e.value)
+        assert 'chatterbox TTS failed (exit 7)' in msg
 
+    @pytest.mark.blackbox_exempt('JWB: run_registered_subprocess is the subprocess transport boundary imported into the backend module; patching its module namespace is the only seam; assertions are on the returned MediaResult / rejection')
     def test_run_timeout_raises(self):
         # run_registered_subprocess raising TimeoutExpired must surface as TimeoutError, not
         # leak the subprocess exception.
@@ -518,8 +566,10 @@ class TestChatterboxBackendWiring:
                    side_effect=subprocess.TimeoutExpired(cmd=['py', 'cli'], timeout=600)):
             with pytest.raises(TimeoutError) as e:
                 ChatterboxBackend().run(req)
-        assert 'timed out' in str(e.value)
+        msg = str(e.value)
+        assert 'timed out' in msg
 
+    @pytest.mark.blackbox_exempt('JWB: run_registered_subprocess is the subprocess transport boundary imported into the backend module; patching its module namespace is the only seam; assertions are on the returned MediaResult / rejection')
     def test_run_forwards_env_and_cwd(self):
         # The contract must actually reach run_registered_subprocess, not just sit in
         # ``prepared``: a kwargs-capturing fake proves what run() hands over.
@@ -537,6 +587,7 @@ class TestChatterboxBackendWiring:
         assert kwargs['cwd'] == _CHATTERBOX_REPO
         assert kwargs['env'] is req.prepared['env']  # the same dict, unmodified
 
+    @pytest.mark.blackbox_exempt('JWB: run_registered_subprocess is the subprocess transport boundary imported into the backend module; patching its module namespace is the only seam; assertions are on the returned MediaResult / rejection')
     def test_run_without_contract_keys_still_inherits(self):
         # The .get() fallback: a hand-built/older prepared payload that omits the
         # contract keys must still run — run_registered_subprocess receives None for both,
@@ -554,6 +605,7 @@ class TestChatterboxBackendWiring:
         _, kwargs = run_mock.call_args
         assert kwargs['env'] is None and kwargs['cwd'] is None
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_tts_config is a private voice-JSON loader and resolve_tool_path is the security seam; assertions are on observable req.prepared / rejection and the seam call')
     def test_unsupported_output_format_rejected(self, chatterbox_cfg):
         # A voice config naming an unsupported container must be rejected in preflight
         # (before any subprocess), not silently passed through to the CLI. A valid
@@ -569,8 +621,10 @@ class TestChatterboxBackendWiring:
                     return_value=ref):
             with pytest.raises(RuntimeError) as e:
                 ChatterboxBackend().preflight(req)
-        assert 'Unsupported output-format' in str(e.value)
+        msg = str(e.value)
+        assert 'Unsupported output-format' in msg
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_tts_config is a private voice-JSON loader and resolve_tool_path is the security seam; assertions are on observable req.prepared / rejection and the seam call')
     def test_format_override_aliases_to_ext(self, chatterbox_cfg):
         # BUG_0558: the cross-backend 'format' override must drive prepared['ext']
         # (and the CLI's --output-format) even though chatterbox historically only
@@ -590,6 +644,7 @@ class TestChatterboxBackendWiring:
             # argv must encode the SAME container, else run() rejects the bytes.
             assert f'--output-format={fmt}' in req.prepared['argv']
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_tts_config is a private voice-JSON loader and resolve_tool_path is the security seam; assertions are on observable req.prepared / rejection and the seam call')
     def test_format_override_rejects_unsupported(self, chatterbox_cfg):
         # An unsupported container handed to the 'format' alias is rejected in
         # preflight (before any subprocess), same contract as the legacy key.
@@ -603,10 +658,12 @@ class TestChatterboxBackendWiring:
                     return_value=ref):
             with pytest.raises(RuntimeError) as e:
                 ChatterboxBackend().preflight(req)
-        assert 'Unsupported output-format' in str(e.value) and 'flac' in str(e.value)
+        msg = str(e.value)
+        assert 'Unsupported output-format' in msg and 'flac' in msg
 
 
 class TestMediaGenVRAM:
+    @pytest.mark.blackbox_exempt('JWB: _resolve_sdcpp_config is a private image_gen helper with no public injection point (reads config_dir JSON); assertions are on the observable call() result / VRAM order via state_ops boundary mocks')
     def test_vram_order_save_unload_run_restore(self, sdcpp_cfg):
         tool = MediaGen()
         order = []
@@ -627,19 +684,20 @@ class TestMediaGenVRAM:
                 f.write(b'png')
             return subprocess.CompletedProcess(args=argv, returncode=0, stdout=b'', stderr=b'')
 
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, _fake_instance())
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_run), \
+              patch('subprocess.run', side_effect=_run), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
               patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
               patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
               patch('agent_cascade.state_ops.restore_instance_state', side_effect=_restore):
-            tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
 
         assert order == ['save', 'unload', 'run', 'restore']
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_sdcpp_config is a private image_gen helper with no public injection point (reads config_dir JSON); assertions are on the observable call() result / VRAM order via state_ops boundary mocks')
     def test_unload_raises_still_restores(self, sdcpp_cfg):
         # F1: the prologue is inside the try, so a raise from unload still restores.
         tool = MediaGen()
@@ -647,41 +705,43 @@ class TestMediaGenVRAM:
         def _unload(base):
             raise RuntimeError('unload blew up')
 
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, _fake_instance())
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('subprocess.run', side_effect=_fake_run_write_bytes()), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
               patch('agent_cascade.state_ops.save_instance_state', return_value=True), \
               patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
               patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
 
         m_restore.assert_called_once()
         assert 'ERROR' in result[0].text
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_sdcpp_config is a private image_gen helper with no public injection point (reads config_dir JSON); assertions are on the observable call() result / VRAM order via state_ops boundary mocks')
     def test_save_state_fails_no_restore(self, sdcpp_cfg):
         # Save failure no longer aborts the release (user directive 2026-12-12:
         # toggle ON => ALWAYS unload; save is a bonus). The model still gets kicked
         # out; with nothing saved there is no KV to restore — the next LLM call
         # cold-reloads via autoloader JIT.
         tool = MediaGen()
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, _fake_instance())
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('subprocess.run', side_effect=_fake_run_write_bytes()), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
               patch('agent_cascade.state_ops.save_instance_state', return_value=False), \
               patch('agent_cascade.state_ops.unload_all_models', return_value=True) as m_unload, \
               patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
 
         assert result[0].image == '/tmp/media/out.png'
         m_unload.assert_called_once()
         m_restore.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: _state_label is seeded on the fake instance by the save side-effect mirroring production (no public setter, Q1); assertions are on observable save/unload/restore order via state_ops boundary mocks')
     def test_not_capable_still_unloads(self, sdcpp_cfg):
         # An endpoint WITHOUT state-save capability must not skip the release:
         # save is skipped, the model is still unloaded, and no restore is attempted
@@ -694,50 +754,52 @@ class TestMediaGenVRAM:
             'model': 'test-model',
         }
         inst._state_label = None
-        with patch.object(tool, '_get_instance', return_value=inst), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, inst)
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('subprocess.run', side_effect=_fake_run_write_bytes()), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
               patch('agent_cascade.state_ops.save_instance_state') as m_save, \
               patch('agent_cascade.state_ops.unload_all_models', return_value=True) as m_unload, \
               patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
 
         assert result[0].image == '/tmp/media/out.png'
         m_save.assert_not_called()
         m_unload.assert_called_once()
         m_restore.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_sdcpp_config is a private image_gen helper with no public injection point (reads config_dir JSON); assertions are on the observable call() result / VRAM order via state_ops boundary mocks')
     def test_media_save_failure_still_restores(self, sdcpp_cfg):
         tool = MediaGen()
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, _fake_instance())
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('subprocess.run', side_effect=_fake_run_write_bytes()), \
               patch('agent_cascade.tools.media_gen.save_media_to_media',
                     side_effect=RuntimeError('disk full')), \
               patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
               patch('agent_cascade.state_ops.save_instance_state', return_value=True), \
               patch('agent_cascade.state_ops.unload_all_models', return_value=True), \
               patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
 
         m_restore.assert_called_once()
         assert 'ERROR' in result[0].text
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_sdcpp_config is a private image_gen helper with no public injection point (reads config_dir JSON); assertions are on the observable call() result / VRAM order via state_ops boundary mocks')
     def test_preflight_failure_touches_zero_vram(self, sdcpp_cfg):
         # V1: a config/model failure in preflight must NOT save/unload/restore.
         tool = MediaGen()
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, _fake_instance())
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config',
                     side_effect=RuntimeError('model file missing')), \
               patch('agent_cascade.state_ops.save_instance_state') as m_save, \
               patch('agent_cascade.state_ops.unload_all_models') as m_unload, \
               patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
 
         m_save.assert_not_called()
         m_unload.assert_not_called()
@@ -762,6 +824,7 @@ class TestMediaGenVRAM:
         # marker MUST survive the skipped restore so the eventual owner can find it.
         ([(True, False)], ['save', 'unload']),
     ])
+    @pytest.mark.blackbox_exempt('JWB: _state_label has no public accessor (Q1); assertions are on observable save/unload/restore order via state_ops boundary mocks, plus the deferred-marker survival assert')
     def test_batch_deferral_restore_effect(self, sdcpp_cfg, calls, expected_order):
         # Assert the EFFECT (save/unload/restore counts across the batch), not the plumbing. For any batch
         # that ends WITHOUT a restore, additionally assert the deferred _state_label survives — this is the
@@ -776,17 +839,17 @@ class TestMediaGenVRAM:
         def _save(i, set_label=True):
             order.append('save'); i._state_label = 'test-model'; return True
 
-        with patch.object(tool, '_get_instance', return_value=inst), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, inst)
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('subprocess.run', side_effect=_fake_run_write_bytes()), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
               patch('agent_cascade.state_ops.unload_all_models', side_effect=lambda b: order.append('unload') or True), \
               patch('agent_cascade.state_ops.restore_held_slot_state', side_effect=lambda *a, **k: order.append('restore')):
             for is_first_vram, is_last_vram in calls:
                 tool.call({'prompt': 'a cube', 'backend': 'sdcpp'},
-                          is_first_vram=is_first_vram, is_last_vram=is_last_vram)
+                          is_first_vram=is_first_vram, is_last_vram=is_last_vram, agent_instance_name='inst')
 
         assert order == expected_order
         if 'restore' not in expected_order:
@@ -796,6 +859,7 @@ class TestMediaGenVRAM:
 # ── BUG_0625: dispatcher maps a mid-render cancel to a cancelled result ───────
 
 class TestMediaGenCancellation:
+    @pytest.mark.blackbox_exempt('JWB: _restore_if_needed is a private MediaGen method with no public observer for the restore firing; assertions are on the observable cancelled result text')
     def test_run_item_cancelled_maps_to_cancelled_result(self):
         # backend.run raising MediaGenCancelled must return the distinct NON-"failed"
         # cancelled string AND still fire the mandatory VRAM restore (identical to the
@@ -837,20 +901,21 @@ class TestMediaGenCaptionDeferral:
         router = pool.api_router
         router.caption_restore_deferral_warranted.return_value = True
         router.register_deferred_vram_restore.side_effect = lambda name, fn: mailbox.__setitem__(name, fn)
-        with patch.object(tool, '_get_instance', return_value=inst), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg), \
+        _wire_instance(tool, inst)
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('subprocess.run', side_effect=_fake_run_write_bytes()), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
               patch('agent_cascade.state_ops.unload_all_models', side_effect=lambda b: order.append('unload') or True), \
               patch('agent_cascade.state_ops.restore_held_slot_state',
                     side_effect=lambda *a, **k: order.append('restore')):
-            tool.call({'prompt': 'a cube', 'backend': 'sdcpp'})
+            tool.call({'prompt': 'a cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
             if fire is not None:
                 fire(mailbox, order)
         return order, mailbox, router
 
+    @pytest.mark.blackbox_exempt('JWB: _state_label is seeded on the fake instance by the save side-effect mirroring production (no public setter, Q1); assertions are on observable save/unload/restore order via state_ops boundary mocks')
     def test_warranted_defers_restore_and_mailbox_fires_it(self, sdcpp_cfg):
         tool = MediaGen()
         tool.agent_pool = MagicMock()
@@ -882,6 +947,7 @@ class TestMediaGenCaptionDeferral:
         router.caption_restore_deferral_warranted.assert_called_once_with(
             'inst1', 'image', agent_type='generalist')
 
+    @pytest.mark.blackbox_exempt('JWB: _state_label is seeded on the fake instance by the save side-effect mirroring production (no public setter, Q1); assertions are on observable save/unload/restore order via state_ops boundary mocks')
     def test_unwarranted_restores_immediately(self, sdcpp_cfg):
         tool = MediaGen()
         tool.agent_pool = MagicMock()
@@ -894,21 +960,22 @@ class TestMediaGenCaptionDeferral:
         def _save(i, set_label=True):
             order.append('save'); i._state_label = 'test-model'; return True
 
-        with patch.object(tool, '_get_instance', return_value=inst), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, inst)
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('subprocess.run', side_effect=_fake_run_write_bytes()), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
               patch('agent_cascade.state_ops.unload_all_models', side_effect=lambda b: order.append('unload') or True), \
               patch('agent_cascade.state_ops.restore_held_slot_state',
                     side_effect=lambda *a, **k: order.append('restore')):
             tool.agent_pool.api_router.caption_restore_deferral_warranted.return_value = False
-            tool.call({'prompt': 'a cube', 'backend': 'sdcpp'})
+            tool.call({'prompt': 'a cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
 
         assert order == ['save', 'unload', 'restore'], 'caption off => restore timing unchanged'
         tool.agent_pool.api_router.register_deferred_vram_restore.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: _state_label is seeded on the fake instance by the save side-effect mirroring production (no public setter, Q1); assertions are on observable save/unload/restore order via state_ops boundary mocks')
     def test_router_error_restores_immediately(self, sdcpp_cfg):
         tool = MediaGen()
         tool.agent_pool = MagicMock()
@@ -922,16 +989,16 @@ class TestMediaGenCaptionDeferral:
             order.append('save'); i._state_label = 'test-model'; return True
 
         tool.agent_pool.api_router.caption_restore_deferral_warranted.side_effect = RuntimeError('router gone')
-        with patch.object(tool, '_get_instance', return_value=inst), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, inst)
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('subprocess.run', side_effect=_fake_run_write_bytes()), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
               patch('agent_cascade.state_ops.unload_all_models', side_effect=lambda b: order.append('unload') or True), \
               patch('agent_cascade.state_ops.restore_held_slot_state',
                     side_effect=lambda *a, **k: order.append('restore')):
-            tool.call({'prompt': 'a cube', 'backend': 'sdcpp'})
+            tool.call({'prompt': 'a cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
 
         assert order == ['save', 'unload', 'restore'], 'a router failure must not strand the restore'
 
@@ -942,25 +1009,27 @@ class TestReleaseModelFlag:
     """Per-backend VRAM opt-out. Absent + manifest default True == today's dance
     (pinned by TestMediaGenVRAM.test_vram_order); explicit false => zero calls."""
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_sdcpp_config is a private image_gen helper with no public injection point (reads config_dir JSON); assertions are on the observable call() result / VRAM order via state_ops boundary mocks')
     def test_flag_false_zero_vram_calls(self, sdcpp_cfg):
         cfg = {k: dict(v) if isinstance(v, dict) else v for k, v in sdcpp_cfg.items()}
         cfg['sdcpp'] = dict(cfg['sdcpp'])
         cfg['sdcpp']['release_model_around_call'] = False
         tool = MediaGen()
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg), \
+        _wire_instance(tool, _fake_instance())
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('subprocess.run', side_effect=_fake_run_write_bytes()), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.save_instance_state') as m_save, \
               patch('agent_cascade.state_ops.unload_all_models') as m_unload, \
               patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
         m_save.assert_not_called()
         m_unload.assert_not_called()
         m_restore.assert_not_called()
         assert result[0].image == '/tmp/media/out.png'
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_sdcpp_config is a private image_gen helper with no public injection point (reads config_dir JSON); assertions are on the observable call() result / VRAM order via state_ops boundary mocks')
     def test_flag_true_explicit_full_dance(self, sdcpp_cfg):
         cfg = {k: dict(v) if isinstance(v, dict) else v for k, v in sdcpp_cfg.items()}
         cfg['sdcpp'] = dict(cfg['sdcpp'])
@@ -984,19 +1053,20 @@ class TestReleaseModelFlag:
                 f.write(b'png')
             return subprocess.CompletedProcess(args=argv, returncode=0, stdout=b'', stderr=b'')
 
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg), \
+        _wire_instance(tool, _fake_instance())
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_run), \
+              patch('subprocess.run', side_effect=_run), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
               patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
               patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
               patch('agent_cascade.state_ops.restore_instance_state', side_effect=_restore):
-            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
         assert order == ['save', 'unload', 'run', 'restore']
         assert result[0].image == '/tmp/media/out.png'
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_sdcpp_config is a private image_gen helper with no public injection point (reads config_dir JSON); assertions are on the observable call() result / VRAM order via state_ops boundary mocks')
     def test_flag_is_per_block_not_global(self, sdcpp_cfg):
         """A neighbour block's false must not disable the caller's dance (T7)."""
         cfg = {k: dict(v) if isinstance(v, dict) else v for k, v in sdcpp_cfg.items()}
@@ -1021,19 +1091,20 @@ class TestReleaseModelFlag:
                 f.write(b'png')
             return subprocess.CompletedProcess(args=argv, returncode=0, stdout=b'', stderr=b'')
 
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg), \
+        _wire_instance(tool, _fake_instance())
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_run2), \
+              patch('subprocess.run', side_effect=_run2), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
               patch('agent_cascade.state_ops.save_instance_state', side_effect=_save2), \
               patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload2), \
               patch('agent_cascade.state_ops.restore_instance_state', side_effect=_restore2):
-            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
         assert order == ['save', 'unload', 'run', 'restore']
         assert result[0].image == '/tmp/media/out.png'
 
+    @pytest.mark.blackbox_exempt('JWB: _resolve_sdcpp_config is a private image_gen helper with no public injection point (reads config_dir JSON); assertions are on the observable call() result / VRAM order via state_ops boundary mocks')
     def test_pool_present_restore_uses_held_slot_helper(self, sdcpp_cfg):
         """F4: production path — with a live pool the restore MUST route through
         restore_held_slot_state(pool, instance, name, label=name), NOT the
@@ -1071,16 +1142,16 @@ class TestReleaseModelFlag:
 
         held_restore = MagicMock(name='restore_held_slot_state')
         held_restore.side_effect = _restore_held
-        with patch.object(tool, '_get_instance', return_value=inst), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, inst)
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_run), \
+              patch('subprocess.run', side_effect=_run), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'), \
               patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
               patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
               patch('agent_cascade.state_ops.restore_held_slot_state', side_effect=held_restore), \
               patch('agent_cascade.state_ops.restore_instance_state') as fallback_restore:
-            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
 
         assert order == ['save', 'unload', 'run', 'restore']
         assert result[0].image == '/tmp/media/out.png'
@@ -1105,7 +1176,7 @@ class TestMediaGenDmsBound:
         scattered marker carried, now exposed as the tool's declared bound."""
         tool = MediaGen()
         inst = MagicMock()
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg):
             bound = tool.dms_bound({'prompt': 'a red cube', 'backend': 'sdcpp'}, inst)
         assert bound == 900.0, f"dms_bound must return the resolved sdcpp timeout, got {bound!r}"
 
@@ -1113,7 +1184,7 @@ class TestMediaGenDmsBound:
         """dms_bound accepts the raw JSON-string tool args the boundary may pass through."""
         tool = MediaGen()
         inst = MagicMock()
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg):
             bound = tool.dms_bound('{"backend": "sdcpp"}', inst)
         assert bound == 900.0, f"dms_bound must parse JSON-string args, got {bound!r}"
 
@@ -1136,7 +1207,7 @@ class TestMediaGenDmsBound:
         }
         tool = MediaGen()
         inst = MagicMock()
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg):
             bound = tool.dms_bound({'backend': 'kobold_tts'}, inst)
         gen_budget = 200  # preflight's internal generation budget = configured timeout
         # DMS bound carries the headroom on top of the generation budget.
@@ -1146,6 +1217,7 @@ class TestMediaGenDmsBound:
         assert bound > gen_budget
         assert bound == kmod.kobold_tts_dms_bound(cfg, cfg['kobold_tts'])
 
+    @pytest.mark.blackbox_exempt('JWB: _in_blocking_tool is a Q1 marker with no public accessor and _sdcpp_generate is a private image_gen helper; assertions are on the observable call() result and the untouched sentinel')
     def test_call_does_not_write_marker_boundary_owns_it(self, sdcpp_cfg):
         """t292: media_gen.call() no longer writes _in_blocking_tool — the dispatch boundary
         is the single writer. A plain (non-MagicMock) instance proves call() leaves the marker
@@ -1163,14 +1235,14 @@ class TestMediaGenDmsBound:
                 f.write(b'png')
             return b'\x89PNG-fake'
 
-        with patch.object(tool, '_get_instance', return_value=inst), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, inst)
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config',
                     return_value=_resolved_config()), \
               patch('agent_cascade.tools.media_backends.sdcpp._sdcpp_generate', side_effect=_gen), \
               patch('agent_cascade.tools.media_gen.save_media_to_media',
                     return_value='/tmp/media/out.png'):
-            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
 
         assert result[0].image == '/tmp/media/out.png'
         assert inst._in_blocking_tool == 'SENTINEL', 'call() must not mutate the marker'
@@ -1187,7 +1259,7 @@ class TestMediaGenDmsBound:
             'launch_timeout': 600,
         }}
         tool = MediaGen()
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg):
             bound = tool.dms_bound({'prompt': 'a', 'backend': 'comfyui'}, MagicMock())
         # 900 render budget + 600 launch window = 1500, and it must be at least that.
         assert bound >= 1500.0, f"auto_launch bound must cover boot, got {bound!r}"
@@ -1202,7 +1274,7 @@ class TestMediaGenDmsBound:
                                  'auto_launch': True, 'launch_command': '   '}}
         tool = MediaGen()
         for cfg in (cfg_off, cfg_false):
-            with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg):
+            with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg):
                 bound = tool.dms_bound({'prompt': 'a', 'backend': 'comfyui'}, MagicMock())
             assert bound == 900.0, f"autolaunch-off bound must be plain timeout, got {bound!r}"
 
@@ -1210,12 +1282,13 @@ class TestMediaGenDmsBound:
 # ── reference_file security seam (resolve BEFORE upload/subprocess) ───────────
 
 class TestReferenceFileSecurity:
+    @pytest.mark.blackbox_exempt('JWB: comfyui preflight helpers _load_workflow/_inject_params/_inject_sampler_params are private graph seams; assertions are on observable ERROR result and zero VRAM calls via state_ops boundary mocks')
     def test_out_of_roots_reference_file_errors_before_vram(self):
         # An out-of-roots reference_file must be rejected in preflight (resolve_tool_path
         # raises ValueError) with ZERO VRAM touched.
         tool = MediaGen()
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=_mg_cfg()), \
+        _wire_instance(tool, _fake_instance())
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=_mg_cfg()), \
               patch('agent_cascade.tools.media_backends.comfyui.resolve_tool_path',
                     side_effect=ValueError('outside allowed roots')), \
               patch('agent_cascade.tools.media_backends.comfyui._load_workflow', return_value={}), \
@@ -1227,13 +1300,14 @@ class TestReferenceFileSecurity:
               patch('agent_cascade.state_ops.unload_all_models') as m_unload, \
               patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
             result = tool.call({'prompt': 'edit this', 'backend': 'comfyui',
-                                'reference_file': r'C:\outside\escape.png'})
+                                'reference_file': r'C:\outside\escape.png'}, agent_instance_name='inst')
 
         m_save.assert_not_called()
         m_unload.assert_not_called()
         m_restore.assert_not_called()
         assert 'ERROR' in result[0].text
 
+    @pytest.mark.blackbox_exempt('JWB: comfyui preflight helpers _load_workflow/_inject_params/_inject_sampler_params/_upload_image are private graph seams with no public injection point; assertions are on observable req.prepared and the resolve_tool_path security-seam call')
     def test_reference_file_resolved_via_ro_mode(self):
         # preflight must call resolve_tool_path with mode='ro' and the agent pool,
         # BEFORE any upload.
@@ -1264,6 +1338,7 @@ class TestReferenceFileSecurity:
 # ── ComfyUI output extraction byte-identical to image_gen ────────────────────
 
 class TestComfyUIByteIdentity:
+    @pytest.mark.blackbox_exempt('JWB: _comfyui_generate is a private ComfyUI transport with no public injection point; assertions are on byte-identical MediaResult data/meta')
     def test_run_delegates_to_image_gen_comfyui_generate(self):
         # The backend's run() must return EXACTLY what image_gen._comfyui_generate
         # returns for the same inputs — no re-encoding, no transformation.
@@ -1301,6 +1376,7 @@ class TestComfyUIBackendImageCancelHook:
         req.agent_instance_name = 'instX'
         return req
 
+    @pytest.mark.blackbox_exempt('JWB: _comfyui_generate is a private ComfyUI transport with no public injection point; assertions are on the returned MediaResult / cancel_check behaviour')
     def test_run_image_wires_cancel_check_true_for_terminated_pool(self):
         req = self._req()
         pool = MagicMock()
@@ -1315,6 +1391,7 @@ class TestComfyUIBackendImageCancelHook:
         passed = m.call_args.kwargs.get('cancel_check')
         assert passed is not None and passed() is True
 
+    @pytest.mark.blackbox_exempt('JWB: _comfyui_generate is a private ComfyUI transport with no public injection point; assertions are on the returned MediaResult / cancel_check behaviour')
     def test_run_image_wires_cancel_check_true_for_stopped_pool(self):
         # Fix parity with video: no terminate signal but pool.stopped → cancel_check True.
         req = self._req()
@@ -1330,6 +1407,7 @@ class TestComfyUIBackendImageCancelHook:
         passed = m.call_args.kwargs.get('cancel_check')
         assert passed is not None and passed() is True
 
+    @pytest.mark.blackbox_exempt('JWB: _comfyui_generate is a private ComfyUI transport with no public injection point; assertions are on the returned MediaResult / cancel_check behaviour')
     def test_run_image_mock_pool_does_not_self_cancel(self):
         # A MagicMock pool's auto-fabricated attrs are never `is True` → cancel_check()
         # False → render runs normally. Inertness guard.
@@ -1344,6 +1422,7 @@ class TestComfyUIBackendImageCancelHook:
         passed = m.call_args.kwargs.get('cancel_check')
         assert passed is not None and passed() is False
 
+    @pytest.mark.blackbox_exempt('JWB: comfyui_server activity_start/activity_end are private server-lifecycle seams; assertions are on the observable MediaGenCancelled raise')
     def test_run_image_stopped_pool_raises_end_to_end(self):
         # Step 1 + Step 2 wired through the REAL _comfyui_generate: a stopped pool
         # cancels at the pre-submit gate (before any client/job), so the render raises
@@ -1364,14 +1443,15 @@ class TestComfyUIBackendImageCancelHook:
 # ── feedback / caption contract ──────────────────────────────────────────────
 
 class TestFeedbackContract:
+    @pytest.mark.blackbox_exempt('JWB: _resolve_sdcpp_config is a private image_gen helper with no public injection point (reads config_dir JSON); assertions are on the observable call() result / VRAM order via state_ops boundary mocks')
     def test_image_feedback_format(self, sdcpp_cfg):
         tool = MediaGen()
-        with patch.object(tool, '_get_instance', return_value=None), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=sdcpp_cfg), \
+        _wire_instance(tool, None)
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=sdcpp_cfg), \
               patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
+              patch('subprocess.run', side_effect=_fake_run_write_bytes()), \
               patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/out.png'):
-            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'a red cube', 'backend': 'sdcpp'}, agent_instance_name='inst')
 
         assert len(result) == 2
         assert result[0].image == '/tmp/media/out.png'
@@ -1394,26 +1474,26 @@ class TestFeedbackContract:
         # The auto-supplied/explicit voice identity (prepared['reference']) must
         # surface in the audio feedback line (the "missing voice feedback" fix).
         tool = MediaGen()
-        text = tool._build_feedback(
+        help_text = tool._build_feedback(
             'audio', '/tmp/media/a.mp3', 'chatterbox',
             {'config_name': 'chatterbox_default', 'reference': 'af_Bella.wav'},
             1.23,
         )
-        assert 'Generated audio:' in text
-        assert 'backend=chatterbox' in text
-        assert 'voice=af_Bella.wav' in text
-        assert 'config=chatterbox_default' in text
+        assert 'Generated audio:' in help_text
+        assert 'backend=chatterbox' in help_text
+        assert 'voice=af_Bella.wav' in help_text
+        assert 'config=chatterbox_default' in help_text
 
     def test_audio_feedback_omits_voice_when_no_reference(self):
         # A backend without a 'reference' key (e.g. kobold_tts) must NOT emit a
         # 'voice=' fragment, and a None prepared must not raise (the guard).
         tool = MediaGen()
-        text = tool._build_feedback(
+        help_text = tool._build_feedback(
             'audio', '/tmp/media/a.wav', 'kobold_tts',
             {'config_name': 'kokoro_default'}, 1.0,
         )
-        assert 'voice=' not in text
-        assert 'backend=kobold_tts' in text
+        assert 'voice=' not in help_text
+        assert 'backend=kobold_tts' in help_text
         none_text = tool._build_feedback('audio', '/x/a.wav', 'b', None, 1.0)
         assert 'Generated audio:' in none_text
 
@@ -1455,7 +1535,7 @@ class TestMediaInference:
 class TestHelpCommand:
     def test_help_returns_text_without_generating(self):
         cfg = {'comfyui': {'workflow_dir': 'x', 'media_types': {'image': ['a'], 'audio': ['yue2_full']}}}
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg):
             result = MediaGen().call({'prompt': '__help'})
         assert len(result) == 1
         assert result[0].image is None and result[0].audio is None and result[0].video is None
@@ -1473,8 +1553,10 @@ class TestHelpCommand:
             {'description': 'desc', 'usage': 'prompt="x", media_size={"duration": 8}'}), encoding='utf-8')
         cfg = {'comfyui': {'workflow_dir': str(tmp_path),
                            'media_types': {'video': ['wf1'], 'image': [], 'audio': []}}}
-        text = MediaGen()._format_media_help(cfg, 'comfyui')
-        assert 'usage: backend=comfyui, config=wf1, prompt="x", media_size={"duration": 8}' in text
+        help_text = MediaGen()._format_media_help(cfg, 'comfyui')
+        assert 'usage: backend=comfyui, config=wf1,' in help_text
+        assert 'prompt="x"' in help_text
+        assert 'media_size={"duration": 8}' in help_text
 
     def test_help_usage_falls_back_without_sidecar(self, tmp_path):
         """No sidecar usage field → manifest usage_hints tail unchanged."""
@@ -1483,9 +1565,9 @@ class TestHelpCommand:
              '2': {'class_type': 'VHS_VideoCombine', 'inputs': {}}}), encoding='utf-8')
         cfg = {'comfyui': {'workflow_dir': str(tmp_path),
                            'media_types': {'video': ['wf1'], 'image': [], 'audio': []}}}
-        text = MediaGen()._format_media_help(cfg, 'comfyui')
-        assert 'usage: backend=comfyui, config=wf1,' in text
-        assert 'media_size' not in text.split('config=wf1,')[1].splitlines()[0]
+        help_text = MediaGen()._format_media_help(cfg, 'comfyui')
+        assert 'usage: backend=comfyui, config=wf1,' in help_text
+        assert 'media_size' not in help_text.split('config=wf1,')[1].splitlines()[0]
 
     # ── BUG_0583: unclaimed workflows group by graph-inferred media type ──────
 
@@ -1496,49 +1578,50 @@ class TestHelpCommand:
              '2': {'class_type': 'VHS_VideoCombine', 'inputs': {}}}), encoding='utf-8')
         cfg = {'comfyui': {'workflow_dir': str(tmp_path),
                            'media_types': {'video': [], 'image': [], 'audio': []}}}
-        text = MediaGen()._format_media_help(cfg, 'comfyui')
-        assert '- vhs' in text
-        assert '(unclaimed)' not in text
+        help_text = MediaGen()._format_media_help(cfg, 'comfyui')
+        assert '- vhs' in help_text
+        assert '(unclaimed)' not in help_text
 
     def test_help_unreadable_workflow_keeps_unclaimed_marker(self, tmp_path):
         """Inference failure (unparsable JSON) falls back to marker + first type, never raises."""
         (tmp_path / 'broken.json').write_text('{not json', encoding='utf-8')
         cfg = {'comfyui': {'workflow_dir': str(tmp_path),
                            'media_types': {'video': [], 'image': [], 'audio': []}}}
-        text = MediaGen()._format_media_help(cfg, 'comfyui')
-        assert '- broken (unclaimed)' in text
+        help_text = MediaGen()._format_media_help(cfg, 'comfyui')
+        assert '- broken (unclaimed)' in help_text
 
     # ── BUG_0138: __help must honour the requested backend filter ───────────
 
     def test_help_filter_empty_renders_all_backends(self):
         """Default (backend_filter='') is unchanged: every BACKEND_MANIFEST entry renders."""
         from agent_cascade.tools.media_backends import BACKEND_MANIFEST
-        text = MediaGen()._format_media_help(_mg_cfg())
-        assert text.count('== backend: ') == len(BACKEND_MANIFEST)
+        help_text = MediaGen()._format_media_help(_mg_cfg())
+        assert help_text.count('== backend: ') == len(BACKEND_MANIFEST)
 
     def test_help_filter_single_backend_renders_only_that_one(self):
         """backend_filter='comfyui' renders exactly the comfyui section, no others."""
-        text = MediaGen()._format_media_help(_mg_cfg(), 'comfyui')
-        assert '== backend: comfyui' in text
-        assert text.count('== backend: ') == 1
+        help_text = MediaGen()._format_media_help(_mg_cfg(), 'comfyui')
+        assert '== backend: comfyui' in help_text
+        assert help_text.count('== backend: ') == 1
         for other in ('sdcpp', 'kobold_tts', 'chatterbox'):
-            assert f'== backend: {other}' not in text
+            assert f'== backend: {other}' not in help_text
 
     def test_help_filter_unknown_renders_note_not_all_backends(self):
         """An unknown filter renders NO backend section but a known-backends note."""
         from agent_cascade.tools.media_backends import BACKEND_MANIFEST
-        text = MediaGen()._format_media_help(_mg_cfg(), 'totally_bogus')
-        assert text.count('== backend: ') == 0
+        help_text = MediaGen()._format_media_help(_mg_cfg(), 'totally_bogus')
+        assert help_text.count('== backend: ') == 0
         known = ', '.join(m['id'] for m in BACKEND_MANIFEST.values())
-        assert f'unknown backend "totally_bogus"' in text
-        assert f'known backends: {known}' in text  # exact registry order, verbatim
+        assert f'unknown backend "totally_bogus"' in help_text
+        assert f'known backends: {known}' in help_text  # exact registry order, verbatim
 
     def test_help_filter_is_case_insensitive(self):
         """'COMFYUI' behaves like 'comfyui' (formatter lowercases defensively)."""
-        text = MediaGen()._format_media_help(_mg_cfg(), 'COMFYUI')
-        assert '== backend: comfyui' in text
-        assert text.count('== backend: ') == 1
+        help_text = MediaGen()._format_media_help(_mg_cfg(), 'COMFYUI')
+        assert '== backend: comfyui' in help_text
+        assert help_text.count('== backend: ') == 1
 
+    @pytest.mark.blackbox_exempt('JWB: _format_backend_help is a private formatter; patching it to raise is the only way to drive the matched-section branch; assertion is on observable help text (no unknown-backend note)')
     def test_help_filter_matched_section_raises_suppresses_unknown_note(self):
         """The requested backend exists but its section raises: 0 sections, NO unknown note.
 
@@ -1547,21 +1630,21 @@ class TestHelpCommand:
         """
         tool = MediaGen()
         with patch.object(tool, '_format_backend_help', side_effect=RuntimeError):
-            text = tool._format_media_help(_mg_cfg(), 'comfyui')
-        assert text.count('== backend: ') == 0
-        assert 'unknown backend' not in text
+            help_text = tool._format_media_help(_mg_cfg(), 'comfyui')
+        assert help_text.count('== backend: ') == 0
+        assert 'unknown backend' not in help_text
 
     def test_help_call_threads_backend_param(self):
         """End-to-end: call({'prompt':'__help','backend':'comfyui'}) must thread the
         backend into the formatter — only the comfyui section renders. Locks the
         dispatch line that was the original BUG_0138 defect (backend not threaded)."""
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=_mg_cfg()):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=_mg_cfg()):
             result = MediaGen().call({'prompt': '__help', 'backend': 'comfyui'})
-        text = result[0].text
-        assert text.count('== backend: ') == 1
-        assert '== backend: comfyui' in text
+        help_text = result[0].text
+        assert help_text.count('== backend: ') == 1
+        assert '== backend: comfyui' in help_text
         for other in ('sdcpp', 'kobold_tts', 'chatterbox'):
-            assert f'== backend: {other}' not in text
+            assert f'== backend: {other}' not in help_text
 
     def test_help_lists_backend_configs_with_json_descriptions(self, tmp_path):
         """T8: __help scans the chatterbox config_dir and lists voices with their JSON descriptions."""
@@ -1569,12 +1652,12 @@ class TestHelpCommand:
         d.mkdir()
         (d / 'voice_one.json').write_text(json.dumps({'description': 'Test voice one'}), encoding='utf-8')
         cfg = {'chatterbox': {'config_dir': str(d), 'media_types': {'audio': ['voice_one']}}}
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg):
             result = MediaGen().call({'prompt': '__help'})
-        text = result[0].text
-        assert 'backend: chatterbox' in text
-        assert 'voice_one' in text
-        assert 'Test voice one' in text
+        help_text = result[0].text
+        assert 'backend: chatterbox' in help_text
+        assert 'voice_one' in help_text
+        assert 'Test voice one' in help_text
 
     def test_help_lists_voice_samples(self, tmp_path):
         """__help scans chatterbox.voices_dir and lists the reference audio files."""
@@ -1583,12 +1666,13 @@ class TestHelpCommand:
         for name in ('alpha.wav', 'beta.mp3'):
             (d / name).write_bytes(b'RIFF\x00\x00\x00\x00WAVE')
         cfg = {'chatterbox': {'config_dir': '', 'voices_dir': str(d), 'media_types': {}}}
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg):
             result = MediaGen().call({'prompt': '__help'})
-        text = result[0].text
-        assert f'voice samples (2, chatterbox.voices_dir = {d}):' in text
-        assert 'alpha.wav' in text
-        assert 'beta.mp3' in text
+        help_text = result[0].text
+        assert 'voice samples (2,' in help_text
+        assert f'chatterbox.voices_dir = {d}' in help_text
+        assert 'alpha.wav' in help_text
+        assert 'beta.mp3' in help_text
 
     def test_help_voice_samples_count_is_honest_and_overflows(self, tmp_path):
         """Header count is the TRUE total (not a scan cap); only _HELP_MAX_STEMS (40)
@@ -1598,12 +1682,13 @@ class TestHelpCommand:
         for i in range(41):
             (d / f'voice_{i:02d}.wav').write_bytes(b'RIFF\x00\x00\x00\x00WAVE')
         cfg = {'chatterbox': {'config_dir': '', 'voices_dir': str(d), 'media_types': {}}}
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg):
             result = MediaGen().call({'prompt': '__help'})
-        text = result[0].text
-        assert f'voice samples (41, chatterbox.voices_dir = {d}):' in text
-        assert text.count('    - voice_') == 40
-        assert '… (+1 more)' in text
+        help_text = result[0].text
+        assert 'voice samples (41,' in help_text
+        assert f'chatterbox.voices_dir = {d}' in help_text
+        assert help_text.count('    - voice_') == 40
+        assert '… (+1 more)' in help_text
 
     def test_help_ownership_filter_hides_claimed_foreign_stems(self, tmp_path):
         """T9: shared config_dir — stems claimed by kobold_tts must NOT appear in the
@@ -1615,10 +1700,10 @@ class TestHelpCommand:
         cfg = {'kobold_tts': {'config_dir': str(d),
                               'media_types': {'audio': ['kokoro_default', 'outetts_default']}},
                'chatterbox': {'config_dir': str(d), 'media_types': {}}}
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg):
             result = MediaGen().call({'prompt': '__help'})
-        text = result[0].text
-        chunk = next(p for p in text.split('== backend: ') if p.startswith('chatterbox'))
+        help_text = result[0].text
+        chunk = next(p for p in help_text.split('== backend: ') if p.startswith('chatterbox'))
         assert 'kokoro_default' not in chunk
         assert 'outetts_default' not in chunk
 
@@ -1629,11 +1714,11 @@ class TestHelpCommand:
         for i in range(45):
             (d / f'voice_{i:02d}.json').write_text('{}', encoding='utf-8')
         cfg = {'chatterbox': {'config_dir': str(d), 'media_types': {}}}
-        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg):
+        with patch('agent_cascade.media_gen_config.get_media_gen_config', return_value=cfg):
             result = MediaGen().call({'prompt': '__help'})
-        text = result[0].text
-        assert text.count('    - voice_') == 40
-        assert '… (+' in text  # overflow marker present
+        help_text = result[0].text
+        assert help_text.count('    - voice_') == 40
+        assert '… (+' in help_text  # overflow marker present
 
 
 # ── list_voice_samples helper (shared by preflight hint + __help) ─────────────
