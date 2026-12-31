@@ -24,6 +24,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agent_cascade.tools.custom.shell_cmd import ShellCmd
 from agent_cascade.settings import AUTO_ASYNC_TIMEOUT_THRESHOLD
 
@@ -36,44 +38,56 @@ KEY = 'auto_async_timeout_threshold'
 class TestResolveRunAsyncPure:
     """The decision rule in isolation — this IS the acceptance matrix."""
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_auto_above_threshold_is_async(self):
         assert ShellCmd._resolve_run_async('auto', 120, 60) is True
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_auto_at_threshold_is_sync(self):
         # Strictly greater-than boundary: 60 > 60 is False.
         assert ShellCmd._resolve_run_async('auto', 60, 60) is False
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_auto_just_above_threshold_is_async(self):
         assert ShellCmd._resolve_run_async('auto', 61, 60) is True
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_auto_below_threshold_is_sync(self):
         assert ShellCmd._resolve_run_async('auto', 30, 60) is False
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_auto_no_timeout_is_sync(self):
         # timeout=None (caller did not set one) never auto-asyncs.
         assert ShellCmd._resolve_run_async('auto', None, 60) is False
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_threshold_zero_disables_auto_async_even_at_120(self):
         # The core of BUG_0723: 0 = disabled, so a 120s timeout stays sync.
         assert ShellCmd._resolve_run_async('auto', 120, 0) is False
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_threshold_zero_never_auto_asyncs(self):
         # Any positive timeout with threshold 0 stays sync.
         assert ShellCmd._resolve_run_async('auto', 1, 0) is False
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_negative_threshold_treated_as_disabled(self):
         assert ShellCmd._resolve_run_async('auto', 120, -5) is False
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_explicit_async_wins_over_disabled_threshold(self):
         # threshold 0 must not suppress an explicit async request.
         assert ShellCmd._resolve_run_async('async', 10, 0) is True
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_explicit_async_wins_at_low_timeout(self):
         assert ShellCmd._resolve_run_async('async', 10, 60) is True
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_explicit_sync_wins_over_large_timeout(self):
         assert ShellCmd._resolve_run_async('sync', 120, 60) is False
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_run_async decision helper; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_safe_never_async_via_this_helper(self):
         # 'safe' is dispatched separately; it must not be treated as async here.
         assert ShellCmd._resolve_run_async('safe', 120, 60) is False
@@ -85,35 +99,42 @@ class TestResolveRunAsyncPure:
 class TestResolveThresholdLiveRead:
     """Threshold read from agent_pool.settings at call time; constant fallback."""
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_auto_async_threshold reader; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_reads_live_setting(self):
         tool = ShellCmd()
         tool.agent_pool = SimpleNamespace(settings=SimpleNamespace(auto_async_timeout_threshold=0))
         assert tool._resolve_auto_async_threshold() == 0
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_auto_async_threshold reader; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_reads_live_nonzero(self):
         tool = ShellCmd()
         tool.agent_pool = SimpleNamespace(settings=SimpleNamespace(auto_async_timeout_threshold=120))
         assert tool._resolve_auto_async_threshold() == 120
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_auto_async_threshold reader; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_no_pool_falls_back_to_constant(self):
         tool = ShellCmd()
         tool.agent_pool = None
         assert tool._resolve_auto_async_threshold() == AUTO_ASYNC_TIMEOUT_THRESHOLD
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_auto_async_threshold reader; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_pool_without_settings_falls_back(self):
         tool = ShellCmd()
         tool.agent_pool = SimpleNamespace()  # genuinely lacks .settings (NOT a MagicMock)
         assert tool._resolve_auto_async_threshold() == AUTO_ASYNC_TIMEOUT_THRESHOLD
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_auto_async_threshold reader; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_settings_without_field_falls_back(self):
         tool = ShellCmd()
         tool.agent_pool = SimpleNamespace(settings=SimpleNamespace())  # settings lacks the field
         assert tool._resolve_auto_async_threshold() == AUTO_ASYNC_TIMEOUT_THRESHOLD
 
+    @pytest.mark.blackbox_exempt('JWB: constant default pin (AUTO_ASYNC_TIMEOUT_THRESHOLD == 60); no public observer for the settings constant')
     def test_constant_default_is_sixty(self):
         # The fallback must equal current (pre-fix) behavior so defaults are unchanged.
         assert AUTO_ASYNC_TIMEOUT_THRESHOLD == 60
 
+    @pytest.mark.blackbox_exempt('JWB: private _resolve_auto_async_threshold reader; public consumer ShellCmd.call() covered by TestCallIntegration')
     def test_magicmock_pool_falls_back_to_constant(self):
         # The int(MagicMock()) == 1 trap: a plain MagicMock's auto-created settings field is
         # NOT an int, so the resolver must fall back to the constant rather than silently
@@ -198,6 +219,7 @@ class TestWiringSeams:
         assert 'id="setting-auto-async-timeout"' in index_html, \
             'missing #setting-auto-async-timeout input in index.html'
 
+    @pytest.mark.blackbox_exempt('JWB: web_ui/app.js text pins are the shipped UI contract (hydration key + 0-preservation idiom); no runtime observer in Python tests')
     def test_ui_hydrated_and_sent_in_app_js(self):
         app_js = Path('web_ui/app.js').read_text(encoding='utf-8')
         # POOL_SETTINGS_MAP hydration entry (server → UI).
@@ -239,18 +261,21 @@ def _drive(tool, params):
 
 
 class TestCallIntegration:
+    @pytest.mark.blackbox_exempt('JWB: patch_private dispatch seams (_execute_safe/_execute_sync/_launch_async); returned ASYNC/SYNC/SAFE string is the observable')
     def test_default_threshold_auto_asyncs_at_120(self):
         # 60s default, auto mode, 120s timeout → backgrounds (unchanged old behavior).
         tool = _tool_with_threshold(60)
         out, s, sy, a = _drive(tool, {'command': 'python build.py', 'justification': 'build', 'timeout': 120})
         assert out == 'ASYNC' and a and not sy
 
+    @pytest.mark.blackbox_exempt('JWB: patch_private dispatch seams (_execute_safe/_execute_sync/_launch_async); returned ASYNC/SYNC/SAFE string is the observable')
     def test_threshold_zero_runs_blocking_at_120(self):
         # 0 = disabled → the 120s timeout runs sync (the headline BUG_0723 fix).
         tool = _tool_with_threshold(0)
         out, s, sy, a = _drive(tool, {'command': 'pytest', 'justification': 'tests', 'timeout': 120})
         assert out == 'SYNC' and sy and not a
 
+    @pytest.mark.blackbox_exempt('JWB: patch_private dispatch seams (_execute_safe/_execute_sync/_launch_async); returned ASYNC/SYNC/SAFE string is the observable')
     def test_explicit_sync_wins_at_120(self):
         # Explicit sync overrides even an auto-async-eligible threshold.
         tool = _tool_with_threshold(60)
@@ -258,6 +283,7 @@ class TestCallIntegration:
                                       'timeout': 120, 'execution_mode': 'sync'})
         assert out == 'SYNC' and sy and not a
 
+    @pytest.mark.blackbox_exempt('JWB: patch_private dispatch seams (_execute_safe/_execute_sync/_launch_async); returned ASYNC/SYNC/SAFE string is the observable')
     def test_explicit_async_wins_at_low_timeout(self):
         # Explicit async at timeout 10 with threshold 60 → still backgrounds.
         tool = _tool_with_threshold(60)
@@ -265,12 +291,14 @@ class TestCallIntegration:
                                       'timeout': 10, 'execution_mode': 'async'})
         assert out == 'ASYNC' and a and not sy
 
+    @pytest.mark.blackbox_exempt('JWB: patch_private dispatch seams (_execute_safe/_execute_sync/_launch_async); returned ASYNC/SYNC/SAFE string is the observable')
     def test_auto_at_exact_threshold_is_sync(self):
         # timeout == threshold → not >, stays sync (strict-greater boundary).
         tool = _tool_with_threshold(60)
         out, s, sy, a = _drive(tool, {'command': 'python build.py', 'justification': 'build', 'timeout': 60})
         assert out == 'SYNC' and sy and not a
 
+    @pytest.mark.blackbox_exempt('JWB: patch_private dispatch seams (_execute_safe/_execute_sync/_launch_async); returned ASYNC/SYNC/SAFE string is the observable')
     def test_no_pool_uses_default_sixty(self):
         # No pool → constant fallback 60 → auto at 120 backgrounds.
         tool = ShellCmd()
