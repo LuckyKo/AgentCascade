@@ -1065,26 +1065,28 @@ def _consolidate_markers(
 
 
 def _unload_unused_mcp_tools(instance, target_agent_name: str, summary_text) -> None:
-    """Drop discovered MCP (deferred) tools that went unused since the previous L1 summarize.
+    """Drop discovered MCP (deferred) tools unused across the current and previous L1 windows.
 
-    Fires on EVERY successful L1 summarize (BUG_0704). It previously fired only from the L2
-    hierarchical-consolidation branch, so unused deferred tools lingered between consolidations
-    (which require >=3 markers / the size budget); anchoring the unload to the ordinary L1 cadence
-    gives an LRU window of invocations since the last unload. Keep-set = MCP tool names the instance
-    successfully INVOKED since the previous unload (``instance._mcp_tools_used``, written by
-    engine/tool_execution.py on each successful MCP call) ∪ every discovered MCP tool named in
-    the post-compression ``summary_text``. Everything else currently discovered but not already
-    unloaded is appended to ``instance._unloaded_mcp_tools`` (a separate axis — the discovery
-    list is never mutated) and announced via ONE marker notification queued onto the next tool
-    result.
+    Fires on EVERY successful L1 summarize. Anchoring the unload to the ordinary L1
+    cadence gives an LRU window of invocations since the last unload, retained for one
+    extra compression via ``_mcp_tools_used_prev``. Keep-set = MCP tool names the
+    instance INVOKED in the current window (``instance._mcp_tools_used``, written by
+    engine/tool_execution.py on each MCP call that returns a result) ∪ names invoked
+    in the previous window (``instance._mcp_tools_used_prev``) ∪ every discovered MCP
+    tool named in the post-compression ``summary_text``. Everything else currently
+    discovered but not already unloaded is appended to ``instance._unloaded_mcp_tools``
+    (a separate axis — the discovery list is never mutated) and announced via ONE
+    marker notification queued onto the next tool result.
 
-    The L1 summarize is the window boundary: ``_mcp_tools_used`` is cleared on every call, so the
-    next window starts fresh. After a session reload the set is empty by construction — correct,
-    since "nothing has been invoked since the last L1 unload/reload" (aggressive, but any
-    dropped tool is recoverable by re-running ``tool_search``). If the queued notification never
-    drains (no tool call follows), those names simply re-offer on reload — the safe direction.
-    Caller already gated on the live ``pool.settings.unload_unused_tools_post_compression``
-    (env-constant fallback).
+    The L1 summarize is the window boundary: on every call the current window rotates
+    into the previous window (the previous window ages out exactly once) and the
+    current window starts fresh — including on the no-discovered-tools early return.
+    After a session reload both sets are empty by construction — correct, since
+    "nothing has been invoked since the last L1 unload/reload" (aggressive, but any
+    dropped tool is recoverable by re-running ``tool_search``). If the queued
+    notification never drains (no tool call follows), those names simply re-offer on
+    reload — the safe direction. Caller already gated on the live
+    ``pool.settings.unload_unused_tools_post_compression`` (env-constant fallback).
     """
     # Lazy import: handler owns the marker constant and imports core at module load; importing it
     # here (and MCPManager) keeps the handler<->core import graph cycle-free.
@@ -1094,9 +1096,12 @@ def _unload_unused_mcp_tools(instance, target_agent_name: str, summary_text) -> 
     if instance is None:
         return
 
-    # Window boundary is the L1 summarize itself: snapshot usage, then clear unconditionally so
-    # the next window starts fresh even if nothing ends up unloaded.
-    used = set(instance._mcp_tools_used)
+    # Window boundary is the L1 summarize itself: keep the union of the current and
+    # previous windows, then rotate unconditionally (even on the no-discovered early
+    # return below) so the previous window ages out exactly once and never freezes.
+    current = set(instance._mcp_tools_used)
+    used = current | set(instance._mcp_tools_used_prev)
+    instance._mcp_tools_used_prev = current
     instance._mcp_tools_used.clear()
 
     discovered = list(getattr(instance, '_discovered_mcp_tools', None) or [])
@@ -1169,9 +1174,9 @@ def _maybe_unload_unused_mcp_tools(agent_pool, target_agent_name: str, summary_t
     """Gate + best-effort wrapper around :func:`_unload_unused_mcp_tools` (L1 cadence).
 
     Called from compress_context step 13b on every successful non-dry-run L1 summarize, so every
-    entry point (forced / tool / /compress) shares one uniform gate and an LRU window since the
-    previous L1. The keep-set comes from
-    ``instance._mcp_tools_used`` (explicit usage tracking), NOT a scan of the dropped messages —
+    entry point (forced / tool / /compress) shares one uniform gate and a two-window LRU
+    retention (current + previous L1 windows). The keep-set comes from
+    ``instance._mcp_tools_used`` / ``_mcp_tools_used_prev`` (explicit usage tracking), NOT a scan of the dropped messages —
     so no pre-compression snapshot is taken and there is zero overhead when the knob is off
     (early return). An unload failure must never turn a successful compression into a failure,
     so all exceptions are swallowed to a debug log.
@@ -1826,16 +1831,16 @@ def compress_context(
                     f"for agent '{target_agent_name}'. Tail count: {tail_count}. "
                     f"Tokens: {total_tokens} -> {tokens_after}.")
 
-        # ── 13b. Post-compression unload of unused deferred (MCP) tools (BUG_0704) ──
-        # BUG_0704 moved this off the step-14 consolidation-success branch and onto the L1 cadence:
-        # the unload now fires on EVERY successful L1 summarize, not only when L2 consolidates. The
-        # LRU window is successful invocations since the PREVIOUS L1 unload (``instance._mcp_tools_used``),
-        # so deferred tools the agent stopped using are dropped at L1 cadence instead of lingering
-        # until the next consolidation (which needs >=3 markers / the size budget). This is the SOLE
-        # call site of ``_maybe_unload_unused_mcp_tools``; the consolidation branch below deliberately
-        # runs none, so a compress_context that also consolidates never double-clears the window or
-        # double-announces. Keep-set = ``_mcp_tools_used`` (used since the previous L1) ∪ names in the
-        # L1 summary_text; the used set is cleared here, closing this window and starting the next one.
+        # ── 13b. Post-compression unload of unused deferred (MCP) tools ──
+        # The unload fires on EVERY successful L1 summarize, not only when L2 consolidates.
+        # The keep-set spans the current and previous L1 windows (``instance._mcp_tools_used``
+        # and ``_mcp_tools_used_prev``), so deferred tools the agent stopped using are dropped
+        # at L1 cadence instead of lingering until the next consolidation (which needs >=3
+        # markers / the size budget). This is the SOLE call site of
+        # ``_maybe_unload_unused_mcp_tools``; the consolidation branch below deliberately
+        # runs none, so a compress_context that also consolidates never double-rotates the
+        # window or double-announces. Keep-set = current ∪ previous window ∪ names in the
+        # L1 summary_text; the current window rotates into the previous one here.
         # Knob-gated + best-effort inside the wrapper (off-path zero work, failures swallowed). Skipped
         # on dry_run — nothing is committed and no announcement should be queued.
         if not dry_run:

@@ -684,6 +684,7 @@ class ToolExecMixin:
         # isToolFailure()
         _tool_success = True
         _tool_error = ''
+        _dispatched = False  # execute_tool returned a result (set on normal-return path only)
 
         # Telemetry: record tool call start (non-blocking)
         if tel is not None:
@@ -732,6 +733,7 @@ class ToolExecMixin:
                                                                 is_last_vram=is_last_vram,
                                                                 is_first_guard=is_first_guard,
                                                                 is_last_guard=is_last_guard)
+                _dispatched = True
             except AgentTerminatedError:
                 # Clean abort from a stop-check during execution. Record the termination in
                 # telemetry (success=False, error='terminated') so the finally's end-event
@@ -777,17 +779,21 @@ class ToolExecMixin:
             # ── Post-execution success detection
             # ────────────────────────────────
             # Many tools return an error message as a string instead of raising an
-            # exception. NOTE: first-line heuristics — false positives are possible. Only
-            # affects telemetry metrics and frontend tool status display, not execution flow.
+            # exception. NOTE: first-line heuristics — false positives are possible.
+            # Gates telemetry metrics and frontend tool status display only: it does
+            # NOT gate MCP-use recording below, nor execution flow.
             if _tool_success and isinstance(tool_result, str):
                 _tool_success, _tool_error = self._detect_tool_result_failure(tool_result)
 
             # Track MCP tool usage for post-compression unload (see
-            # settings.UNLOAD_UNUSED_TOOLS_POST_COMPRESSION). Tracking is NOT gated by the
-            # knob — it is a GIL-atomic set.add bounded by the deferred-set size, and the
-            # hook (compression handler) decides what to do with it. Only MCP (deferred)
-            # tools are tracked; core tools are never in the unload universe.
-            if _tool_success and MCPManager.is_mcp_tool(tool_name):
+            # settings.UNLOAD_UNUSED_TOOLS_POST_COMPRESSION). A call counts as use
+            # whenever dispatch returned a result, even an error-first-line one;
+            # dispatcher-exception / validation / termination paths set no flag and
+            # record nothing. Tracking is NOT gated by the knob — it is a GIL-atomic
+            # set.add bounded by the deferred-set size, and the hook (compression
+            # handler) decides what to do with it. Only MCP (deferred) tools are
+            # tracked; core tools are never in the unload universe.
+            if _dispatched and MCPManager.is_mcp_tool(tool_name):
                 instance._mcp_tools_used.add(tool_name)
         finally:
             # Telemetry: record tool call end (non-blocking, always called)

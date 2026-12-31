@@ -263,10 +263,13 @@ SKILL_ADVISOR_MAX_CANDIDATES: int = int(
 DEBUG_SLOTS: bool = os.getenv('AGENT_CASCADE_DEBUG_SLOTS', '0').strip().lower() in ('1', 'true')
 
 # ── Post-compression MCP tool unload ──────────────────────────────────────────
-# After a successful compression, drop discovered MCP (deferred) tools that were not
-# used: the keep-set is every MCP tool SUCCESSFULLY invoked since the last compression (agent_instance._mcp_tools_used)
-# ∪ every discovered MCP tool named in the post-compression summary text; everything
-# else is unloaded (no longer offered) and _mcp_tools_used is cleared (window boundary). The unload is announced as ONE marker queued onto the next tool result
+# After every successful L1 compression, drop discovered MCP (deferred) tools that
+# were not used in the current or previous L1 window: the keep-set is every MCP tool
+# invoked since the previous compression (agent_instance._mcp_tools_used) ∪ those
+# invoked in the window before that (agent_instance._mcp_tools_used_prev) ∪ every
+# discovered MCP tool named in the post-compression summary text; everything else is
+# unloaded (no longer offered) and the current window rotates into the previous one
+# (window boundary). The unload is announced as ONE marker queued onto the next tool result
 # so it survives session reload (see pool/session_io re-derive). The
 # deferred-tool token win is an optimization, not a correctness fix, so this ships
 # dark: set AGENT_CASCADE_UNLOAD_UNUSED_TOOLS_POST_COMPRESSION=1 to enable. Off
