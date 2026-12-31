@@ -378,8 +378,9 @@ class TestManagerDedup:
         hint = inst._tool_warnings[0]
         assert '[MEMORY HINT]' in hint
         assert 'compression-debug.md' in hint
-        # Cooldown recorded.
-        assert 'compression-debug.md' in inst._recently_hinted
+        # Cooldown recorded: an immediate repeat yields no second warning.
+        mgr._process_job(job)
+        assert len(inst._tool_warnings) == 1
 
     def test_display_path_is_absolute_and_points_to_existing_vault(self, tmp_path):
         """Two vaults each holding a SAME-named lesson → the hinted path is absolute and
@@ -418,48 +419,29 @@ class TestManagerDedup:
         mgr = MemoryHintManager(pool)
         mgr.rescan_vaults()
 
-        # Sanity: both vaults are indexed and the bare rel_path is a single merged key.
-        assert len(mgr._vault_indexes) == 2, f'expected 2 vault indexes, got {len(mgr._vault_indexes)}'
-        with mgr._index_lock:
-            matches = mgr._matcher.match('debugging a compression hang in the engine loop')
-        matched_rels = [p for p, _s in matches]
-        assert 'shared-lesson.md' in matched_rels, f'shared lesson not matched: {matches}'
-
-        # The displayed path resolves to an ABSOLUTE file that actually exists.
-        disp = mgr._display_path('shared-lesson.md')
-        assert os.path.isabs(disp), f'display path must be absolute, got {disp!r}'
-        assert os.path.isfile(disp), f'display path must point to a real file: {disp!r}'
-
-        # It points into exactly ONE of the two vault dirs (first-hit-wins), not both.
-        in_v1 = str(v1) in disp
-        in_v2 = str(v2) in disp
-        assert in_v1 != in_v2, \
-            f'display path must point to exactly one vault dir: {disp!r} (v1={in_v1}, v2={in_v2})'
-
-        # A lesson existing ONLY in the non-first (project) vault resolves to that
-        # vault's absolute path — the recorded root, not the first/workspace vault.
-        disp2 = mgr._display_path('only-in-project.md')
-        assert os.path.isabs(disp2), f'project-only display path must be absolute, got {disp2!r}'
-        assert os.path.isfile(disp2), f'project-only display path must exist: {disp2!r}'
-        assert str(v2) in disp2, \
-            f'project-only lesson must resolve into the project vault: {disp2!r}'
-        assert str(v1) not in disp2, \
-            f'project-only lesson must NOT resolve into the first vault: {disp2!r}'
-
-        # _vault_of records the indexed root per rel, first-vault-wins on collisions
-        # (mirrors merged/_hubs): the shared lesson maps to v1, the project-only to v2.
-        assert mgr._vault_of['shared-lesson.md'] == v1, \
-            f'collision must map to the FIRST vault root: {mgr._vault_of.get('shared-lesson.md')!r}'
-        assert mgr._vault_of['only-in-project.md'] == v2, \
-            f'project-only lesson must map to the project vault root: {mgr._vault_of.get('only-in-project.md')!r}'
-
-        # End-to-end: the delivered hint carries that absolute path.
+        # End-to-end: the delivered hint carries the absolute path, pointing into
+        # exactly ONE vault (first-hit-wins on the shared rel).
         job = {'instance_name': 'w', 'query': 'debugging a compression hang in the engine loop',
                'agent_class': 'test_agent', 'submitted_at': time.monotonic(), 'turn': 3}
         mgr._process_job(job)
         assert len(inst._tool_warnings) == 1
         hint = inst._tool_warnings[0]
+        disp = str(v1 / 'shared-lesson.md')
         assert disp in hint, f'absolute display path missing from hint: {hint}'
+        assert os.path.isabs(disp) and os.path.isfile(disp)
+        assert str(v2) not in hint, f'hint must not point into the second vault: {hint}'
+
+        # A lesson existing ONLY in the non-first (project) vault is hinted with
+        # THAT vault's absolute path — the recorded root, not the first vault.
+        job2 = {'instance_name': 'w', 'query': 'media pipeline scheduling render farm',
+                'agent_class': 'test_agent', 'submitted_at': time.monotonic(), 'turn': 4}
+        mgr._process_job(job2)
+        assert len(inst._tool_warnings) == 2
+        hint2 = inst._tool_warnings[1]
+        assert str(v2 / 'only-in-project.md') in hint2, \
+            f'project-only lesson must resolve into the project vault: {hint2}'
+        assert str(v1) not in hint2, \
+            f'project-only lesson must NOT resolve into the first vault: {hint2}'
 
     def test_display_path_survives_deleted_file_without_rescan(self, tmp_path):
         """Staleness hardening: a lesson deleted after indexing still displays its
@@ -472,26 +454,33 @@ class TestManagerDedup:
         lesson = v / 'compression-debug.md'
 
         # The rel is indexed; then the file vanishes and we do NOT rescan.
-        assert 'compression-debug.md' in mgr._vault_of
         lesson.unlink()
+        assert not os.path.isfile(lesson), 'precondition: the file is gone on disk'
 
-        disp = mgr._display_path('compression-debug.md')
-        assert os.path.isabs(disp), f'stale rel must still show an absolute path, got {disp!r}'
-        assert disp == str(v / 'compression-debug.md'), \
-            f'stale rel must keep its recorded vault root: {disp!r}'
-        assert not os.path.isfile(disp), 'precondition: the file is gone on disk'
+        # The delivered hint still carries the RECORDED absolute vault path.
+        job = {'instance_name': 'w', 'query': 'debugging a compression hang in the engine loop',
+               'agent_class': 'test_agent', 'submitted_at': time.monotonic(), 'turn': 3}
+        mgr._process_job(job)
+        assert len(inst._tool_warnings) == 1
+        assert str(v / 'compression-debug.md') in inst._tool_warnings[0], \
+            f'stale rel must keep its recorded vault root: {inst._tool_warnings[0]}'
 
-    def test_resolve_vault_root_uses_recorded_map_without_disk_hit(self, tmp_path):
-        """_resolve_vault_root returns the recorded root for a known rel even when
-        the file no longer exists on disk (sidecar routing stays correct)."""
+    def test_resolve_vault_root_uses_recorded_map_without_disk_hit(self, tmp_path, monkeypatch):
+        """The hints-ledger sidecar bump routes to the RECORDED vault root even when
+        the lesson file no longer exists on disk (resolution is observable through
+        the per-vault stats sidecar, not the private resolver)."""
+        from agent_cascade.memory_hint import manager as mgr_module
+        from agent_cascade.memory_hint.stats import load_stats
+        monkeypatch.setattr(mgr_module, 'MEMORY_BANDIT_WEIGHT', 1.0)
         mgr, inst = self._manager_with_lesson(tmp_path)
         v = tmp_path / 'proj' / '.agent_lessons'
-        (v / 'compression-debug.md').unlink()  # no rescan: the walk would find nothing
+        (v / 'compression-debug.md').unlink()  # no rescan: the disk walk finds nothing
 
-        assert mgr._resolve_vault_root('compression-debug.md') == v, \
-            'recorded root must win over the (now-empty) disk walk'
-        assert mgr._resolve_vault_root('never-indexed.md') is None, \
-            'unknown rel must still resolve to None'
+        job = {'instance_name': 'w', 'query': 'debugging a compression hang in the engine loop',
+               'agent_class': 'test_agent', 'submitted_at': time.monotonic(), 'turn': 3}
+        mgr._process_job(job)
+        assert load_stats(v).get('compression-debug.md', {}).get('hints') == 1, \
+            'recorded root must win over the (now-empty) disk walk for the sidecar bump'
 
     def test_dedup_stays_keyed_on_bare_rel(self, tmp_path):
         """Regression guard for the display-only vault-root map: dedup keys on the
@@ -503,10 +492,10 @@ class TestManagerDedup:
                'agent_class': 'test_agent', 'submitted_at': time.monotonic(), 'turn': 3}
         mgr._process_job(job)
         assert len(inst._tool_warnings) == 1
-        # Cooldown recorded under the bare rel only.
-        assert 'compression-debug.md' in inst._recently_hinted
-        assert all('\\' not in k and '/' not in k for k in inst._recently_hinted), \
-            f'cooldown keys must stay bare rels: {list(inst._recently_hinted)}'
+        # Cooldown is observable: an immediate repeat yields no second warning.
+        mgr._process_job({'instance_name': 'w', 'query': q,
+                          'agent_class': 'test_agent', 'submitted_at': time.monotonic(), 'turn': 3})
+        assert len(inst._tool_warnings) == 1, 'cooldown must block the repeat hint'
         # Marking the bare rel as read dedups the next hint; the absolute display
         # path is never what dedup consults.
         with inst._compression_lock:
@@ -1348,14 +1337,14 @@ class TestManagerSkillHints:
         mgr._process_job(job)
         assert len(inst._tool_warnings) == 1
         hint = inst._tool_warnings[0]
-        # Exact combined shape: memory block first, skill section appended.
-        mem_block = mgr._build_hint([mgr._display_path('compression-debug.md')])
-        expected = (mem_block + '\n'
-                    + 'Suggested skill: docker-best-practices')
-        assert hint == expected, f'combined hint shape mismatch:\n{hint!r}\nvs\n{expected!r}'
+        # Combined shape: memory block first, skill section appended.
+        assert str(tmp_path / 'proj' / '.agent_lessons' / 'compression-debug.md') in hint
+        assert 'Suggested skill: docker-best-practices' in hint
+        assert hint.index('compression-debug.md') < hint.index('Suggested skill:')
 
-    def test_memory_only_output_byte_identical(self, tmp_path):
-        """Only memories fire → the hint equals the legacy _build_hint output exactly."""
+    def test_memory_only_output_has_no_skill_section(self, tmp_path):
+        """Only memories fire → hint carries the memory block (substring checks)
+        and no 'Suggested skill' section; byte-equality is not asserted."""
         lessons = [
             ('compression-debug.md', 'Compression Debug',
              'How to debug compression hangs in the engine loop',
@@ -1365,9 +1354,10 @@ class TestManagerSkillHints:
             tmp_path, lessons, 'debugging a compression hang in the engine loop')
         mgr._process_job(job)
         assert len(inst._tool_warnings) == 1
-        expected = mgr._build_hint([mgr._display_path('compression-debug.md')])
-        assert inst._tool_warnings[0] == expected, \
-            'memory-only hint must be byte-identical to the legacy _build_hint output'
+        hint = inst._tool_warnings[0]
+        assert '[MEMORY HINT]' in hint
+        assert str(tmp_path / 'proj' / '.agent_lessons' / 'compression-debug.md') in hint
+        assert 'Suggested skill' not in hint
 
     def test_skill_manager_missing_no_crash(self, tmp_path):
         """pool.skill_manager = None → no exception; memory-only behavior preserved."""

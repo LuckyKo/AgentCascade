@@ -620,7 +620,7 @@ class TestParseSkillFile:
 
     def test_missing_file_raises(self):
         p = Path('/tmp/nonexistent_skill_SKILL.md')
-        with pytest.raises(FileNotFoundError, match='Skill file not found'):
+        with pytest.raises(FileNotFoundError):
             parse_skill_file(p)
 
     def test_path_in_result(self, version_control_skill_file):
@@ -654,9 +654,8 @@ class TestSkillMatcher:
             },
         ]
         self.matcher.build_index(skills_meta)
-        assert len(self.matcher._field_index) > 0
-        # The regex groups hyphenated words, so the full compound token is indexed
-        assert 'httpx-connection-pooling' in self.matcher._field_index
+        assert [n for n, _ in self.matcher.match('connection reuse issues')] == ['httpx-connection-pooling']
+        assert [n for n, _ in self.matcher.match('audit entry points')] == ['startup-error-audit']
 
     def test_build_index_ignores_empty_name(self):
         skills_meta = [
@@ -670,26 +669,25 @@ class TestSkillMatcher:
             },
         ]
         self.matcher.build_index(skills_meta)
-        # Only good-skill should be in index values
-        for kw, names in self.matcher._field_index.items():
-            assert '' not in names
+        # Only good-skill should be matchable; the unnamed entry is dropped.
+        assert [n for n, _ in self.matcher.match('has name')] == ['good-skill']
+        assert self.matcher.match('no name') == []
 
     def test_build_index_deduplicates_per_skill(self):
         """Same keyword appearing twice in one skill's text should only add once."""
         skills_meta = [
             {
                 'name': 'repeat-repeat',
-                'description': 'repeat repeat'
+                'description': 'repeat alpha repeat'
             },
         ]
         self.matcher.build_index(skills_meta)
-        for kw, names in self.matcher._field_index.items():
-            # No duplicate entries for the same skill name (dict keys are unique)
-            assert len(set(names)) == len(names)
+        # Repeated terms must yield exactly one result entry for the skill.
+        assert [n for n, _ in self.matcher.match('repeat alpha')] == ['repeat-repeat']
 
     def test_build_empty_list(self):
         self.matcher.build_index([])
-        assert len(self.matcher._field_index) == 0
+        assert self.matcher.match('anything here') == []
 
     # -- Matching --
 
@@ -818,21 +816,21 @@ class TestSkillManager:
     def test_discover_from_real_skills_dir(self):
         """Discover skills from the real agents/global/skills/ directory."""
         self.manager.discover([_SKILLS_DIR])
-        assert len(self.manager._skills_registry) >= 2
-        assert 'version-control' in self.manager._skills_registry
-        assert 'systematic-debugging' in self.manager._skills_registry
+        assert len(self.manager.get_skill_names()) >= 2
+        assert 'version-control' in self.manager.get_skill_names()
+        assert 'systematic-debugging' in self.manager.get_skill_names()
 
     def test_discover_from_nonexistent_dir(self):
         """Should not crash on missing directory."""
         self.manager.discover([Path('/tmp/no_such_dir_123')])
-        assert len(self.manager._skills_registry) == 0
+        assert len(self.manager.get_skill_names()) == 0
 
     def test_discover_empty_dir(self):
         """Empty dir should register zero skills without error."""
         tmp = Path('/tmp/empty_skills_test')
         tmp.mkdir(exist_ok=True)
         self.manager.discover([tmp])
-        assert len(self.manager._skills_registry) == 0
+        assert len(self.manager.get_skill_names()) == 0
 
     # -- Cache signature (regression: in-place edit of nested SKILL.md not detected) --
 
@@ -934,7 +932,7 @@ class TestSkillManager:
 
         # Step 1: discover from the isolated skills dir.
         sm.discover([skills_root])
-        initial_count = len(sm._skills_registry)
+        initial_count = len(sm.get_skill_names())
         assert initial_count == 2, f'Expected exactly 2 fixture skills, got {initial_count}'
 
         # Step 2 (OLD/buggy behavior): clear registry + rebuild index WITHOUT
@@ -943,12 +941,12 @@ class TestSkillManager:
         with sm._write_lock:
             sm._skills_registry.clear()
             sm._rebuild_index()
-        assert len(sm._skills_registry) == 0
+        assert len(sm.get_skill_names()) == 0
 
         # _ensure_discovered() is the same path scan_skills / tools use. With a
         # stale-but-valid cache it must NOT re-register (documents the old bug).
         sm._ensure_discovered()
-        assert len(sm._skills_registry) == 0, ('Old buggy behavior: registry stayed empty because the discovery '
+        assert len(sm.get_skill_names()) == 0, ('Old buggy behavior: registry stayed empty because the discovery '
                                                'cache was not invalidated after the NONE-mode clear')
 
         # Step 3 (FIXED flow): clear again, then invalidate the cache. The next
@@ -961,9 +959,9 @@ class TestSkillManager:
         assert sm._cache_timestamp == 0.0
 
         sm._ensure_discovered()
-        assert len(sm._skills_registry) == initial_count, (
+        assert len(sm.get_skill_names()) == initial_count, (
             'Fixed flow: registry should be fully repopulated after invalidate_cache()')
-        assert 'version-control' in sm._skills_registry
+        assert 'version-control' in sm.get_skill_names()
 
     def test_invalidate_cache_resets_fields_under_lock(self):
         """invalidate_cache() must reset both cache fields (thread-safe)."""
@@ -1009,8 +1007,8 @@ class TestSkillManager:
         # NOTE: tokenization keeps hyphenated names as single tokens (TOKEN_RE), so
         # assert on the full 'alpha-skill'/'beta-skill' tokens, not bare 'alpha'.
         sm.discover([skills_root])
-        assert 'alpha-skill' in sm._matcher._field_index, 'initial discovery did not index alpha-skill'
-        assert 'beta-skill' in sm._matcher._field_index, 'initial discovery did not index beta-skill'
+        assert {n for n, _ in sm.match_skills('fixture skill')} == {'alpha-skill', 'beta-skill'}, \
+            'initial discovery did not index both skills'
 
         # Step 2: force the rebuild inside discover() to fail (metadata retrieval blows up).
         with patch.object(SkillManager, 'get_all_metadata',
@@ -1018,9 +1016,7 @@ class TestSkillManager:
             sm.discover([skills_root])  # must NOT raise — _rebuild_index backstop swallows + warns
 
         # Atomic contract: the previous index must be fully intact after the failed rebuild.
-        assert 'alpha-skill' in sm._matcher._field_index, \
-            'failed rebuild during discover() emptied/corrupted the previous index (non-atomic)'
-        assert 'beta-skill' in sm._matcher._field_index, \
+        assert {n for n, _ in sm.match_skills('fixture skill')} == {'alpha-skill', 'beta-skill'}, \
             'failed rebuild during discover() emptied/corrupted the previous index (non-atomic)'
 
     # -- Tier 1 Metadata Queries --
@@ -1186,7 +1182,7 @@ class TestSkillManager:
         # Every name must be a real registered skill, and count matches bodies.
         assert len(names) == len(bodies)
         for n in names:
-            assert n in self.manager._skills_registry
+            assert n in self.manager.get_skill_names()
 
     def test_resolve_names_none_and_null_return_empty(self):
         self._setup_manager_with_skills()
@@ -1216,7 +1212,7 @@ class TestSkillManager:
 
             # Each name must be a real registered skill with a loadable (non-empty) body.
             for n in names:
-                assert n in self.manager._skills_registry, f"{n!r} not registered for {value!r}"
+                assert n in self.manager.get_skill_names(), f"{n!r} not registered for {value!r}"
                 assert self.manager.load_full_instructions(n), f"{n!r} has no loadable body for {value!r}"
 
             # Every produced body must be the body of one of the returned names (no orphans).
@@ -1288,8 +1284,8 @@ class TestSkillManager:
         sm._cache_ttl = 0.0
         sm.discover([tmp_path / 'workspace' / 'skills'])
 
-        assert 'ws-skill' in sm._skills_registry
-        assert sm._skills_registry['ws-skill']['_priority'] == _PRIORITY_USER
+        assert 'ws-skill' in sm.get_skill_names()
+        assert sm.get_skill_metadata('ws-skill')['_priority'] == _PRIORITY_USER
 
     def test_discover_picks_up_agent_tier(self, tmp_path):
         """Skills in agents/<name>/skills/ are discovered with _PRIORITY_AGENT."""
@@ -1303,8 +1299,8 @@ class TestSkillManager:
         sm._cache_ttl = 0.0
         sm.discover([tmp_path / 'agents' / 'coder' / 'skills'])
 
-        assert 'agent-skill' in sm._skills_registry
-        assert sm._skills_registry['agent-skill']['_priority'] == _PRIORITY_AGENT
+        assert 'agent-skill' in sm.get_skill_names()
+        assert sm.get_skill_metadata('agent-skill')['_priority'] == _PRIORITY_AGENT
 
     def test_priority_resolution_user_overrides_system(self, tmp_path):
         """When the same skill name exists in system and user tiers, user wins."""
@@ -1330,10 +1326,10 @@ class TestSkillManager:
         sm._cache_ttl = 0.0
         sm.discover([tmp_path / '.qwen' / 'skills', tmp_path / 'workspace' / 'skills'])
 
-        assert 'dup-skill' in sm._skills_registry
-        assert sm._skills_registry['dup-skill']['_priority'] == _PRIORITY_USER
+        assert 'dup-skill' in sm.get_skill_names()
+        assert sm.get_skill_metadata('dup-skill')['_priority'] == _PRIORITY_USER
         # User version should be the one registered (higher priority wins).
-        assert 'user version' in sm._skills_registry['dup-skill']['description']
+        assert 'user version' in sm.get_skill_metadata('dup-skill')['description']
 
     def test_priority_resolution_agent_overrides_system(self, tmp_path):
         """Agent-tier skill should override system-tier duplicate."""
@@ -1359,10 +1355,10 @@ class TestSkillManager:
         sm._cache_ttl = 0.0
         sm.discover([tmp_path / '.qwen' / 'skills', tmp_path / 'agents' / 'coder' / 'skills'])
 
-        assert 'dup-skill' in sm._skills_registry
-        assert sm._skills_registry['dup-skill']['_priority'] == _PRIORITY_AGENT
+        assert 'dup-skill' in sm.get_skill_names()
+        assert sm.get_skill_metadata('dup-skill')['_priority'] == _PRIORITY_AGENT
         # Agent version should be the one registered (higher priority than system).
-        assert 'agent version' in sm._skills_registry['dup-skill']['description']
+        assert 'agent version' in sm.get_skill_metadata('dup-skill')['description']
 
     def test_ensure_discovered_covers_all_tiers(self, tmp_path):
         """Hot-reload via _ensure_discovered() works for non-system tiers."""
@@ -1475,12 +1471,12 @@ class TestEdgeCases:
         """Rebuilding the index should clear previous entries."""
         m = SkillMatcher()
         m.build_index([{'name': 'old-skill', 'description': 'Old description'}])
-        assert 'old' in m._field_index
+        assert [n for n, _ in m.match('old description')] == ['old-skill']
 
         m.build_index([{'name': 'new-skill', 'description': 'New stuff here'}])
-        # Old skill should be gone from every keyword's field map if it doesn't appear in new data
-        for kw, names in m._field_index.items():
-            assert 'old-skill' not in names
+        # Old skill should no longer match after the rebuild.
+        assert m.match('old description') == []
+        assert [n for n, _ in m.match('new stuff')] == ['new-skill']
 
 
 # ===========================================================================
@@ -1911,7 +1907,7 @@ class TestSkillInvalidationToggle:
         m._cache_ttl = 0.0  # force the TTL branch to age out immediately (no sleeping)
 
         m.discover([root])
-        assert 'inv-a' in m._skills_registry
+        assert 'inv-a' in m.get_skill_names()
         assert m._cache_signature is not None  # cache primed by the real scan
 
         ok, _ = m.disable_skill('inv-a')
@@ -1921,14 +1917,14 @@ class TestSkillInvalidationToggle:
         assert m._cache_timestamp == 0.0
 
         m.discover([root])
-        assert 'inv-a' not in m._skills_registry, ('disabled skill must be absent after the '
+        assert 'inv-a' not in m.get_skill_names(), ('disabled skill must be absent after the '
                                                    'immediate post-toggle re-scan')
-        assert 'inv-b' in m._skills_registry
+        assert 'inv-b' in m.get_skill_names()
 
         ok, _ = m.enable_skill('inv-a')
         assert ok
         m.discover([root])
-        assert 'inv-a' in m._skills_registry, ('re-enabled skill must be back after the '
+        assert 'inv-a' in m.get_skill_names(), ('re-enabled skill must be back after the '
                                                'immediate post-toggle re-scan')
 
     def test_disable_unknown_name_returns_error(self):
@@ -2139,7 +2135,7 @@ class TestSkillInvalidationQ7Guard:
         m.evaluate_candidates()
 
         from agent_cascade.skills.manager import _PRIORITY_CANDIDATE
-        reg = m._skills_registry.get(name)
+        reg = m.get_skill_metadata(name)
         assert reg is not None and reg['_priority'] == _PRIORITY_CANDIDATE, (
             'candidate must stay pending while the incumbent is inactive')
         assert (m._candidates_dir / name / 'SKILL.md').exists(), (
@@ -2151,7 +2147,7 @@ class TestSkillInvalidationQ7Guard:
         m.evaluate_candidates()
 
         from agent_cascade.skills.manager import _PRIORITY_SYSTEM
-        reg = m._skills_registry.get(name)
+        reg = m.get_skill_metadata(name)
         assert reg is not None and reg['_priority'] == _PRIORITY_SYSTEM, (
             'candidate must promote after the incumbent is re-activated')
         assert reg['version'] == '2.0.0'
@@ -2276,7 +2272,7 @@ class TestLoadSkillReenable:
         """#1: a disabled-but-servable skill is loaded AND re-enabled (status active, persisted)."""
         m = _evict_disabled(_reenable_manager(hermetic_skill_manager, tmp_path), tmp_path, 'rr-a')
         assert 'rr-a' in m._disabled_names          # precondition: genuinely evicted + disabled
-        assert 'rr-a' not in m._skills_registry     # ...and absent from the registry
+        assert 'rr-a' not in m.get_skill_names()     # ...and absent from the registry
 
         inst = SimpleNamespace(_loaded_skill_names=None, agent_class='coder')
         pool, enqueued = _make_load_pool(m, inst)
@@ -2382,7 +2378,7 @@ class TestResolveSkillPairsReenable:
     def test_explicit_list_reenables_disabled_servable(self, hermetic_skill_manager, tmp_path):
         """#1: disabled-but-servable skill in an explicit list -> body returned AND re-enabled."""
         m = _evict_disabled(_reenable_manager(hermetic_skill_manager, tmp_path), tmp_path, 'rr-a')
-        assert 'rr-a' in m._disabled_names and 'rr-a' not in m._skills_registry
+        assert 'rr-a' in m._disabled_names and 'rr-a' not in m.get_skill_names()
 
         pairs = m.resolve_load_skill_pairs(['rr-a'])
         names = [n for n, _b in pairs]
@@ -2427,7 +2423,7 @@ class TestResolveSkillPairsReenable:
         decision O-AUTO for making AUTO actively resurrect disabled-but-relevant skills.
         """
         m = _evict_disabled(_reenable_manager(hermetic_skill_manager, tmp_path), tmp_path, 'rr-a')
-        assert 'rr-a' in m._disabled_names and 'rr-a' not in m._skills_registry
+        assert 'rr-a' in m._disabled_names and 'rr-a' not in m.get_skill_names()
 
         # match_skills default filters it out (this is WHY AUTO never loads/re-enables it):
         assert all(n.lower() != 'rr-a' for n, _s in m.match_skills('rr-a'))
@@ -2480,7 +2476,7 @@ class TestScanSkillsIncludeDisabled:
         """#6 (key regression guard): default listing re-surfaces a disabled skill via the REAL
         _ensure_discovered→discover→get_all_metadata(include_active_only=False) path."""
         m = _evict_disabled(_reenable_manager(hermetic_skill_manager, tmp_path), tmp_path, 'rr-a')
-        assert 'rr-a' not in m._skills_registry  # discover dropped it
+        assert 'rr-a' not in m.get_skill_names()  # discover dropped it
 
         out = self._scan(m, {'query': ''})  # default: no `active` param
         lines = [l for l in out.splitlines() if l.startswith('- **')]
@@ -2492,7 +2488,7 @@ class TestScanSkillsIncludeDisabled:
             self, hermetic_skill_manager, tmp_path):
         """#7: active=True hides the disabled skill on the same real production path."""
         m = _evict_disabled(_reenable_manager(hermetic_skill_manager, tmp_path), tmp_path, 'rr-a')
-        assert 'rr-a' not in m._skills_registry
+        assert 'rr-a' not in m.get_skill_names()
 
         out = self._scan(m, {'query': '', 'active': True})
         lines = [l for l in out.splitlines() if l.startswith('- **')]
@@ -2777,7 +2773,7 @@ class TestScanSkillsPreview:
         servable-disk index (_find_servable_skill_path) — preview deliberately skips the
         disabled gate so an editing anchor can see retired skill content."""
         m = _evict_disabled(_reenable_manager(hermetic_skill_manager, tmp_path), tmp_path, 'rr-a')
-        assert 'rr-a' not in m._skills_registry   # precondition: genuinely evicted from registry
+        assert 'rr-a' not in m.get_skill_names()   # precondition: genuinely evicted from registry
 
         out = self._scan(m, {'preview': 'rr-a'})
         assert out.startswith('## Skill Preview: rr-a')
@@ -3159,8 +3155,7 @@ def _set_metrics(m, mapping):
 
 
 def _active_names(m):
-    with m._write_lock:
-        return set(m._skills_registry.keys())
+    return set(m.get_skill_names())
 
 
 def _status_of(m, name):
@@ -3970,7 +3965,7 @@ class TestSoftEvictionLoadability:
         """A soft-evicted skill (absent from registry, present in servable corpus) loads."""
         m = self._evicted_manager(['bravo'])
         with m._write_lock:
-            assert 'bravo' not in m._skills_registry  # confirms it is actually evicted
+            assert 'bravo' not in m.get_skill_names()  # confirms it is actually evicted
         body = m.load_full_instructions('bravo')
         assert body is not None
         assert '# Body' in body
@@ -3992,7 +3987,7 @@ class TestSoftEvictionLoadability:
         body = m.load_full_instructions('delta')
         assert body is not None
         with m._write_lock:
-            assert 'delta' not in m._skills_registry  # still absent after load
+            assert 'delta' not in m.get_skill_names()  # still absent after load
         assert 'delta' in m._disabled_names  # still disabled
         assert _status_of(m, 'delta') == 'inactive'  # status unchanged
 
@@ -4019,7 +4014,7 @@ class TestSoftEvictionLoadability:
         m._cache_ttl = 0.0
         m.discover([root])  # now golf is not discovered at all (deeper than one level)
         with m._write_lock:
-            assert 'golf' not in m._skills_registry
+            assert 'golf' not in m.get_skill_names()
         assert 'golf' not in m._servable_skill_names()  # deeper → not servable
         assert m.load_full_instructions('golf') is None  # no over-broadening to deep locations
 

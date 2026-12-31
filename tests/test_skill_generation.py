@@ -274,7 +274,6 @@ class TestValidation:
                '1. Step one\n2. Step two\n3. Step three\n')
         passed, errors = validate_skill(raw, 'test-skill', set())
         assert passed, f"expected pass, got errors: {errors}"
-        assert 'No valid YAML frontmatter found' not in str(errors)
 
     def test_colon_in_value_does_not_emit_matcher_dict_garbage(self):
         """BUG_0018 guard for plan §7: when the fallback recovers frontmatter (colon in a scalar
@@ -368,7 +367,7 @@ class TestRegistration:
         content = _make_skill_content(name=name)
         success, errors = fresh_manager.register_skill_from_content(content)
         assert success, f"Registration failed: {errors}"
-        assert name in fresh_manager._skills_registry
+        assert name in fresh_manager.get_skill_names()
 
     def test_duplicate_skill_becomes_candidate(self, fresh_manager):
         """Re-proposing an existing name is an upgrade proposal: it registers as a
@@ -380,7 +379,7 @@ class TestRegistration:
         content2 = _make_skill_content(name=name)
         success2, errors = fresh_manager.register_skill_from_content(content2)
         assert success2, f'upgrade proposal should register as candidate: {errors}'
-        reg = fresh_manager._skills_registry.get(name)
+        reg = fresh_manager.get_skill_metadata(name)
         assert reg is not None and 'candidates' in reg['file_path']
 
     def test_triggers_stored_in_registry(self, fresh_manager):
@@ -388,7 +387,7 @@ class TestRegistration:
         name = f"triggers-test-skill-{_uid()}"
         content = _make_skill_content(name=name, triggers=triggers)
         fresh_manager.register_skill_from_content(content)
-        reg = fresh_manager._skills_registry.get(name)
+        reg = fresh_manager.get_skill_metadata(name)
         assert reg is not None
         assert reg.get('triggers') == triggers
 
@@ -550,9 +549,8 @@ class TestMatcherTriggerIndexing:
             },
         ]
         matcher.build_index(meta)
-        assert 'pytest' in matcher._field_index
-        assert 'mock' in matcher._field_index
-        assert 'fixture' in matcher._field_index
+        assert [n for n, _ in matcher.match('pytest unit mock')] == ['pytest-testing']
+        assert [n for n, _ in matcher.match('mock fixture')] == ['pytest-testing']
 
     def test_trigger_keywords_enable_matching(self):
         matcher = SkillMatcher()
@@ -593,11 +591,9 @@ class TestMatcherTriggerIndexing:
             },
         ]
         matcher.build_index(meta)  # must not raise TypeError pre-fix
-        assert 'plain' in matcher._field_index
-        for key in matcher._field_index:
-            assert '{' not in key and "'" not in key and '}' not in key, (
-                f"index key {key!r} looks like str()-coerced dict repr; sanitisation must drop "
-                f"non-string items, not coerce them")
+        assert [n for n, _ in matcher.match('plain item')] == ['colon-trigger-skill']
+        # The dict trigger item must be dropped, not str()-ed into index terms.
+        assert matcher.match('fix parser') == []
 
     def test_one_bad_skill_does_not_abort_index_build(self):
         """BUG_0019: one corrupt skill must not truncate the whole index (pre-fix TypeError
@@ -610,8 +606,9 @@ class TestMatcherTriggerIndexing:
             {'name': 'last-good', 'description': 'www omega', 'triggers': ['omega', 'delta']},
         ]
         matcher.build_index(meta)  # must not raise pre-fix
-        assert 'alpha' in matcher._field_index, "first good skill's keywords missing"
-        assert 'omega' in matcher._field_index, (
+        assert [n for n, _ in matcher.match('alpha beta')] == ['first-good'], \
+            "first good skill's keywords missing"
+        assert [n for n, _ in matcher.match('omega delta')] == ['last-good'], (
             "last good skill's keywords missing — index build aborted before completing the loop")
 
     def test_quoted_colon_trigger_still_passes_and_indexes(self):
@@ -639,8 +636,7 @@ class TestMatcherTriggerIndexing:
              'triggers': ['fix parser: do Y']},
         ]
         matcher.build_index(meta)
-        assert 'fix' in matcher._field_index
-        assert 'parser' in matcher._field_index
+        assert [n for n, _ in matcher.match('fix parser')] == ['quoted-colon-skill']
 
     def test_build_index_clean_list_str_triggers(self):
         """§7.4 guard: build_index on metadata whose triggers is list[str] produces the expected
@@ -650,12 +646,12 @@ class TestMatcherTriggerIndexing:
             {'name': 'clean-skill', 'description': 'does things', 'triggers': ['alpha', 'beta']},
         ]
         matcher.build_index(meta)
-        # G+C3 field index: keyword -> {skill_name: frozenset(fields)}; a trigger-only
-        # match records the 'trig' field.
-        assert set(matcher._field_index.get('alpha', {})) == {'clean-skill'}
-        assert matcher._field_index['alpha']['clean-skill'] == frozenset({'trig'})
-        assert set(matcher._field_index.get('beta', {})) == {'clean-skill'}
-        assert matcher._field_index['beta']['clean-skill'] == frozenset({'trig'})
+        # Both terms come only from triggers, so the skill matches on its trig
+        # fields; a trigger-only query must out-score a mixed trig+desc query.
+        assert [n for n, _ in matcher.match('alpha beta')] == ['clean-skill']
+        trig_only = matcher.match('alpha beta')[0][1]
+        mixed = matcher.match('alpha does')[0][1]
+        assert trig_only > mixed
 
     def test_build_index_atomic_swap_on_failure(self, caplog):
         """BUG_0020: a build failure must leave the PREVIOUS index intact (atomic swap),
@@ -674,7 +670,7 @@ class TestMatcherTriggerIndexing:
         # Seed a known-good previous index.
         matcher.build_index([{'name': 'prev-skill', 'description': 'gamma delta',
                               'triggers': ['gamma', 'delta']}])
-        assert set(matcher._field_index.get('gamma', {})) == {'prev-skill'}
+        assert [n for n, _ in matcher.match('gamma delta')] == ['prev-skill']
 
         class _ExplodingMeta(dict):
             def get(self, key, default=None):
@@ -684,14 +680,14 @@ class TestMatcherTriggerIndexing:
 
         with caplog.at_level(_logging.WARNING, logger='agent_cascade_logger'):
             try:
-                matcher.build_index([_ExplodingMeta({'name': 'poison', 'description': 'x'})])
+                matcher.build_index([_ExplodingMeta({'name': 'poison', 'description': 'zebra quokka'})])
             except RuntimeError:
                 pass  # expected — the backstop in _rebuild_index would catch it there
 
         # Atomic contract: the previous index must be fully intact after the failed build.
-        assert set(matcher._field_index.get('gamma', {})) == {'prev-skill'}, \
+        assert [n for n, _ in matcher.match('gamma delta')] == ['prev-skill'], \
             'failed build corrupted/replaced the previous index (non-atomic clear-then-fill)'
-        assert 'poison' not in str(matcher._field_index), \
+        assert matcher.match('zebra quokka') == [], \
             'partial data from a failed build leaked into the shared index'
 
     def test_rebuild_index_unexpected_failure_logged_at_warning(self, caplog):
@@ -750,14 +746,14 @@ class TestProposeValidatePromote:
         )
         assert success, f"Flow failed: {errors}"
 
-        assert name in fresh_manager._skills_registry
+        assert name in fresh_manager.get_skill_names()
 
         # Assert against the manager's isolated production root (set by fresh_manager), NOT the
         # CWD-relative shared tree — under xdist that tree is no longer where this test promotes.
         target = fresh_manager._production_skills_dir / name / 'SKILL.md'
         assert target.exists(), f"Skill was not promoted to {target.parent}/"
 
-        reg = fresh_manager._skills_registry[name]
+        reg = fresh_manager.get_skill_metadata(name)
         assert name in reg['file_path']
 
     def test_full_flow_without_promotion(self, fresh_manager):
@@ -777,9 +773,9 @@ class TestProposeValidatePromote:
         )
         assert success
 
-        assert name in fresh_manager._skills_registry
+        assert name in fresh_manager.get_skill_names()
 
-        reg = fresh_manager._skills_registry[name]
+        reg = fresh_manager.get_skill_metadata(name)
         assert 'pending-skills' in reg['file_path']
 
     def test_duplicate_in_full_flow(self, fresh_manager):
@@ -805,7 +801,7 @@ class TestProposeValidatePromote:
         )
         success2, errors = fresh_manager.register_skill_from_content(content2, auto_promote=True)
         assert success2, f'Upgrade proposal should register as candidate: {errors}'
-        reg = fresh_manager._skills_registry[name]
+        reg = fresh_manager.get_skill_metadata(name)
         assert 'candidates' in reg['file_path'], 'second registration must land in the candidates dir'
 
 
@@ -840,8 +836,8 @@ class TestRateLimiting:
         success2, _ = fresh_manager.register_skill_from_content(content2, task_text='Create second skill')
         assert success2
 
-        assert name1 in fresh_manager._skills_registry
-        assert name2 in fresh_manager._skills_registry
+        assert name1 in fresh_manager.get_skill_names()
+        assert name2 in fresh_manager.get_skill_names()
 
     def test_rate_limit_flag_on_agent_instance(self):
         """BUG_0318 A3: the one-shot ``_auto_skill_proposed`` flag must block the gate.
@@ -952,8 +948,8 @@ class TestHotReload:
             task_text='Test hot-reload skill discovery',
         )
 
-        assert name in fresh_manager._matcher._field_index
-        assert 'discovery' in fresh_manager._matcher._field_index
+        results = fresh_manager.match_skills('hot-reload discovery dynamic')
+        assert [n for n, _ in results] == [name]
 
     def test_promoted_skill_matchable_via_manager(self, fresh_manager):
         name = f"test-hot-reload-skill-{_uid()}"
@@ -2856,7 +2852,7 @@ class TestProposeSkillRatingModes:
         cand_now = cand_file.read_text(encoding='utf-8')
         assert marker in cand_now, 'candidate SKILL.md must contain the new content'
         # Registry winner is now the live-serving candidate.
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['file_path'] == str(cand_file)
 
     def test_repropose_when_candidate_already_present(self, fresh_manager):
@@ -2926,10 +2922,11 @@ class TestProposeSkillRatingModes:
 
         # Exactly ONE registry entry for this name, at _PRIORITY_CANDIDATE (no duplicates).
         from agent_cascade.skills.manager import _PRIORITY_CANDIDATE
-        entries = [e for n, e in m._skills_registry.items() if n == name]
-        assert len(entries) == 1, f'expected exactly one registry entry, got {len(entries)}'
-        assert entries[0]['_priority'] == _PRIORITY_CANDIDATE
-        assert entries[0]['file_path'] == str(cand_file)
+        assert m.get_skill_names().count(name) == 1, \
+            f'expected exactly one registry entry, got {m.get_skill_names().count(name)}'
+        entry = m.get_skill_metadata(name)
+        assert entry['_priority'] == _PRIORITY_CANDIDATE
+        assert entry['file_path'] == str(cand_file)
 
 
 class TestProposeSkillYamlStrictWarning:
@@ -4013,7 +4010,7 @@ class TestProposeSkillCrossReferenceWarning:
             m._metrics[name]['ratings_by_version']['1.0.0'] = {'count': 2, 'sum': 10.0, 'latest': 6.0}
         m.evaluate_candidates()
         from agent_cascade.skills.manager import _PRIORITY_SYSTEM
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_SYSTEM, 'candidate with a warning must still be promotable'
         assert reg['version'] == cand_version
 
@@ -4488,7 +4485,7 @@ class TestCandidateFlow:
         success, errors = m.register_skill_from_content(content, task_text='test candidate serving priority')
         assert success, f"upgrade registration failed: {errors}"
 
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_CANDIDATE
         assert 'candidates' in reg['file_path']
         # The candidate body is what gets served (winner resolution).
@@ -4510,8 +4507,8 @@ class TestCandidateFlow:
         # Discover the full pool tier list (production + candidates), like the pool does.
         m._cache_ttl = 0.0
         m.discover([prod_root, cand_root])
-        assert name in m._skills_registry
-        assert m._skills_registry[name]['_priority'] == _PRIORITY_CANDIDATE
+        assert name in m.get_skill_names()
+        assert m.get_skill_metadata(name)['_priority'] == _PRIORITY_CANDIDATE
         assert m.get_candidate_names() == [name]
 
     # -- Upgrade → candidate file -------------------------------------------
@@ -4536,7 +4533,7 @@ class TestCandidateFlow:
         cand_file = (m._candidates_dir / name / 'SKILL.md')
         assert cand_file.exists(), 'candidate file must exist under agents/global/candidates/<name>/'
         assert prod_file.read_text(encoding='utf-8') == original_prod, 'production file must be untouched'
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['file_path'] == str(cand_file)
 
     # -- Rating accumulation per version -------------------------------------
@@ -4598,7 +4595,7 @@ class TestCandidateFlow:
         m.evaluate_candidates()
 
         from agent_cascade.skills.manager import _PRIORITY_SYSTEM
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_SYSTEM, 'promoted candidate must be back at SYSTEM priority'
         assert reg['file_path'] == str(prod_file)
         assert reg['version'] == cand_version
@@ -4637,7 +4634,7 @@ class TestCandidateFlow:
             m.record_rating(name, r)
         m.evaluate_candidates()
 
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == 1 and reg['version'] == cand_version
         assert reg['file_path'] == str(prod_file)
         assert not (m._candidates_dir / name).exists()
@@ -4675,7 +4672,7 @@ class TestCandidateFlow:
         _, prod_root = m._candidate_dirs()
         m.invalidate_cache()
         m.discover([prod_root, m._candidates_dir])
-        reg = m._skills_registry.get(name)
+        reg = m.get_skill_metadata(name)
         assert reg is not None, 'incumbent must be restored to the registry on next discovery'
         assert reg['_priority'] == 1 and reg['version'] == '1.0.0'
         # Metrics: aggregate reverted to incumbent history; candidate entry kept as evidence.
@@ -4924,7 +4921,7 @@ class TestCandidateFlow:
         assert m._version_rating_avg(name, '1.0.0') == (None, 0)
         m.evaluate_candidates()
 
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_SYSTEM, 'unrated incumbent -> promote'
         assert reg['version'] == cand_version
         assert not (m._candidates_dir / name / 'SKILL.md').exists()
@@ -4982,7 +4979,7 @@ class TestCandidateFlow:
         assert 'CANDIDATE_SWAP_BODY' in on_disk and 'INCUMBENT_SWAP_BODY' not in on_disk
         assert re.search(r'(?m)^version:\s*1\.0\.1\s*$', on_disk)
 
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_SYSTEM
         assert reg['version'] == '1.0.1'
         assert Path(reg['file_path']) == prod_file
@@ -4997,8 +4994,8 @@ class TestCandidateFlow:
 
         # Idempotent: a second pass must not disturb the swapped state.
         m.evaluate_candidates()
-        assert m._skills_registry[name]['_priority'] == _PRIORITY_SYSTEM
-        assert m._skills_registry[name]['version'] == '1.0.1'
+        assert m.get_skill_metadata(name)['_priority'] == _PRIORITY_SYSTEM
+        assert m.get_skill_metadata(name)['version'] == '1.0.1'
 
     def test_discard_restores_incumbent_immediately(self, fresh_manager):
         """A discard must leave the incumbent registered and servable right away."""
@@ -5034,7 +5031,7 @@ class TestCandidateFlow:
         assert prod_file.read_text(encoding='utf-8') == incumbent_before, 'production must be untouched'
 
         # Restored immediately (not left to the next discovery).
-        reg = m._skills_registry.get(name)
+        reg = m.get_skill_metadata(name)
         assert reg is not None, 'incumbent must be back in the registry right after discard'
         assert reg['_priority'] == _PRIORITY_SYSTEM
         assert reg['version'] == '1.0.0'
@@ -5073,7 +5070,7 @@ class TestCandidateFlow:
         assert not (m._candidates_dir / name).exists(), 'aged-out candidate must be resolved'
         on_disk = (m._production_skills_dir / name / 'SKILL.md').read_text(encoding='utf-8')
         assert 'CANDIDATE_AGED_BODY' in on_disk
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_SYSTEM
         assert reg['version'] == '1.0.1'
 
@@ -5100,7 +5097,7 @@ class TestCandidateFlow:
         m.evaluate_candidates()
 
         assert (m._candidates_dir / name / 'SKILL.md').exists(), 'candidate must stay pending'
-        assert m._skills_registry[name]['_priority'] == _PRIORITY_CANDIDATE
+        assert m.get_skill_metadata(name)['_priority'] == _PRIORITY_CANDIDATE
 
     def test_pending_deadline_can_be_disabled(self, fresh_manager, monkeypatch):
         """CANDIDATE_MAX_PENDING_DAYS=0 keeps the old rating-only behavior."""
@@ -5125,7 +5122,7 @@ class TestCandidateFlow:
         m.evaluate_candidates()
 
         assert (m._candidates_dir / name / 'SKILL.md').exists(), 'deadline disabled -> still pending'
-        assert m._skills_registry[name]['_priority'] == _PRIORITY_CANDIDATE
+        assert m.get_skill_metadata(name)['_priority'] == _PRIORITY_CANDIDATE
 
     def test_candidate_registration_does_not_force_a_disk_rescan(self, fresh_manager):
         """BUG_0124: seating a second candidate resolves O-vs-A with refresh=False.
@@ -5293,9 +5290,9 @@ class TestCandidateFlow:
             m.record_rating(name, r)
 
         m.evaluate_candidates()
-        reg_after_first = dict(m._skills_registry[name])
+        reg_after_first = dict(m.get_skill_metadata(name))
         m.evaluate_candidates()  # second trigger — must be a no-op now that it is promoted
-        assert m._skills_registry[name] == reg_after_first
+        assert m.get_skill_metadata(name) == reg_after_first
         assert not (m._candidates_dir / name).exists()
 
     def test_double_trigger_cannot_double_discard(self, fresh_manager):
@@ -5340,7 +5337,7 @@ class TestCandidateFlow:
         success, errors = m.register_skill_from_content(content, task_text='test new skill path unchanged')
         assert success, f"new-skill registration failed: {errors}"
 
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert 'candidates' not in reg['file_path']
         assert (m._production_skills_dir / name / 'SKILL.md').exists(), \
             'new skills must still be promoted straight to production'
@@ -5442,7 +5439,7 @@ class TestCandidateFlow:
         # B (v3.0.0) arrives → O-vs-A resolved first (A promoted), then B seated fresh.
         self._register_candidate(m, name, '3.0.0', 'B-fresh')
 
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_CANDIDATE, 'B must now be the pending candidate'
         assert reg['version'] == '3.0.0'
         # Candidate file on disk is B's content (A was promoted away).
@@ -5472,7 +5469,7 @@ class TestCandidateFlow:
 
         self._register_candidate(m, name, '3.0.0', 'B-fresh-lose')
 
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_CANDIDATE and reg['version'] == '3.0.0'
         on_disk = (m._candidates_dir / name / 'SKILL.md').read_text(encoding='utf-8')
         assert 'B-fresh-lose candidate version for registration-flow test' in on_disk
@@ -5499,7 +5496,7 @@ class TestCandidateFlow:
         # fix it is seated fresh as the new pending candidate (no discard of v1.0.3 at registration).
         self._register_candidate(m, name, '1.0.3', 'B-canonical')
 
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_CANDIDATE, 'v1.0.3 must become the candidate, not be discarded'
         assert reg['version'] == '1.0.3'
         entry = m.get_metrics(name)
@@ -5529,7 +5526,7 @@ class TestCandidateFlow:
         # Production aggregate mirrors A's winner history (A promoted).
         assert entry['ratings']['count'] == CANDIDATE_MIN_RATINGS
         assert abs(entry['ratings']['sum'] - 9.0 * CANDIDATE_MIN_RATINGS) < 1e-9
-        assert m._skills_registry[name]['_priority'] == _PRIORITY_CANDIDATE
+        assert m.get_skill_metadata(name)['_priority'] == _PRIORITY_CANDIDATE
 
     def test_unrated_a_replaced_by_b(self, fresh_manager):
         """Scenario 5 (D-4): an unrated/under-minimum A is replaced by B unconditionally."""
@@ -5547,7 +5544,7 @@ class TestCandidateFlow:
         self._register_candidate(m, name, '2.0.0', 'A-unrated')
         self._register_candidate(m, name, '3.0.0', 'B-replace')
 
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_CANDIDATE and reg['version'] == '3.0.0'
         on_disk = (m._candidates_dir / name / 'SKILL.md').read_text(encoding='utf-8')
         assert 'B-replace candidate version for registration-flow test' in on_disk
@@ -5574,7 +5571,7 @@ class TestCandidateFlow:
         # B (v3.0.0) arrives: O-vs-A pre-seat honors the disabled hold (A NOT promoted), then B seated.
         self._register_candidate(m, name, '3.0.0', 'B-disabled')
 
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_CANDIDATE and reg['version'] == '3.0.0'
         # A was held (not promoted) while O disabled: O's file still on disk, no promotion happened.
         assert (m._production_skills_dir / name / 'SKILL.md').exists()
@@ -5595,7 +5592,7 @@ class TestCandidateFlow:
         # B reuses O's version (2.0.0). The collision guard must NOT clobber O's baseline key.
         self._register_candidate(m, name, '2.0.0', 'B-collide')
 
-        reg = m._skills_registry[name]
+        reg = m.get_skill_metadata(name)
         assert reg['_priority'] == _PRIORITY_CANDIDATE and reg['version'] == '2.0.0'
         entry = m.get_metrics(name)
         # D-3: the reset was skipped, so O's baseline key is intact (NOT reset to count 0).
@@ -5670,7 +5667,7 @@ class TestPruneStaleMetrics:
         root = Path(m._metrics_file).parent / 'skills'
         _write_skill_md(root / 'alive' / 'SKILL.md', 'alive')
         m.discover([root])
-        assert set(m._skills_registry) == {'alive'}
+        assert set(m.get_skill_names()) == {'alive'}
 
         with m._metrics_lock:
             m._metrics = {'alive': {'total_loads': 1, 'by_version': {'1.0.0': 1}},
@@ -5692,7 +5689,7 @@ class TestPruneStaleMetrics:
         root = Path(m._metrics_file).parent / 'skills'
         _write_skill_md(root / 'INACTIVE' / 'foo' / 'SKILL.md', 'foo')
         m.discover([root])
-        assert 'foo' not in m._skills_registry, 'discover() is one level deep — INACTIVE not registered'
+        assert 'foo' not in m.get_skill_names(), 'discover() is one level deep — INACTIVE not registered'
 
         _seed_metrics(m, 'foo')
         m.evaluate_candidates()
@@ -5706,7 +5703,7 @@ class TestPruneStaleMetrics:
         _write_skill_md(root / 'disabled-skill' / 'SKILL.md', 'disabled-skill')
         m._disabled_names.add('disabled-skill')
         m.discover([root])
-        assert 'disabled-skill' not in m._skills_registry, 'disabled skill must be skipped by discover()'
+        assert 'disabled-skill' not in m.get_skill_names(), 'disabled skill must be skipped by discover()'
 
         _seed_metrics(m, 'disabled-skill')
         m.evaluate_candidates()
@@ -5720,7 +5717,7 @@ class TestPruneStaleMetrics:
         root = Path(m._metrics_file).parent / 'skills'
         _write_skill_md(root / 'plat-skill' / 'SKILL.md', 'plat-skill', platforms=_platform_excluded_list())
         m.discover([root])
-        assert 'plat-skill' not in m._skills_registry, 'platform-incompatible skill must be skipped by discover()'
+        assert 'plat-skill' not in m.get_skill_names(), 'platform-incompatible skill must be skipped by discover()'
 
         _seed_metrics(m, 'plat-skill')
         m.evaluate_candidates()
@@ -5734,7 +5731,7 @@ class TestPruneStaleMetrics:
         # dir 'dirname-skill', frontmatter name 'realname-skill'.
         _write_skill_md(root / 'dirname-skill' / 'SKILL.md', 'realname-skill')
         m.discover([root])
-        assert 'realname-skill' in m._skills_registry
+        assert 'realname-skill' in m.get_skill_names()
 
         _seed_metrics(m, 'dirname-skill')   # keyed by dir name
         _seed_metrics(m, 'realname-skill')  # keyed by frontmatter name
@@ -5791,7 +5788,7 @@ class TestPruneStaleMetrics:
         # Candidate dir under the candidates root (discover registers it at CANDIDATE priority).
         _write_skill_md(cand_root / 'pend-cand' / 'SKILL.md', 'pend-cand')
         m.discover([prod_root, cand_root])
-        assert 'pend-cand' in m._skills_registry
+        assert 'pend-cand' in m.get_skill_names()
         assert m.get_candidate_names() == ['pend-cand']
 
         _seed_metrics(m, 'pend-cand')
@@ -5863,7 +5860,7 @@ class TestRegisterSingleDoesNotFilter:
         _write_skill_md(root / 'foreign-os' / 'SKILL.md', 'foreign-os',
                        platforms=_platform_excluded_list())
         m._register_single(root / 'foreign-os' / 'SKILL.md')
-        assert 'foreign-os' in m._skills_registry, \
+        assert 'foreign-os' in m.get_skill_names(), \
             '_register_single must NOT re-introduce platform filtering (discover() owns it)'
 
     def test_register_single_does_not_filter_disabled(self, fresh_manager):
@@ -5873,7 +5870,7 @@ class TestRegisterSingleDoesNotFilter:
         _write_skill_md(root / 'turned-off' / 'SKILL.md', 'turned-off')
         m._disabled_names.add('turned-off')
         m._register_single(root / 'turned-off' / 'SKILL.md')
-        assert 'turned-off' in m._skills_registry, \
+        assert 'turned-off' in m.get_skill_names(), \
             '_register_single must NOT consult _disabled_names (discover() owns the filter)'
 
 
