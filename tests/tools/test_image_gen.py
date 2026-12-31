@@ -117,7 +117,8 @@ class TestLoadWorkflow:
         missing = tmp_path / 'nope.json'
         with pytest.raises(FileNotFoundError) as exc_info:
             _load_workflow(str(missing))
-        assert str(missing) in str(exc_info.value)
+        msg = str(exc_info.value)
+        assert str(missing) in msg
 
     def test_invalid_json_raises(self, tmp_path):
         p = tmp_path / 'bad.json'
@@ -128,10 +129,14 @@ class TestLoadWorkflow:
     def test_non_dict_json_raises_value_error(self, tmp_path):
         p = tmp_path / 'list.json'
         p.write_text('[1, 2, 3]', encoding='utf-8')
-        with pytest.raises(ValueError, match='must be an object'):
+        with pytest.raises(ValueError) as exc_info:
             _load_workflow(str(p))
 
 
+        msg = str(exc_info.value)
+
+
+        assert 'must be an object' in msg
 # ---------------------------------------------------------------------------
 # 2b. Workflow listing
 # ---------------------------------------------------------------------------
@@ -355,9 +360,12 @@ class TestInjectParamsCustomPromptField:
             '1': {'class_type': 'LoadImage', 'inputs': {'image': 'x.png'}},
             '2': {'class_type': 'KSampler', 'inputs': {'seed': 1, 'steps': 4}},
         }
-        with pytest.raises(ValueError, match='Could not inject prompt'):
+        with pytest.raises(ValueError) as exc_info:
             _inject_params(wf, prompt='test', seed=1)
 
+        msg = str(exc_info.value)
+
+        assert 'Could not inject prompt' in msg
     def test_node_ref_prompt_not_injected(self):
         """A 'prompt' field that is a node reference (list) should be skipped,
         causing a ValueError since no other text node exists."""
@@ -369,13 +377,18 @@ class TestInjectParamsCustomPromptField:
                 },
             },
         }
-        with pytest.raises(ValueError, match='Could not inject prompt'):
+        with pytest.raises(ValueError) as exc_info:
             _inject_params(wf, prompt='test', seed=1)
 
 
+        msg = str(exc_info.value)
+
+
+        assert 'Could not inject prompt' in msg
 class TestLoadWorkflowMeta:
     """_load_workflow_meta reads the .meta.json sidecar."""
 
+    @pytest.mark.blackbox_exempt('JWB: only public caller is `ImageGen.call`; effect observable only via /prompt POST body — kept as direct unit coverage; pins sidecar load returning prompt_node/prompt_field')
     def test_returns_meta_dict(self, tmp_path):
         wf = tmp_path / 'mywf.json'
         wf.write_text('{"1": {}}')
@@ -385,6 +398,7 @@ class TestLoadWorkflowMeta:
         result = _load_workflow_meta(str(wf))
         assert result == {'prompt_node': '5', 'prompt_field': 'prompt'}
 
+    @pytest.mark.blackbox_exempt('JWB: only public caller is `ImageGen.call`; effect observable only via /prompt POST body — kept as direct unit coverage; pins missing-sidecar default {}')
     def test_missing_meta_returns_empty(self, tmp_path):
         wf = tmp_path / 'mywf.json'
         wf.write_text('{"1": {}}')
@@ -392,6 +406,7 @@ class TestLoadWorkflowMeta:
         result = _load_workflow_meta(str(wf))
         assert result == {}
 
+    @pytest.mark.blackbox_exempt('JWB: only public caller is `ImageGen.call`; effect observable only via /prompt POST body — kept as direct unit coverage; pins malformed-sidecar default {}')
     def test_malformed_meta_returns_empty(self, tmp_path):
         wf = tmp_path / 'mywf.json'
         wf.write_text('{"1": {}}')
@@ -561,14 +576,21 @@ class TestInjectParamsErrors:
 
     def test_no_text_nodes_raises_value_error(self):
         wf = {'1': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
-        with pytest.raises(ValueError, match='Could not inject prompt'):
+        with pytest.raises(ValueError) as exc_info:
             _inject_params(wf, prompt='hello')
 
+        msg = str(exc_info.value)
+
+        assert 'Could not inject prompt' in msg
     def test_empty_workflow_raises(self):
-        with pytest.raises(ValueError, match='Could not inject prompt'):
+        with pytest.raises(ValueError) as exc_info:
             _inject_params({}, prompt='hello')
 
 
+        msg = str(exc_info.value)
+
+
+        assert 'Could not inject prompt' in msg
 # ---------------------------------------------------------------------------
 # 4. ComfyUI client (_comfyui_generate) via httpx.MockTransport
 # ---------------------------------------------------------------------------
@@ -623,6 +645,31 @@ def _make_comfyui_transport(complete_after_polls=1, status_str='success', includ
     return httpx.MockTransport(handler)
 
 
+class _StubPool:
+    """Minimal agent_pool seam exercising the real ImageGen._get_instance wiring."""
+
+    def __init__(self, instance=None, terminate=False):
+        self._instance = instance
+        self._terminate = terminate
+        self.stopped = False
+
+    def get_instance(self, name):
+        return self._instance
+
+    def has_terminate_tools_requested(self, name):
+        return self._terminate
+
+
+def _write_comfyui_config(fake_config_path, tmp_path, workflow=None):
+    """Write a real config file + workflow file and point the config at them."""
+    wf_file = tmp_path / 'wf.json'
+    wf_file.write_text(json.dumps(workflow or _zimg_workflow()), encoding='utf-8')
+    cfg = {'url': 'http://localhost:8188', 'timeout': 30,
+           'default_workflow': str(wf_file)}
+    fake_config_path.write_text(json.dumps(cfg), encoding='utf-8')
+    return wf_file
+
+
 class TestComfyUIGenerate:
 
     def test_success_flow(self):
@@ -630,7 +677,7 @@ class TestComfyUIGenerate:
         client = httpx.Client(transport=transport)
         wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 42}}}
 
-        with patch('agent_cascade.tools.image_gen.time.sleep'):  # skip real sleeps
+        with patch('time.sleep'):  # skip real sleeps
             image_bytes, meta = _comfyui_generate('http://localhost:8188', wf, timeout=30, client=client)
 
         assert image_bytes == FAKE_IMAGE_BYTES
@@ -645,9 +692,12 @@ class TestComfyUIGenerate:
         client = httpx.Client(transport=httpx.MockTransport(failing_handler))
         wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
 
-        with pytest.raises(RuntimeError, match='not reachable'):
+        with pytest.raises(RuntimeError) as exc_info:
             _comfyui_generate('http://localhost:8188', wf, timeout=5, client=client)
 
+        msg = str(exc_info.value)
+
+        assert 'not reachable' in msg
     def test_timeout_when_never_completes(self):
         """Polling never returns a completed entry → TimeoutError."""
 
@@ -671,40 +721,52 @@ class TestComfyUIGenerate:
         def fake_sleep(secs):
             fake_now[0] += secs  # simulate elapsed time
 
-        with patch('agent_cascade.tools.image_gen.time.time', side_effect=fake_time), \
+        with patch('time.time', side_effect=fake_time), \
              patch('agent_cascade.tools.image_gen.time.sleep', side_effect=fake_sleep):
-            with pytest.raises(TimeoutError, match='timed out'):
+            with pytest.raises(TimeoutError) as exc_info:
                 _comfyui_generate('http://localhost:8188', wf, timeout=5, client=client)
 
+            msg = str(exc_info.value)
+
+            assert 'timed out' in msg
     def test_no_image_in_outputs_raises(self):
         """Completed but outputs have no images → RuntimeError."""
         transport = _make_comfyui_transport(complete_after_polls=1, include_image=False)
         client = httpx.Client(transport=transport)
         wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
 
-        with patch('agent_cascade.tools.image_gen.time.sleep'):
-            with pytest.raises(RuntimeError, match='no image found in outputs'):
+        with patch('time.sleep'):
+            with pytest.raises(RuntimeError) as exc_info:
                 _comfyui_generate('http://localhost:8188', wf, timeout=30, client=client)
 
+            msg = str(exc_info.value)
+
+            assert 'no image found in outputs' in msg
     def test_comfyui_error_status_raises(self):
         """status_str == 'error' → RuntimeError with the error detail."""
         transport = _make_comfyui_transport(complete_after_polls=1, status_str='error')
         client = httpx.Client(transport=transport)
         wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
 
-        with patch('agent_cascade.tools.image_gen.time.sleep'):
-            with pytest.raises(RuntimeError, match='ComfyUI generation error'):
+        with patch('time.sleep'):
+            with pytest.raises(RuntimeError) as exc_info:
                 _comfyui_generate('http://localhost:8188', wf, timeout=30, client=client)
 
+            msg = str(exc_info.value)
+
+            assert 'ComfyUI generation error' in msg
     def test_submit_non_200_raises(self):
         """POST /prompt returns 500 → RuntimeError."""
         transport = httpx.MockTransport(lambda req: httpx.Response(500, text='Internal Server Error'))
         client = httpx.Client(transport=transport)
         wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
 
-        with pytest.raises(RuntimeError, match='submission failed'):
+        with pytest.raises(RuntimeError) as exc_info:
             _comfyui_generate('http://localhost:8188', wf, timeout=5, client=client)
 
+        msg = str(exc_info.value)
+
+        assert 'submission failed' in msg
     def test_transient_polling_error_recovers(self):
         """A transient httpx.RequestError during polling is skipped; next poll succeeds."""
         state = {'poll_count': 0}
@@ -742,7 +804,7 @@ class TestComfyUIGenerate:
         client = httpx.Client(transport=httpx.MockTransport(handler))
         wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
 
-        with patch('agent_cascade.tools.image_gen.time.sleep'):
+        with patch('time.sleep'):
             image_bytes, meta = _comfyui_generate('http://localhost:8188', wf, timeout=30, client=client)
 
         assert image_bytes == FAKE_IMAGE_BYTES
@@ -776,7 +838,7 @@ class TestComfyUIGenerate:
             calls['n'] += 1
             return calls['n'] > 1  # False on pre-submit, True on the first loop check
 
-        with patch('agent_cascade.tools.image_gen.time.sleep'):
+        with patch('time.sleep'):
             with pytest.raises(MediaGenCancelled):
                 _comfyui_generate('http://localhost:8188', wf, timeout=900,
                                   client=client, cancel_check=cancel)
@@ -797,9 +859,11 @@ class TestComfyUIGenerate:
 
         client = httpx.Client(transport=httpx.MockTransport(dead))
         wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
-        with patch('agent_cascade.tools.image_gen.time.sleep'):
-            with pytest.raises(RuntimeError, match='became unreachable mid-render'):
+        with patch('time.sleep'):
+            with pytest.raises(RuntimeError) as exc_info:
                 _comfyui_generate('http://localhost:8188', wf, timeout=900, client=client)
+            msg = str(exc_info.value)
+            assert 'became unreachable mid-render' in msg
         assert attempts['n'] == MAX_CONSECUTIVE_ERRORS
 
     def test_dead_server_transient_error_resets_counter(self):
@@ -834,7 +898,7 @@ class TestComfyUIGenerate:
 
         client = httpx.Client(transport=httpx.MockTransport(handler))
         wf = {'8': {'class_type': 'KSampler', 'inputs': {'seed': 1}}}
-        with patch('agent_cascade.tools.image_gen.time.sleep'):
+        with patch('time.sleep'):
             image_bytes, meta = _comfyui_generate('http://localhost:8188', wf,
                                                   timeout=900, client=client)
         assert image_bytes == FAKE_IMAGE_BYTES
@@ -892,6 +956,7 @@ class TestImageGenConfig:
 
 class TestReturnFormat:
 
+    @pytest.mark.blackbox_exempt('JWB: _render_svg_to_png_bytes is the only seam for the local SVG render (optional cairosvg import); assertions stay on returned ContentItems')
     def test_svg_path_returns_content_items(self):
         """SVG prompt → [ContentItem(image=...), ContentItem(text=feedback)]."""
         tool = ImageGen()
@@ -925,6 +990,7 @@ class TestReturnFormat:
         assert '200x100' in result[1].text
         assert 'source=svg' in result[1].text
 
+    @pytest.mark.blackbox_exempt('JWB: _render_svg_to_png_bytes is the only SVG-render seam and APIRouter._has_uncaptioned_images has no public accessor')
     def test_svg_image_item_uncaptioned_so_return_path_captions_it(self):
         """The SVG render is fully local (no LLM produced a real description), so the image
         item is left uncaptioned. The router's return-path guard (_has_uncaptioned_images)
@@ -947,7 +1013,8 @@ class TestReturnFormat:
         fn_msg = Message(role=FUNCTION, name='image_gen', content=list(result))
         assert APIRouter._has_uncaptioned_images([fn_msg]) is True
 
-    def test_comfyui_image_item_uncaptioned_so_return_path_captions_it(self):
+    @pytest.mark.blackbox_exempt('JWB: APIRouter._has_uncaptioned_images is a private router guard with no public accessor; image-item caption assertions stay observable')
+    def test_comfyui_image_item_uncaptioned_so_return_path_captions_it(self, fake_config_path, tmp_path):
         """Regression: the ComfyUI path returns the image item UNCAPTIONED (no eager
         captioning), so _has_uncaptioned_images is True and the router's return path
         auto-generates a genuine vision caption on demand — same as the SVG path."""
@@ -955,7 +1022,7 @@ class TestReturnFormat:
         from agent_cascade.llm.schema import FUNCTION, Message
 
         tool = ImageGen()
-        result = self._run_text_prompt_with_caption(tool)
+        result = self._run_text_prompt_with_caption(tool, fake_config_path, tmp_path)
         fn_msg = Message(role=FUNCTION, name='image_gen', content=list(result))
         assert APIRouter._has_uncaptioned_images([fn_msg]) is True
 
@@ -978,6 +1045,7 @@ class TestReturnFormat:
         assert len(result) == 1
         assert 'ERROR' in result[0].text
 
+    @pytest.mark.blackbox_exempt('JWB: _render_svg_to_png_bytes is the only seam for the local SVG render; assertions stay on the ERROR ContentItem returned by ImageGen.call')
     def test_svg_render_import_error(self):
         """cairosvg not installed → ImportError caught and returned as error message."""
         tool = ImageGen()
@@ -989,6 +1057,7 @@ class TestReturnFormat:
         assert 'ERROR' in result[0].text
         assert 'cairosvg' in result[0].text
 
+    @pytest.mark.blackbox_exempt('JWB: _render_svg_to_png_bytes is the only seam for the local SVG render; assertions stay on the ERROR ContentItem returned by ImageGen.call')
     def test_svg_render_os_error(self):
         """Native library failure → OSError caught and returned as error message."""
         tool = ImageGen()
@@ -998,6 +1067,7 @@ class TestReturnFormat:
         assert len(result) == 1
         assert 'ERROR' in result[0].text
 
+    @pytest.mark.blackbox_exempt('JWB: _render_svg_to_png_bytes is the only seam for the local SVG render; assertions stay on the ERROR ContentItem returned by ImageGen.call')
     def test_svg_render_generic_error(self):
         """Malformed SVG → generic exception caught and returned as error."""
         tool = ImageGen()
@@ -1046,25 +1116,13 @@ class TestReturnFormat:
         assert 'No workflow specified' in result[0].text
 
     def test_text_prompt_success_returns_content_items(self, fake_config_path, tmp_path):
-        """Full text-prompt path with mocked ComfyUI and media save."""
-        # Set up config
-        wf_file = tmp_path / 'wf.json'
-        wf_file.write_text(json.dumps(_zimg_workflow()), encoding='utf-8')
-
-        cfg = {'url': 'http://localhost:8188', 'timeout': 30, 'default_workflow': str(wf_file)}
-        fake_config_path.write_text(json.dumps(cfg), encoding='utf-8')
-
+        """Full text-prompt path: real config/workflow/injection/transport."""
+        _write_comfyui_config(fake_config_path, tmp_path)
+        client = httpx.Client(transport=_make_comfyui_transport(complete_after_polls=1))
         tool = ImageGen()
-
-        # Mock the ComfyUI client and media save
-        transport = _make_comfyui_transport(complete_after_polls=1)
-        mock_client = httpx.Client(transport=transport)  # noqa: F841  (httpx.Client kept as statement)
-
-        with patch('agent_cascade.tools.image_gen._comfyui_generate',
-                   return_value=(b'fake_bytes', {'seed': 42})) as mock_gen, \
-             patch('agent_cascade.tools.image_gen.save_image_to_media', \
-                   return_value='/tmp/media/imggen_comfy.png') as mock_save:  # noqa: F841  (patch targets must stay bound)
-
+        with patch('httpx.Client', return_value=client), \
+             patch('agent_cascade.tools.image_gen.save_image_to_media',
+                   return_value='/tmp/media/imggen_comfy.png'):
             result = tool.call({'prompt': 'a cat', 'width': 512, 'height': 512})
 
         assert isinstance(result, list)
@@ -1077,77 +1135,60 @@ class TestReturnFormat:
         # The prompt must NOT be echoed into the feedback (tool call already carries it).
         assert 'a cat' not in result[1].text
 
-    def _run_text_prompt_with_caption(self, tool):
-        """Drive the full text-prompt path with ComfyUI/media mocked.
-
-        No captioning happens inside the tool anymore — the image item is returned
-        uncaptioned and the router's return path captions it on demand."""
-        wf_file = '/wf/test.json'
-        with patch('agent_cascade.tools.image_gen._get_image_gen_config',
-                   return_value={'url': 'http://comfyui:8188', 'timeout': 60,
-                                 'default_workflow': wf_file}), \
-              patch('agent_cascade.tools.image_gen._load_workflow',
-                    return_value={'1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': ''}}}), \
-              patch('agent_cascade.tools.image_gen._inject_params',
-                    side_effect=lambda wf, **kw: (wf, ['prompt → 1'])), \
-              patch('agent_cascade.tools.image_gen._comfyui_generate',
-                    return_value=(b'fake_png', {'seed': 1})), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media',
-                    return_value='/tmp/media/out.png'):
+    def _run_text_prompt_with_caption(self, tool, fake_config_path, tmp_path):
+        """Drive the full text-prompt path: real config, workflow, injection
+        and ComfyUI transport; only the media-save boundary is mocked."""
+        _write_comfyui_config(fake_config_path, tmp_path)
+        client = httpx.Client(transport=_make_comfyui_transport(complete_after_polls=1))
+        with patch('httpx.Client', return_value=client), \
+             patch('agent_cascade.tools.image_gen.save_image_to_media',
+                   return_value='/tmp/media/out.png'):
             return tool.call({'prompt': 'a cat', 'width': 512, 'height': 512})
 
-    def test_comfyui_image_item_uncaptioned_and_text_carries_feedback(self):
+    def test_comfyui_image_item_uncaptioned_and_text_carries_feedback(self, fake_config_path, tmp_path):
         """The ComfyUI path leaves the image ContentItem uncaptioned (caption is None)
         so the router's return path auto-captions it on demand. The text feedback still
         carries the descriptive 'Generated image: ...' line for text-only agents and must
         NOT be a 'Caption:' line."""
         tool = ImageGen()
-        result = self._run_text_prompt_with_caption(tool)
+        result = self._run_text_prompt_with_caption(tool, fake_config_path, tmp_path)
 
         assert len(result) == 2
         # Text feedback is just the generated-image line (no Caption: line).
-        text = result[1].text
-        assert 'Caption:' not in text
-        assert text.startswith('Generated image: /tmp/media/out.png (512x512, workflow=')
+        feedback = result[1].text
+        assert 'Caption:' not in feedback
+        assert feedback.startswith('Generated image: /tmp/media/out.png (512x512, workflow=')
         # The image item is intentionally left uncaptioned.
         assert result[0].image == '/tmp/media/out.png'
         assert getattr(result[0], 'caption', None) is None
 
-    def test_comfyui_image_item_uncaptioned_regardless_of_vision_availability(self):
+    def test_comfyui_image_item_uncaptioned_regardless_of_vision_availability(self, fake_config_path, tmp_path):
         """There is no captioning inside the tool, so the image item's caption is None
         regardless of whether a vision endpoint is available — the return-path guard
         (_has_uncaptioned_images) flags it and captions it on demand. No crash."""
         tool = ImageGen()
-        result = self._run_text_prompt_with_caption(tool)
+        result = self._run_text_prompt_with_caption(tool, fake_config_path, tmp_path)
 
         assert len(result) == 2
-        text = result[1].text
-        assert 'Caption:' not in text
-        assert text.startswith('Generated image: /tmp/media/out.png (512x512, workflow=')
+        feedback = result[1].text
+        assert 'Caption:' not in feedback
+        assert feedback.startswith('Generated image: /tmp/media/out.png (512x512, workflow=')
         # No caption at all — the image is left uncaptioned for the return path.
         assert getattr(result[0], 'caption', None) is None
 
-    def test_vram_save_succeeds_unload_fails_still_restores(self):
+    def test_vram_save_succeeds_unload_fails_still_restores(self, fake_config_path, tmp_path):
         """When save_instance_state succeeds but unload_all_models fails,
         the explicit final restore (called after media save) must still run."""
-        tool = ImageGen()
         mock_instance = MagicMock()
         mock_instance._last_endpoint_config = {
             'state_save_enabled': True,
             'api_base': 'http://localhost:1234',
             'model': 'test-model',
         }
-
-        with patch.object(tool, '_get_instance', return_value=mock_instance), \
-             patch('agent_cascade.tools.image_gen._get_image_gen_config',
-                   return_value={'url': 'http://comfyui:8188', 'timeout': 60,
-                                 'default_workflow': '/wf/test.json'}), \
-             patch('agent_cascade.tools.image_gen._load_workflow',
-                   return_value={'1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': ''}}}), \
-             patch('agent_cascade.tools.image_gen._inject_params',
-                   side_effect=lambda wf, **kw: (wf, ['prompt → 1'])), \
-             patch('agent_cascade.tools.image_gen._comfyui_generate',
-                   return_value=(b'fake_png', {'seed': 1})), \
+        _write_comfyui_config(fake_config_path, tmp_path)
+        client = httpx.Client(transport=_make_comfyui_transport(complete_after_polls=1))
+        tool = ImageGen(agent_pool=_StubPool(instance=mock_instance))
+        with patch('httpx.Client', return_value=client), \
              patch('agent_cascade.tools.image_gen.save_image_to_media',
                    return_value='/tmp/media/vram_test.png'), \
              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
@@ -1155,7 +1196,7 @@ class TestReturnFormat:
              patch('agent_cascade.state_ops.unload_all_models', return_value=False), \
              patch('agent_cascade.state_ops.restore_instance_state') as mock_restore:
 
-            result = tool.call({'prompt': 'vram test'})
+            result = tool.call({'prompt': 'vram test'}, agent_instance_name='instX')
 
         # Save was called
         mock_save.assert_called_once_with(mock_instance)
@@ -1165,33 +1206,25 @@ class TestReturnFormat:
         assert isinstance(result, list)
         assert result[0].image == '/tmp/media/vram_test.png'
 
-    def test_vram_save_fails_no_restore_attempted(self):
+    def test_vram_save_fails_no_restore_attempted(self, fake_config_path, tmp_path):
         """When save_instance_state returns False (failure), restore must NOT be called."""
-        tool = ImageGen()
         mock_instance = MagicMock()
         mock_instance._last_endpoint_config = {
             'state_save_enabled': True,
             'api_base': 'http://localhost:1234',
             'model': 'test-model',
         }
-
-        with patch.object(tool, '_get_instance', return_value=mock_instance), \
-             patch('agent_cascade.tools.image_gen._get_image_gen_config',
-                   return_value={'url': 'http://comfyui:8188', 'timeout': 60,
-                                 'default_workflow': '/wf/test.json'}), \
-             patch('agent_cascade.tools.image_gen._load_workflow',
-                   return_value={'1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': ''}}}), \
-             patch('agent_cascade.tools.image_gen._inject_params',
-                   side_effect=lambda wf, **kw: (wf, ['prompt → 1'])), \
-             patch('agent_cascade.tools.image_gen._comfyui_generate',
-                   return_value=(b'fake_png', {'seed': 1})), \
+        _write_comfyui_config(fake_config_path, tmp_path)
+        client = httpx.Client(transport=_make_comfyui_transport(complete_after_polls=1))
+        tool = ImageGen(agent_pool=_StubPool(instance=mock_instance))
+        with patch('httpx.Client', return_value=client), \
              patch('agent_cascade.tools.image_gen.save_image_to_media',
                    return_value='/tmp/media/vram_test2.png'), \
              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
              patch('agent_cascade.state_ops.save_instance_state', return_value=False), \
              patch('agent_cascade.state_ops.restore_instance_state') as mock_restore:
 
-            result = tool.call({'prompt': 'no vram save'})
+            result = tool.call({'prompt': 'no vram save'}, agent_instance_name='instX')
 
         # Restore must NOT be called when save failed
         mock_restore.assert_not_called()
@@ -1199,27 +1232,19 @@ class TestReturnFormat:
         assert isinstance(result, list)
         assert result[0].image == '/tmp/media/vram_test2.png'
 
-    def test_vram_media_save_fails_still_restores(self):
+    def test_vram_media_save_fails_still_restores(self, fake_config_path, tmp_path):
         """When save_image_to_media raises after state was saved, the error path must
         still restore so the agent's KV is not left dangling."""
-        tool = ImageGen()
         mock_instance = MagicMock()
         mock_instance._last_endpoint_config = {
             'state_save_enabled': True,
             'api_base': 'http://localhost:1234',
             'model': 'test-model',
         }
-
-        with patch.object(tool, '_get_instance', return_value=mock_instance), \
-             patch('agent_cascade.tools.image_gen._get_image_gen_config',
-                   return_value={'url': 'http://comfyui:8188', 'timeout': 60,
-                                 'default_workflow': '/wf/test.json'}), \
-             patch('agent_cascade.tools.image_gen._load_workflow',
-                   return_value={'1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': ''}}}), \
-             patch('agent_cascade.tools.image_gen._inject_params',
-                   side_effect=lambda wf, **kw: (wf, ['prompt → 1'])), \
-             patch('agent_cascade.tools.image_gen._comfyui_generate',
-                   return_value=(b'fake_png', {'seed': 1})), \
+        _write_comfyui_config(fake_config_path, tmp_path)
+        client = httpx.Client(transport=_make_comfyui_transport(complete_after_polls=1))
+        tool = ImageGen(agent_pool=_StubPool(instance=mock_instance))
+        with patch('httpx.Client', return_value=client), \
              patch('agent_cascade.tools.image_gen.save_image_to_media',
                    side_effect=OSError('disk full')), \
              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
@@ -1227,7 +1252,7 @@ class TestReturnFormat:
              patch('agent_cascade.state_ops.unload_all_models', return_value=True), \
              patch('agent_cascade.state_ops.restore_instance_state') as mock_restore:
 
-            result = tool.call({'prompt': 'media save fail'})
+            result = tool.call({'prompt': 'media save fail'}, agent_instance_name='instX')
 
         # Restore was attempted on the media-save error path
         mock_restore.assert_called_once()
@@ -1246,82 +1271,72 @@ class TestReturnFormat:
 
 class TestImageGenToolCancel:
 
-    def _cfg(self):
-        return {'url': 'http://comfyui:8188', 'timeout': 60,
-                'default_workflow': '/wf/test.json'}
+    def test_wires_cancel_check_true_for_terminated_pool(self, fake_config_path, tmp_path):
+        # A pool reporting terminate (literal True) yields a cancel_check whose ()
+        # is True: the real _comfyui_generate raises before any /prompt POST, and
+        # the tool returns the cancelled string instead of submitting.
+        posts = {'n': 0}
 
-    def test_wires_cancel_check_true_for_terminated_pool(self):
-        # A pool reporting terminate (literal True) yields a cancel_check whose () is
-        # True — proves the tool threaded the signal through and the guard is not
-        # over-tightened. _comfyui_generate is mocked, so we inspect only the closure.
-        pool = MagicMock()
-        pool.has_terminate_tools_requested.return_value = True
-        tool = ImageGen(agent_pool=pool)
-        with patch.object(tool, '_get_instance', return_value=None), \
-             patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=self._cfg()), \
-             patch('agent_cascade.tools.image_gen._load_workflow',
-                   return_value={'1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': ''}}}), \
-             patch('agent_cascade.tools.image_gen._inject_params',
-                   side_effect=lambda wf, **kw: (wf, ['prompt → 1'])), \
-             patch('agent_cascade.tools.image_gen._comfyui_generate',
-                   return_value=(b'fake_png', {'seed': 1})) as m_gen, \
+        def handler(request):
+            if request.method == 'POST':
+                posts['n'] += 1
+            return httpx.Response(200, json={'prompt_id': PROMPT_ID})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        _write_comfyui_config(fake_config_path, tmp_path)
+        tool = ImageGen(agent_pool=_StubPool(terminate=True))
+        with patch('httpx.Client', return_value=client), \
              patch('agent_cascade.tools.image_gen.save_image_to_media',
                    return_value='/tmp/media/out.png'):
-            tool.call({'prompt': 'a cat'}, agent_instance_name='instX')
-        cancel_check = m_gen.call_args.kwargs.get('cancel_check')
-        assert cancel_check is not None and cancel_check() is True
+            result = tool.call({'prompt': 'a cat'}, agent_instance_name='instX')
+        assert posts['n'] == 0  # never submitted
+        assert len(result) == 1
+        assert 'cancelled' in result[0].text.lower()
 
-    def test_cancel_check_inert_for_magicmock_pool(self):
-        # A plain MagicMock pool (auto-fabricated attrs) must stay inert: cancel_check()
-        # is False. Load-bearing guard against the magicmock-pool-setting-truthy-default
-        # trap — and it still runs the normal success path.
+    def test_cancel_check_inert_for_magicmock_pool(self, fake_config_path, tmp_path):
+        # A plain MagicMock pool (auto-fabricated attrs) must stay inert: the
+        # `is True` guards keep cancel_check False and the normal success path runs.
+        _write_comfyui_config(fake_config_path, tmp_path)
+        client = httpx.Client(transport=_make_comfyui_transport(complete_after_polls=1))
         tool = ImageGen(agent_pool=MagicMock())
-        with patch.object(tool, '_get_instance', return_value=None), \
-             patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=self._cfg()), \
-             patch('agent_cascade.tools.image_gen._load_workflow',
-                   return_value={'1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': ''}}}), \
-             patch('agent_cascade.tools.image_gen._inject_params',
-                   side_effect=lambda wf, **kw: (wf, ['prompt → 1'])), \
-             patch('agent_cascade.tools.image_gen._comfyui_generate',
-                   return_value=(b'fake_png', {'seed': 1})) as m_gen, \
+        with patch('httpx.Client', return_value=client), \
              patch('agent_cascade.tools.image_gen.save_image_to_media',
                    return_value='/tmp/media/out.png'):
             result = tool.call({'prompt': 'a cat', 'width': 512, 'height': 512})
-        cancel_check = m_gen.call_args.kwargs.get('cancel_check')
-        assert cancel_check is not None and cancel_check() is False
-        # Inert pool → normal success path (image item + text feedback).
         assert len(result) == 2
         assert result[0].image == '/tmp/media/out.png'
 
-    def test_cancel_restores_vram_and_returns_nonfailed_string(self):
-        # When _comfyui_generate raises MediaGenCancelled (the cooperative signal),
-        # call() must restore VRAM and return a distinct NON-"failed" string.
-        tool = ImageGen(agent_pool=MagicMock())
+    def test_cancel_restores_vram_and_returns_nonfailed_string(self, fake_config_path, tmp_path):
+        # A terminate-True pool makes the real _comfyui_generate raise
+        # MediaGenCancelled before submit; call() must restore VRAM and return
+        # a distinct NON-"failed" cancelled string.
         mock_instance = MagicMock()
         mock_instance._last_endpoint_config = {
             'state_save_enabled': True, 'api_base': 'http://localhost:1234', 'model': 'm',
         }
-        with patch.object(tool, '_get_instance', return_value=mock_instance), \
-             patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=self._cfg()), \
-             patch('agent_cascade.tools.image_gen._load_workflow',
-                   return_value={'1': {'class_type': 'CLIPTextEncode', 'inputs': {'text': ''}}}), \
-             patch('agent_cascade.tools.image_gen._inject_params',
-                   side_effect=lambda wf, **kw: (wf, ['prompt → 1'])), \
-             patch('agent_cascade.tools.image_gen._comfyui_generate',
-                   side_effect=MediaGenCancelled('cancelled')) as m_gen, \
+        posts = {'n': 0}
+
+        def handler(request):
+            if request.method == 'POST':
+                posts['n'] += 1
+            return httpx.Response(200, json={'prompt_id': PROMPT_ID})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        _write_comfyui_config(fake_config_path, tmp_path)
+        tool = ImageGen(agent_pool=_StubPool(instance=mock_instance, terminate=True))
+        with patch('httpx.Client', return_value=client), \
              patch('agent_cascade.tools.image_gen.save_image_to_media') as m_save, \
              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
              patch('agent_cascade.state_ops.save_instance_state', return_value=True), \
              patch('agent_cascade.state_ops.unload_all_models', return_value=True), \
              patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a cat'})
-        # cancel_check threaded through from the pool (Step-3 wiring).
-        assert m_gen.call_args.kwargs.get('cancel_check') is not None
-        # save happened → restore must fire on the cancelled path.
+            result = tool.call({'prompt': 'a cat'}, agent_instance_name='instX')
+        assert posts['n'] == 0
+        # save happened -> restore must fire on the cancelled path.
         m_restore.assert_called_once()
         # No image saved, and a distinct NON-"failed" cancelled string returned.
         m_save.assert_not_called()
         assert len(result) == 1
-        text = result[0].text
-        assert 'cancelled' in text.lower()
-        assert 'failed' not in text.lower()
+        cancel_text = result[0].text
+        assert 'cancelled' in cancel_text.lower()
+        assert 'failed' not in cancel_text.lower()
