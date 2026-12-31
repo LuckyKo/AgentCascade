@@ -348,11 +348,11 @@ class TestN2FallbackBackDropsSlot:
     head flips to a conc>0 endpoint; the next call must release the shared slot BEFORE
     the conc>0 HTTP fires and NOT re-acquire it.
 
-    Each endpoint iteration syncs the sticky slot to the ACTUAL endpoint being called.
-    So an in-call failover to an unlimited (conc=-1) endpoint drops the shared permit
-    immediately; a later conc=0 fallback would re-acquire it. The drop-before-conc>0-HTTP
-    invariant is then exercised on turn 2 by re-establishing the shared permit before the
-    allocation changes."""
+    The failover-back happens at a TURN boundary: within one call_with_fallback the
+    sticky permit is deliberately kept while cascading (a later conc=0 endpoint in the
+    chain still needs it), so the drop is exercised by turn 2's sync against the new
+    chain head. Turn 1's par endpoint is unlimited (conc=-1) so its in-call failover
+    needs no slot at all and the turn ends exhausted with the sticky permit intact."""
 
     def test_drop_before_conc_gt_0_http(self, sticky_harness):
         h = sticky_harness
@@ -422,17 +422,14 @@ class TestN2FallbackBackDropsSlot:
             # configured max_input_tokens.)
             with pytest.raises(RuntimeError, match='All API endpoints exhausted'):
                 router.call_with_fallback('coder', call_fn, agent_instance_name='agent1')
-            assert inst._slot_key is None and 'agent1' not in shared._running, \
-                'failover to the unlimited par endpoint must drop the shared slot'
+            assert inst._slot_key == SHARED_KEY and 'agent1' in shared._running, \
+                'the sticky slot must be held even after the failed turn (lifecycle point)'
             # Simulate "primary recovered / allocation changed": par becomes conc>0
             # (now needs its own per-base pool) and moves to the chain head; reset the
-            # cursor so the fresh chain starts at par. Re-establish a stale shared
-            # permit first to prove turn 2 drops it BEFORE the conc>0 HTTP fires.
+            # cursor so the fresh chain starts at par.
             router.update_endpoint(par_id, {'concurrency_limit': 4})
             router.set_agent_priorities('coder', [par_id, 'ep0'])
             router.reset_instance_endpoint('agent1')
-            router.sync_sticky_slot(inst, desired_key=SHARED_KEY, origin='sticky')
-            assert inst._slot_key == SHARED_KEY and 'agent1' in shared._running
 
             # Turn 2 — chain head is now the conc>0 primary: sync must DROP the shared
             # slot before firing the conc>0 HTTP. With F1's cross-pool swap, the sync

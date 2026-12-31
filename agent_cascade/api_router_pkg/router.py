@@ -486,15 +486,26 @@ class APIRouter:
         """Normalized identity key ``(normalized_base, model)`` for an APIEndpoint."""
         return (normalize_api_base(ep.api_base), ep.model or '')
 
-    def _purge_endpoint_health_state(self, identities, api_bases) -> None:
+    def _purge_endpoint_health_state(self, identities, api_bases,
+                                     exclude_endpoint_id: Optional[str] = None) -> None:
         """Drop health/rate-limit/Tier-3/committed state keyed to endpoint identities.
 
         Caller MUST already hold ``self._lock``. Used by update_endpoint/remove_endpoint so
         a removed or edited endpoint (old and new identities) does not inherit stale
         blacklist/cooldown/failure counts, fleet limiter state, Tier-3 last-successful cfg,
-        or per-instance committed/held markers.
+        or per-instance committed/held markers — without wiping state still owned by a
+        different surviving endpoint on the same identity or ``api_base``.
         """
-        identities = set(identities)
+        other_endpoints = [
+            ep for ep_id, ep in self.endpoints.items()
+            if ep_id != exclude_endpoint_id
+        ]
+        live_identities = {self._endpoint_identity(ep) for ep in other_endpoints}
+        live_norm_bases = {
+            normalize_api_base(ep.api_base) for ep in other_endpoints if ep.api_base
+        }
+
+        identities = set(identities) - live_identities
         if identities:
             for store in (self._endpoint_blacklist, self._endpoint_failure_times,
                           self._endpoint_deterministic_failures):
@@ -511,8 +522,12 @@ class APIRouter:
         for base in api_bases:
             if not base:
                 continue
-            if base in self._endpoint_call_history:
-                del self._endpoint_call_history[base]
+            norm_base = normalize_api_base(base)
+            if norm_base in live_norm_bases:
+                continue
+            for hist_key in list(self._endpoint_call_history):
+                if normalize_api_base(hist_key) == norm_base:
+                    del self._endpoint_call_history[hist_key]
             self._fleet_limiter.clear(base)
 
     def remove_endpoint(self, endpoint_id: str) -> bool:
@@ -579,7 +594,8 @@ class APIRouter:
             # tied to the old and new identities so the edited endpoint (or its replacement
             # identity) starts clean instead of inheriting a stale blacklist/cooldown.
             self._purge_endpoint_health_state(
-                {old_identity, new_identity}, {old_base, new_base})
+                {old_identity, new_identity}, {old_base, new_base},
+                exclude_endpoint_id=endpoint_id)
 
             # FIX (priority-swap cursor): any endpoint mutation (enable/disable toggle, api_base/
             # model change, ...) can change the tier chain an instance is rotating through — a stale
@@ -1411,9 +1427,24 @@ class APIRouter:
             instance_name:  Optional - when provided, rotates chain starting from
                           this instance's tracked cursor position (per-instance memory).
         """
+        chain, _tier4_appended = self._build_endpoint_chain(
+            agent_type,
+            allocated_tokens=allocated_tokens,
+            instance_name=instance_name,
+        )
+        return chain
+
+    def _build_endpoint_chain(
+        self,
+        agent_type: str,
+        allocated_tokens: Optional[int] = None,
+        instance_name: Optional[str] = None,
+    ) -> Tuple[List[dict], bool]:
+        """Build the endpoint chain and report whether Tier-4 default was appended."""
         # Read general_limit inside lock scope for thread safety (same pattern as get_effective_max_tokens)
         general_limit = 0
         endpoint_configs = []
+        tier4_appended = False
 
         # Agent-specific endpoints — under lock to prevent RuntimeError from concurrent dict modification
         with self._lock:
@@ -1568,14 +1599,20 @@ class APIRouter:
             # Per-instance cursor rotation: rotate the NON-default tier list from the tracked
             # position BEFORE cooldown/blacklist filtering. Positional cursors index the
             # configured tier list; rotating after filtering would shift indices and skip
-            # endpoints that were originally before the cursor. Tier-4 (the global default)
-            # is appended afterward and is never rotated or promoted.
-            if instance_name and len(endpoint_configs) > 1:
+            # endpoints that were originally before the cursor.
+            single_tier_cursor_flip = False
+            if instance_name:
                 cursor = self._instance_endpoint_position.get(instance_name, 0)
-                effective_cursor = cursor % len(endpoint_configs)
-                if effective_cursor > 0:
-                    endpoint_configs = (endpoint_configs[effective_cursor:]
-                                        + endpoint_configs[:effective_cursor])
+                if len(endpoint_configs) > 1:
+                    effective_cursor = cursor % len(endpoint_configs)
+                    if effective_cursor > 0:
+                        endpoint_configs = (endpoint_configs[effective_cursor:]
+                                            + endpoint_configs[:effective_cursor])
+                elif len(endpoint_configs) == 1 and cursor > 0:
+                    # Single non-default endpoint + advanced cursor: once Tier-4 default is
+                    # appended below (if distinct), flip so failover actually moves off the
+                    # failing/looping endpoint.
+                    single_tier_cursor_flip = True
 
             # Filter out endpoints currently in cooldown period.
             # Default endpoint is appended after filtering, so it's always available as last resort.
@@ -1622,6 +1659,10 @@ class APIRouter:
                 default_identity = self._cfg_identity(default_cfg)
                 if not any(self._cfg_identity(cfg) == default_identity for cfg in endpoint_configs):
                     endpoint_configs.append(default_cfg)
+                    tier4_appended = True
+
+            if single_tier_cursor_flip and tier4_appended and len(endpoint_configs) == 2:
+                endpoint_configs = [endpoint_configs[1], endpoint_configs[0]]
 
             # NOTE: every cfg in the returned chain carries an int max_input_tokens
             # (injected above for Tier-4; set by to_llm_cfg() for tiers 1/3). The default's
@@ -1650,7 +1691,7 @@ class APIRouter:
                                  f"All endpoints in the fallback chain are missing api_base. "
                                  f"Configure endpoints in General Settings or assign endpoints to this agent type.")
 
-        return endpoint_configs
+        return endpoint_configs, tier4_appended
 
     # ── Pre-allocation Sanity Probe ───────────────────────────────
     # Lightweight reachability and auth check via GET /models. Does NOT validate
@@ -1975,12 +2016,12 @@ class APIRouter:
         endpoints) degrades to 1 — a single endpoint is always the safe answer.
         """
         try:
-            chain = self.get_endpoint_chain(agent_type, instance_name=instance_name or None)
+            chain, tier4_appended = self._build_endpoint_chain(agent_type, instance_name=None)
         except Exception as exc:
             logger.debug(f"[APIRouter] get_endpoint_pool_size for '{instance_name}': "
                          f"could not build chain for '{agent_type}' ({exc}); defaulting to 1.")
             return 1
-        return max(1, len(chain) - 1 if chain and self._matches_global_default(chain[-1]) else len(chain))
+        return max(1, len(chain) - (1 if tier4_appended else 0))
 
     @staticmethod
     def _is_context_exceeded_error(error: Exception) -> bool:
@@ -2768,7 +2809,7 @@ class APIRouter:
             #   - conc>0/-1 endpoint → drop the shared slot now if held (fallback-back
             #     drop, requirement 2); hold nothing extra.
             # Releases happen only at lifecycle points (sleep/exit/handoff/reuse/stop/dismiss).
-            if _inst_name and self._pool:
+            if _inst_name and self._pool and (cfg_idx == 0 or concurrency_limit == 0):
                 try:
                     self.sync_sticky_slot(
                         self._pool.get_instance(_inst_name),

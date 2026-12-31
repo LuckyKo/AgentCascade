@@ -187,6 +187,25 @@ class TestEndpointMutationHealthCleanup:
             assert 'inst1' not in router._instance_held_endpoint
         assert fleet_key not in router._fleet_limiter._states
 
+    def test_remove_endpoint_preserves_shared_base_and_sibling_health_state(self, router):
+        ep1 = _add_ep(router, 'a1', 'http://shared-api/v1', model='model-a', api_key='k1')
+        ep2 = _add_ep(router, 'a2', 'http://shared-api/v1/', model='model-a', api_key='k2')
+        ep3 = _add_ep(router, 'b', 'http://shared-api/v1', model='model-b', api_key='k3')
+        ident_a, fleet_key = self._seed_state(router, ep1)
+        assert ep2 in router.endpoints and ep3 in router.endpoints
+
+        assert router.remove_endpoint(ep1)
+
+        with router._lock:
+            assert ident_a in router._endpoint_blacklist
+            assert ident_a in router._endpoint_failure_times
+            assert ident_a in router._endpoint_deterministic_failures
+            assert router._last_successful_endpoint_cfg is not None
+            assert router._instance_committed_endpoint.get('inst1') == ident_a
+            assert router._instance_held_endpoint.get('inst1') == ident_a
+            assert 'http://shared-api/v1' in router._endpoint_call_history
+        assert fleet_key in router._fleet_limiter._states
+
     def test_tier3_rejects_mismatched_model_and_api_key(self, router):
         own_id = _add_ep(router, 'own', 'http://own-api', model='own-model',
                          enabled=False)
@@ -279,14 +298,27 @@ class TestChainBuilderInvariants:
         assert len(chain) == 3
         assert router.get_endpoint_pool_size('inst1', 'coder') == len(chain) - 1
 
-    def test_single_tier_cursor_does_not_promote_default(self, router):
+    def test_pool_size_duplicate_default_is_cursor_independent(self, router):
+        # Rotating endpoint 0 matches global default, so Tier 4 is deduped out.
+        # Advancing the cursor moves that endpoint to chain[-1], which must NOT
+        # shrink pool_size from 2 to 1.
+        _add_ep(router, 'a', 'http://default-api', model='default-model')
+        _add_ep(router, 'b', 'http://b-api', model='model-b')
+        router.set_agent_priorities('coder', ['ep_a', 'ep_b'])
+
+        assert router.get_endpoint_pool_size('inst1', 'coder') == 2
+        router.advance_instance_endpoint('inst1')
+        assert router.get_endpoint_chain('coder', instance_name='inst1')[-1]['api_base'] == 'http://default-api'
+        assert router.get_endpoint_pool_size('inst1', 'coder') == 2
+
+    def test_single_tier_cursor_promotes_default_for_failover(self, router):
         _add_ep(router, 'a', 'http://a-api', model='model-a')
         router.set_agent_priorities('coder', ['ep_a'])
         with router._lock:
             router._instance_endpoint_position['inst1'] = 1
 
         chain = router.get_endpoint_chain('coder', instance_name='inst1')
-        assert [c['api_base'] for c in chain] == ['http://a-api', 'http://default-api']
+        assert [c['api_base'] for c in chain] == ['http://default-api', 'http://a-api']
 
     def test_rotation_happens_before_cooldown_filtering(self, router, monkeypatch):
         monkeypatch.setattr(router_mod, 'ENDPOINT_COOLDOWN_SECONDS', 60)
