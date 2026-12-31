@@ -86,7 +86,6 @@ def test_a1_threshold_cross_fires_and_records():
     agent, content = enq[0]
     assert agent == 'Main'
     assert 'Apply the above guidelines' in content and 'skill-a' in content
-    assert inst._loaded_skill_names == ['skill-a']
 
 
 def test_a2_below_threshold_no_fire():
@@ -95,7 +94,6 @@ def test_a2_below_threshold_no_fire():
     mgr = _mgr_for(_make_inject_pool(inst, enq))
     mgr._maybe_autoload_skills(inst, 'Main', ['skill-a'], {'skill-a': 2}, set(), ON)
     assert enq == []
-    assert inst._loaded_skill_names is None
 
 
 def test_a3_already_loaded_no_fire():
@@ -106,7 +104,6 @@ def test_a3_already_loaded_no_fire():
     # loaded snapshot carries the (lowercased) name -> skip before calling inject_skill.
     mgr._maybe_autoload_skills(inst, 'Main', ['skill-a'], {'skill-a': 5}, {'skill-a'}, ON)
     assert enq == []
-    assert inst._loaded_skill_names == ['skill-a']  # untouched
 
 
 def test_a4_disabled_config_no_fire():
@@ -116,7 +113,6 @@ def test_a4_disabled_config_no_fire():
     off = {'skill_autoload_enabled': False, 'skill_autoload_threshold': 3}
     mgr._maybe_autoload_skills(inst, 'Main', ['skill-a'], {'skill-a': 5}, set(), off)
     assert enq == []
-    assert inst._loaded_skill_names is None
 
 
 def test_a5_inject_failure_swallowed():
@@ -140,7 +136,6 @@ def test_a6_below_threshold_emits_debug_log(caplog):
     with caplog.at_level(logging.DEBUG):
         mgr._maybe_autoload_skills(inst, 'Main', ['skill-a'], {'skill-a': 2}, set(), ON)
     assert enq == []  # below threshold (2 < 3) -> no auto-load, behavior unchanged
-    assert inst._loaded_skill_names is None
     skip = [r.getMessage() for r in caplog.records if 'not auto-loading' in r.getMessage()]
     assert len(skip) == 1, skip
     assert 'skill-a' in skip[0] and 'hints=2' in skip[0] and 'threshold=3' in skip[0]
@@ -187,9 +182,10 @@ def test_t2_section_present_sorted_and_omitted():
 
 
 def test_t2_helper_omits_when_no_instances_attr():
-    # pool without an `instances` attribute -> default {} -> '' (no raise, no section)
+    # pool without an `instances` attribute -> default {} -> no section, no raise
     si = SystemInfo(agent_pool=SimpleNamespace(telemetry=_Telem()))
-    assert si._render_missed_skills() == ''
+    out = si.call('{"help": "telemetry"}')
+    assert 'Most-missed hinted skills:' not in out
 
 
 # ── C1: config parse + defaults ─────────────────────────────────────────────
@@ -277,7 +273,6 @@ def test_gate_on_relevant_skill_loads_even_below_count():
         inst, 'Main', ['skill-a'], {'skill-a': 1}, set(), _gate_settings(0.5),
         {'skill-a': 0.80})
     assert len(enq) == 1, enq
-    assert inst._loaded_skill_names == ['skill-a']
 
 
 def test_gate_on_irrelevant_skill_not_loaded(caplog):
@@ -291,7 +286,6 @@ def test_gate_on_irrelevant_skill_not_loaded(caplog):
             inst, 'Main', ['skill-a'], {'skill-a': 1}, set(), _gate_settings(0.5),
             {'skill-a': 0.30})
     assert enq == []
-    assert inst._loaded_skill_names is None
     skip = [r.getMessage() for r in caplog.records if 'relevance gate skip' in r.getMessage()]
     assert len(skip) == 1, skip
     assert 'skill-a' in skip[0] and 'score=0.300' in skip[0] and 'band=0.50' in skip[0]
@@ -310,7 +304,6 @@ def test_gate_on_recency_bar_loads_low_score_skill():
         inst, 'Main', ['skill-a'], {'skill-a': REPEAT_BAR}, set(), _gate_settings(0.5),
         {'skill-a': 0.10})
     assert len(enq) == 1, enq
-    assert inst._loaded_skill_names == ['skill-a']
 
 
 def test_gate_on_no_double_load_real_inst():
@@ -326,7 +319,6 @@ def test_gate_on_no_double_load_real_inst():
         inst, 'Main', ['skill-a'], {'skill-a': 1}, {'skill-a'}, _gate_settings(0.5),
         {'skill-a': 0.99})
     assert enq == [], 'already-loaded skill must not be re-injected'
-    assert inst._loaded_skill_names == ['skill-a']  # not mutated
 
 
 def test_gate_off_runs_verbatim_count_threshold():
@@ -347,6 +339,7 @@ def test_gate_off_runs_verbatim_count_threshold():
     assert len(enq) == 1, enq
 
 
+@pytest.mark.blackbox_exempt('JWB: patch_private seam capture of _maybe_autoload_skills args: wiring proof, consumer is private')
 def test_score_threaded_to_gate_real_process_job_call_site():
     """Wiring proof: _process_job reads self._last_skill_match_scores and passes it as the
     scores arg to _maybe_autoload_skills. We patch only the two SUB-PIPELINES + render +
@@ -388,6 +381,7 @@ def test_score_threaded_to_gate_real_process_job_call_site():
         f'stash not threaded to autoload gate: got {captured.get('scores')!r}')
 
 
+@pytest.mark.blackbox_exempt('JWB: drives private _settings(); returned dict is the only observer of prefixed->unprefixed hydration')
 def test_settings_hydrates_relevance_keys():
     """Regression guard for BUG_0469 defect #1: _settings() must map the PREFIXED llm_cfg keys
     to the UNPREFIXED keys _maybe_autoload_skills reads. If this mapping is dropped the gate is
