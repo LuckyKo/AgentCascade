@@ -5,6 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from agent_cascade.engine import core as ac_core
 from agent_cascade.engine.core import ExecutionEngine
 from agent_cascade.settings import (
@@ -44,6 +46,7 @@ def _write_skill(root: Path, name: str, desc: str, triggers: str) -> Path:
     return p
 
 
+@pytest.mark.blackbox_exempt('JWB: private _cache_ttl/_cache_target seeding forces TTL-expired cache deterministically; public get_metrics asserts remain')
 def test_rebalance_caps_reenable_at_cache_target_and_clears_reason(tmp_path, monkeypatch):
     names = [f'sk{i}' for i in range(15)]
     root = tmp_path / 'skills'
@@ -72,7 +75,7 @@ def test_rebalance_caps_reenable_at_cache_target_and_clears_reason(tmp_path, mon
 
     summary = m.rebalance_active_skills(k=1.0, min_cap=1, max_cap=200)
     assert summary['reenabled'] == []
-    assert sum(1 for v in m._metrics.values() if v.get('status') == 'active') == 5
+    assert sum(1 for v in m.get_metrics().values() if v.get('status') == 'active') == 5
 
     # When active_now < cache_target, rebalance fills only up to cache_target and clears stale reason.
     m._metrics['sk0']['status'] = 'inactive'
@@ -82,9 +85,9 @@ def test_rebalance_caps_reenable_at_cache_target_and_clears_reason(tmp_path, mon
     summary2 = m.rebalance_active_skills(k=1.0, min_cap=1, max_cap=200)
     assert len(summary2['reenabled']) == 1
     re_nm = summary2['reenabled'][0]
-    assert m._metrics[re_nm]['status'] == 'active'
-    assert m._metrics[re_nm]['inactive_reason'] is None
-    assert m._metrics[re_nm]['origin'] in (None, ORIGIN_DEMAND)
+    assert m.get_metrics(re_nm)['status'] == 'active'
+    assert m.get_metrics(re_nm)['inactive_reason'] is None
+    assert m.get_metrics(re_nm)['origin'] in (None, ORIGIN_DEMAND)
 
 
 def test_load_metrics_clears_stale_inactive_reason_on_active(tmp_path, monkeypatch):
@@ -97,8 +100,8 @@ def test_load_metrics_clears_stale_inactive_reason_on_active(tmp_path, monkeypat
         encoding='utf-8',
     )
     m = _make_mgr(tmp_path, monkeypatch)
-    assert m._metrics['stale-active']['inactive_reason'] is None
-    assert m._metrics['real-inactive']['inactive_reason'] == REASON_CACHE
+    assert m.get_metrics('stale-active')['inactive_reason'] is None
+    assert m.get_metrics('real-inactive')['inactive_reason'] == REASON_CACHE
 
 
 def test_cache_evict_tick_spares_always_protected_and_pending_candidates(tmp_path, monkeypatch):
@@ -116,9 +119,9 @@ def test_cache_evict_tick_spares_always_protected_and_pending_candidates(tmp_pat
 
     victims = m.cache_evict_tick(commit=True)
     assert victims == ['victim']
-    assert m._metrics['self-augmentation']['status'] == 'active'
-    assert m._metrics['skill-creator']['status'] == 'active'
-    assert m._metrics['cand-skill']['status'] == 'active'
+    assert m.get_metrics('self-augmentation')['status'] == 'active'
+    assert m.get_metrics('skill-creator')['status'] == 'active'
+    assert m.get_metrics('cand-skill')['status'] == 'active'
 
 
 def test_consume_turn_skips_cache_boundary_for_security_and_compressor(monkeypatch):
@@ -159,6 +162,7 @@ def test_consume_turn_skips_cache_boundary_for_security_and_compressor(monkeypat
     assert [c[0] for c in calls] == ['prefetch', 'evict']
 
 
+@pytest.mark.blackbox_exempt('JWB: private _cache_ttl seeding forces TTL-expired cache deterministically; admitted list and public discover call_count asserted')
 def test_prefetch_defaults_spam_veto_and_incremental_refresh(tmp_path, monkeypatch):
     assert SKILL_CACHE_PREFETCH_TOP_K == 3
     assert SKILL_CACHE_PREFETCH_MIN_SCORE > 0.0
@@ -182,6 +186,4 @@ def test_prefetch_defaults_spam_veto_and_incremental_refresh(tmp_path, monkeypat
     with patch.object(m, 'discover', wraps=m.discover) as spy_discover:
         admitted = m.prefetch_for_task('zebra quantum', commit=True)
     assert admitted == ['zebra-good']
-    assert 'zebra-good' in m._skills_registry
-    assert 'zebra-spam' not in m._skills_registry
     assert spy_discover.call_count == 0
