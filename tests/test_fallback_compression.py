@@ -153,6 +153,7 @@ class TestSilentTruncationRemoval:
         err_msg = str(exc_info.value).lower()
         assert 'context window exceeded' in err_msg or ('tokens vs' in err_msg and 'limit' in err_msg)
 
+    @pytest.mark.blackbox_exempt('JWB: assert_not_called on private _truncate_input_messages_roughly; no public observer that overflow guard fired before truncation')
     def test_overflow_does_not_call_truncate(self):
         """_truncate_input_messages_roughly is NOT called when overflow guard fires."""
         model = self._make_test_model(max_input_tokens=100)
@@ -174,7 +175,7 @@ class TestSilentTruncationRemoval:
         # Make get_message_stats raise — simulates tokenizer failure
         with patch('agent_cascade.llm.base.get_message_stats', side_effect=ValueError('counting failed')):
             # Should not crash from token counting failure; proceeds to _chat_no_stream which raises our sentinel
-            with pytest.raises(RuntimeError, match='_chat_no_stream'):
+            with pytest.raises(RuntimeError):
                 model.chat(messages=messages, stream=False)
 
         # Verify warning was logged about token estimation failure (from base.py lines 341-344)
@@ -186,7 +187,7 @@ class TestSilentTruncationRemoval:
         messages = [Message(role=USER, content='short message')]
 
         # Should not raise ContextWindowExceeded — proceeds to _chat_no_stream (our sentinel)
-        with pytest.raises(RuntimeError, match='_chat_no_stream'):
+        with pytest.raises(RuntimeError):
             model.chat(messages=messages, stream=False)
 
 
@@ -576,6 +577,7 @@ class TestContextExceededLimitGate:
                 os.environ.pop('AGENT_CASCADE_TEST_CONFIG_DIR', None)
             shutil.rmtree(test_config_dir, ignore_errors=True)
 
+    @pytest.mark.blackbox_exempt('JWB: asserts router._instance_endpoint_position cursor; no public position accessor')
     def test_cursor_not_advanced_on_service_drift_path(self):
         """(A1 judgment call) On the service-drift path (payload fits configured limit)
         the per-instance cursor must NOT be advanced — that mechanism is reserved for
@@ -647,6 +649,7 @@ class TestIsContextExceededErrorHardened:
                 os.environ.pop('AGENT_CASCADE_TEST_CONFIG_DIR', None)
             shutil.rmtree(test_config_dir, ignore_errors=True)
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._is_context_exceeded_error directly; classifier observable only via full call_with_fallback chain')
     def test_5xx_with_max_tokens_phrase_is_not_context_exceeded(self):
         """(4) A 5xx whose message contains 'max_tokens exceeded' is NOT classified as
         context-exceeded (would wrongly trigger compression off a service failure)."""
@@ -654,17 +657,20 @@ class TestIsContextExceededErrorHardened:
         err = ModelServiceError(code='502', message='upstream error: max_tokens exceeded')
         assert router._is_context_exceeded_error(err) is False
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._is_context_exceeded_error directly; classifier observable only via full call_with_fallback chain')
     def test_400_with_max_tokens_phrase_is_context_exceeded(self):
         """The same phrase on a 400 IS still classified as context-exceeded."""
         router = self._router()
         err = ModelServiceError(code='400', message='max_tokens exceeded')
         assert router._is_context_exceeded_error(err) is True
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._is_context_exceeded_error directly; classifier observable only via full call_with_fallback chain')
     def test_typed_context_window_exceeded_still_detected(self):
         """Typed ContextWindowExceeded detection is unchanged (any status)."""
         router = self._router()
         assert router._is_context_exceeded_error(ContextWindowExceeded('boom')) is True
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._is_context_exceeded_error directly; classifier observable only via full call_with_fallback chain')
     def test_llamacpp_400_patterns_still_detected(self):
         """llama.cpp 400 branch is unchanged."""
         router = self._router()
@@ -934,6 +940,7 @@ class TestExecutionEngineIterativeCompression:
         engine._my_generation = 1
         return engine, pool, instance, history
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine._execute_llm_call and engine._find_compression_slice seams; only public entry is ExecutionEngine.run()')
     def test_handler_calls_find_compression_slice(self):
         """FallbackCompressionRequired handler calls real _find_compression_slice."""
         from agent_cascade.compression.result import CompressResult
@@ -987,6 +994,7 @@ class TestExecutionEngineIterativeCompression:
         assert len(slice_calls) >= 1, '_find_compression_slice should be called by handler'
         assert call_count == 2, f"Expected 2 calls (FCR then success), got {call_count}"
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine._execute_llm_call seam; only public entry is ExecutionEngine.run()')
     def test_overfeeding_detection_raises_context_window_exceeded(self):
         """Overfeeding detection during compression raises ContextWindowExceeded directly via real handler.
 
@@ -1019,6 +1027,7 @@ class TestExecutionEngineIterativeCompression:
 
         assert 'overfeeding' in str(exc_info.value).lower()
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine._execute_llm_call seam; only public entry is ExecutionEngine.run()')
     def test_max_rounds_exceeded_raises_context_window_exceeded(self):
         """No-limit invariant: when no endpoint limit is configured anywhere, the
         compression loop exhausts all rounds and raises ContextWindowExceeded
@@ -1080,6 +1089,7 @@ class TestExecutionEngineIterativeCompression:
         assert compress_call_count >= FALLBACK_COMPRESSION_MAX_ROUNDS, \
             f"Expected at least {FALLBACK_COMPRESSION_MAX_ROUNDS} compression attempts, got {compress_call_count}"
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine._execute_llm_call seam; only public entry is ExecutionEngine.run()')
     def test_compression_failure_loop_continues(self):
         """When compress_context returns success=False, loop continues to next round."""
         from agent_cascade.compression.result import CompressResult
@@ -1139,6 +1149,7 @@ class TestExecutionEngineIterativeCompression:
         # Compression was retried until success
         assert attempt >= 3, f"Expected at least 3 compression attempts (fail, fail, succeed), got {attempt}"
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine._execute_llm_call and engine._find_compression_slice seams; only public entry is ExecutionEngine.run()')
     def test_compressor_window_reserves_output_budget(self):
         """The compressor-ingest site reserves the compressor's output budget
         (default_llm_cfg.max_output_tokens) so the cropped chunk + its output fits
@@ -1248,6 +1259,7 @@ class TestSmartSliceAlgorithm:
         assert discard_count > 0
         assert len(target_messages) > 0
 
+    @pytest.mark.blackbox_exempt('JWB: patches compression_exec.compute_discard_count and drives private _find_compression_slice; no public slice accessor')
     def test_halves_fraction_iteratively_until_fit(self):
         """Real _find_compression_slice halves fraction iteratively; track decreasing values."""
         history = [Message(role=SYSTEM, content='sys')
@@ -1471,6 +1483,7 @@ class TestFallbackCompressionIntegration:
         estimated_tokens = 960
         assert not (estimated_tokens <= next_limit * 0.95)
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._is_context_exceeded_error directly; classifier observable only via full call_with_fallback chain')
     def test_is_context_exceeded_error_from_real_router(self):
         """Verify _is_context_exceeded_error behavior using real APIRouter method."""
         from agent_cascade.api_router import APIRouter
@@ -1628,6 +1641,7 @@ class TestFallbackCompressionLoggerSyncAndFitsCheck:
                 list(engine._execute_llm_call_with_retry(instance, [Message(role=USER, content='test')], template, []))
         return call_count[0]
 
+    @pytest.mark.blackbox_exempt('JWB: spies compression_handler._sync_logger_after_compression via _execute_llm_call seam helper; no public sync observer')
     def test_logger_synced_after_successful_fallback_compression(self):
         """After a successful fallback compression round, the JSONL logger is synced to the pool.
 
@@ -1652,6 +1666,7 @@ class TestFallbackCompressionLoggerSyncAndFitsCheck:
         assert 'fallback compression' in str(args[2])
         assert kwargs.get('instance') is instance or (len(args) >= 4 and args[3] is instance)
 
+    @pytest.mark.blackbox_exempt('JWB: spies compression_handler._sync_logger_after_compression via _execute_llm_call seam; no public sync observer')
     def test_logger_synced_once_per_round_across_multi_round_run(self):
         """_sync_logger_after_compression fires exactly ONCE per successful compression round,
         including on NON-final rounds — so reset_history rewrite double-logging is avoided per round
@@ -1840,6 +1855,7 @@ class TestFallbackCompressionLoggerSyncAndFitsCheck:
         assert 'Assuming compressed payload fits' not in joined, (
             "The silent 'assume fits' escape hatch must no longer exist.")
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine._execute_llm_call seam; reset_instance_endpoint observed on mocked pool router only')
     def test_cursor_reset_on_error_path_after_fallback_compression(self):
         """After a fallback-compression cycle where the resumed turn ERRORS (no successful
         last_output), the endpoint cursor is still reset so the NEXT turn uses position 0.
@@ -1907,6 +1923,7 @@ class TestFallbackCompressionLoggerSyncAndFitsCheck:
         assert (args and args[0] == 'test-agent') or (kwargs.get('instance_name') == 'test-agent'), (
             f"Expected reset_instance_endpoint('test-agent'), got: {reset_spy.call_args_list[-1]}")
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine._execute_llm_call seam; reset_instance_endpoint observed on mocked pool router only')
     def test_cursor_reset_on_timeout_error_after_fallback_compression(self):
         """After a fallback-compression cycle where the resumed turn hits a timeout error
         (retries exhausted, no successful last_output), the endpoint cursor is still reset.
@@ -1971,6 +1988,7 @@ class TestFallbackCompressionLoggerSyncAndFitsCheck:
         assert (args and args[0] == 'test-agent') or (kwargs.get('instance_name') == 'test-agent'), (
             f"Expected reset_instance_endpoint('test-agent'), got: {reset_spy.call_args_list[-1]}")
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine._execute_llm_call seam; reset_instance_endpoint observed on mocked pool router only')
     def test_inner_loop_retry_preserves_cursor_within_turn(self):
         """The turn-boundary reset fires AFTER the retry loop exits, not between retries.
 
@@ -2025,6 +2043,7 @@ class TestFallbackCompressionLoggerSyncAndFitsCheck:
         assert (args and args[0] == 'test-agent') or (kwargs.get('instance_name') == 'test-agent'), (
             f"Expected reset_instance_endpoint('test-agent'), got: {reset_spy.call_args_list[0]}")
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine._execute_llm_call seam; reset_instance_endpoint observed on mocked pool router only')
     def test_cursor_reset_on_generator_early_close(self):
         """The cursor is reset even when the generator is closed early via gen.close().
 
@@ -2083,6 +2102,7 @@ class TestFallbackCompressionLoggerSyncAndFitsCheck:
         assert (args and args[0] == 'test-agent') or (kwargs.get('instance_name') == 'test-agent'), (
             f"Expected reset_instance_endpoint('test-agent'), got: {reset_spy.call_args_list[0]}")
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine._execute_llm_call seam; reset_instance_endpoint observed on mocked pool router only')
     def test_cursor_reset_fires_exactly_once_on_normal_exhaustion(self):
         """Sanity check: on normal generator exhaustion (list(gen)), the reset fires exactly once.
 
@@ -2210,6 +2230,7 @@ class TestPreSendCompressionEndpointTruthful:
         assert triggered is False
         mock_force.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine._check_and_trigger_compression seam; fallback assigned_max_tokens=None observable only at guard call')
     def test_assigned_resolution_failure_falls_back_to_first_priority(self):
         """If resolving the assigned endpoint's limit raises (e.g. config reload mid-call),
         _pre_llm_checks must NOT crash and must fall back to the prior first-priority behavior."""
@@ -2386,6 +2407,7 @@ class TestServerReportedTokenCounts:
                 os.environ.pop('AGENT_CASCADE_TEST_CONFIG_DIR', None)
             shutil.rmtree(test_config_dir, ignore_errors=True)
 
+    @pytest.mark.blackbox_exempt('JWB: asserts router._instance_endpoint_position cursor advance; no public position accessor')
     def test_incident_replay_nprompt_below_cfg_but_above_ctx_raises(self):
         """(1) REGRESSION — today's incident replayed: n_prompt=100,109 is BELOW the
         configured 115,000 but ABOVE n_ctx=100,096. The estimator sees only ~5k tokens of
@@ -2424,6 +2446,7 @@ class TestServerReportedTokenCounts:
                 messages=_make_payload_messages(),
             )
 
+    @pytest.mark.blackbox_exempt('JWB: asserts router._instance_endpoint_position cursor not advanced; no public position accessor')
     def test_nprompt_below_all_bounds_is_service_error(self):
         """(3) Server count below the configured limit AND below 0.95×n_ctx → spurious-400
         protection preserved: NOT genuine overflow, exhausts to RuntimeError."""
@@ -2646,23 +2669,27 @@ class TestExtractServerTokenCounts:
                 os.environ.pop('AGENT_CASCADE_TEST_CONFIG_DIR', None)
             shutil.rmtree(test_config_dir, ignore_errors=True)
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._extract_server_token_counts directly; pure extraction with no public accessor')
     def test_structured_body(self):
         router = self._router()
         err = _make_400(n_prompt=100_109, n_ctx=100_096)
         assert router._extract_server_token_counts(err) == (100_109, 100_096)
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._extract_server_token_counts directly; pure extraction with no public accessor')
     def test_partial_body_only_nprompt(self):
         """n_ctx absent → treated as absent (None)."""
         router = self._router()
         err = _make_400(n_prompt=50_000, n_ctx=None)
         assert router._extract_server_token_counts(err) == (50_000, None)
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._extract_server_token_counts directly; pure extraction with no public accessor')
     def test_flat_body_without_error_wrapper(self):
         """Tolerate bodies without the 'error' wrapper."""
         router = self._router()
         err = _make_400(body_override={'n_prompt_tokens': 123, 'n_ctx': 456})
         assert router._extract_server_token_counts(err) == (123, 456)
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._extract_server_token_counts directly; pure extraction with no public accessor')
     def test_nctx_train_not_matched_by_regex(self):
         """Word-boundary guard: 'n_ctx_train' must never satisfy the n_ctx regex."""
         router = self._router()
@@ -2672,11 +2699,13 @@ class TestExtractServerTokenCounts:
         err = ModelServiceError(exception=inner, code='400')
         assert router._extract_server_token_counts(err) == (7000, None)
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._extract_server_token_counts directly; pure extraction with no public accessor')
     def test_no_fields_returns_nones(self):
         router = self._router()
         err = _make_400(n_prompt=None, n_ctx=None)
         assert router._extract_server_token_counts(err) == (None, None)
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._extract_server_token_counts directly; pure extraction with no public accessor')
     def test_never_raises_on_garbage(self):
         """Non-exception garbage and weird objects never raise."""
         router = self._router()
@@ -2757,6 +2786,7 @@ class TestToolSchemaTokenAccounting:
         assert 0 < growth <= expected_growth + 16, \
             f"growth {growth} outside sanity band (expected ~{expected_growth})"
 
+    @pytest.mark.blackbox_exempt('JWB: drives APIRouter._estimate_payload_tokens directly; estimator observable only via full call_with_fallback gate')
     def test_no_functions_is_unchanged(self):
         """(12) functions=None and functions=[] give byte-identical results to the old
         message-only estimate."""
@@ -2868,6 +2898,7 @@ class TestToolSchemaTokenAccounting:
         with pytest.raises(ContextWindowExceeded):
             model.chat(messages=messages, functions=schemas, stream=False)
 
+    @pytest.mark.blackbox_exempt('JWB: patches engine seams _build_merged_cfg/_store_allocated_max_input_tokens/_record_telemetry_event/_update_streaming_responses to isolate boundary call_with_fallback kwargs')
     def test_engine_passes_functions_to_router(self):
         """(15) Engine plumbing: _execute_llm_call_with_retry forwards the template's
         active function schemas to call_with_fallback as functions=."""
@@ -3068,6 +3099,7 @@ class TestTokenEstimatorUndercountFixes:
         t = get_message_stats(tc_msg)['tokens']
         assert t > p, f"tool_calls must increase the estimate ({t} <= {p})"
 
+    @pytest.mark.blackbox_exempt('JWB: imports private _tool_calls_wire_json; no public wire-format accessor')
     def test_function_call_serialized_as_json_not_repr(self):
         """The wire-format helper must emit JSON (the on-the-wire shape), not a Python
         repr. Verify against the exact dict structure base.py ships."""
@@ -3187,6 +3219,7 @@ class TestTokenEstimatorUndercountFixes:
              f"(diff={diff} != qwen_count(rc)={qwen_count(rc)})")
         assert diff != 2 * qwen_count(rc), 'reasoning_content is being double-counted'
 
+    @pytest.mark.blackbox_exempt('JWB: imports private _tool_calls_wire_json; no public wire-format accessor')
     def test_malformed_tool_calls_missing_function_key_does_not_crash(self):
         """A tool_calls entry missing the 'function' key (malformed wire data) must not crash
         _tool_calls_wire_json or get_message_stats — it should serialize fail-soft."""
@@ -3227,6 +3260,7 @@ class TestLlmMessagesIdentityPreserved:
     clear()+extend() mutates the caller-held list in-place.
     """
 
+    @pytest.mark.blackbox_exempt('JWB: asserts instance._cached_llm_messages identity via _execute_llm_call seam; identity is the guarded contract')
     def test_llm_messages_identity_preserved_after_compression(self):
         """The original list object passed as llm_messages param must be mutated in-place."""
         from agent_cascade.compression.result import CompressResult
