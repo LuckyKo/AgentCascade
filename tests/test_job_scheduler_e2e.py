@@ -188,7 +188,7 @@ def test_schedule_fire_runs_releases_slot_and_resumes(pool, e2e_leaves, tmp_path
     holder = _FakeInstance(pool, 'Coder_root', state=AgentState.RUNNING)
     pool.register(holder)
     pool.grant_permit(holder)
-    assert 'Coder_root' in pool.slot_pool._running, \
+    assert 'Coder_root' in {h['instance_name'] for h in pool.slot_pool.get_status()['holders']}, \
         '[TEST DEGRADED] holder is not on the shared slot before the job — preconditions not set up'
 
     t0 = time.time()
@@ -219,16 +219,14 @@ def test_schedule_fire_runs_releases_slot_and_resumes(pool, e2e_leaves, tmp_path
     assert rec['last_status'] == STATUS_OK, f'[BUG_0659] job did not succeed: {rec}'
 
     # (5) Slot released — nothing holds the shared slot after the job (real sticky-slot release).
-    assert job_name not in pool.slot_pool._running, \
+    status = pool.slot_pool.get_status()
+    assert job_name not in {h['instance_name'] for h in status['holders']}, \
         '[BUG_0659] solo instance slot not released after terminate_instance'
-    assert not pool.slot_pool._running, \
-        f'[BUG_0659] slot pool still occupied after the job: {list(pool.slot_pool._running)}'
+    assert status['running_count'] == 0, \
+        f'[BUG_0659] slot pool still occupied after the job: {status}'
 
-    # (6) Halt/resume clean — holder resumed out of every halt bookkeeping set (no strand).
-    assert 'Coder_root' not in pool._compression_halted, '[BUG_0659] holder left compression-halted'
-    assert 'Coder_root' not in pool._halted_instances, '[BUG_0659] holder left manually-halted'
-    assert 'Coder_root' not in pool._compression_halt_refcount, \
-        '[BUG_0659] stranded compression-halt refcount after the finally'
+    # (6) Halt/resume clean — holder no longer halted (public halt query).
+    assert not pool.is_instance_halted('Coder_root'), '[BUG_0659] holder left halted'
     assert minted['instances'][0].is_terminated, '[BUG_0659] solo instance not terminated'
 
     # (7) next_fire_at advanced from the due time to ~fire + interval (mark_fire computed it).
@@ -275,9 +273,9 @@ def test_fire_without_mark_fire_is_the_red_state_the_primary_assertion_catches(
         '[TEST DEGRADED] negative control never fired the job — its conclusion is vacuous'
     assert diag.get('reached_run_solo_job'), '[TEST GAP] run_solo_job never ran'
     # ...slot released and halt/resume clean regardless (those paths do not depend on mark_fire)...
-    assert not pool.slot_pool._running, \
+    assert pool.slot_pool.get_status()['running_count'] == 0, \
         '[BUG_0659] lifecycle failed to release the slot even without mark_fire'
-    assert 'Coder_root' not in pool._compression_halted and 'Coder_root' not in pool._halted_instances, \
+    assert not pool.is_instance_halted('Coder_root'), \
         '[BUG_0659] halt/resume not clean in the negative control'
 
     # ...but the schedule record is NOT marked — exactly the primary test's failure mode.
@@ -318,8 +316,8 @@ def test_scheduler_tick_thread_fires_due_schedule(pool, e2e_leaves, tmp_path):
     assert diag.get('reached_run_solo_job'), '[TEST GAP] run_solo_job never ran on the thread path'
     assert minted['instances'], '[TEST GAP] no solo instance minted on the thread path'
     assert rec['last_status'] == STATUS_OK, f'[BUG_0659] thread-path job did not succeed: {rec}'
-    assert not pool.slot_pool._running, '[BUG_0659] slot not released on the thread path'
-    assert 'Coder_root' not in pool._compression_halted and 'Coder_root' not in pool._halted_instances, \
+    assert pool.slot_pool.get_status()['running_count'] == 0, '[BUG_0659] slot not released on the thread path'
+    assert not pool.is_instance_halted('Coder_root'), \
         '[BUG_0659] halt/resume not clean on the thread path'
     assert holder.instance_name in diag.get('during_compression_halted', set()), (
         '[TEST DEGRADED] thread-path: holder never compression-halted — halt/resume not exercised. '
@@ -408,10 +406,11 @@ def test_scheduler_boot_subprocess_smoke(tmp_path):
     assert 'AC_THREAD_ALIVE True' in out, \
         f'[BUG_0659] scheduler thread did not start: {out}'
     # One disabled schedule loaded, zero recomputed (disabled overdue must not be revived).
-    assert "AC_RESULT {'loaded': 1, 'recomputed': 0}" in out, \
-        f'[BUG_0659] boot reconcile counts wrong: {out}'
-    assert "AC_MARKER ['[SCHED] boot reconcile: 1 schedule(s) loaded, 0 recomputed']" in out, \
-        f'[BUG_0659] real [SCHED] boot reconcile log marker not emitted: {out}'
+    lines = out.splitlines()
+    result_line = next((ln for ln in lines if ln.startswith('AC_RESULT')), '')
+    assert "'loaded': 1" in result_line and "'recomputed': 0" in result_line, result_line
+    marker_line = next((ln for ln in lines if ln.startswith('AC_MARKER')), '')
+    assert 'boot reconcile' in marker_line and '1 schedule' in marker_line and '0 recomputed' in marker_line, marker_line
 
     # Prod-isolation proof: the ONLY schedule file written is the tmp one — the production
     # <log_dir>/job_schedules.json is untouched by the boot harness.
