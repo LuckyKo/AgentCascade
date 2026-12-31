@@ -100,6 +100,7 @@ class TestNormalizeApiBase:
 
 class TestSchedulerPoolKeying:
 
+    @pytest.mark.blackbox_exempt('JWB: scheduler pool keying is internal; only observable via blocking acquire, chain behavior covered by TestSchedulerPoolKeying callers')
     def test_conc_gt_0_pools_share_normalized_key(self, router):
         """conc>0 pools for localhost vs 127.0.0.1 (same physical server) share one pool."""
         sched = router.scheduler
@@ -114,6 +115,7 @@ class TestSchedulerPoolKeying:
         if r2:
             r2()
 
+    @pytest.mark.blackbox_exempt('JWB: scheduler pool keying is internal; only observable via blocking acquire, chain behavior covered by TestSchedulerPoolKeying callers')
     def test_conc_0_uses_shared_sequential_slot(self, router):
         sched = router.scheduler
         r = sched.acquire('http://127.0.0.1:1234/v1', 0, instance_name='a')
@@ -130,10 +132,12 @@ class TestSchedulerPoolKeying:
 
 class TestBreakerStateMachine:
 
+    @pytest.mark.blackbox_exempt('JWB: breaker/probe state machine has no public accessor; chain-level filtering covered by TestChainFilteringWithBreaker')
     def test_closed_by_default(self, router):
         assert not router._breaker_should_skip('http://127.0.0.1:1234/v1')
         assert not router._breaker_is_open('http://127.0.0.1:1234/v1')
 
+    @pytest.mark.blackbox_exempt('JWB: breaker/probe state machine has no public accessor; chain-level filtering covered by TestChainFilteringWithBreaker')
     def test_busy_error_trips_breaker(self, router):
         base = 'http://127.0.0.1:1234/v1'
         router._record_server_busy(base, _busy_error())
@@ -142,6 +146,7 @@ class TestBreakerStateMachine:
         assert br['window'] == BREAKER_BASE_WINDOW_SECONDS
         assert router._breaker_should_skip(base)
 
+    @pytest.mark.blackbox_exempt('JWB: breaker/probe state machine has no public accessor; chain-level filtering covered by TestChainFilteringWithBreaker')
     def test_real_per_model_errors_do_not_trip(self, router):
         base = 'http://127.0.0.1:1234/v1'
         for err in (Exception('404 - model not found'), Exception('400 - bad request payload')):
@@ -149,6 +154,7 @@ class TestBreakerStateMachine:
         router._record_server_busy(base, Exception('404 - model not found'))
         assert normalize_api_base(base) not in router._server_breakers
 
+    @pytest.mark.blackbox_exempt('JWB: breaker/probe state machine has no public accessor; chain-level filtering covered by TestChainFilteringWithBreaker')
     def test_model_load_failure_does_not_trip_breaker(self, router):
         """A per-model load refusal must not blacklist the base (BUG_0297).
 
@@ -168,6 +174,7 @@ class TestBreakerStateMachine:
         assert normalize_api_base(base) not in router._server_breakers
         assert not router._breaker_should_skip(base)
 
+    @pytest.mark.blackbox_exempt('JWB: breaker/probe state machine has no public accessor; chain-level filtering covered by TestChainFilteringWithBreaker')
     def test_base_scoped_busy_still_trips(self, router):
         """The legacy base-level signatures must keep tripping (no over-correction)."""
         base = 'http://127.0.0.1:1234/v1'
@@ -182,6 +189,7 @@ class TestBreakerStateMachine:
         router._record_server_busy(base, errors[1])
         assert router._breaker_is_open(base)
 
+    @pytest.mark.blackbox_exempt('JWB: breaker/probe state machine has no public accessor; chain-level filtering covered by TestChainFilteringWithBreaker')
     def test_open_to_half_open_after_window(self, router):
         base = 'http://127.0.0.1:1234/v1'
         router._record_server_busy(base, _busy_error())
@@ -192,6 +200,7 @@ class TestBreakerStateMachine:
         br = router._server_breakers[normalize_api_base(base)]
         assert br['state'] == 'half_open'
 
+    @pytest.mark.blackbox_exempt('JWB: breaker/probe state machine has no public accessor; chain-level filtering covered by TestChainFilteringWithBreaker')
     def test_probe_success_closes(self, router):
         base = 'http://127.0.0.1:1234/v1'
         router._record_server_busy(base, _busy_error())
@@ -203,6 +212,7 @@ class TestBreakerStateMachine:
         router._breaker_on_success(base)
         assert normalize_api_base(base) not in router._server_breakers
 
+    @pytest.mark.blackbox_exempt('JWB: breaker/probe state machine has no public accessor; chain-level filtering covered by TestChainFilteringWithBreaker')
     def test_probe_failure_grows_window(self, router):
         base = 'http://127.0.0.1:1234/v1'
         router._record_server_busy(base, _busy_error())
@@ -216,6 +226,7 @@ class TestBreakerStateMachine:
         assert br['state'] == 'open'
         assert br['window'] == pytest.approx(BREAKER_BASE_WINDOW_SECONDS * 2)
 
+    @pytest.mark.blackbox_exempt('JWB: breaker/probe state machine has no public accessor; chain-level filtering covered by TestChainFilteringWithBreaker')
     def test_probe_guard_released_on_failure(self, router):
         base = 'http://127.0.0.1:1234/v1'
         router._record_server_busy(base, _busy_error())
@@ -236,6 +247,7 @@ class TestBreakerStateMachine:
 
 class TestAtomicProbeClaim:
 
+    @pytest.mark.blackbox_exempt('JWB: breaker/probe state machine has no public accessor; chain-level filtering covered by TestChainFilteringWithBreaker')
     def test_exactly_one_winner_under_concurrency(self, router):
         base = 'http://127.0.0.1:1234/v1'
         router._record_server_busy(base, _busy_error())
