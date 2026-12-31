@@ -177,6 +177,12 @@ def test_main_exit_code_propagation_and_log(tmp_path, monkeypatch, capsys, retur
         assert kwargs['stderr'] == subprocess.STDOUT
         return _FakeProc(['collected 1 item\n', '1 passed\n'], returncode)
 
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz is None else NOW.astimezone(tz)
+
+    monkeypatch.setattr(rr, 'datetime', _FrozenDatetime)
     monkeypatch.setattr(rr.subprocess, 'Popen', fake_popen)
     log_dir = tmp_path / 'regression'
     code = rr.main(

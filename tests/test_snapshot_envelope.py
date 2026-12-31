@@ -447,15 +447,20 @@ class TestKvCoverage:
         import agent_cascade.state_ops as state_ops
 
         calls = []
+        kwargs_seen = []
 
-        def fake_save(inst, set_label=True):
+        def fake_save(inst, set_label=True, **kwargs):
             calls.append(set_label)
+            kwargs_seen.append(kwargs)
             return True
 
         monkeypatch.setattr(state_ops, 'save_instance_state', fake_save)
         inst = _instance('coder_worker1', cfg=CAPABLE_CFG)
         block = snapshot._save_streaming_kv(inst, snapshot._kv_config_snapshot(inst))
         assert calls == [False]          # warm-only save: never arms an automatic restore
+        assert len(kwargs_seen) == 1
+        assert kwargs_seen[0]['bypass_cooldown'] is True
+        assert kwargs_seen[0]['bypass_min_context'] is True
         assert block['saved'] is True
         assert block['capable'] is True
         assert block['label'] == 'coder_worker1_20260101_143022'

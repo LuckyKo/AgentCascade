@@ -94,8 +94,8 @@ class TestHandler:
 class TestRegistryIntegrity:
 
     def test_pinned_count_bumped_for_new_key(self):
-        """The drift guard must have been raised for the newly added key."""
-        assert _POOL_SETTINGS_KEY_COUNT == 150
+        """The drift guard must match the current registry size (152)."""
+        assert _POOL_SETTINGS_KEY_COUNT == 152
         assert len(POOL_SETTINGS_KEYS) == _POOL_SETTINGS_KEY_COUNT
 
     def test_validate_registry_passes(self):
