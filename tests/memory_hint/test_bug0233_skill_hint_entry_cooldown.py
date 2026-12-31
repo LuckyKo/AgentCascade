@@ -107,6 +107,7 @@ def _job(turn):
     }
 
 
+@pytest.mark.blackbox_exempt('JWB: cooldown bookkeeping (_skill_hint_counts/_recently_*_hinted) has no public accessor; emitted _tool_warnings asserted')
 def test_low_memory_cooldown_cannot_repeat_a_skill_hint(tmp_path):
     """BUG_0233: a 5 s memory cooldown must not let a skill repeat 10 s later."""
     mgr, inst, _sm = _make_mgr(tmp_path, cooldown_seconds=5.0)
@@ -128,6 +129,7 @@ def test_low_memory_cooldown_cannot_repeat_a_skill_hint(tmp_path):
 
 
 @pytest.mark.parametrize('gap_seconds', [148.0, 551.0, 699.0])
+@pytest.mark.blackbox_exempt('JWB: cooldown bookkeeping (_skill_hint_counts/_recently_*_hinted) has no public accessor; emitted _tool_warnings asserted')
 def test_reported_session_gaps_are_suppressed(tmp_path, gap_seconds):
     """The real 05:15:32/05:24:43/05:27:11 gaps (148 s, 551 s, 699 s) are all inside 30 min."""
     mgr, inst, _sm = _make_mgr(tmp_path, cooldown_seconds=5.0)
@@ -143,6 +145,7 @@ def test_reported_session_gaps_are_suppressed(tmp_path, gap_seconds):
     assert inst._skill_hint_counts[SKILL] == 1
 
 
+@pytest.mark.blackbox_exempt('JWB: cooldown bookkeeping (_skill_hint_counts/_recently_*_hinted) has no public accessor; emitted _tool_warnings asserted')
 def test_skill_repeats_after_entry_cooldown_expires(tmp_path):
     """The entry cooldown expires on schedule and lets the skill through again."""
     mgr, inst, _sm = _make_mgr(tmp_path, cooldown_seconds=5.0)
@@ -159,6 +162,7 @@ def test_skill_repeats_after_entry_cooldown_expires(tmp_path):
     assert inst._skill_hint_counts[SKILL] == 2
 
 
+@pytest.mark.blackbox_exempt('JWB: cooldown bookkeeping (_skill_hint_counts/_recently_*_hinted) has no public accessor; emitted _tool_warnings asserted')
 def test_entry_cooldown_does_not_lengthen_memory_cooldown(tmp_path):
     """The fix is skill-only: memory entries still honour the (low) memory cooldown."""
     mgr, inst, _sm = _make_mgr(tmp_path, cooldown_seconds=5.0)
