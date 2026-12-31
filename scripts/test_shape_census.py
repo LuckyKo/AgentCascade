@@ -8,7 +8,10 @@ Detects, per test function and per top-level tests/ directory:
 
 Functions decorated with @pytest.mark.blackbox_exempt(...) are reported
 separately (exempt_functions / exempt shape counts) and are not silently
-dropped from the totals.  Boundary-mock call counts and test-authored
+dropped from the totals.  Function keys are qualified by enclosing class
+(ClassName::name) when inside a class, bare name at module level, so
+same-named methods in different classes do not collide.
+Boundary-mock call counts and test-authored
 output literals are known false positives of the mechanical detectors;
 see the accompanying audit plan for adjudication rules.
 
@@ -115,9 +118,20 @@ class CensusVisitor(ast.NodeVisitor):
         self.exempt_funcs = {}
         self.in_test = False
         self.cur_func = None
+        self.class_stack = []
         self.sut_mods = sut_mods
         self.expected_consts = set()
         self._expected_module_seen = False
+
+    def qualified_name(self, name):
+        return f"{self.class_stack[-1]}::{name}" if self.class_stack else name
+
+    def visit_ClassDef(self, node):
+        self.class_stack.append(node.name)
+        try:
+            self.generic_visit(node)
+        finally:
+            self.class_stack.pop()
 
     def bump(self, shape):
         self.counts[shape] += 1
@@ -219,13 +233,14 @@ class CensusVisitor(ast.NodeVisitor):
 
     def _visit_func(self, node):
         if node.name.startswith('test_'):
+            qname = self.qualified_name(node.name)
             for deco in node.decorator_list:
                 if is_exempt_decorator(deco):
-                    self.exempt_funcs[node.name] = exempt_reason(deco)
+                    self.exempt_funcs[qname] = exempt_reason(deco)
                     break
             saved, saved_func = self.in_test, self.cur_func
-            self.in_test, self.cur_func = True, node.name
-            self.per_func.setdefault(node.name, collections.Counter())
+            self.in_test, self.cur_func = True, qname
+            self.per_func.setdefault(qname, collections.Counter())
             self.generic_visit(node)
             self.in_test, self.cur_func = saved, saved_func
         else:
@@ -240,13 +255,25 @@ def count_prod_dups(path, tree, root, prod_texts):
     hits = 0
     per_func = collections.Counter()
     func_nodes = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            func_nodes.append((node.lineno, getattr(node, 'end_lineno', node.lineno), node.name))
+
+    def collect(node, class_stack):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                collect(child, class_stack + [child.name])
+            else:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                        and child.name.startswith('test_'):
+                    qname = f"{class_stack[-1]}::{child.name}" if class_stack \
+                        else child.name
+                    func_nodes.append((child.lineno,
+                                       getattr(child, 'end_lineno', child.lineno), qname))
+                collect(child, class_stack)
+
+    collect(tree, [])
 
     def enclosing_func(lineno):
         for start, end, name in func_nodes:
-            if start <= lineno <= end and name.startswith('test_'):
+            if start <= lineno <= end:
                 return name
         return None
 
