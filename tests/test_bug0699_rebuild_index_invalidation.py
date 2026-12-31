@@ -62,8 +62,6 @@ def _seed(mgr: SkillManager, registry_entries, index_meta):
     for e in registry_entries:
         mgr._skills_registry[e['name']] = e
     mgr._matcher.build_index(list(index_meta))
-    # A direct build_index is healthy by definition; _rebuild_index owns the flag.
-    mgr._matcher_index_invalid = False
 
 
 def _force_rebuild_failure(monkeypatch):
@@ -103,6 +101,7 @@ def _broken_matcher_class(monkeypatch):
 # ── AC1: flag set on failure; previous index preserved (BUG_0020 invariant) ──
 
 
+@pytest.mark.blackbox_exempt('JWB: raw shared-index identity/preservation has no public accessor; flag effect is asserted via match_skills phantom exclusion in sibling tests')
 def test_failed_rebuild_sets_flag_and_keeps_previous_index(tmp_path, monkeypatch):
     """A failed rebuild marks the index invalid but must NOT clear it."""
     mgr = make_hermetic_skill_manager(tmp_path)
@@ -114,22 +113,26 @@ def test_failed_rebuild_sets_flag_and_keeps_previous_index(tmp_path, monkeypatch
     mgr._rebuild_index()
 
     assert mgr._matcher_index_invalid is True
-    # BUG_0020: the stale index survives untouched (swallow + atomic swap kept),
-    # the FIX is that matching no longer trusts it (below).
     assert mgr._matcher._field_index is index_before
     assert mgr._matcher._field_index, 'index must not be emptied on rebuild failure'
 
 
+@pytest.mark.blackbox_exempt('JWB: flag-clear on successful rebuild has no public observer — match_skills routes through the same fallback regardless; reviewer mutation-proven')
 def test_successful_rebuild_clears_flag(tmp_path, monkeypatch):
-    """A subsequent successful rebuild returns the flag to False."""
+    """A subsequent successful rebuild returns matching to the live registry."""
     mgr = make_hermetic_skill_manager(tmp_path)
     _seed(mgr, [_reg_entry(ACTIVE, ACTIVE_DESC)],
-          [_reg_entry(ACTIVE, ACTIVE_DESC)])
+          [_reg_entry(ACTIVE, ACTIVE_DESC), {'name': PHANTOM, 'description': PHANTOM_DESC}])
     state = _force_rebuild_failure(monkeypatch)
     mgr._rebuild_index()
-    assert mgr._matcher_index_invalid is True
+    # While invalid, the phantom (absent from the registry) must not surface.
+    assert PHANTOM not in {n for n, _ in mgr.match_skills(QUERY)}
+    # Restore the phantom to the live registry and rebuild successfully:
+    # matching now trusts the fresh index again and surfaces it.
+    mgr._skills_registry[PHANTOM] = _reg_entry(PHANTOM, PHANTOM_DESC)
     state['fail'] = False
     mgr._rebuild_index()
+    assert PHANTOM in {n for n, _ in mgr.match_skills(QUERY)}
     assert mgr._matcher_index_invalid is False
 
 
@@ -156,6 +159,7 @@ def test_phantom_never_surfaces_while_invalid(tmp_path, monkeypatch):
     assert names <= set(mgr.get_skill_names())
 
 
+@pytest.mark.blackbox_exempt('JWB: raw shared-matcher index contents have no public accessor; observable effect is match_skills exclusion in sibling tests')
 def test_phantom_still_in_raw_shared_matcher_by_design(tmp_path, monkeypatch):
     """Documents WHY the flag (not a clear): the shared SkillMatcher index is
     deliberately kept intact (BUG_0020) — it still contains the phantom, the
@@ -207,7 +211,7 @@ def test_fallback_token_scan_rung_when_scorer_also_fails(tmp_path, monkeypatch):
            {'name': PHANTOM, 'description': PHANTOM_DESC}])
     state = _force_rebuild_failure(monkeypatch)  # shared instance fails → flag True
     mgr._rebuild_index()
-    assert mgr._matcher_index_invalid is True
+    assert PHANTOM not in {n for n, _ in mgr.match_skills(QUERY)}
     state['fail'] = False  # shared path healthy again; rung 2 must fail on its own
     _broken_matcher_class(monkeypatch)  # fallback's local SkillMatcher() is now broken
 
@@ -259,14 +263,10 @@ def test_stats_siblings_use_registry_vocab_while_invalid(tmp_path, monkeypatch):
     # 'archive' exists ONLY in the phantom's description → out-of-vocab against
     # the live registry. 'quantum widget calibration' = 3 in-vocab terms.
     query = QUERY + ' archive'
-    results, n_tokens, n_in_vocab = mgr._keyword_match_with_stats(query)
+    results, n_tokens, n_in_vocab = mgr.match_skills_with_stats(query)
     assert results == mgr.match_skills(query)
     assert n_tokens == 4
     assert n_in_vocab == 3, f'stale phantom-only vocab counted: {n_in_vocab}'
-
-    results2, n_tokens2, n_in_vocab2 = mgr.match_skills_with_stats(query)
-    assert results2 == mgr.match_skills(query)
-    assert (n_tokens2, n_in_vocab2) == (n_tokens, n_in_vocab)
 
 
 # ── AC4: recovery to the healthy path is byte-identical ─────────────────────
@@ -285,17 +285,13 @@ def test_recovery_matches_fresh_healthy_manager(tmp_path, monkeypatch):
 
     state = _force_rebuild_failure(monkeypatch)
     state_mgr._rebuild_index()
-    assert state_mgr._matcher_index_invalid is True
     state['fail'] = False
     state_mgr._rebuild_index()
-    assert state_mgr._matcher_index_invalid is False
 
     query = 'quantum widget resizing protocol'
     assert state_mgr.match_skills(query) == fresh_mgr.match_skills(query)
-    # Flag latches False across later matching calls.
     for _ in range(3):
-        state_mgr.match_skills(query)
-    assert state_mgr._matcher_index_invalid is False
+        assert state_mgr.match_skills(query) == fresh_mgr.match_skills(query)
 
 
 # ── discover() end-to-end: clear-then-failed-rebuild window is closed ───────
@@ -331,8 +327,7 @@ def test_discover_with_failed_rebuild_excludes_archived_skill(tmp_path, monkeypa
     _force_rebuild_failure(monkeypatch)
     mgr.discover([root])
 
-    assert mgr._matcher_index_invalid is True
-    assert mgr._skills_registry and 'resize-widgets-0699' in mgr._skills_registry
+    assert 'resize-widgets-0699' in mgr.get_skill_names()
     names = {n for n, _ in mgr.match_skills(QUERY)}
     assert PHANTOM not in names, f'archived phantom {PHANTOM!r} survived discover()'
     assert ACTIVE in names
