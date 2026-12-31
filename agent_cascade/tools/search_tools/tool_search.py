@@ -455,9 +455,10 @@ class ToolSearch(BaseTool):
                 found.append(actual)
                 if actual not in active:
                     to_unlock.append(actual)
-        # Already-active found names never reach _apply_unlock -> no append -> no ``grew``
-        # -> the prompt-freeze barrier survives a pointless names request (same invariant
-        # as the active-discovery exclusion in search mode).
+        # Already-active found names never reach _apply_unlock (no append), and the
+        # prompt-freeze barrier survives all unlocks (BUG_0781) — including a
+        # pointless names request (same invariant as the active-discovery exclusion
+        # in search mode).
         self._apply_unlock(instance, to_unlock, pool)
         if found:
             message = (f'Resolved {len(found)} requested tool name(s): {', '.join(found)}'
@@ -469,12 +470,12 @@ class ToolSearch(BaseTool):
             message += f' Missing: {', '.join(missing)}.'
         return self._format_result(found, message, matched=bool(found), missing=missing)
 
-    def _apply_unlock(self, instance: Any, names: List[str], pool: Any) -> bool:
+    def _apply_unlock(self, instance: Any, names: List[str], pool: Any) -> None:
         """The single unlock seam, shared by search mode and exact-names mode (BUG_0702 —
         one path, no drift between two). Appends ``names`` to the instance's discovered tail,
-        pops re-unlocked names from the unloaded tail, thaws the toolset-change seam iff the
-        offered set actually grew, and best-effort lazy-connects the servers behind unlocked
-        MCP names. Returns True iff the offered set grew. Pure extraction from ``call`` —
+        pops re-unlocked names from the unloaded tail, leaves the prompt-freeze barrier in
+        place for all unlocks (BUG_0781: no thaw of the toolset-change seam), and best-effort
+        lazy-connects the servers behind unlocked MCP names. Pure extraction from ``call`` —
         every discipline comment below is load-bearing, kept verbatim.
 
         ``names`` are candidate names (active discoveries already excluded by ``_candidate_docs``
@@ -482,18 +483,16 @@ class ToolSearch(BaseTool):
         empty-list short-circuit below never skips a required side effect.
         """
         if not names:
-            return False
+            return
         # Single-writer model: this dispatcher thread appends; the main loop (Seam A)
         # reads only. Do NOT mutate/rebind the list here — append in place (F5).
         if getattr(instance, '_discovered_mcp_tools', None) is None:
             instance._discovered_mcp_tools = []
         existing = set(instance._discovered_mcp_tools)
-        grew = False
         for name in names:
             if name not in existing:
                 instance._discovered_mcp_tools.append(name)
                 existing.add(name)
-                grew = True
         # Re-unlock: a name just loaded by this search must drop out of the unloaded tail,
         # or the offer guard would keep suppressing it. Mutate in place (same append-in-place
         # discipline as the discovered list above — never rebind); cheap + idempotent, and a
@@ -504,8 +503,6 @@ class ToolSearch(BaseTool):
             _revived = [n for n in _unl if n in _loaded]
             for name in _revived:
                 _unl.remove(name)
-            if _revived:
-                grew = True
         # Do NOT call instance.request_system_prompt_rebuild() on a per-instance deferred-tool
         # unlock: conv[0]'s AVAILABLE AGENTS block is derived solely from enabled MCP config and
         # template core tools (never from _discovered_mcp_tools / _unloaded_mcp_tools), so thawing
@@ -531,7 +528,6 @@ class ToolSearch(BaseTool):
                             [_mgr.server_for_tool(n) for n in _mcp_names], pool)
         except Exception as e:  # noqa: BLE001 — must never break the search envelope
             logger.debug('tool_search lazy-connect skipped: %s', e)
-        return grew
 
     def _format_result(self, loaded: List[str], message: str,
                        catalog: Optional[List[str]] = None, count: Optional[int] = None,
