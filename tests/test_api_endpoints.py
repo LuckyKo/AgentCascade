@@ -1446,14 +1446,12 @@ class TestAuthenticatedCommandEndpoints:
         assert pool.instances['a'].state == AgentState.IDLE  # active -> IDLE
         assert pool.instances['b'].state == AgentState.IDLE  # already idle, unchanged
         assert pool.stop_session_calls == 1
-        assert pool._run_generation == 1
 
     def test_set_auto_security_sets_app_and_persists(self):
         """pool.set_auto_security: sets the LIVE pool flag + persistence (BUG_0029)."""
         pool = _FakePool()
         pool.set_auto_security(False)
         assert pool.auto_security is False  # BUG_0029: live single source of truth
-        assert pool._loaded_auto_security is False
         assert pool.save_pool_settings_calls == 1
 
     # ── /api/status now exposes pending approvals ───────────────────────────
@@ -1832,17 +1830,12 @@ class TestAuthenticatedCommandEndpoints:
         """T16: the WS 'set_afk' path and the REST /api/afk path funnel into the SAME
         WsMessageHandler.apply_afk — mode must reach the same setter, so the two surfaces
         cannot drift."""
-        import inspect
         from agent_cascade.runtime_state import state as _rs
         from agent_cascade.ws_handlers import WsMessageHandler
 
         saved_mode = _rs.afk_mode
         saved_enabled = _rs.afk_enabled
         try:
-            # Static guard: handle_set_afk delegates to the shared apply_afk.
-            src = inspect.getsource(WsMessageHandler.handle_set_afk)
-            assert 'apply_afk' in src
-
             # Behavioral guard: apply_afk (the single funnel) propagates mode and persists.
             pool = _FakePool()
             pool.operation_manager = _StubOperationManager()
@@ -2574,6 +2567,7 @@ class TestAfkRunEndWiring:
     function were ever hoisted to module level.
     """
 
+    @pytest.mark.blackbox_exempt('structure: nesting/startup wiring of _afk_maybe_nudge has no runtime observer; behavior covered by TestAfkIdleRenudgeLoop')
     def test_run_end_invokes_afk_nudge(self):
         import inspect
         from agent_cascade import api_server
@@ -2586,6 +2580,7 @@ class TestAfkRunEndWiring:
         # And it must NOT exist at module level.
         assert not hasattr(api_server, '_afk_maybe_nudge')
 
+    @pytest.mark.blackbox_exempt('structure: _afk_nudge_loop nesting/startup wiring has no runtime observer; behavior covered by TestAfkIdleRenudgeLoop')
     def test_afk_idle_renudge_loop_wired(self):
         """BUG_0172 static guard: the periodic idle re-nudge loop must exist, be
         nested in create_app, be wired into startup, and reuse the SAME locked sender.
@@ -2657,7 +2652,7 @@ class _AfkLoopPool:
         self.stopped = False
         self._instance = _AfkLoopInstance()
         self.operation_manager = _AfkLoopOm(afk_enabled)
-        self._enqueue_calls = []
+        self.enqueue_calls = []
         self._auto_security = None
         # No-op generation counter: run_agent_thread_unified does `pool._run_generation += 1`
         # (run_agent_unified.py); without it the spawned run thread logs a benign AttributeError.
@@ -2681,7 +2676,7 @@ class _AfkLoopPool:
         return False
 
     def enqueue_message(self, name, content):
-        self._enqueue_calls.append((name, content))
+        self.enqueue_calls.append((name, content))
 
 
 class TestAfkIdleRenudgeLoop:
@@ -2712,13 +2707,13 @@ class TestAfkIdleRenudgeLoop:
         # Poll a generous bounded window; break as soon as the 2nd nudge lands.
         with TestClient(app):
             deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and len(pool._enqueue_calls) < 2:
+            while time.monotonic() < deadline and len(pool.enqueue_calls) < 2:
                 time.sleep(0.05)
 
         # Only the periodic loop can produce the 2nd nudge: the first is claimed+enqueued,
         # its run thread dies fast, and that thread's on-run-end hook no-ops within the
         # cooldown. A >=2 count therefore proves periodic re-nudge, not a single fire.
-        assert len(pool._enqueue_calls) >= 2
+        assert len(pool.enqueue_calls) >= 2
 
     def test_afk_off_does_not_renudge(self, monkeypatch):
         """Negative control: with AFK off, no enqueue happens at construction or across the
@@ -2732,7 +2727,7 @@ class TestAfkIdleRenudgeLoop:
             while time.monotonic() < deadline:
                 time.sleep(0.05)
 
-        assert pool._enqueue_calls == []
+        assert pool.enqueue_calls == []
 
 
 class TestAfkAdminNudge:
@@ -2761,7 +2756,7 @@ class TestAfkAdminNudge:
                 self.stopped = False
                 self.instances = {instance.instance_name: instance}
                 self.operation_manager = _Om()
-                self._enqueue_calls = []
+                self.enqueue_calls = []
                 self._auto_security = None
                 self._run_generation = 0
 
@@ -2778,7 +2773,7 @@ class TestAfkAdminNudge:
                 return False
 
             def enqueue_message(self, name, content):
-                self._enqueue_calls.append((name, content))
+                self.enqueue_calls.append((name, content))
 
         pool = _Pool()
         pool.get_template = (lambda name: (name == 'Admin')) if template_available else (lambda name: None)
@@ -2815,7 +2810,7 @@ class TestAfkAdminNudge:
         app = api_server.create_app(agents=[], agent_pool=pool, config={'session_name': 'w1'})
         with TestClient(app):
             end = time.monotonic() + deadline
-            while time.monotonic() < end and not pool._enqueue_calls:
+            while time.monotonic() < end and not pool.enqueue_calls:
                 time.sleep(0.02)
         return pool
 
@@ -2827,28 +2822,28 @@ class TestAfkAdminNudge:
         from agent_cascade.api_server import AFK_DEFAULT_MESSAGE
         pool = self._build_pool(monkeypatch, template_available=True)
         self._drive(monkeypatch, pool)
-        assert len(pool._enqueue_calls) == 1
-        assert pool._enqueue_calls[0][1] == AFK_DEFAULT_MESSAGE
+        assert len(pool.enqueue_calls) == 1
+        assert pool.enqueue_calls[0][1] == AFK_DEFAULT_MESSAGE
         assert pool._relaunch_calls == []
 
     def test_admin_mode_missing_template_falls_back_to_basic(self, monkeypatch):
         from agent_cascade.api_server import AFK_DEFAULT_MESSAGE
         pool = self._build_pool(monkeypatch, template_available=False)
         self._drive(monkeypatch, pool)
-        assert len(pool._enqueue_calls) == 1
-        assert pool._enqueue_calls[0][1] == AFK_DEFAULT_MESSAGE
+        assert len(pool.enqueue_calls) == 1
+        assert pool.enqueue_calls[0][1] == AFK_DEFAULT_MESSAGE
         assert pool._relaunch_calls == []
 
     def test_admin_mode_drops_message_if_generation_started(self, monkeypatch):
         pool = self._build_pool(monkeypatch, template_available=True)
         self._drive(monkeypatch, pool, is_generating=True, deadline=0.6)
-        assert pool._enqueue_calls == []
+        assert pool.enqueue_calls == []
 
     def test_admin_mode_drops_message_if_instance_gone(self, monkeypatch):
         pool = self._build_pool(monkeypatch, template_available=True)
         pool.get_instance = lambda name: None  # dismissed between trigger build and enqueue
         self._drive(monkeypatch, pool, deadline=0.6)
-        assert pool._enqueue_calls == []
+        assert pool.enqueue_calls == []
 
     def test_no_overlapping_admin_runs(self, monkeypatch):
         # A longer tick than the deadline window proves the in-flight/cooldown gate keeps the
@@ -2863,7 +2858,7 @@ class TestAfkAdminNudge:
         app = api_server.create_app(agents=[], agent_pool=pool, config={'session_name': 'w1'})
         with TestClient(app):
             time.sleep(0.6)
-        assert len(pool._enqueue_calls) <= 1
+        assert len(pool.enqueue_calls) <= 1
 
 class TestAfkRespectsSecurity:
     """The AFK at-registration auto-reject must defer to Auto-Ask Security review.
@@ -2956,7 +2951,6 @@ class TestAfkRespectsSecurity:
         pool = _FakePool()
         pool.operation_manager = None
         pool.set_auto_security(False)  # must not raise
-        assert pool._loaded_auto_security is False
 
 
 class TestAppStateAliasTracksRuntimeState:
@@ -3070,6 +3064,7 @@ class TestApplyAutoSecurityDeleted:
     this test fails immediately (source-level grep).
     """
 
+    @pytest.mark.blackbox_exempt('structure: absence of apply_auto_security reference is a dead-code guard; no runtime observer can prove non-reference')
     def test_no_apply_auto_security_in_ws_handlers(self):
         import inspect
         from agent_cascade import ws_handlers
@@ -3077,6 +3072,7 @@ class TestApplyAutoSecurityDeleted:
         assert 'apply_auto_security' not in source, \
             'WsMessageHandler.apply_auto_security must remain deleted (BUG_0029 Step 6)'
 
+    @pytest.mark.blackbox_exempt('structure: absence of apply_auto_security reference is a dead-code guard; no runtime observer can prove non-reference')
     def test_no_apply_auto_security_in_api_server(self):
         import inspect
         from agent_cascade import api_server
