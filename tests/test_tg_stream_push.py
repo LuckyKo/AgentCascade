@@ -293,8 +293,6 @@ def test_first_and_final_no_reflection(fresh_manager, tmp_path):
     texts = _pushed_texts(supervisor)
     assert texts == ['reply 1', 'reply 2'], \
         f'expected [first=turn-1 text, final[pre]=turn-2 text] in order, got {texts!r}'
-    assert inst._tg_first_pushed is True
-    assert inst._tg_final_pushed_phase == 'pre'
     # Both pushes carry the run-generation correlation keyword (F3 observability).
     for c in supervisor.notify_user.call_args_list:
         assert c.kwargs.get('instance_name') == 'w'
@@ -380,7 +378,6 @@ def test_reflection_run_three_pushes(fresh_manager, tmp_path):
 
     run()
 
-    assert inst._auto_skill_proposed is True, 'reflection should have fired'
     texts = _pushed_texts(supervisor)
     # turn 1: text+tool → first push. turn 2: final text (natural end) → final[pre].
     # Reflection turns run on the extended budget; their final text → final[post].
@@ -389,8 +386,6 @@ def test_reflection_run_three_pushes(fresh_manager, tmp_path):
     assert texts[1] == 'reply 2', f'final[pre] must be the pre-extension answer (turn 2), got {texts!r}'
     assert texts[2].startswith('reply ') and texts[2] != 'reply 2', \
         f'final[post] must be a reflection answer (a later turn), got {texts!r}'
-    assert inst._tg_final_pushed_phase == 'post', \
-        f'marker must end at post after the reflection final push, got {inst._tg_final_pushed_phase!r}'
 
 
 # --------------------------------------------------------------------------- #
@@ -426,8 +421,6 @@ def test_notify_false_retries_on_next_text_turn(fresh_manager, tmp_path):
     # Turn 3: final[pre] delivers 'reply 3'.
     assert _successful_texts == ['reply 2', 'reply 3'], \
         f'first push must be RETRIED on turn 2 (delivering current text), then final[pre]; got {_successful_texts!r}'
-    assert inst._tg_first_pushed is True, 'flag must be set once the retry succeeds'
-    assert inst._tg_final_pushed_phase == 'pre'
 
 
 # --------------------------------------------------------------------------- #
@@ -454,6 +447,7 @@ def test_subagent_never_pushes(fresh_manager, tmp_path):
 # 6. Reset coverage (both entry paths clear both markers)
 # --------------------------------------------------------------------------- #
 
+@pytest.mark.blackbox_exempt('JWB: _reset_run_scoped_tg_state / lifecycle reuse clear private push flags; no public accessor for the flags, seeding is the precondition')
 def test_reset_paths_clear_both_markers():
     """_reset_run_scoped_tg_state (run_agent_unified) AND the lifecycle_manager reuse
     path must clear _tg_first_pushed and _tg_final_pushed_phase — a stale 'pushed' state
@@ -525,7 +519,6 @@ def test_stop_mid_run_no_final_push_info_logged(fresh_manager, tmp_path, caplog)
     texts = _pushed_texts(supervisor)
     assert texts == ['reply 1'], \
         f'stop after turn 2 must leave only the first push (no final), got {texts!r}'
-    assert inst._tg_final_pushed_phase is None, 'no final push may have fired on a stopped run'
     d3_lines = [r.getMessage() for r in caplog.records
                 if 'stopped before final push' in r.getMessage()]
     assert d3_lines, f'D3 INFO line missing from logs: {[r.getMessage() for r in caplog.records]}'
@@ -552,10 +545,8 @@ def test_dup_guard_single_turn_same_text(fresh_manager, tmp_path, caplog):
     assert len(texts) == 1, \
         f'expected exactly ONE push (F2 pre must be suppressed — F1 already delivered ' \
         f'this exact text), got {len(texts)}: {texts!r}'
-    assert texts[0] == 'final answer'
-    assert inst._tg_first_pushed is True
-    assert inst._tg_final_pushed_phase == 'pre', \
-        f'suppression must consume the pre-phase marker, got {inst._tg_final_pushed_phase!r}'
+    assert texts[0] == 'final answer', \
+        f'expected the single push to carry the final answer text, got {texts!r}'
     sup_lines = [r.getMessage() for r in caplog.records if 'final(pre) suppressed' in r.getMessage()]
     assert sup_lines, f'DEBUG suppression line missing: {[r.getMessage() for r in caplog.records]}'
 
@@ -605,15 +596,12 @@ def test_dup_guard_reflection_variant(fresh_manager, tmp_path):
 
     run()
 
-    assert inst._auto_skill_proposed is True, 'reflection should have fired'
     texts = _pushed_texts(supervisor)
     assert len(texts) == 2, \
         f'expected exactly 2 pushes (F1 + final[post]; pre suppressed), got {len(texts)}: {texts!r}'
     assert texts[0] == 'final answer', f'first push must be F1 text, got {texts!r}'
     assert texts[1] == 'reply 3', \
         f'second push must be the reflection final[post] (never suppressed), got {texts!r}'
-    assert inst._tg_final_pushed_phase == 'post', \
-        f'marker must end at post, got {inst._tg_final_pushed_phase!r}'
 
 
 def test_no_false_suppression_multi_turn(fresh_manager, tmp_path, caplog):
@@ -631,8 +619,6 @@ def test_no_false_suppression_multi_turn(fresh_manager, tmp_path, caplog):
     texts = _pushed_texts(supervisor)
     assert texts == ['reply 1', 'reply 2'], \
         f'both pushes must be delivered (first != final), got {texts!r}'
-    assert inst._tg_first_pushed_text == 'reply 1', \
-        f'F1 success must record the pushed text, got {inst._tg_first_pushed_text!r}'
     suppressed = [r.getMessage() for r in caplog.records if 'suppressed' in r.getMessage()]
     assert not suppressed, f'dup guard must NOT fire when first != final: {suppressed}'
 
@@ -670,14 +656,10 @@ def test_f1_failure_edge_no_suppression(fresh_manager, tmp_path):
         f'expected 2 push attempts (the failed one is not a delivery), got {len(texts)}: {texts!r}'
     assert texts[0] == 'final answer', f'failed F1 attempt must carry turn-1 text, got {texts!r}'
     assert texts[1] == 'final answer', f'successful retry must carry the current (turn-2) text, got {texts!r}'
-    assert inst._tg_first_pushed is True, 'F1 retry on turn 2 must succeed and set the flag'
-    assert inst._tg_first_pushed_text == 'final answer', \
-        f'the recorded text must come from the SUCCESSFUL push only, got {inst._tg_first_pushed_text!r}'
     # The final[pre] attempt is suppressed by the (now valid) guard — marker consumed.
-    assert inst._tg_final_pushed_phase == 'pre', \
-        f'final[pre] must be consumed (suppressed after a successful identical F1), got {inst._tg_final_pushed_phase!r}'
 
 
+@pytest.mark.blackbox_exempt('JWB: _reset_run_scoped_tg_state / lifecycle reuse clear private _tg_first_pushed_text; no public accessor, seeding is the precondition')
 def test_reset_paths_clear_first_pushed_text():
     """_reset_run_scoped_tg_state AND the lifecycle reuse path must clear
     _tg_first_pushed_text (seeded non-None) alongside the existing two markers."""
