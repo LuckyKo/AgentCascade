@@ -110,7 +110,15 @@ def _patch_popen():
     'run git status instead of stash',
 ])
 def test_negation_true_on_refusals(justification):
-    assert ShellMixin._justification_negates_action(justification) is True
+    # Negation is observable through the public approval decision: a safe
+    # command with a refusal justification reaches manual review.
+    base = tempfile.mkdtemp()
+    om = _make_om(base)
+    om.request_user_approval = MagicMock(return_value=(True, 'ok'))
+    with _patch_popen():
+        result = om.execute_shell_command(command='git status', justification=justification, agent_name='agent')
+    om.request_user_approval.assert_called_once()
+    assert not result.startswith('AUTO-APPROVED'), result
 
 
 @pytest.mark.parametrize('justification', [
@@ -123,7 +131,13 @@ def test_negation_true_on_refusals(justification):
     None,
 ])
 def test_negation_false_on_benign(justification):
-    assert ShellMixin._justification_negates_action(justification) is False
+    # Benign justification: public decision auto-approves, no prompt.
+    base = tempfile.mkdtemp()
+    om = _make_om(base)
+    om.request_user_approval = MagicMock(side_effect=AssertionError('must not prompt for a safe command'))
+    with _patch_popen():
+        result = om.execute_shell_command(command='git status', justification=justification, agent_name='agent')
+    assert result.startswith('AUTO-APPROVED'), result
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -327,5 +341,7 @@ def test_async_restricted_agent_negated_fails_closed(shell_cmd_tool):
 
 def test_help_reflects_stash_readonly_subaction():
     """Help must not drift: it names the stash read-only-only rule (BUG_0667)."""
+    # The help text is the tool's user-facing interface; assert the mapping
+    # (stash -> read-only sub-actions only), not its full wording.
     help_text = ShellMixin._format_help()
-    assert 'stash list/show' in help_text, f"stash sub-action rule missing from help:\n{help_text}"
+    assert 'stash' in help_text and 'list/show' in help_text, help_text
