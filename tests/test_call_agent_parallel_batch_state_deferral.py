@@ -110,6 +110,11 @@ def _make_pool(caller, *, allow_parallel=True, real_router=None):
     # BUG_0778: pin the confirmed-rebuild discriminator inputs to real values.
     pool.settings.compression_max_attempts = 100
     pool.settings.compression_force_cooldown = 2.0
+    # BUG_0778 follow-up: self-compression ordering is opt-in; pin OFF so the
+    # legacy-compressor deferral tests stay explicit. Tests for the self-compression
+    # ordering set it True themselves (a MagicMock default is truthy and would silently
+    # flip the branch — see magicmock-pool-setting-truthy-default).
+    pool.settings.self_compression_enabled = False
 
     pool.instances = {caller.instance_name: caller}
     pool.get_instance.side_effect = lambda name: pool.instances.get(name)
@@ -359,8 +364,9 @@ def _drive_with_measurement(engine, pool, caller, usage_pct, threshold=80.0, out
     state on ``caller`` — a MagicMock on ``engine._force_compression`` would
     freeze ``_force_compress_count`` and pass the discriminator vacuously.
     ``outcome`` selects the compress_context result: 'success' (rebuilt),
-    'fast-fail' (success=False, streak++ — the attempt #11 production path),
-    or 'cooldown' (caller pinned inside the cooldown window).
+    'fast-fail' (success=False, streak++), or 'cooldown' (caller pinned inside
+    the cooldown window). ``events`` (optional) records 'restore' and
+    'compress_context' in call order.
     Returns (save, restore, compress_mock).
     """
     import time as _time
@@ -383,12 +389,18 @@ def _drive_with_measurement(engine, pool, caller, usage_pct, threshold=80.0, out
     if outcome == 'fast-fail':
         result = CompressResult(success=False, summary_text=None, marker_message=None,
                                 messages_discarded=0, tail_count=0,
-                                error='fast-fail (attempt #11)', mode='auto')
+                                error='fast-fail', mode='auto')
     else:
         result = CompressResult(success=True, summary_text='summary', marker_message=None,
                                 messages_discarded=10, tail_count=5, error=None,
                                 mode='auto', tokens_before=900, tokens_after=300)
-    compress = MagicMock(return_value=result)
+    if events is not None:
+        def _compress_event(*a, **k):
+            events.append('compress_context')
+            return result
+        compress = MagicMock(side_effect=_compress_event)
+    else:
+        compress = MagicMock(return_value=result)
     engine._telemetry = lambda: None
     pool.halt_instance = MagicMock()
     pool.resume_all_instances = MagicMock()
@@ -445,9 +457,9 @@ def test_last_sync_child_reloads_when_no_compression():
 
 
 def test_last_sync_child_reloads_when_compression_fast_fails():
-    """BUG_0778 (a): usage > threshold but compress_context fast-fails (attempt #11,
-    success=False, streak++). The gate must NOT treat the threshold prediction as a
-    rebuild — the deferred restore fires exactly once and consumes the label."""
+    """BUG_0778 (a): usage > threshold but compress_context fast-fails (success=False,
+    streak++). The gate must NOT treat the threshold prediction as a rebuild — the
+    deferred restore fires exactly once and consumes the label."""
     caller = _SimpleInstance(CALLER_NAME, CALLER_CLASS, slot_release=lambda: None,
                              last_endpoint_config=dict(_ENDPOINT_CFG))
     pool = _make_pool(caller, allow_parallel=False)
@@ -505,8 +517,61 @@ def test_deferred_restore_fires_before_next_llm_call_when_not_rebuilt():
     assert rs.call_count == 1, f"restore must fire in-batch, got {rs.call_count}"
     assert caller._state_label is None, 'label must be consumed BEFORE the next LLM call'
     events.append('next_llm_call')
-    assert events == ['restore', 'next_llm_call'], (
+    # Legacy compressor path (self-compression OFF): compression runs first (its own
+    # agent), then the failed attempt falls through to the post-check deferred restore.
+    assert events == ['compress_context', 'restore', 'next_llm_call'], (
         f"/state/load must precede the next LLM call, got {events}")
+
+
+def test_self_compression_restores_deferred_kv_before_compression():
+    """BUG_0778 incident shape: self-compression ON, sync last child returns above
+    threshold, and compression SUCCEEDS (rebuilds the working set). The same-agent
+    self-compression LLM turn reuses the cached working view on the held endpoint, so
+    the deferred parent KV must be restored BEFORE compress_context runs — otherwise
+    that turn cold-reprocesses the full context (133,597 tokens / 295 s in the incident).
+    Restore runs exactly once (no duplicate after the confirmed rebuild)."""
+    caller = _SimpleInstance(CALLER_NAME, CALLER_CLASS, slot_release=lambda: None,
+                             last_endpoint_config=dict(_ENDPOINT_CFG))
+    pool = _make_pool(caller, allow_parallel=False)
+    pool.settings.self_compression_enabled = True
+    engine = _make_engine(pool, caller)
+
+    events = []
+    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
+                                               threshold=80.0, outcome='success',
+                                               events=events)
+
+    assert compress.called, 'compress_context must have been entered'
+    assert caller._force_compress_count == 1, 'compression rebuild must be confirmed'
+    assert sv.call_count == 1, f"sync last child must save ONCE, got {sv.call_count}"
+    assert rs.call_count == 1, (
+        f"deferred /state/load must fire EXACTLY ONCE before compression, got {rs.call_count}")
+    assert events == ['restore', 'compress_context'], (
+        f"/state/load must precede compress_context for self-compression, got {events}")
+    assert caller._state_label is None, 'pre-compression restore must consume the label'
+
+
+def test_self_compression_restores_deferred_kv_before_fast_fail_compression():
+    """BUG_0778 incident shape on the failure branch: self-compression ON and
+    compress_context fast-fails. The restore already ran before compression and must
+    NOT fire a second time after it (label consumed once)."""
+    caller = _SimpleInstance(CALLER_NAME, CALLER_CLASS, slot_release=lambda: None,
+                             last_endpoint_config=dict(_ENDPOINT_CFG))
+    pool = _make_pool(caller, allow_parallel=False)
+    pool.settings.self_compression_enabled = True
+    engine = _make_engine(pool, caller)
+
+    events = []
+    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
+                                               threshold=80.0, outcome='fast-fail',
+                                               events=events)
+
+    assert compress.called and caller._force_compress_fail_streak == 1
+    assert sv.call_count == 1
+    assert rs.call_count == 1, f"restore must fire exactly once, got {rs.call_count}"
+    assert events == ['restore', 'compress_context'], (
+        f"/state/load must precede compress_context and not repeat, got {events}")
+    assert caller._state_label is None
 
 
 if __name__ == '__main__':

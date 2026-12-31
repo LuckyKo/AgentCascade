@@ -534,10 +534,11 @@ class ToolExecMixin:
         ran_guard = False
         reached_last_guard = False
         # BUG_0575: per-instance control-flow marker armed by the SYNC last child's
-        # _run_child_sync when it defers the parent KV restore to after the post-tool
-        # compression check. Cleared here so a stale value from a prior turn cannot leak
-        # into this batch's deferred-restore decision (the flag is also cleared on
-        # consumption below and on instance termination).
+        # _run_child_sync when it defers the parent KV restore to the engine's
+        # post-batch dispatch (before or after the compression check depending on
+        # self-compression). Cleared here so a stale value from a prior turn cannot
+        # leak into this batch's deferred-restore decision (the flag is also cleared
+        # on consumption below and on instance termination).
         instance._last_ca_sync_deferred_restore = False
 
         # The whole loop is wrapped in try/finally so the deferred restore is guaranteed to run on
@@ -598,31 +599,46 @@ class ToolExecMixin:
             self._handle_orphaned_tool_calls(
                 instance, inst_name, turn_output, executed_tools, response)
 
+        # The SYNC last child's _run_child_sync re-acquired the slot but deferred the
+        # parent KV restore to here (BUG_0575). Read-and-clear the one-shot marker so
+        # it never double-fires; the restore is dispatched either before the proactive
+        # compression check (self-compression ON) or after it (legacy compressor path).
+        deferred_sync_restore_pending = bool(instance._last_ca_sync_deferred_restore)
+        if deferred_sync_restore_pending:
+            instance._last_ca_sync_deferred_restore = False
+            if self._get_pool_setting('self_compression_enabled', _ac_settings.SELF_COMPRESSION_ENABLED):
+                # Self-compression reuses this instance's cached working view on the
+                # same endpoint: the proactive check can immediately issue the
+                # self-compression LLM turn, so the parent KV must be restored BEFORE
+                # the check or that turn cold-reprocesses the full context (BUG_0778
+                # incident: 133,597-token reprocess / 295 s inside compression attempt
+                # #11). The deferred restore is still "pending" here only because the
+                # restore was deferred to this batch's end; it is always valid.
+                # Slot is still held (the sync child's defer short-circuit re-acquired
+                # it and never released), so skip_reacquire=True avoids re-entering
+                # reacquire_for, which would log a misleading sticky-keep WARNING.
+                self.reacquire_after_slot_yield(
+                    instance, inst_name, 'pre-compression deferred call_agent',
+                    tolerate_failure=True, respect_toggle=False, skip_reacquire=True)
+                deferred_sync_restore_pending = False
+
         compression_actually_rebuilt_this_turn = False
         if used_any_tool:
             compression_actually_rebuilt_this_turn = self._proactive_compression_check(
                 instance, messages, llm_messages, response, check_label='post-tool') or False
 
-        # The SYNC last child's _run_child_sync re-acquired the slot
-        # but deferred the parent KV restore to here — AFTER the compression check above
-        # — so we do not reload a KV cache that compression actually rebuilt/discarded.
-        # Run the deferred restore only when the child actually armed the marker (it
-        # must have been a SYNC last child; an ASYNC last child never arms it and
-        # self-heals at the next _setup_turn) and compression did NOT rebuild the
-        # working set this turn. A signalled-but-not-rebuilt compression (cooldown,
-        # overfeeding, fast-fail) leaves the deferred KV valid, so restore it here,
-        # before the next LLM call — _setup_turn runs once per run, not per turn, so
-        # there is no same-run self-heal to rely on. Read-and-clear so the one-shot
-        # signal never double-fires.
-        if instance._last_ca_sync_deferred_restore:
-            instance._last_ca_sync_deferred_restore = False
-            if not compression_actually_rebuilt_this_turn:
-                # Slot is still held (the sync child's defer short-circuit re-acquired
-                # it and never released), so skip_reacquire=True avoids re-entering
-                # reacquire_for, which would log a misleading sticky-keep WARNING.
-                self.reacquire_after_slot_yield(
-                    instance, inst_name, 'post-compression deferred call_agent',
-                    tolerate_failure=True, respect_toggle=False, skip_reacquire=True)
+        # Legacy compressor path (self-compression OFF): compression spawns a separate
+        # agent and would discard the parent KV, so restore only when compression did
+        # NOT rebuild the working set this turn. A signalled-but-not-rebuilt compression
+        # (cooldown, overfeeding, fast-fail) leaves the deferred KV valid, so restore it
+        # here, before the next LLM call — _setup_turn runs once per run, not per turn,
+        # so there is no same-run self-heal to rely on. The child must actually have
+        # armed the marker (a SYNC last child; an ASYNC last child never arms it and
+        # self-heals at the next _setup_turn).
+        if deferred_sync_restore_pending and not compression_actually_rebuilt_this_turn:
+            self.reacquire_after_slot_yield(
+                instance, inst_name, 'post-compression deferred call_agent',
+                tolerate_failure=True, respect_toggle=False, skip_reacquire=True)
 
         return used_any_tool
 

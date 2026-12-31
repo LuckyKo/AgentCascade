@@ -1146,14 +1146,16 @@ class ToolDispatcher:
             # but DEFERS the KV restore via defer_kv_restore=True, leaving _state_label
             # pending so the LAST child's restore consumes it. BUG_0575: even the last child
             # now DEFERS — it re-acquires the slot but hands the actual KV restore to the
-            # engine's post-tool compression check (engine/tool_execution.py), which runs it
-            # only when compression will NOT rebuild the working set (otherwise the just-
-            # restored KV would be discarded). It arms caller_slot_holder
-            # ._last_ca_sync_deferred_restore so exactly one deferred restore is dispatched.
-            # A mid-batch early exit still self-heals at the next _setup_turn; an ASYNC last
-            # child never runs this branch, so it leaves the label pending for self-heal as
-            # before. is_last_ca is decided by BATCH POSITION (computed once by the dispatch
-            # loop), NOT by which child actually ran.
+            # engine's post-batch dispatch (engine/tool_execution.py): with self-compression
+            # ON it restores BEFORE the post-tool compression check (the same-agent
+            # compression turn needs the restored prefix); with self-compression OFF it
+            # restores after the check only when compression did NOT actually rebuild the
+            # working set (a confirmed rebuild discards the just-restored KV). It arms
+            # caller_slot_holder._last_ca_sync_deferred_restore so exactly one deferred
+            # restore is dispatched. A mid-batch early exit still self-heals at the next
+            # _setup_turn; an ASYNC last child never runs this branch, so it leaves the label
+            # pending for self-heal as before. is_last_ca is decided by BATCH POSITION
+            # (computed once by the dispatch loop), NOT by which child actually ran.
             if _yielded:
                 logger.debug(f"[SLOT_SYNC_REACQUIRE] Attempting to re-acquire slot for '{caller_name}' after sync child")
                 if is_last_ca:
@@ -1166,7 +1168,8 @@ class ToolDispatcher:
                         caller_slot_holder, caller_name, 'sync child', tolerate_failure=False, respect_toggle=False,
                         defer_kv_restore=True)
                     # BUG_0575: tell the engine this SYNC last child deferred its KV restore
-                    # to after the post-tool compression check. Read-and-cleared there.
+                    # to the post-batch dispatch (pre- or post-compression check depending on
+                    # self-compression). Read-and-cleared there.
                     caller_slot_holder._last_ca_sync_deferred_restore = True
                     crash_forensics.mark('SLOT_REACQUIRE_RESTORE_COMPLETE', caller=caller_name)
                 else:
