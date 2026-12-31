@@ -460,7 +460,7 @@ Tools fall into two classes:
 **`tool_search`:**
 - *Search mode* (`query` non-empty): BM25-ranks deferred tools and unlocks top matches into the instance's append-only discovered set (persisted via a trailing JSON envelope re-derived on reload).
 - *Catalog mode* (`query` empty): read-only listing of enabled deferred tools grouped by server (plus `core`).
-- *Optional post-compression unload:* Opt-in flag drops unused deferred MCP tools after every successful L1 compression (keep = tools used in the current and previous L1 windows, plus tools named in the summary) and logs an announcement marker.
+- *Optional post-compression unload:* Opt-in flag marks still-loaded deferred MCP tools on every successful L1 compression, unmarks on use, and drops only tools still marked at the next compression (tools named in the summary are exempt while named), logging an announcement marker.
 
 **KV-cache trade-off:** Because `functions=` sits inside the prefix-based KV cache, each unlock causes a one-time full prefill on the next call. Deferral saves tokens on every call, so prefer unlocking needed tools together rather than one at a time.
 

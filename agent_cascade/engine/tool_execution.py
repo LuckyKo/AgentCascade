@@ -785,16 +785,16 @@ class ToolExecMixin:
             if _tool_success and isinstance(tool_result, str):
                 _tool_success, _tool_error = self._detect_tool_result_failure(tool_result)
 
-            # Track MCP tool usage for post-compression unload (see
-            # settings.UNLOAD_UNUSED_TOOLS_POST_COMPRESSION). A call counts as use
-            # whenever dispatch returned a result, even an error-first-line one;
+            # Unmark an MCP tool for post-compression unload (see
+            # settings.UNLOAD_UNUSED_TOOLS_POST_COMPRESSION). A call unmarks whenever
+            # dispatch returned a result, even an error-first-line one;
             # dispatcher-exception / validation / termination paths set no flag and
-            # record nothing. Tracking is NOT gated by the knob — it is a GIL-atomic
-            # set.add bounded by the deferred-set size, and the hook (compression
+            # unmark nothing. Unmarking is NOT gated by the knob — it is a GIL-atomic
+            # set.discard bounded by the deferred-set size, and the hook (compression
             # handler) decides what to do with it. Only MCP (deferred) tools are
-            # tracked; core tools are never in the unload universe.
+            # unmarked; core tools are never in the unload universe.
             if _dispatched and MCPManager.is_mcp_tool(tool_name):
-                instance._mcp_tools_used.add(tool_name)
+                instance._mcp_tools_marked_for_unload.discard(tool_name)
         finally:
             # Telemetry: record tool call end (non-blocking, always called)
             if tel is not None:

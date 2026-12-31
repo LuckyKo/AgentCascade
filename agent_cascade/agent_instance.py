@@ -392,23 +392,15 @@ class AgentInstance:
     # Deferred-tail >50% warning already emitted for this instance (re-arms when the
     # tail drops back at/below the fraction). Declared: slots=True.
     _deferred_tail_warned: bool = False
-    # MCP tool names INVOKED since the last L1 unload. Written by the tool-dispatch
-    # path (engine/tool_execution.py) on each MCP call that returns a result; the
-    # post-L1 unload hook uses it as the keep-set and rotates it into
-    # _mcp_tools_used_prev (the L1 summarize is the window boundary). Declared
-    # field — slots=True — written directly by tool_execution. Empty by
-    # construction after a session reload ("nothing invoked since the last L1
-    # unload/reload"), which is correct.
-    _mcp_tools_used: Set[str] = field(
+    # MCP tool names marked for unload by the post-L1 unload hook. The hook marks
+    # every still-loaded MCP tool on a compression and unloads only tools still
+    # marked at the next compression; the tool-dispatch path (engine/tool_execution.py)
+    # discards the mark on each MCP call that returns a result. Declared field —
+    # slots=True — written directly by both seams. Empty by construction after a
+    # session reload, so a restored instance gets a first-compression grace.
+    _mcp_tools_marked_for_unload: Set[str] = field(
         default_factory=set
-    )  # MCP tool names invoked since the last L1 unload (unload keep-set source)
-    # Previous L1 window's invoked MCP names, retained for one extra compression so a
-    # tool used in the cycle before the last is not dropped on the next unload. The
-    # unload hook rotates the current window here and ages this window out exactly once.
-    # Empty by construction after a session reload, like _mcp_tools_used.
-    _mcp_tools_used_prev: Set[str] = field(
-        default_factory=set
-    )  # MCP tool names invoked in the previous L1 window (unload keep-set source)
+    )  # MCP tool names marked for unload at the next L1 unload
     # Monotonic per-instance counter of post-compression MCP unload events. Embedded as a #<n>
     # discriminator in each unload marker so re-unloads of an identical tool set produce distinct
     # log lines (the notification dedup is exact-text, and an identical re-unload would otherwise be
@@ -1362,9 +1354,9 @@ class PoolSettings:
     allow_parallel_agents: bool = True
 
     # MCP tool-unload toggle (web UI "Unload Unused MCP After Compression"). When True, on every L1
-    # summarize the compression module unloads MCP tools used in neither the current nor the
-    # previous L1 window (two-window retention, union tools named in the summary;
-    # compression/core.py: _maybe_unload_unused_mcp_tools). Default is
+    # summarize the compression module marks still-loaded MCP tools for unload and unloads only
+    # those still marked at the next summarize (a dispatch unmarks; tools named in the summary
+    # are exempt while named; compression/core.py: _maybe_unload_unused_mcp_tools). Default is
     # seeded from the AGENT_CASCADE_UNLOAD_UNUSED_TOOLS_POST_COMPRESSION env var (False when
     # unset), so documented env opt-in still works in pool-backed runs; a UI change overrides it
     # live and persists. The consumer reads pool.settings live so this applies without a restart.
