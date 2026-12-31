@@ -217,7 +217,7 @@ def _seam_patches(order, *, save=True, unload=True, restore=True, popen=True,
     if save:
         stack.enter_context(patch(
             'agent_cascade.state_ops.save_instance_state',
-            side_effect=save_factory or (lambda i: (order.append('save'), True)[1])))
+            side_effect=save_factory or (lambda i, **kw: (order.append('save'), True)[1])))
     if unload:
         stack.enter_context(patch(
             'agent_cascade.state_ops.unload_all_models',
@@ -839,7 +839,7 @@ class TestSaveFailureGate:
         tool = _make_tool(pool)
         _wire_approval(om, order, approved=True)
 
-        def _save_fails(i):
+        def _save_fails(i, **kw):
             order.append('save')
             return False  # save timed out / returned non-200
 

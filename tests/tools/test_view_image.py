@@ -21,9 +21,13 @@ file groups the captioning behavior with the other tool-level tests under tests/
 mirroring tests/tools/test_image_gen.py. It reuses the same fixture pattern (patched
 _resolve_path + real PIL image) so it stays hermetic.
 
-All external I/O is mocked (save_image_to_media / base64 encoding). No network calls.
+Only the HTTP transport (requests.get) and, for the base64-fallback branch, the
+media-storage write are stubbed at the boundary. Image decode, cropping and base64
+encoding run for real; results are asserted from the returned ContentItems and the
+files they point at. No network calls.
 """
 
+import base64
 import io
 import json
 from pathlib import Path
@@ -163,10 +167,10 @@ class TestViewImageBase64FallbackUncaptioned:
         # and importing it here would break isinstance() matching in file_ops.py:724.
         from agent_cascade.tools.custom.file_ops import MediaStorageError
 
+        # Only the media-storage write is stubbed (file-IO boundary); the real
+        # base64 encoder runs on the cropped temp file.
         with patch('agent_cascade.tools.custom.file_ops.save_image_to_media',
-                    side_effect=MediaStorageError('disk full')), \
-              patch('agent_cascade.tools.custom.file_ops.encode_image_as_base64',
-                    return_value='data:image/png;base64,AAAA') as mock_b64:
+                    side_effect=MediaStorageError('disk full')):
             result = view_image_tool.call(json.dumps({
                 'path': test_image_200x150,
                 'crop_region': '0,0,100,75',
@@ -174,14 +178,18 @@ class TestViewImageBase64FallbackUncaptioned:
 
         assert isinstance(result, list)
         assert len(result) == 2
-        # The fallback actually ran (save was attempted and raised).
-        assert result[0].image == 'data:image/png;base64,AAAA'
-        assert mock_b64.called
+        # The fallback actually ran: a real, decodable data URL for the crop,
+        # not a placeholder payload.
+        assert result[0].image.startswith('data:image/')
+        payload = result[0].image.split(',', 1)[1]
+        with Image.open(io.BytesIO(base64.b64decode(payload))) as decoded:
+            assert decoded.size == (100, 75)
         # Image item left uncaptioned on the fallback branch as well (post-revert behavior).
         assert result[0].caption is None
         # Descriptive line carried by the separate text item.
         assert isinstance(result[1], ContentItem)
         assert 'Viewing image' in result[1].text
+        assert 'Media storage failed; served inline (base64)' in result[1].text
 
     def test_base64_fallback_guard_fires_for_genuine_caption(self, view_image_tool, test_image_200x150):
         """The base64 fallback result must ALSO be reported as uncaptioned by the guard so a
@@ -196,14 +204,13 @@ class TestViewImageBase64FallbackUncaptioned:
         from agent_cascade.tools.custom.file_ops import MediaStorageError
 
         with patch('agent_cascade.tools.custom.file_ops.save_image_to_media',
-                    side_effect=MediaStorageError('disk full')), \
-              patch('agent_cascade.tools.custom.file_ops.encode_image_as_base64',
-                    return_value='data:image/png;base64,AAAA'):
+                    side_effect=MediaStorageError('disk full')):
             result = view_image_tool.call(json.dumps({
                 'path': test_image_200x150,
                 'crop_region': '0,0,100,75',
             }))
 
+        assert result[0].image.startswith('data:image/')
         assert _guard_flags(result) is True
 
 
@@ -214,23 +221,32 @@ class TestViewImageBase64FallbackUncaptioned:
 
 class TestViewImageCropRegionUncaptioned:
 
-    def test_crop_region_result_still_uncaptioned(self, view_image_tool, test_image_200x150, tmp_path):
+    def test_crop_region_result_still_uncaptioned(self, view_image_tool, test_image_200x150):
         """A cropped view carries the crop region in its descriptive text item AND is left
         uncaptioned (caption=None) so the guard still fires a genuine vision caption."""
-        with patch('agent_cascade.tools.custom.file_ops.save_image_to_media') as mock_save:
-            mock_save.return_value = str(tmp_path / 'crop_result.png')
-            result = view_image_tool.call(json.dumps({
-                'path': test_image_200x150,
-                'crop_region': '10,20,100,80',
-            }))
+        result = view_image_tool.call(json.dumps({
+            'path': test_image_200x150,
+            'crop_region': '10,20,100,80',
+        }))
 
         assert isinstance(result, list) and len(result) == 2
         # Image item left uncaptioned (post-revert behavior).
         assert result[0].caption is None
+        # The real media save persisted the crop itself: a 100x80 PNG under
+        # the public images dir.
+        from agent_cascade.utils.media_utils import get_images_dir
+        media_path = result[0].image
+        try:
+            assert media_path.startswith(get_images_dir().replace('\\', '/'))
+            assert Path(media_path).is_file()
+            with Image.open(media_path) as saved:
+                assert saved.size == (100, 80)
+        finally:
+            Path(media_path).unlink(missing_ok=True)
         # Descriptive text item carries the size AND the crop region.
-        text = result[1].text
-        assert '200x150' in text
-        assert 'cropped region x=10,y=20,w=100,h=80' in text
+        desc = result[1].text
+        assert '200x150' in desc
+        assert 'cropped region x=10,y=20,w=100,h=80' in desc
         # Guard still fires for genuine captioning.
         assert _guard_flags(result) is True
 
@@ -290,15 +306,17 @@ class TestViewImageUrl:
                     flag[0] = True
                     return b''  # opaque; never a valid image
 
+                @property
+                def body_read(self):
+                    return flag[0]
+
                 def raise_for_status(self):
                     return None
 
                 def close(self):
                     return None
 
-            resp = _RecordingResponse()
-            resp._body_read_flag = flag
-            return resp
+            return _RecordingResponse()
 
         resp = MagicMock()
         resp.status_code = status_code
@@ -311,7 +329,7 @@ class TestViewImageUrl:
     def test_url_downloaded_to_media_and_captioned(self, view_image_tool):
         """URL → media download: mocked fetch returns known PNG bytes; the result is an image
         ContentItem under the real media images dir, and the caption includes dimensions."""
-        from agent_cascade.utils.media_utils import _get_media_root
+        from agent_cascade.utils.media_utils import get_images_dir
 
         with patch('agent_cascade.tools.custom.file_ops.requests.get',
                    return_value=self._fake_response(self._png_bytes(200, 150))) as mock_get:
@@ -320,9 +338,13 @@ class TestViewImageUrl:
         assert mock_get.called
         assert isinstance(result, list) and len(result) == 2
         media_path = result[0].image
-        # Media path lives under the instance-aware media/images/ dir.
-        images_dir_str = str(_get_media_root() / 'images').replace('\\', '/')
+        # Media path lives under the public media/images/ dir and is a real file.
+        images_dir_str = get_images_dir().replace('\\', '/')
         assert media_path.startswith(images_dir_str), f"{media_path} not under {images_dir_str}"
+        try:
+            assert Path(media_path).is_file()
+        finally:
+            Path(media_path).unlink(missing_ok=True)
         # Caption (text item) carries dimensions.
         assert isinstance(result[1], ContentItem)
         assert 'Viewing image' in result[1].text
@@ -384,7 +406,7 @@ class TestViewImageUrl:
         # Body was never read — only the Content-Length header was inspected before
         # rejecting. If the guard regressed and the code fell through to `response.content`,
         # this property would have been accessed and the flag would be True → test fails.
-        assert resp._body_read_flag[0] is False, ('Content-Length guard should reject BEFORE reading the body; '
+        assert resp.body_read is False, ('Content-Length guard should reject BEFORE reading the body; '
                                                   'resp.content was accessed')
         mock_get.assert_called_once()
 
@@ -393,7 +415,7 @@ class TestViewImageUrl:
         successfully and is saved to media. The pre-download guard is skipped (no header), so
         this exercises the post-download backstop path: the actual byte count is checked and,
         being under the cap, processing proceeds normally."""
-        from agent_cascade.utils.media_utils import _get_media_root
+        from agent_cascade.utils.media_utils import get_images_dir
 
         # content_length=None → headers={} → no Content-Length key.
         with patch('agent_cascade.tools.custom.file_ops.requests.get',
@@ -403,7 +425,7 @@ class TestViewImageUrl:
         assert mock_get.called
         assert isinstance(result, list) and len(result) == 2
         media_path = result[0].image
-        images_dir_str = str(_get_media_root() / 'images').replace('\\', '/')
+        images_dir_str = get_images_dir().replace('\\', '/')
         assert media_path.startswith(images_dir_str), f"{media_path} not under {images_dir_str}"
         assert isinstance(result[1], ContentItem)
         assert '200x150' in result[1].text
@@ -414,7 +436,7 @@ class TestViewImageUrl:
 
     def test_url_crop_region_saved_to_media(self, view_image_tool):
         """crop_region on a downloaded URL image works and the result is saved to media."""
-        from agent_cascade.utils.media_utils import _get_media_root
+        from agent_cascade.utils.media_utils import get_images_dir
 
         with patch('agent_cascade.tools.custom.file_ops.requests.get',
                    return_value=self._fake_response(self._png_bytes(200, 150))):
@@ -426,11 +448,11 @@ class TestViewImageUrl:
 
         assert isinstance(result, list) and len(result) == 2
         media_path = result[0].image
-        images_dir_str = str(_get_media_root() / 'images').replace('\\', '/')
+        images_dir_str = get_images_dir().replace('\\', '/')
         assert media_path.startswith(images_dir_str), f"{media_path} not under {images_dir_str}"
-        text = result[1].text
-        assert '200x150' in text
-        assert 'cropped region x=10,y=20,w=100,h=80' in text
+        desc = result[1].text
+        assert '200x150' in desc
+        assert 'cropped region x=10,y=20,w=100,h=80' in desc
         try:
             assert Path(media_path).exists()
         finally:

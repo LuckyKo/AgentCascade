@@ -185,41 +185,50 @@ class TestProtectedClosureSkipsTreeFlag:
             f'survivor sweep should still reap the orphan {LEGIT}, got {killed}'
 
 
-class TestPpidClosureHelper:
-    def test_detects_direct_and_nested_targets(self):
-        ppid_map = {ROOT: 4, ME: ROOT, 77: ME, LEGIT: ROOT}
-        assert AsyncShellTracker._ppid_closure_contains_any(ppid_map, ROOT, {ME}) is True
-        assert AsyncShellTracker._ppid_closure_contains_any(ppid_map, ROOT, {77}) is True
-        assert AsyncShellTracker._ppid_closure_contains_any(ppid_map, ROOT, {LEGIT}) is True
-        assert AsyncShellTracker._ppid_closure_contains_any(ppid_map, ROOT, {9999}) is False
-        assert AsyncShellTracker._ppid_closure_contains_any({}, ROOT, {ME}) is False
+class TestPpidClosureViaAsyncKill:
+    """Closure detection observable at the subprocess boundary: a protected
+    PID (direct, nested, or behind a cycle) in the root's closure disables
+    the ``/T`` first pass; a clean closure keeps it."""
 
-    def test_cycle_safe(self):
-        ppid_map = {ROOT: 4, ME: ROOT, 4: ME}
-        assert AsyncShellTracker._ppid_closure_contains_any(ppid_map, ROOT, {ME}) is True
-        assert AsyncShellTracker._ppid_closure_contains_any(ppid_map, ROOT, {9999}) is False
+    def test_protected_direct_and_nested_disable_tree_flag(self, monkeypatch):
+        # ME is a direct child and 77 sits under ME; both are in the protected
+        # subtree, so only the genuine orphan and the root are killed, leaf first.
+        calls = _drive(monkeypatch, {ROOT: 4, ME: ROOT, 77: ME, LEGIT: ROOT})
+        assert not [c for c in calls if '/T' in c], f'protected closure must not use /T, got {calls}'
+        assert _killed_pids(calls) == {ROOT, LEGIT}, f'got {calls}'
+
+    def test_clean_closure_keeps_tree_flag(self, monkeypatch):
+        calls = _drive(monkeypatch, {ROOT: 4, 4: 0, LEGIT: ROOT})
+        assert [['taskkill', '/F', '/T', '/PID', str(ROOT)]] == [c for c in calls if '/T' in c], \
+            f'clean closure should use taskkill /T on root, got {calls}'
+
+    def test_cycle_in_parent_chain_disables_tree_flag(self, monkeypatch):
+        # Parent chain cycles ROOT -> 4 -> ME -> ROOT; detection must terminate
+        # and still see ME inside the closure.
+        calls = _drive(monkeypatch, {ROOT: 4, ME: ROOT, 4: ME})
+        assert not [c for c in calls if '/T' in c], f'cyclic protected closure must not use /T, got {calls}'
+        assert _killed_pids(calls) == {ROOT}, f'only the root is killable, got {calls}'
 
 
-class TestTreeFlagSafe:
-    """Discriminator: the shared gate must be True only on a proven-clean
-    closure, False (fail-safe) on protected hits and unanswerable maps."""
-
-    @staticmethod
-    def _drive(monkeypatch, ppid_map):
-        monkeypatch.setattr(AsyncShellTracker, '_get_windows_ppid_map',
-                            staticmethod(lambda: ppid_map))
-        return AsyncShellTracker._tree_flag_safe(ROOT)
-
-    def test_clean_closure_is_safe(self, monkeypatch):
-        assert self._drive(monkeypatch, {ROOT: 4, 4: 0, LEGIT: ROOT}) is True
+class TestTreeFlagSafeViaAsyncKill:
+    """Discriminator at the kill boundary: ``/T`` only on a proven-clean
+    closure, fail-safe individual kills on protected hits and
+    unanswerable/rootless maps."""
 
     def test_protected_pid_in_closure_is_unsafe(self, monkeypatch):
-        assert self._drive(monkeypatch, {ROOT: 4, ME: ROOT, LEGIT: ROOT}) is False
-        assert self._drive(monkeypatch, {ROOT: 4, LEGIT: ROOT, ME: LEGIT}) is False
+        for ppid_map in ({ROOT: 4, ME: ROOT, LEGIT: ROOT},
+                         {ROOT: 4, LEGIT: ROOT, ME: LEGIT}):
+            calls = _drive(monkeypatch, ppid_map)
+            assert not [c for c in calls if '/T' in c], f'protected hit must disable /T, got {calls}'
+            assert ME not in _killed_pids(calls), f'protected PID must never be killed, got {calls}'
 
     def test_unanswerable_or_rootless_map_is_unsafe(self, monkeypatch):
-        assert self._drive(monkeypatch, {}) is False
-        assert self._drive(monkeypatch, {LEGIT: ROOT}) is False
+        calls = _drive(monkeypatch, {}, use_empty_map=True)
+        assert not [c for c in calls if '/T' in c], f'empty map must not use /T, got {calls}'
+        assert ['taskkill', '/F', '/PID', str(ROOT)] in calls, f'root still killed individually, got {calls}'
+        calls = _drive(monkeypatch, {LEGIT: ROOT})
+        assert not [c for c in calls if '/T' in c], f'rootless map must not use /T, got {calls}'
+        assert ['taskkill', '/F', '/PID', str(ROOT)] in calls, f'root still killed individually, got {calls}'
 
 
 if __name__ == '__main__':

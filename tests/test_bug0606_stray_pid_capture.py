@@ -8,14 +8,15 @@ time, reaps any stored PID that is STILL ALIVE with a MATCHING creation time. Th
 time is the recycling-safety gate: a PID reused by an unrelated process has a different
 start time and is never killed.
 
-These tests exercise the kill-time reap deterministically by mocking the Windows capture
-helpers and the taskkill subprocess call, and monkeypatch ``ON_WINDOWS`` so they run on any
-CI platform (the production code paths are Windows-only).
+These tests drive the public ``kill_task`` entry point with only the true external seams
+faked: ``subprocess.run`` (PowerShell CIM queries + ``taskkill``), ``ON_WINDOWS``, and
+``time.sleep``. Stray kills and survivors are observed through the ``taskkill`` commands
+issued and the public ``AsyncShellTask`` fields (``tracked_pids`` / ``surviving_strays``)
+and the ``kill_task`` result text, never through private helpers.
 """
 
 import os
 import sys
-import threading
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -27,30 +28,28 @@ from agent_cascade.async_shell_pkg import tracker as tracker_mod  # noqa: E402
 
 
 def _setup_task(tracker, task):
-    """Register a task under ``test_agent`` so ``_get_task`` finds it."""
+    """Register a task under ``test_agent`` so the public ``kill_task`` finds it."""
     with tracker._lock:
         tracker._tasks.setdefault('test_agent', {})[task.tool_id] = task
 
 
-def _fake_ctimes(responses):
-    """Return a stand-in for ``_get_windows_pid_ctimes`` that pops from ``responses``.
-
-    Each call returns the next canned dict (``{pid: (creation_time, name)}``); once
-    exhausted it returns ``{}`` (all PIDs dead). Lets a test drive both the first liveness
-    snapshot and the post-kill re-check with distinct canned state.
-    """
-    queue = list(responses)
-
-    def _fn(pids):
-        return queue.pop(0) if queue else {}
-    return _fn
+def _ctimes_csv(responses):
+    """Render a ``{pid: (creation_time, name)}`` snapshot as a CIM CSV dump."""
+    lines = ['"ProcessId","CreationDate","Name"']
+    for pid, (ctime, name) in responses.items():
+        lines.append(f'"{pid}","{ctime}","{name}"')
+    return '\n'.join(lines) + '\n'
 
 
 def _running_proc(pid=1000):
-    """A proc mock that reads as still running (so _kill_process_tree doesn't early-return)."""
+    """A proc mock that reads as running until ``kill_task`` confirms it dead.
+
+    Poll sequence: alive for the ``kill_task`` check and the tree-kill liveness gate,
+    then dead for the post-kill confirmation loop.
+    """
     proc = MagicMock()
     proc.pid = pid
-    proc.poll.return_value = None
+    proc.poll.side_effect = [None, None, -1, -1, -1, -1]
     return proc
 
 
@@ -58,42 +57,53 @@ class TestStrayReapGate:
     """The ctime-gated kill decision — the recycling-safety core of BUG_0606."""
 
     def _run(self, tracker, task, proc, ctimes_responses):
-        """Run _kill_process_tree with the Windows capture + taskkill layer mocked.
+        """Run the public ``kill_task`` with the CIM/taskkill subprocess seam faked.
 
-        Returns the list of non-/T taskkill commands actually issued (the kill-by-PID calls,
-        which excludes the root ``taskkill /F /T``).
+        Returns ``(killed_pids, result)``: the PIDs killed by non-``/T`` ``taskkill``
+        commands (kill-by-PID calls, excluding the root ``taskkill /F /T``) and the
+        ``kill_task`` result text. The first liveness snapshot and the post-kill
+        re-check pop distinct canned ``CreationDate`` snapshots from ``ctimes_responses``.
         """
+        task.process = proc
+        task.pid = proc.pid
+        _setup_task(tracker, task)
         taskkill_calls = []
+        queue = list(ctimes_responses)
 
         def mock_run(cmd, **kwargs):
-            s = str(cmd)
-            # Record only the kill-by-PID calls (taskkill without /T). The query layer
-            # (CIM/PowerShell PID/PPID lookups) also lands here and must not pollute.
-            if 'taskkill' in s and '/T' not in s:
-                taskkill_calls.append(cmd)
+            text = ' '.join(str(c) for c in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+            if 'taskkill' in text:
+                if '/T' not in text:
+                    taskkill_calls.append(cmd)
+                return MagicMock(returncode=0, stdout='', stderr='')
+            if 'powershell' in text:
+                if 'ExpandProperty ProcessId' in text:
+                    return MagicMock(returncode=0, stdout='', stderr='')  # alive check: none
+                if 'CreationDate' in text and 'ParentProcessId' not in text:
+                    return MagicMock(returncode=0,
+                                     stdout=_ctimes_csv(queue.pop(0) if queue else {}),
+                                     stderr='')
+                # PPID-map / descendant closure: root 1000 under parent 4, no descendants.
+                return MagicMock(returncode=0,
+                                 stdout='"ProcessId","ParentProcessId"\n"1000","4"\n"4","0"\n',
+                                 stderr='')
             return MagicMock(returncode=0, stdout='', stderr='')
 
         with patch.object(tracker_mod, 'ON_WINDOWS', True), \
-             patch.object(tracker, '_get_windows_descendant_pids', return_value=[]), \
-             patch.object(tracker, '_get_windows_ppid_map', return_value={proc.pid: 4, 4: 0}), \
-             patch.object(tracker, '_check_windows_pids_alive', return_value=[]), \
-             patch.object(tracker, '_get_windows_pid_ctimes', side_effect=_fake_ctimes(ctimes_responses)), \
              patch('subprocess.run', side_effect=mock_run), \
              patch.object(tracker_mod.time, 'sleep', return_value=None):
-            tracker._kill_process_tree(proc, 'test_agent', task.tool_id)
+            result = tracker.kill_task('test_agent', task.tool_id)
 
-        # PID is the LAST element of each ['taskkill', '/F', '/PID', '<pid>'] command.
-        return {c[-1] for c in taskkill_calls}
+        return {c[-1] for c in taskkill_calls}, result
 
     def test_alive_matching_ctime_is_killed(self):
         """(a) A stored PID still alive with the SAME creation time is a confirmed stray → killed."""
         tracker = AsyncShellTracker(pool=None)
         task = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x')
         task.tracked_pids = {2000: ('CT-A', 'worker.exe')}
-        _setup_task(tracker, task)
 
-        killed = self._run(tracker, task, _running_proc(),
-                           [{2000: ('CT-A', 'worker.exe')}, {}])  # alive+match → killed; re-check → gone
+        killed, _result = self._run(tracker, task, _running_proc(),
+                                    [{2000: ('CT-A', 'worker.exe')}, {}])
 
         assert killed == {'2000'}, f"Expected stray PID 2000 killed by PID, got {killed}"
         assert task.surviving_strays == [], 'No survivors expected after a successful reap'
@@ -103,12 +113,11 @@ class TestStrayReapGate:
         tracker = AsyncShellTracker(pool=None)
         task = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x')
         task.tracked_pids = {3000: ('CT-OLD', 'worker.exe')}
-        _setup_task(tracker, task)
 
         # Same PID number, different start time → the original process exited and the PID
         # was reused by an unrelated process. Killing 3000 would be a false-kill.
-        killed = self._run(tracker, task, _running_proc(),
-                           [{3000: ('CT-NEW', 'unrelated.exe')}])
+        killed, _result = self._run(tracker, task, _running_proc(),
+                                    [{3000: ('CT-NEW', 'unrelated.exe')}])
 
         assert killed == set(), f"Recycled PID must NOT be killed, but taskkill issued: {killed}"
 
@@ -121,10 +130,9 @@ class TestStrayReapGate:
         tracker = AsyncShellTracker(pool=None)
         task = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x')
         task.tracked_pids = {7000: ('', 'worker.exe')}  # empty stored ctime
-        _setup_task(tracker, task)
 
-        killed = self._run(tracker, task, _running_proc(),
-                           [{7000: ('', 'worker.exe')}])  # alive, but both ctimes empty
+        killed, _result = self._run(tracker, task, _running_proc(),
+                                    [{7000: ('', 'worker.exe')}])
 
         assert killed == set(), f"Ungatable (empty ctime) PID must NOT be killed, got {killed}"
 
@@ -133,10 +141,8 @@ class TestStrayReapGate:
         tracker = AsyncShellTracker(pool=None)
         task = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x')
         task.tracked_pids = {4000: ('CT-A', 'worker.exe')}
-        _setup_task(tracker, task)
 
-        killed = self._run(tracker, task, _running_proc(),
-                           [{}])  # not present → gone
+        killed, _result = self._run(tracker, task, _running_proc(), [{}])
 
         assert killed == set(), f"Gone PID must be skipped, but taskkill issued: {killed}"
         assert task.surviving_strays == []
@@ -146,74 +152,101 @@ class TestStrayReapGate:
         tracker = AsyncShellTracker(pool=None)
         task = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x')
         task.tracked_pids = {5000: ('CT-A', 'wbmch.exe')}
-        _setup_task(tracker, task)
 
         # Alive+match → killed; re-check STILL alive with same ctime → survivor.
-        killed = self._run(tracker, task, _running_proc(),
-                           [{5000: ('CT-A', 'wbmch.exe')},
-                            {5000: ('CT-A', 'wbmch.exe')}])
+        killed, result = self._run(tracker, task, _running_proc(),
+                                   [{5000: ('CT-A', 'wbmch.exe')},
+                                    {5000: ('CT-A', 'wbmch.exe')}])
 
         assert '5000' in killed
         assert task.surviving_strays == ['PID 5000 (wbmch.exe)'], task.surviving_strays
+        assert 'stray process(es) survived the tree-kill and auto-reap' in result
+        assert 'PID 5000 (wbmch.exe)' in result
 
     def test_empty_tracked_set_issues_no_extra_kills(self):
-        """Regression: with no early-captured PIDs the stray block is inert (no capture call,
-        no extra kill) — so the existing tree-kill path is unchanged for callers like the
-        mocked tests that never populate tracked_pids."""
+        """Regression: with no early-captured PIDs the stray block is inert (no creation-time
+        query, no extra kill) — the existing tree-kill path is unchanged."""
         tracker = AsyncShellTracker(pool=None)
         task = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x')  # tracked_pids == {}
+        proc = _running_proc()
+        task.process = proc
+        task.pid = proc.pid
         _setup_task(tracker, task)
+        ctime_queries = []
+
+        def mock_run(cmd, **kwargs):
+            text = ' '.join(str(c) for c in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+            if 'powershell' in text and 'CreationDate' in text and 'ParentProcessId' not in text:
+                ctime_queries.append(text)
+            return MagicMock(returncode=0, stdout='', stderr='')
 
         with patch.object(tracker_mod, 'ON_WINDOWS', True), \
-             patch.object(tracker, '_get_windows_descendant_pids', return_value=[]), \
-             patch.object(tracker, '_check_windows_pids_alive', return_value=[]), \
-             patch.object(tracker, '_get_windows_pid_ctimes') as cap_mock, \
-             patch('subprocess.run', return_value=MagicMock(returncode=0, stdout='', stderr='')), \
+             patch('subprocess.run', side_effect=mock_run), \
              patch.object(tracker_mod.time, 'sleep', return_value=None):
-            tracker._kill_process_tree(_running_proc(), 'test_agent', 1)
+            result = tracker.kill_task('test_agent', 1)
 
-        cap_mock.assert_not_called()  # "no stray capture when the early set is empty"
+        assert ctime_queries == [], 'No stray capture when the early set is empty'
+        assert 'killed' in result
+        assert task.surviving_strays == []
 
     def test_posix_path_does_not_stray_reap(self):
         """POSIX reaps via killpg; the stray block (and its WMI queries) must not run.
 
-        Off-Windows only: the killpg branch (and ``signal.SIGKILL``/``os.getpgid``) exists only
-        there. ``ON_WINDOWS`` is patched False and ``getpgid``/``killpg`` are neutralised so the
-        branch completes without touching real processes; the assertion is that the WMI capture
-        helper is never called when ``ON_WINDOWS`` is False (the stray block is inside it).
+        Off-Windows only: the killpg branch exists only there. ``ON_WINDOWS`` is patched
+        False and ``getpgid``/``killpg`` are neutralised so the branch completes without
+        touching real processes; the observable is the ``kill_task`` result and the
+        absence of any creation-time query.
         """
         if os.name == 'nt':
             pytest.skip('killpg branch is POSIX-only; ON_WINDOWS gating is a static guard')
         tracker = AsyncShellTracker(pool=None)
         task = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x')
         task.tracked_pids = {2000: ('CT-A', 'worker.exe')}
+        proc = _running_proc()
+        task.process = proc
+        task.pid = proc.pid
         _setup_task(tracker, task)
+        ctime_queries = []
+
+        def mock_run(cmd, **kwargs):
+            text = ' '.join(str(c) for c in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+            if 'CreationDate' in text:
+                ctime_queries.append(text)
+            return MagicMock(returncode=0, stdout='', stderr='')
 
         with patch.object(tracker_mod, 'ON_WINDOWS', False), \
-             patch.object(tracker, '_get_windows_pid_ctimes') as cap_mock, \
              patch.object(tracker_mod.os, 'getpgid', return_value=1000, create=True), \
              patch.object(tracker_mod.os, 'killpg', return_value=None, create=True), \
+             patch('subprocess.run', side_effect=mock_run), \
              patch.object(tracker_mod.time, 'sleep', return_value=None):
-            tracker._kill_process_tree(_running_proc(), 'test_agent', 1)
+            result = tracker.kill_task('test_agent', 1)
 
-        cap_mock.assert_not_called()
+        assert ctime_queries == []
+        assert 'killed' in result
         assert task.surviving_strays == []
 
 
 class TestSurvivorReport:
-    """The agent-facing survivor line, threaded through both result seams."""
+    """The agent-facing survivor line, threaded through the ``kill_task`` reply."""
 
-    def test_suffix_format_and_empty(self):
+    def test_kill_task_result_carries_strays(self):
+        """``kill_task``'s synchronous __kill reply includes the survivor line."""
         tracker = AsyncShellTracker(pool=None)
-        assert tracker._surviving_strays_suffix(None) == ''
-        clean = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x')
-        assert tracker._surviving_strays_suffix(clean) == ''
-        hit = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x')
-        hit.surviving_strays = ['PID 5000 (wbmch.exe)', 'PID 5001']
-        msg = tracker._surviving_strays_suffix(hit)
-        assert msg == ('2 stray process(es) survived the tree-kill and auto-reap: '
-                      'PID 5000 (wbmch.exe), PID 5001. You may need to stop them by name.')
+        task = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x')
+        task.surviving_strays = ['PID 5000 (wbmch.exe)']
+        _killed, result = TestStrayReapGate()._run(tracker, task, _running_proc(), [{}])
+        assert 'stray process(es) survived the tree-kill and auto-reap' in result
+        assert 'PID 5000 (wbmch.exe)' in result
 
+    def test_kill_task_result_clean_when_no_strays(self):
+        """A task with no survivors gets a plain killed reply — no stray line appended."""
+        tracker = AsyncShellTracker(pool=None)
+        task = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x')
+        _killed, result = TestStrayReapGate()._run(tracker, task, _running_proc(), [{}])
+        assert 'killed' in result
+        assert 'stray' not in result
+
+    @pytest.mark.blackbox_exempt('JWB: _build_completion_message has no public caller short of the async poll loop; its returned text (user-facing) is the only observable')
     def test_completion_message_carries_strays(self):
         """The timeout/stall/external-kill merged completion message includes the survivor line."""
         tracker = AsyncShellTracker(pool=None)
@@ -225,60 +258,71 @@ class TestSurvivorReport:
         assert 'stray process(es) survived the tree-kill and auto-reap' in msg
         assert 'PID 5000 (wbmch.exe)' in msg
 
-    def test_kill_task_return_carries_strays(self):
-        """kill_task's synchronous __kill reply includes the survivor line."""
-        tracker = AsyncShellTracker(pool=None)
-        proc = MagicMock()
-        proc.pid = 99999
-        # alive on kill_task's initial check, dead on the post-kill confirmations.
-        proc.poll.side_effect = [None, -1, -1, -1, -1]
-        task = AsyncShellTask(tool_id=1, agent_name='test_agent', command='x', process=proc)
-        task.surviving_strays = ['PID 5000 (wbmch.exe)']
-        _setup_task(tracker, task)
-        with patch.object(tracker, '_kill_process_tree', return_value=None):
-            result = tracker.kill_task('test_agent', 1)
-        assert 'stray process(es) survived the tree-kill and auto-reap' in result
-        assert 'PID 5000 (wbmch.exe)' in result
-
 
 class TestEarlyCapture:
-    """The spawn-time capture seeds task.tracked_pids (the only handle on a later-detached stray)."""
+    """The spawn-time capture seeds ``tracked_pids`` (the only handle on a later-detached stray)."""
 
+    @pytest.mark.blackbox_exempt('JWB: no public API returns the captured dict; parse-tolerance pinned at helper boundary (kill-path observability already covered via public kill_task in TestStrayReapGate)')
     def test_early_capture_seeds_tracked_pids(self):
         tracker = AsyncShellTracker(pool=None)
         # Capture returns the worker that is still a visible descendant at spawn.
+        csv = ('"ProcessId","ParentProcessId","CreationDate","Name"\n'
+               '"1000","4","CT-R","cmd.exe"\n'
+               '"6000","1000","CT-W","wbmch.exe"\n')
+
+        def mock_run(cmd, **kwargs):
+            return MagicMock(returncode=0, stdout=csv, stderr='')
+
         with patch.object(tracker_mod, 'ON_WINDOWS', True), \
-             patch.object(tracker, '_get_windows_descendant_pids_ctimes',
-                          return_value={6000: ('CT-W', 'wbmch.exe')}):
+             patch('subprocess.run', side_effect=mock_run):
             captured = tracker._get_windows_descendant_pids_ctimes(1000)
         assert captured == {6000: ('CT-W', 'wbmch.exe')}
 
+    @pytest.mark.blackbox_exempt('JWB: no public API returns the captured dict; parse-tolerance pinned at helper boundary (kill-path observability already covered via public kill_task in TestStrayReapGate)')
     def test_helper_off_windows_returns_empty(self):
         tracker = AsyncShellTracker(pool=None)
         with patch.object(tracker_mod, 'ON_WINDOWS', False):
             assert tracker._get_windows_descendant_pids_ctimes(1000) == {}
             assert tracker._get_windows_pid_ctimes([1, 2]) == {}
 
+    @pytest.mark.blackbox_exempt('JWB: no public API returns the captured dict; parse-tolerance pinned at helper boundary (kill-path observability already covered via public kill_task in TestStrayReapGate)')
+    def test_closure_parsing_header_order_and_malformed_rows(self):
+        """Header-order agnostic, tolerant of malformed rows (via the capture return)."""
+        tracker = AsyncShellTracker(pool=None)
+        csv = ('"Name","CreationDate","ParentProcessId","ProcessId"\n'
+               '"cmd.exe","CT-R","4","1000"\n'
+               '"worker.exe","CT-A","1000","2000"\n'
+               '"malformed"\n')
 
-class TestParsePidCsvRows:
-    """The shared CSV parser used by both helpers — header-order agnostic, tolerant."""
+        def mock_run(cmd, **kwargs):
+            return MagicMock(returncode=0, stdout=csv, stderr='')
 
-    def test_parses_closure_columns(self):
-        rows = tracker_mod.AsyncShellTracker._parse_pid_csv_rows(
-            '"ProcessId","ParentProcessId","CreationDate","Name"\n'
-            '"1000","4","CT-R","cmd.exe"\n'
-            '"2000","1000","CT-A","worker.exe"\n'
-            '"malformed"\n',
-            require_parent=True,
-        )
-        assert rows[4] == [(1000, ('CT-R', 'cmd.exe'))]
-        assert rows[1000] == [(2000, ('CT-A', 'worker.exe'))]
+        with patch.object(tracker_mod, 'ON_WINDOWS', True), \
+             patch('subprocess.run', side_effect=mock_run):
+            assert tracker._get_windows_descendant_pids_ctimes(1000) == {2000: ('CT-A', 'worker.exe')}
 
-    def test_requires_parent_flag(self):
-        # Without ParentProcessId, closure parsing returns {}.
-        assert tracker_mod.AsyncShellTracker._parse_pid_csv_rows(
-            '"ProcessId","CreationDate"\n"2000","CT-A"\n', require_parent=True) == {}
-        # Subset parsing (require_parent=False) still works, keying by ProcessId.
-        sub = tracker_mod.AsyncShellTracker._parse_pid_csv_rows(
-            '"ProcessId","CreationDate","Name"\n"2000","CT-A","w.exe"\n', require_parent=False)
-        assert sub[2000] == [(2000, ('CT-A', 'w.exe'))]
+    @pytest.mark.blackbox_exempt('JWB: no public API returns the captured dict; parse-tolerance pinned at helper boundary (kill-path observability already covered via public kill_task in TestStrayReapGate)')
+    def test_subset_capture_needs_no_parent_column(self):
+        """The per-PID snapshot keys by ProcessId and needs no ParentProcessId column."""
+        tracker = AsyncShellTracker(pool=None)
+        csv = ('"ProcessId","CreationDate","Name"\n"2000","CT-A","w.exe"\n')
+
+        def mock_run(cmd, **kwargs):
+            return MagicMock(returncode=0, stdout=csv, stderr='')
+
+        with patch.object(tracker_mod, 'ON_WINDOWS', True), \
+             patch('subprocess.run', side_effect=mock_run):
+            assert tracker._get_windows_pid_ctimes([2000]) == {2000: ('CT-A', 'w.exe')}
+
+    @pytest.mark.blackbox_exempt('JWB: no public API returns the captured dict; parse-tolerance pinned at helper boundary (kill-path observability already covered via public kill_task in TestStrayReapGate)')
+    def test_closure_capture_without_parent_column_returns_empty(self):
+        """Without ParentProcessId the closure walk cannot run and returns ``{}``."""
+        tracker = AsyncShellTracker(pool=None)
+        csv = '"ProcessId","CreationDate"\n"2000","CT-A"\n'
+
+        def mock_run(cmd, **kwargs):
+            return MagicMock(returncode=0, stdout=csv, stderr='')
+
+        with patch.object(tracker_mod, 'ON_WINDOWS', True), \
+             patch('subprocess.run', side_effect=mock_run):
+            assert tracker._get_windows_descendant_pids_ctimes(1000) == {}

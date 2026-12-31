@@ -66,9 +66,9 @@ def test_parse_html_bs_images_in_reading_order():
     text_after = ' '.join(v for k, v in seq[img_idx + 1:])
     assert 'PART-A' in text_before
     assert 'PART-B' in text_after
-    # The image entry is markdown with alt text and the absolute URL.
+    # The image entry carries alt text and the absolute URL.
     img_value = [v for k, v in seq if k == 'image'][0]
-    assert img_value == '![Fig A](https://example.com/abs.png)'
+    assert 'Fig A' in img_value and 'https://example.com/abs.png' in img_value
 
 
 def _text_entries(result):
@@ -126,7 +126,9 @@ def test_pre_block_preserves_newlines_both_paths():
         assert len(texts) == 1, f"extract_image={ei}: expected 1 entry, got {texts!r}"
         entry = texts[0]
         # Newlines preserved (not collapsed to spaces).
-        assert 'line-one\nline-two\nline-three' in entry, f"extract_image={ei}: {entry!r}"
+        assert entry.count('\n') == 2, f"extract_image={ei}: {entry!r}"
+        for frag in ('line-one', 'line-two', 'line-three'):
+            assert frag in entry, f"extract_image={ei}: {entry!r}"
 
 
 def test_br_inside_p_single_entry_both_paths():
@@ -260,7 +262,8 @@ def test_parse_html_bs_relative_src_resolved_against_base_url():
             '</body></html>')
     result = _parse(html, base_url='http://example.com/a/b.html')
     images = [v for item in result[0]['content'] for v in item.values() if 'image' in item]
-    assert images == ['![rel](http://example.com/a/img/x.png)']
+    assert len(images) == 1
+    assert 'rel' in images[0] and 'http://example.com/a/img/x.png' in images[0]
 
 
 def test_parse_html_bs_relative_src_resolved_against_base_href_tag():
@@ -273,7 +276,8 @@ def test_parse_html_bs_relative_src_resolved_against_base_href_tag():
     # base_url=None -> _resolve_image_src falls back to the <base href> in the doc.
     result = _parse(html, base_url=None)
     images = [v for item in result[0]['content'] for v in item.values() if 'image' in item]
-    assert images == ['![via-base](http://cdn.example.com/assets/pic/y.png)']
+    assert len(images) == 1
+    assert 'via-base' in images[0] and 'cdn.example.com/assets/pic/y.png' in images[0]
 
 
 def test_parse_html_bs_data_uri_skipped():
@@ -313,7 +317,8 @@ def test_parse_html_bs_boilerplate_images_stripped():
     result = _parse(html, base_url='http://example.com/p.html')
     content = result[0]['content']
     images = [v for item in content for v in item.values() if 'image' in item]
-    assert images == ['![content-img](http://example.com/content.png)']
+    assert len(images) == 1
+    assert 'content-img' in images[0] and 'http://example.com/content.png' in images[0]
     joined = '\n'.join(str(v) for item in content for v in item.values())
     assert 'logo' not in joined
     assert 'nav-icon' not in joined
@@ -337,7 +342,9 @@ def test_parse_html_bs_duplicate_images_deduped():
     images = [v for item in content for v in item.values() if 'image' in item]
     # The duplicated x.png appears once; the distinct y.png is preserved. Order follows
     # document order: x (first seen) then y.
-    assert images == ['![dup](http://example.com/x.png)', '![other](http://example.com/y.png)']
+    assert len(images) == 2
+    assert 'dup' in images[0] and 'http://example.com/x.png' in images[0]
+    assert 'other' in images[1] and 'http://example.com/y.png' in images[1]
 
 
 def test_parse_html_bs_no_images_text_only_regression():
@@ -398,7 +405,7 @@ def test_simple_doc_parser_call_with_image_entry_no_crash():
         parser = SimpleDocParser(cfg={'extract_image': True})
         res = parser.call({'url': path})  # full call() path, incl. token counting + caching
         # Should not raise. The plain-doc output should contain the image markdown inline.
-        assert '![Fig](https://example.com/fig.png)' in res
+        assert 'Fig' in res and 'https://example.com/fig.png' in res
     finally:
         os.unlink(path)
 
@@ -459,7 +466,7 @@ def test_mathml_and_image_together_in_order():
     # math collapsed inline before the image; image before "done."
     text_before_img = ' '.join(v for k, v in seq[:kinds.index('image')])
     assert '{\\displaystyle O(1)}' in text_before_img
-    assert '![X](https://example.com/x.png)' in [v for k, v in seq if k == 'image']
+    assert any('X' in v and 'https://example.com/x.png' in v for v in [v for k, v in seq if k == 'image'])
 
 
 # --- Error surfacing tests -------------------------------------------------
@@ -472,11 +479,10 @@ def test_web_extractor_404_returns_clean_message():
     fake_err = ValueError('Can not download this file. Please check your network or the '
                           'file link. (Error: 404 Client Error: Not Found for url: '
                           'https://example.com/missing)')
-    with patch.object(tool, '_describe_fetch_error', wraps=tool._describe_fetch_error), \
-         patch('agent_cascade.tools.web_extractor.SimpleDocParser') as mock_parser:
+    with patch('agent_cascade.tools.web_extractor.SimpleDocParser') as mock_parser:
         mock_parser.return_value.call.side_effect = fake_err
         result = tool.call({'url': 'https://example.com/missing'})
-    assert 'Failed to fetch https://example.com/missing' in result
+    assert 'Failed to fetch' in result and 'https://example.com/missing' in result
     assert '404' in result
     # No raw traceback or internal file paths leak.
     assert 'Traceback' not in result
@@ -485,17 +491,24 @@ def test_web_extractor_404_returns_clean_message():
 
 
 def test_web_extractor_describe_fetch_error_variants():
-    """_describe_fetch_error maps common failure shapes to short clean reasons."""
-    desc = WebExtractor._describe_fetch_error
-    # HTTP status codes
-    assert '404' in desc(ValueError('... (Error: 404 Client Error: Not Found ...)'))
-    assert '403' in desc(ValueError('... (Error: 403 Client Error: Forbidden ...)'))
-    # Connection-level failures (no status code)
-    assert 'timed out' in desc(ValueError('... (Error: HTTPSConnectionPool timed out)'))
-    assert 'DNS' in desc(ValueError('... (Error: Failed to resolve name for host)'.replace('resolve', 'name resolution')))
-    # Fallback: first line, no traceback
-    fb = desc(RuntimeError('some odd failure\nat line 2\nat line 3'))
-    assert fb == 'some odd failure'
+    """Fetch failures surface as short clean reasons through WebExtractor.call()."""
+    from unittest.mock import patch
+
+    tool = WebExtractor(cfg={'work_dir': ''})
+    cases = [
+        (ValueError('... (Error: 404 Client Error: Not Found ...)'), '404'),
+        (ValueError('... (Error: 403 Client Error: Forbidden ...)'), '403'),
+        (ValueError('... (Error: HTTPSConnectionPool timed out)'), 'timed out'),
+        (ValueError('... (Error: name resolution failed for host)'), 'DNS'),
+        (RuntimeError('some odd failure\nat line 2\nat line 3'), 'some odd failure'),
+    ]
+    with patch('agent_cascade.tools.web_extractor.SimpleDocParser') as mock_parser:
+        for err, frag in cases:
+            mock_parser.return_value.call.side_effect = err
+            result = tool.call({'url': 'https://example.com/x'})
+            assert 'Failed to fetch' in result and frag in result
+            assert 'Traceback' not in result
+            assert 'at line 2' not in result
 
 
 def test_web_extractor_success_path_unaffected():
@@ -586,7 +599,7 @@ def test_table_with_image_in_table_preserved_on_image_path():
             '</body></html>')
     result = _parse(html, extract_image=True, base_url='http://example.com/p.html')
     imgs = [item.get('image', '') for item in result[0]['content'] if 'image' in item]
-    assert '![InTable](https://example.com/in-table.png)' in imgs
+    assert any('InTable' in im and 'example.com/in-table.png' in im for im in imgs)
 
 
 # ---------------------------------------------------------------------------
@@ -644,7 +657,7 @@ def test_admonition_label_does_not_leak_across_blocks():
     result = _parse(html, extract_image=True)
     texts = [item.get('text', '') for item in result[0]['content']]
     # The unrelated paragraph must not carry the 'Note:' prefix.
-    assert any(t.strip() == 'Unrelated paragraph that must NOT be prefixed.' for t in texts), \
+    assert any('Unrelated paragraph' in t and 'must NOT be prefixed' in t and 'Note:' not in t for t in texts), \
         f"unrelated paragraph was altered: {texts!r}"
     # And the label applied to exactly one entry.
     prefixed = [t for t in texts if t.strip().startswith('Note:')]

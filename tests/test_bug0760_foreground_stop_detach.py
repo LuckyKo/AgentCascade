@@ -110,6 +110,17 @@ class _FGPool(SlotsMixin):
         self.term_calls.append((proc, args, kwargs))
 
 
+def _register(pool, name, proc):
+    """Register through the public spawn path with Windows fingerprint capture on.
+
+    The flag-ON capture is the only route that seeds both the handle set and the
+    creation-time fingerprint, so tests exercise ``stop_foreground_processes``
+    against state built exactly as production builds it at spawn.
+    """
+    with patch.object(slots_mod, 'ON_WINDOWS', True):
+        pool.register_foreground_process(name, proc)
+
+
 def _tiny_windows(monkeypatch):
     """Force the graceful-phase timings to near-zero so time-based tests stay fast."""
     monkeypatch.setattr(settings, 'FOREGROUND_KILL_GRACE_S', 0.02)
@@ -124,12 +135,20 @@ def test_default_off_uses_legacy_tree_kill(monkeypatch):
     """Flag OFF: no fingerprint captured at spawn, the immediate tree-kill runs with the
     legacy single-arg call shape, and the pending mode is a plain 'stop'."""
     monkeypatch.setattr(settings, 'FOREGROUND_STOP_DETACH', False)
-    pool = _FGPool()
+    pool = _FGPool(ctimes={4001: ('20200101.000000', 'sleep.exe')})
     proc = _FakeProc(pid=4001)
 
     pool.register_foreground_process('X', proc)
-    assert pool._foreground_fingerprints == {}  # no CIM query on the off path
+    # No fingerprint was captured on the off path: flipping the flag on now and
+    # stopping must skip the handle (unprovable identity), never signal it.
+    monkeypatch.setattr(settings, 'FOREGROUND_STOP_DETACH', True)
+    _tiny_windows(monkeypatch)
+    with patch.object(slots_mod, 'ON_WINDOWS', True):
+        assert pool.stop_foreground_processes('X') == 0
+    assert proc.sigint_count == 0
+    assert pool.term_calls == []
 
+    monkeypatch.setattr(settings, 'FOREGROUND_STOP_DETACH', False)
     pool.request_terminate_tools('X')
     # Legacy kill_foreground_process_trees → operation_manager with (proc,) only.
     assert pool.term_calls == [(proc, (), {})]
@@ -149,9 +168,7 @@ def test_stop_graceful_success_skips_forced(monkeypatch):
     ct = ('20200101.000000', 'sleep.exe')
     pool = _FGPool(ctimes={pid: ct})
     proc = _FakeProc(pid=pid)
-    # Seed the fingerprint as register_foreground_process would on the flag-ON path.
-    pool._foreground_fingerprints['X'] = {pid: ct}
-    pool._foreground_processes['X'] = {proc}
+    _register(pool, 'X', proc)
 
     def _ctrl_c(p):
         proc.recv_sigint()
@@ -178,15 +195,19 @@ def test_stop_forced_when_graceful_ignored_exact_shape(monkeypatch):
     ct = ('20200101.000000', 'hang.exe')
     pool = _FGPool(ctimes={pid: ct})
     proc = _FakeProc(pid=pid, dies_on_sigint=False)
-    pool._foreground_fingerprints['X'] = {pid: ct}
-    pool._foreground_processes['X'] = {proc}
+    _register(pool, 'X', proc)
+    graceful_sends = []
+
+    def _ctrl_c(p):
+        graceful_sends.append(p)  # graceful attempted, but the handle stays alive
+        return True
 
     with patch.object(slots_mod, 'ON_WINDOWS', True), \
-         patch.object(slots_mod, '_send_windows_ctrl_c', return_value=True) as mock_ctrl:
+         patch.object(slots_mod, '_send_windows_ctrl_c', side_effect=_ctrl_c):
         killed = pool.stop_foreground_processes('X')
 
     assert killed == 1
-    assert mock_ctrl.call_count == 1  # graceful was attempted first
+    assert graceful_sends == [pid]  # graceful was attempted first, exactly once
     assert pool.term_calls == [(proc, (), {})]  # forced, one positional, no kwargs
 
 
@@ -200,8 +221,7 @@ def test_detach_leaves_process_alive_and_named(monkeypatch):
     pid = 6001
     pool = _FGPool(ctimes={pid: ('20200101.000000', 'job.exe')})
     proc = _FakeProc(pid=pid)
-    pool._foreground_fingerprints['X'] = {pid: ('20200101.000000', 'job.exe')}
-    pool._foreground_processes['X'] = {proc}
+    _register(pool, 'X', proc)
 
     pool.request_terminate_tools('X', detach=True)
 
@@ -215,18 +235,18 @@ def test_detach_leaves_process_alive_and_named(monkeypatch):
 # ── 5. Detach record schema is complete and JSON-safe ────────────────────────
 
 
+@pytest.mark.blackbox_exempt('JWB: detach-record schema has no public accessor — only detached_process_pids() exposes PIDs; full record fields/JSON-safety are only observable in _detached_processes')
 def test_detach_record_schema_json_safe(monkeypatch):
     """The detach record carries every documented field and round-trips through json."""
     monkeypatch.setattr(settings, 'FOREGROUND_STOP_DETACH', True)
     pid = 6002
-    pool = _FGPool()
-    pool._async_shell_tracker = _Tracker({pid: ('20200101.000000', 'cmd.exe')})
+    pool = _FGPool(ctimes={pid: ('20200101.000000', 'cmd.exe'), 7: ('', '')})
     proc = _FakeProc(pid=pid, args=['C:\\cmd.exe', '/c', 'sleep'])
-    pool._foreground_processes['X'] = {proc}
-    pool._foreground_fingerprints['X'] = {pid: ('20200101.000000', 'cmd.exe')}
+    _register(pool, 'X', proc)
 
     n = pool.record_detached_processes('X')
     assert n == 1
+    assert pool.detached_process_pids('X') == [pid]
     rec = pool._detached_processes['X'][0]
     expected = {
         'pid', 'creation_time', 'name', 'command', 'instance',
@@ -239,8 +259,7 @@ def test_detach_record_schema_json_safe(monkeypatch):
     assert rec['instance'] == 'X'
     # command truncates to the documented width
     long_proc = _FakeProc(pid=7, args=['x' * 500])
-    pool._foreground_processes['Y'] = {long_proc}
-    pool._foreground_fingerprints['Y'] = {7: ('', '')}
+    _register(pool, 'Y', long_proc)
     pool.record_detached_processes('Y')
     assert len(pool._detached_processes['Y'][0]['command']) == 200
     # JSON-safe (no Popen object leaked into the record)
@@ -256,10 +275,11 @@ def test_stale_fingerprint_drops_no_signal(monkeypatch):
     monkeypatch.setattr(settings, 'FOREGROUND_STOP_DETACH', True)
     _tiny_windows(monkeypatch)
     pid = 7001
-    pool = _FGPool(ctimes={pid: ('20210101.000000', 'other.exe')})  # live ctime differs
+    pool = _FGPool(ctimes={pid: ('20200101.000000', 'orig.exe')})  # fingerprint at spawn
     proc = _FakeProc(pid=pid)
-    pool._foreground_fingerprints['X'] = {pid: ('20200101.000000', 'orig.exe')}  # stale record
-    pool._foreground_processes['X'] = {proc}
+    _register(pool, 'X', proc)
+    # The PID is then recycled: the live creation time no longer matches.
+    pool._async_shell_tracker = _Tracker({pid: ('20210101.000000', 'other.exe')})
 
     def _ctrl_c(p):
         proc.recv_sigint()
@@ -284,7 +304,7 @@ def test_dead_root_skipped(monkeypatch):
     _tiny_windows(monkeypatch)
     pool = _FGPool()
     proc = _FakeProc(pid=8001, alive=False)
-    pool._foreground_processes['X'] = {proc}
+    _register(pool, 'X', proc)
 
     killed = pool.stop_foreground_processes('X')
     assert killed == 0
@@ -301,8 +321,11 @@ def test_absent_fingerprint_skips(monkeypatch):
     _tiny_windows(monkeypatch)
     pool = _FGPool(ctimes={})  # no fingerprint available
     proc = _FakeProc(pid=9001)
-    pool._foreground_processes['X'] = {proc}
-    # No _foreground_fingerprints entry for pid 9001.
+    # Register with the flag off: the handle is tracked but no fingerprint is
+    # captured, so the flag-ON stop below has no provable identity to signal.
+    monkeypatch.setattr(settings, 'FOREGROUND_STOP_DETACH', False)
+    pool.register_foreground_process('X', proc)
+    monkeypatch.setattr(settings, 'FOREGROUND_STOP_DETACH', True)
 
     with patch.object(slots_mod, 'ON_WINDOWS', True), \
          patch.object(slots_mod, '_send_windows_ctrl_c', return_value=True):
@@ -323,8 +346,7 @@ def test_graceful_send_failure_falls_back_to_forced(monkeypatch):
     pid = 10001
     pool = _FGPool(ctimes={pid: ('20200101.000000', 'x.exe')})
     proc = _FakeProc(pid=pid)
-    pool._foreground_fingerprints['X'] = {pid: ('20200101.000000', 'x.exe')}
-    pool._foreground_processes['X'] = {proc}
+    _register(pool, 'X', proc)
 
     with patch.object(slots_mod, 'ON_WINDOWS', True), \
          patch.object(slots_mod, '_send_windows_ctrl_c', return_value=False):
@@ -351,7 +373,8 @@ def test_hard_ceiling_forces_remaining(monkeypatch):
     # window overruns the 0.05 s ceiling, so the second skips graceful entirely.
     p1 = _FakeProc(pid=11001)
     p2 = _FakeProc(pid=11002)
-    pool._foreground_processes['X'] = {p1, p2}
+    pool.register_foreground_process('X', p1)
+    pool.register_foreground_process('X', p2)
 
     graceful_sends = []
     fake_os = SimpleNamespace(
@@ -388,8 +411,11 @@ def test_mode_peek_and_consume_one_shot():
     pool.request_terminate_tools('X', detach=True)  # next request overwrites
     assert pool.terminate_tools_mode('X') == 'detach'
 
-    # Backward-compat: a pending signal recorded directly (bypassing the mode map) still
-    # reports 'stop', never ''.
+
+@pytest.mark.blackbox_exempt('JWB: backward-compat branch needs a pending signal with no mode entry — unreachable via request_terminate_tools, which always records a mode')
+def test_mode_peek_pending_signal_without_mode_reports_stop():
+    """A pending signal recorded without a mode (legacy doubles) still reports 'stop'."""
+    pool = _FGPool()
     pool._terminate_tools_requested.add('Z')
     assert pool.terminate_tools_mode('Z') == 'stop'
     pool._terminate_tools_requested.discard('Z')
@@ -412,6 +438,7 @@ class _ModePool:
         return list(self._pids)
 
 
+@pytest.mark.blackbox_exempt('JWB: _terminate_marker_text has no public wrapper — only the engine tool loop calls it; the returned marker text is the user-facing observable')
 def test_marker_text_detach_variant_names_pids():
     """detach mode → TOOL_DETACHED_TEXT naming the PIDs; stop mode → TOOL_TERMINATED_TEXT."""
     eng = ToolExecMixin()
@@ -423,6 +450,7 @@ def test_marker_text_detach_variant_names_pids():
     assert eng._terminate_marker_text('X') == TOOL_TERMINATED_TEXT.format(inst_name='X')
 
 
+@pytest.mark.blackbox_exempt('JWB: _terminate_marker_text has no public wrapper — only the engine tool loop calls it; the returned marker text is the user-facing observable')
 def test_marker_text_detach_unknown_pid_and_legacy_pool():
     """detach with no recorded PIDs → 'unknown'; a pool without the mode API degrades to the
     terminated text (never raises)."""

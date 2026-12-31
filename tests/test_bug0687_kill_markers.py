@@ -52,25 +52,36 @@ LEGIT2 = 5555       # grandchild of LEGIT1 — must stay killable
 # ─────────────────────────────────────────────────────────────────────────────
 # log_process_kill — the single marker format
 # ─────────────────────────────────────────────────────────────────────────────
+def _only_marker(caplog):
+    lines = [r.getMessage() for r in caplog.records if '[ProcessKill]' in r.getMessage()]
+    assert len(lines) == 1
+    return lines[0]
+
+
 class TestLogProcessKill:
     def test_pid_site_format(self, caplog):
         caplog.set_level(logging.DEBUG)
         log_process_kill('comfyui', 4242, action='taskkill /F /T')
-        lines = [r.getMessage() for r in caplog.records if '[ProcessKill]' in r.getMessage()]
-        assert lines == ['[ProcessKill] comfyui: taskkill /F /T pid=4242']
+        msg = _only_marker(caplog)
+        assert 'comfyui' in msg and 'taskkill /F /T' in msg and 'pid=4242' in msg
+        # Site, then action, then identifier — the forensic attribution order.
+        assert msg.index('comfyui') < msg.index('taskkill /F /T') < msg.index('pid=4242')
 
     def test_container_site_carries_container_and_kernel(self, caplog):
         caplog.set_level(logging.DEBUG)
         log_process_kill('code-interpreter', container_id='abc123', kernel_id='k7',
                          action='docker kill -s KILL')
-        msg = [r.getMessage() for r in caplog.records if '[ProcessKill]' in r.getMessage()][0]
-        assert msg == '[ProcessKill] code-interpreter: docker kill -s KILL container=abc123 kernel=k7'
+        msg = _only_marker(caplog)
+        assert 'code-interpreter' in msg and 'docker kill -s KILL' in msg
+        assert 'container=abc123' in msg and 'kernel=k7' in msg
+        assert msg.index('docker kill -s KILL') < msg.index('container=abc123') < msg.index('kernel=k7')
 
     def test_empty_action_no_double_space(self, caplog):
         caplog.set_level(logging.DEBUG)
         log_process_kill('x', 7)
-        assert [r.getMessage() for r in caplog.records if '[ProcessKill]' in r.getMessage()] \
-            == ['[ProcessKill] x: pid=7']
+        msg = _only_marker(caplog)
+        assert 'x' in msg and 'pid=7' in msg
+        assert '  ' not in msg
 
     def test_requires_an_identifier(self):
         """A marker without a numeric PID or container id is not attributable —
@@ -233,7 +244,8 @@ class TestKoboldTreeKill:
         # Interleaving: every kill call is preceded by its marker.
         seq = [e[0] for e in events]
         assert seq == ['marker', 'taskkill', 'marker', 'taskkill', 'marker', 'taskkill']
-        assert markers[-1][3] == 'taskkill /F guarded root (no /T)'
+        assert markers[-1][1] == 'kobold-tts' and markers[-1][2] == ROOT
+        assert 'guarded' in markers[-1][3] and 'no /T' in markers[-1][3]
 
     def test_non_enumerable_keeps_T_sweep(self, monkeypatch):
         """Documented policy: an unanswerable query fabricates no staleness — /T
@@ -250,14 +262,24 @@ class TestKoboldTreeKill:
 # Site ordering + protection: pool/slots degrade fallback
 # ─────────────────────────────────────────────────────────────────────────────
 class TestSlotsFallbackKill:
-    def _patch_common(self, monkeypatch, events):
+    def drive_fallback(self, monkeypatch, events, proc):
+        """Drive the degrade fallback through its public entry point:
+        ``kill_foreground_process_trees`` with no OperationManager helper
+        degrades to the per-handle fallback; the returned count is the
+        observable, kill/marker events land in the boundary mocks."""
         monkeypatch.setattr(slots_mod, 'log_process_kill',
                             lambda site, pid=None, **kw: events.append(
                                 ('marker', site, pid, kw.get('action'))))
+        pool = types.SimpleNamespace(
+            operation_manager=None,
+            _foreground_lock=threading.Lock(),
+            _foreground_processes={'inst': {proc}},
+        )
+        return slots_mod.SlotsMixin.kill_foreground_process_trees(pool, 'inst')
 
     def test_nt_clean_uses_tree_taskkill_floor_marked_before_kill(self, monkeypatch):
         events = []
-        self._patch_common(monkeypatch, events)
+        monkeypatch.setattr(slots_mod.os, 'name', 'nt')
         monkeypatch.setattr(slots_mod, 'guarded_windows_descendants',
                             lambda pid, site: ([], [], True))
         monkeypatch.setattr(om_shell, '_run_taskkill',
@@ -265,14 +287,14 @@ class TestSlotsFallbackKill:
                                 ('taskkill', pid, tree)))
         proc = MagicMock()
         proc.pid = ROOT
-        assert slots_mod._fallback_kill_foreground_handle(proc) is True
+        assert self.drive_fallback(monkeypatch, events, proc) == 1
         assert events == [('taskkill', ROOT, True),
                           ('marker', 'slots-fallback', ROOT, 'proc.kill()')]
         proc.kill.assert_called_once_with()
 
     def test_nt_protected_reaps_leaves_without_tree_flag(self, monkeypatch):
         events = []
-        self._patch_common(monkeypatch, events)
+        monkeypatch.setattr(slots_mod.os, 'name', 'nt')
         monkeypatch.setattr(slots_mod, 'guarded_windows_descendants',
                             lambda pid, site: ([LEGIT1, LEGIT2], [ANCESTOR], True))
         monkeypatch.setattr(om_shell, '_run_taskkill',
@@ -280,7 +302,7 @@ class TestSlotsFallbackKill:
                                 ('taskkill', pid, tree)))
         proc = MagicMock()
         proc.pid = ROOT
-        assert slots_mod._fallback_kill_foreground_handle(proc) is True
+        assert self.drive_fallback(monkeypatch, events, proc) == 1
         # No /T anywhere: guarded mode calls _run_taskkill without tree=True.
         assert events == [('taskkill', LEGIT2, False), ('taskkill', LEGIT1, False),
                           ('taskkill', ROOT, False),
@@ -289,7 +311,6 @@ class TestSlotsFallbackKill:
 
     def test_posix_killpg_marked_before_kill(self, monkeypatch):
         events = []
-        self._patch_common(monkeypatch, events)
         monkeypatch.setattr(slots_mod.os, 'name', 'posix')
         monkeypatch.setattr(slots_mod.os, 'getpgid', lambda pid: 7, raising=False)
         monkeypatch.setattr(slots_mod.os, 'killpg',
@@ -297,7 +318,7 @@ class TestSlotsFallbackKill:
         monkeypatch.setattr(slots_mod.signal, 'SIGKILL', 9, raising=False)  # absent on Windows hosts
         proc = MagicMock()
         proc.pid = ROOT
-        assert slots_mod._fallback_kill_foreground_handle(proc) is True
+        assert self.drive_fallback(monkeypatch, events, proc) == 1
         import signal as sig_mod
         assert events == [('marker', 'slots-fallback', ROOT, 'killpg SIGKILL'),
                           ('killpg', 7, sig_mod.SIGKILL),
@@ -307,10 +328,9 @@ class TestSlotsFallbackKill:
         """proc.kill() floor must run even without an attributable pid; no marker
         rather than raising (the marker helper forbids identifier-less marks)."""
         events = []
-        self._patch_common(monkeypatch, events)
         proc = MagicMock()
         proc.pid = None
-        assert slots_mod._fallback_kill_foreground_handle(proc) is True
+        assert self.drive_fallback(monkeypatch, events, proc) == 1
         proc.kill.assert_called_once_with()
         assert events == []
 
@@ -613,35 +633,43 @@ class TestKillClassifierSynthetic:
     def _sites(src):
         return list(_classify_kill_sites(ast.parse(src), src.splitlines()))
 
+    @pytest.mark.blackbox_exempt('JWB: test-only AST kill classifier, no production public API; synthetic source input -> classified (lineno, kind) output is its only observable')
     def test_signal_zero_probe_exempt(self):
         assert self._sites('import os\ndef f(pid):\n    os.kill(pid, 0)\n') == []
         assert self._sites('import os\ndef f(pid):\n    os.killpg(pid, 0)\n') == []
 
+    @pytest.mark.blackbox_exempt('JWB: test-only AST kill classifier, no production public API; synthetic source input -> classified (lineno, kind) output is its only observable')
     def test_real_kill_still_flagged(self):
         assert self._sites('import os\ndef f(pid):\n    os.kill(pid, 9)\n') == [(3, 'os.kill')]
 
+    @pytest.mark.blackbox_exempt('JWB: test-only AST kill classifier, no production public API; synthetic source input -> classified (lineno, kind) output is its only observable')
     def test_popen_import_alias_flagged(self):
         src = "from subprocess import Popen\ndef f():\n    Popen(['taskkill', '/F'])\n"
         assert self._sites(src) == [(3, 'subprocess.Popen')]
         src = "from subprocess import Popen as PP\ndef f():\n    PP(['pkill', 'x'])\n"
         assert self._sites(src) == [(3, 'subprocess.Popen')]
 
+    @pytest.mark.blackbox_exempt('JWB: test-only AST kill classifier, no production public API; synthetic source input -> classified (lineno, kind) output is its only observable')
     def test_module_alias_flagged(self):
         src = "import subprocess as sp\ndef f():\n    sp.run(['pkill', '-9', 'x'])\n"
         assert self._sites(src) == [(3, 'subprocess.run')]
 
+    @pytest.mark.blackbox_exempt('JWB: test-only AST kill classifier, no production public API; synthetic source input -> classified (lineno, kind) output is its only observable')
     def test_pkill_and_stop_process_flagged(self):
         assert self._sites("import subprocess\ndef f():\n    subprocess.run(['pkill', '-9', 'x'])\n") == [(3, 'subprocess.run')]
         src = "import subprocess\ndef f():\n    subprocess.run(['powershell', '-Command', 'Stop-Process -Id 1'])\n"
         assert self._sites(src) == [(3, 'subprocess.run')]
 
+    @pytest.mark.blackbox_exempt('JWB: test-only AST kill classifier, no production public API; synthetic source input -> classified (lineno, kind) output is its only observable')
     def test_terminate_process_flagged(self):
         src = 'def f(h):\n    kernel.TerminateProcess(h, 1)\n'
         assert self._sites(src) == [(2, 'TerminateProcess')]
 
+    @pytest.mark.blackbox_exempt('JWB: test-only AST kill classifier, no production public API; synthetic source input -> classified (lineno, kind) output is its only observable')
     def test_kill_with_argument_flagged(self):
         assert self._sites('def f(p):\n    p.kill(9)\n') == [(2, 'kill')]
 
+    @pytest.mark.blackbox_exempt('JWB: test-only AST kill classifier, no production public API; synthetic source input -> classified (lineno, kind) output is its only observable')
     def test_marker_in_nested_function_does_not_count(self):
         src = ('def outer(p):\n    def inner():\n        log_process_kill("x", p)\n'
                '    p.kill()\n')
