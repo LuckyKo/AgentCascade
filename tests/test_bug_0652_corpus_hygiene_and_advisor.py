@@ -3,6 +3,8 @@ cold-skill archival to INACTIVE/, advisor last_load_turn refresh, and defaults."
 
 import os
 import time
+
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -124,6 +126,7 @@ def _seed_skill(m, name, *, registered=True):
         }
 
 
+@pytest.mark.blackbox_exempt('JWB: _servable_skill_names/_skills_registry drop has no public servability accessor; filesystem, is_skill_disabled and archive return asserted')
 def test_archive_skill_moving_production_root_skill(tmp_path, monkeypatch):
     """Plan §4 #5: production-root skill → moved to INACTIVE/, status inactive + manual_disabled.
 
@@ -157,8 +160,8 @@ def test_archive_skill_refuses_protected_skill(tmp_path, monkeypatch):
     ok, msg = m.archive_skill('skill-creator')
     assert not ok
     assert 'always-protected' in msg
-    assert (m._production_skills_dir / 'skill-creator' / 'SKILL.md').exists()
-    assert not (m._production_skills_dir / 'INACTIVE').exists()
+    assert (tmp_path / 'skills' / 'skill-creator' / 'SKILL.md').exists()
+    assert not (tmp_path / 'skills' / 'INACTIVE').exists()
     assert not m.is_skill_disabled('skill-creator')
 
 
@@ -173,11 +176,11 @@ def test_archive_skill_non_production_location_is_disable_only(tmp_path, monkeyp
     ok, msg = m.archive_skill('tiered')
     assert ok, msg
     assert 'disabled' in msg and 'non-production location' in msg
-    assert not (m._production_skills_dir / 'INACTIVE').exists()
-    with m._metrics_lock:
-        assert m._metrics['tiered']['inactive_reason'] == REASON_MANUAL
+    assert not (tmp_path / 'skills' / 'INACTIVE').exists()
+    assert m.get_metrics('tiered')['inactive_reason'] == REASON_MANUAL
 
 
+@pytest.mark.blackbox_exempt('JWB: private _move_to_inactive helper; only public caller is archive_skill, already covered')
 def test_move_to_inactive_existing_destination_is_noop(tmp_path, monkeypatch):
     """Plan §4 #8: _move_to_inactive is a safe no-op when the destination already exists."""
     m = _prod_manager(tmp_path, monkeypatch)
