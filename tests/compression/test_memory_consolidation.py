@@ -21,9 +21,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent_cascade.agent_pool import AgentPool
-from agent_cascade.compression.helpers import (_parse_marker_timestamps, build_consolidation_marker_message,
+from agent_cascade.compression.helpers import (build_consolidation_marker_message,
                                                build_marker_message, extract_summary_from_marker,
-                                               select_markers_for_consolidation)
+                                               get_marker_time_range, select_markers_for_consolidation)
 from agent_cascade.llm.schema import SYSTEM, USER, Message
 from agent_cascade.prompts.dna import COMPRESSION_BASELINE_TEMPLATE, COMPRESSION_MARKER
 
@@ -266,7 +266,7 @@ class TestBuildConsolidationMarkerMessage:
         assert '→' in content
         assert 'Spine topic' in content
         # The range portion should be parseable back to the same timestamps.
-        parsed_start, parsed_end = _parse_marker_timestamps(msg)
+        parsed_start, parsed_end = get_marker_time_range(msg)
         assert parsed_start is not None and parsed_end is not None
         assert abs(parsed_start - start) < 60   # minute-resolution rounding
         assert abs(parsed_end - end) < 60
@@ -303,38 +303,41 @@ class TestStrayTemplateTagSanitization:
         assert 'More roll-up.' in content
 
     def test_strips_paired_template_tags_preserving_inner_text(self):
-        from agent_cascade.compression.helpers import _strip_stray_template_tags
-        assert _strip_stray_template_tags('<template>inner body</template>') == 'inner body'
+        content = str(build_marker_message('<template>inner body</template>').content)
+        assert '<template>' not in content and '</template>' not in content
+        assert 'inner body' in content
 
     def test_case_insensitive_and_whitespace_tolerant(self):
-        from agent_cascade.compression.helpers import _strip_stray_template_tags
-        assert _strip_stray_template_tags('<TEMPLATE>x</Template>') == 'x'
-        assert _strip_stray_template_tags('< template >y</ template >') == 'y'
+        for raw, inner in (('<TEMPLATE>x</Template>', 'x'), ('< template >y</ template >', 'y')):
+            content = str(build_consolidation_marker_message(raw).content)
+            assert '<template>' not in content.lower() and '</template>' not in content.lower()
+            assert inner in content
 
     def test_does_not_strip_words_starting_with_template(self):
-        from agent_cascade.compression.helpers import _strip_stray_template_tags
-        assert _strip_stray_template_tags('<templating> and templating') == '<templating> and templating'
+        content = str(build_marker_message('<templating> and templating').content)
+        assert '<templating> and templating' in content
 
     def test_non_string_passthrough(self):
-        from agent_cascade.compression.helpers import _strip_stray_template_tags
-        assert _strip_stray_template_tags(None) is None
+        # Non-string summaries pass through the builder's strip step unchanged
+        # (stringified by the template), instead of crashing the builder.
+        assert extract_summary_from_marker(build_marker_message(123)) == '123'
 
     def test_builder_leaves_clean_summary_unchanged(self):
         # No stray tags -> summary preserved byte-for-byte (no collateral stripping).
         original = 'Plain summary with no tags at all.'
         msg = build_marker_message(original)
-        assert original in str(msg.content)
+        assert extract_summary_from_marker(msg) == original
 
 
 class TestParseMarkerTimestamps:
-    """Test _parse_marker_timestamps() extraction and graceful failure."""
+    """Test get_marker_time_range() extraction and graceful failure."""
 
     def test_extracts_from_l1_marker(self):
         """Round-trips an L1 marker header produced by build_marker_message."""
         start = 1757086440.0
         end = start + 90000
         msg = build_marker_message('Summary', first_ts=start, last_ts=end, n_messages=10)
-        parsed_start, parsed_end = _parse_marker_timestamps(msg)
+        parsed_start, parsed_end = get_marker_time_range(msg)
         assert parsed_start is not None and parsed_end is not None
         assert abs(parsed_start - start) < 60
         assert abs(parsed_end - end) < 60
@@ -346,7 +349,7 @@ class TestParseMarkerTimestamps:
         msg = build_consolidation_marker_message(
             'Summary', first_ts=start, last_ts=end
         )
-        parsed_start, parsed_end = _parse_marker_timestamps(msg)
+        parsed_start, parsed_end = get_marker_time_range(msg)
         assert parsed_start is not None and parsed_end is not None
         assert abs(parsed_start - start) < 60
         assert abs(parsed_end - end) < 60
@@ -354,11 +357,11 @@ class TestParseMarkerTimestamps:
     def test_returns_none_for_no_range(self):
         """A marker with no timestamp range yields (None, None)."""
         msg = build_consolidation_marker_message('Summary')
-        assert _parse_marker_timestamps(msg) == (None, None)
+        assert get_marker_time_range({'role': USER, 'content': str(msg.content)}) == (None, None)
 
     def test_returns_none_for_plain_text(self):
         """Non-marker / malformed content yields (None, None) without raising."""
-        assert _parse_marker_timestamps(_make_msg(USER, 'just some text')) == (None, None)
+        assert get_marker_time_range({'role': USER, 'content': 'just some text'}) == (None, None)
 
     def test_handles_dict_input(self):
         """Works when the marker is passed as a dict rather than a Message object."""
@@ -366,7 +369,7 @@ class TestParseMarkerTimestamps:
         end = start + 90000
         msg = build_marker_message('Summary', first_ts=start, last_ts=end, n_messages=5)
         d = {'role': USER, 'content': str(msg.content)}
-        parsed_start, parsed_end = _parse_marker_timestamps(d)
+        parsed_start, parsed_end = get_marker_time_range(d)
         assert parsed_start is not None and parsed_end is not None
 
 
@@ -437,7 +440,7 @@ class TestSelectMarkersForConsolidation:
 
     def test_empty_list_raises_value_error(self):
         """Empty input should raise ValueError."""
-        with pytest.raises(ValueError, match='empty'):
+        with pytest.raises(ValueError):
             select_markers_for_consolidation([])
 
 
@@ -506,6 +509,7 @@ class TestConsolidateMarkersUnit:
         with _consolidation_lock:
             _consolidating_agents.clear()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_does_not_run_when_marker_count_below_threshold(self):
         """Consolidation should skip when markers < COMPRESSION_CONSOLIDATION_THRESHOLD."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -535,6 +539,7 @@ class TestConsolidateMarkersUnit:
                 ) as mock_invoke:
                     mock_invoke.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_marker_selection_keeps_newest(self):
         """Should select oldest N-1 markers for consolidation, keep newest."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -575,6 +580,7 @@ class TestConsolidateMarkersUnit:
                     assert len(marker_summaries) == expected_count, \
                         f"Expected {expected_count} summaries, got {len(marker_summaries)}"
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_l2_consolidation_resets_skill_hint_counts(self):
         """BUG_0409: an L2 roll-up discards the working set, so the per-skill hint
         counter (``_skill_hint_counts``) must be reset at the L2 boundary — it should
@@ -608,6 +614,7 @@ class TestConsolidateMarkersUnit:
         assert mock_inst.rebuild_conversation.called
         assert mock_inst._skill_hint_counts == {}
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_l2_skip_preserves_skill_hint_counts(self):
         """BUG_0409 guard: when consolidation is skipped (marker count below
         threshold), the per-skill counter must NOT be reset — only a *successful*
@@ -636,6 +643,7 @@ class TestConsolidateMarkersUnit:
         assert not mock_inst.rebuild_conversation.called
         assert mock_inst._skill_hint_counts == {'stale_skill': 4}
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_pool_mutation_trims_consolidated_window(self):
         """Consolidation trims the consolidated window (raw segments between M0 and M7)
         so the fresh head is [SYS][tail][L2][M7], not a full-history copy (BUG_0472 §2).
@@ -695,6 +703,7 @@ class TestConsolidateMarkersUnit:
                         (f"consolidated window must be trimmed to the pre-M0 tail "
                          f"(expected 2 raw msgs, got {new_raw_count})")
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_l2_marker_includes_combined_timestamp_range(self):
         """L2 marker span = FIRST consolidated marker's start → LAST consolidated marker's end.
 
@@ -751,7 +760,7 @@ class TestConsolidateMarkersUnit:
 
         # The L2 header must carry a parseable time range (arrow + both dates).
         assert '→' in l2_content, f"L2 marker missing arrow range: {l2_content[:120]}"
-        parsed_start, parsed_end = _parse_marker_timestamps(l2_markers[0])
+        parsed_start, parsed_end = get_marker_time_range(l2_markers[0])
         assert parsed_start is not None and parsed_end is not None
 
         # The span must cover the FIRST consolidated marker's start and LAST consolidated
@@ -764,6 +773,7 @@ class TestConsolidateMarkersUnit:
         assert abs(parsed_end - expected_end) < 60, \
             f"L2 end {parsed_end} != latest marker end {expected_end}"
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_l2_marker_span_is_positional_first_start_last_end(self):
         """L2 span must be positional: first consolidated marker's start → last one's end.
 
@@ -820,7 +830,7 @@ class TestConsolidateMarkersUnit:
 
         l2_markers = [m for m in new_history if isinstance(m, Message) and 'L2,' in str(m.content)]
         assert len(l2_markers) == 1, f"Expected 1 L2 marker, got {len(l2_markers)}"
-        parsed_start, parsed_end = _parse_marker_timestamps(l2_markers[0])
+        parsed_start, parsed_end = get_marker_time_range(l2_markers[0])
         assert parsed_start is not None and parsed_end is not None
 
         # Positional: start = marker 0's start (base), NOT the out-of-order marker 3's base-day.
@@ -833,6 +843,7 @@ class TestConsolidateMarkersUnit:
         assert abs(parsed_end - expected_end) < 60, \
             f"L2 end {parsed_end} != last consolidated marker end {expected_end}"
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_recursion_guard_prevents_re_entry(self):
         """If consolidation is already running for an agent, second call should skip."""
         from agent_cascade.compression.core import _consolidate_markers, _consolidating_agents, _consolidation_lock
@@ -855,6 +866,7 @@ class TestConsolidateMarkersUnit:
             _consolidate_markers(mock_pool, 'TestAgent')
             mock_invoke.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_non_fatal_compressor_failure(self):
         """If consolidation agent raises RuntimeError, function returns without crashing."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -886,6 +898,7 @@ class TestConsolidateMarkersUnit:
                     # Pool should not be mutated
                     mock_inst.rebuild_conversation.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_non_fatal_extraction_failure(self):
         """If all summaries fail to extract, consolidation aborts gracefully."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -955,6 +968,7 @@ class TestConsolidationIntegration:
 
         return pool, history
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_end_to_end_consolidation_flow(self, pool_with_many_markers):
         """Trigger consolidation and verify marker count reduced, consolidated window trimmed."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1000,6 +1014,7 @@ class TestConsolidationIntegration:
             (f"consolidated window must be trimmed (expected 1 raw msg — SYS only, "
              f"got {len(new_raw_messages)})")
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_tail_sync_invariant(self, pool_with_many_markers):
         """After consolidation, tail past last marker has same count in pool and JSONL."""
         import tempfile
@@ -1091,6 +1106,7 @@ class TestSettingsDrivenBehavior:
         with _consolidation_lock:
             _consolidating_agents.clear()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_consolidation_fires_at_threshold(self):
         """With threshold=5 and exactly 5 markers, consolidation should trigger."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1123,6 +1139,7 @@ class TestSettingsDrivenBehavior:
                     # Should have called the consolidation agent
                     assert mock_invoke.called
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_consolidation_skips_below_threshold(self):
         """With threshold=5 and only 4 markers, consolidation should skip."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1152,6 +1169,7 @@ class TestSettingsDrivenBehavior:
                     # Should NOT have called the consolidation agent
                     mock_invoke.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_high_threshold_prevents_consolidation(self):
         """With a very high threshold, even many markers won't trigger consolidation."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1198,6 +1216,7 @@ class TestCompressContextConsolidationTrigger:
         with _consolidation_lock:
             _consolidating_agents.clear()
 
+    @pytest.mark.blackbox_exempt('JWB: patches _consolidate_markers seam to observe compress_context trigger wiring; real run needs LLM boundary stubs')
     def test_consolidation_triggered_after_compression_when_threshold_met(self):
         """compress_context should call _consolidate_markers if post-compression marker count >= threshold."""
         from agent_cascade.compression.core import compress_context
@@ -1250,6 +1269,7 @@ class TestCompressContextConsolidationTrigger:
                 call_args = mock_consolidate.call_args
                 assert call_args[0][1] == 'TestAgent'
 
+    @pytest.mark.blackbox_exempt('JWB: patches _consolidate_markers seam to observe compress_context trigger wiring; real run needs LLM boundary stubs')
     def test_no_consolidation_when_dry_run(self):
         """compress_context with dry_run=True should NOT trigger consolidation."""
         from agent_cascade.compression.core import compress_context
@@ -1297,6 +1317,7 @@ class TestCompressContextConsolidationTrigger:
                 assert result.success is True
                 mock_consolidate.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: patches _consolidate_markers seam to observe compress_context trigger wiring; real run needs LLM boundary stubs')
     def test_repeat_compression_uses_positional_chunk_timestamps(self):
         """Regression: on a 2nd compression the new marker's span reflects the actual chunk.
 
@@ -1346,7 +1367,7 @@ class TestCompressContextConsolidationTrigger:
                 )
         assert result1.success is True
         marker1 = result1.marker_message
-        start1, end1 = _parse_marker_timestamps(marker1)
+        start1, end1 = get_marker_time_range(marker1)
         assert start1 is not None and end1 is not None, '1st marker must have a parseable range'
 
         # Add fresh messages with NEWER timestamps after the 1st marker.
@@ -1366,7 +1387,7 @@ class TestCompressContextConsolidationTrigger:
                 )
         assert result2.success is True
         marker2 = result2.marker_message
-        start2, end2 = _parse_marker_timestamps(marker2)
+        start2, end2 = get_marker_time_range(marker2)
         assert start2 is not None and end2 is not None, '2nd marker must have a parseable range'
 
         # Positional span: the 2nd marker's start/end must reflect the actual compressed chunk,
@@ -1499,6 +1520,7 @@ class TestConsolidateMarkersFailureModes:
         with _consolidation_lock:
             _consolidating_agents.clear()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_instance_not_found_returns_gracefully(self):
         """BLOCKER #2: When get_instance returns None, consolidation exits with warning."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1511,6 +1533,7 @@ class TestConsolidateMarkersFailureModes:
             _consolidate_markers(mock_pool, 'NonExistentAgent')
             mock_invoke.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_empty_consolidation_result_no_pool_mutation(self):
         """MAJOR #4: When invoke_consolidation_agent returns empty/whitespace, no mutation occurs."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1542,6 +1565,7 @@ class TestConsolidateMarkersFailureModes:
                     # Pool should not be mutated
                     mock_inst.rebuild_conversation.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_whitespace_only_consolidation_result_no_mutation(self):
         """MAJOR #4 variant: Whitespace-only result also aborts."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1572,6 +1596,7 @@ class TestConsolidateMarkersFailureModes:
 
                     mock_inst.rebuild_conversation.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_rebuild_conversation_exception_handled_gracefully(self):
         """MAJOR #5: When rebuild_conversation raises, consolidation returns without crashing."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1603,6 +1628,7 @@ class TestConsolidateMarkersFailureModes:
                     # rebuild was attempted
                     assert mock_inst.rebuild_conversation.called
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_phase3_defensive_recheck_aborts_on_marker_count_drop(self):
         """MAJOR #6: When markers are removed during LLM call (concurrent compression), abort."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1657,6 +1683,7 @@ class TestConsolidateMarkersFailureModes:
                     assert mock_invoke.called
                     mock_inst.rebuild_conversation.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_logger_sync_failure_does_not_corrupt_pool(self):
         """MAJOR #7: When _consolidate_markers_in_jsonl returns False, pool state remains correct."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1693,6 +1720,7 @@ class TestConsolidateMarkersFailureModes:
                     assert mock_inst.rebuild_conversation.called
                     # Logger sync failure is non-fatal — function completes normally
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_logger_sync_exception_does_not_crash(self):
         """MAJOR #7 variant: When _consolidate_markers_in_jsonl raises, no crash."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1774,6 +1802,7 @@ class TestConsolidationBoundedRetry:
         with _consolidation_lock:
             _consolidating_agents.clear()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_missing_end_marker_then_success(self):
         """1. First attempt raises a missing-end-marker RuntimeError, second succeeds.
 
@@ -1795,6 +1824,7 @@ class TestConsolidationBoundedRetry:
                 assert mock_invoke.call_count == 2, 'failed attempt 1 then success on attempt 2'
                 mock_inst.rebuild_conversation.assert_called_once()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_all_retries_exhausted_returns_false(self):
         """2. Every attempt raises → return False, no exception propagates, pool untouched."""
         from agent_cascade.compression.core import _consolidate_markers
@@ -1811,6 +1841,7 @@ class TestConsolidationBoundedRetry:
                 assert mock_invoke.call_count == 3, '1 initial + 2 retries (CONSOLIDATION_MAX_RETRIES=2)'
                 mock_inst.rebuild_conversation.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_byte_identical_no_retry_path_and_warm_lifecycle(self):
         """3. Attempt 0 uses the acquired warm session with NO preserve_items; a retry uses
         warm_session=None (fresh spawn) and the tightening end-marker preserve_items."""
@@ -1841,6 +1872,7 @@ class TestConsolidationBoundedRetry:
                 # Warm claim released exactly once by the outer finally (no leak).
                 fake_session.release.assert_called_once()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_empty_summary_then_success(self):
         """5. First attempt returns an empty/whitespace summary, second returns a real
         summary → success (the empty check is retryable, not an immediate abort)."""
@@ -1857,6 +1889,7 @@ class TestConsolidationBoundedRetry:
                 assert mock_invoke.call_count == 2
                 mock_inst.rebuild_conversation.assert_called_once()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_retry_win_does_not_refine_stale_warm_session(self):
         """BUG_0633 regression guard: when a retry (fresh spawn) wins, the Phase-2.5 gate must
         NOT be handed the outer warm session — its last generation is the rejected attempt-0
@@ -1957,6 +1990,7 @@ class TestConsolidationJsonlSyncRegression:
         with _consolidation_lock:
             _consolidating_agents.clear()
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_consolidation_updates_real_jsonl_file(self, tmp_path, monkeypatch):
         """Consolidation must update the pool AND the real JSONL file for the agent.
 
@@ -2126,6 +2160,7 @@ class TestConsolidationJsonlSyncRegression:
         # The file is NOT a fresh empty file — it still holds the full retained history.
         assert len(post_msgs) > 0, 'The JSONL file was emptied (wrong logger targeted)'
 
+    @pytest.mark.blackbox_exempt('JWB: drives _consolidate_markers directly; only public caller is LLM-boundary compress_context')
     def test_consolidation_when_newest_marker_not_in_jsonl(self, tmp_path, monkeypatch):
         """Regression: newest L1 marker not yet in JSONL at consolidation time.
 

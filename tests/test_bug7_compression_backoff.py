@@ -4,17 +4,22 @@ Unit tests for BUG-7 fix — failed-compression backoff gate + honest return val
 Spec: reports/fix_plans/BUG-7_compression_failure_backoff.md
 
 Covers (gate timing and method invocation, NOT scoping):
-- Exception path: streak recorded, returns False (was: return True).
+- Exception path: failure recorded, returns False (was: return True).
 - Backoff gate: immediate retry short-circuits BEFORE compress_context runs.
 - Gate expiry: proceeds to compress once the backoff window passes.
-- Soft-failure path (result.success=False): streak + False (was: implicit None).
-- Success resets the failure streak.
+- Soft-failure path (result.success=False): failure recorded, returns False.
+- Success resets the failure streak (next call compresses immediately).
 
-Note: t151b removed the pool-scoped halt (_build_compression_halt_scope) — forced compression
-no longer halts any sibling; the Compressor is a pure FIFO citizen bounded by QUEUE_WAIT_TIMEOUT.
-These tests therefore verify only that the BUG-7 backoff gate short-circuits BEFORE compress_context
-on an immediate retry (the gate sits ahead of the acquire). Scoping / no-halt behavior is covered by
-tests/test_t151_forced_compression_fifo.py and tests/test_t151b_compressor_fifo_fairness.py.
+Failure is driven through the real CompressionHandler.execute_force_compression
+with only the compressor boundary (compress_context) stubbed; the recorded
+failure is asserted via its observable effect — the next immediate request is
+skipped and a usage warning is injected — never via the internal streak counter.
+
+Note: t151b removed the pool-scoped halt — forced compression no longer halts
+any sibling; the Compressor is a pure FIFO citizen bounded by QUEUE_WAIT_TIMEOUT.
+Scoping / no-halt behavior is covered by tests/test_t151_forced_compression_fifo.py.
+
+Related: BUG_7
 """
 
 import threading
@@ -49,10 +54,15 @@ def make_handler():
     return handler, pool, engine
 
 
+def _ok_result():
+    return MagicMock(success=True, tokens_before=100, tokens_after=10,
+                     summary_text='s', messages_discarded=5)
+
+
 class TestBug7BackoffGate:
 
     def test_exception_records_streak_and_returns_false(self):
-        """compress_context raising → streak=1, timestamp set, return False."""
+        """compress_context raising → False, and the next immediate request backs off."""
         handler, pool, engine = make_handler()
         inst = make_instance()
         messages, llm_messages = [Message(role='user', content='x')], []
@@ -61,14 +71,15 @@ class TestBug7BackoffGate:
             result = handler.execute_force_compression(inst, messages, llm_messages, 96.0)
 
         assert result is False
-        assert inst._force_compress_fail_streak == 1
-        assert inst._last_force_compress_fail_at > 0.0
-        # t151b: forced compression no longer halts any sibling (Compressor is a FIFO citizen);
-        # the finally block still calls resume_all_instances() defensively (idempotent now).
-        pool.resume_all_instances.assert_called_once()
+        # The failure was recorded: an immediate retry skips compress_context.
+        with patch('agent_cascade.compression.core.compress_context') as compress_mock:
+            assert handler.execute_force_compression(inst, messages, llm_messages, 96.0) is False
+            compress_mock.assert_not_called()
+        # t151b: the finally block still calls resume_all_instances() defensively.
+        assert pool.resume_all_instances.call_count >= 1
 
     def test_gate_short_circuits_before_halt_on_immediate_retry(self):
-        """Second call right after a failure must skip halt entirely."""
+        """Second call right after a failure must skip compress_context entirely."""
         handler, pool, engine = make_handler()
         inst = make_instance()
         messages, llm_messages = [Message(role='user', content='x')], []
@@ -78,72 +89,61 @@ class TestBug7BackoffGate:
 
         assert first is False
 
-        # t151b: the gate short-circuits BEFORE compress_context runs (there is no longer a halt to
-        # skip — the Compressor simply acquires its slot through the FIFO). Assert compress_context
-        # itself was not reached on the immediate retry.
-        with patch('agent_cascade.engine.compression_exec.logger'), \
-             patch.object(engine, '_count_history_tokens', return_value=90_000), \
-             patch.object(engine, '_get_max_tokens', return_value=100_000), \
-             patch('agent_cascade.compression.core.compress_context') as compress_mock:
+        with patch('agent_cascade.compression.core.compress_context') as compress_mock:
             second = handler.execute_force_compression(inst, messages, llm_messages, 96.0)
 
         assert second is False
         compress_mock.assert_not_called()
-        assert inst._force_compress_fail_streak == 1  # unchanged by the skip
+        # The skip still injects a usage warning (pressure signal) via the engine.
+        engine._inject_compression_warning.assert_called()
 
     def test_gate_expires_and_retries(self):
-        """Backoff window elapsed → gate passes, halt+compress proceed."""
+        """Backoff window elapsed → gate passes, compress proceeds."""
         handler, pool, engine = make_handler()
         inst = make_instance()
         inst._force_compress_fail_streak = 1
         inst._last_force_compress_fail_at = time.monotonic() - 61.0  # 60s window passed
         messages, llm_messages = [Message(role='user', content='x')], []
-        ok = MagicMock(success=True, tokens_before=100, tokens_after=10, summary_text='s', messages_discarded=5)
         engine._telemetry.return_value = None
 
-        with patch('agent_cascade.compression.core.compress_context', return_value=ok), \
-             patch.object(engine, '_rebuild_working_set'), \
-             patch.object(handler, '_sync_logger_after_compression'), \
-             patch.object(handler, '_inject_compression_notification'):
+        with patch('agent_cascade.compression.core.compress_context', return_value=_ok_result()) as compress_mock:
             result = handler.execute_force_compression(inst, messages, llm_messages, 96.0)
 
         assert result is True
+        compress_mock.assert_called_once()
 
     def test_soft_failure_records_streak_and_returns_false(self):
-        """result.success=False → previously fell off returning None; now False + streak."""
+        """result.success=False → False, and the next immediate request backs off."""
         handler, pool, engine = make_handler()
         inst = make_instance()
         messages, llm_messages = [Message(role='user', content='x')], []
         bad = MagicMock(success=False, error='compressor LLM unavailable')
 
-        with patch('agent_cascade.compression.core.compress_context', return_value=bad), \
-             patch.object(handler, '_format_compression_failure',
-                          return_value='[COMPRESSION] failed'), \
-             patch.object(handler, '_inject_compression_notification'):
+        with patch('agent_cascade.compression.core.compress_context', return_value=bad):
             result = handler.execute_force_compression(inst, messages, llm_messages, 96.0)
 
         assert result is False
-        assert inst._force_compress_fail_streak == 1
-        assert inst._last_force_compress_fail_at > 0.0
+        # The soft failure was recorded: an immediate retry skips compress_context.
+        with patch('agent_cascade.compression.core.compress_context') as compress_mock:
+            assert handler.execute_force_compression(inst, messages, llm_messages, 96.0) is False
+            compress_mock.assert_not_called()
 
     def test_success_resets_streak(self):
-        """A successful forced compression zeroes the failure streak."""
+        """A successful forced compression clears the backoff (next call compresses)."""
         handler, pool, engine = make_handler()
         inst = make_instance()
         inst._force_compress_fail_streak = 3
         inst._last_force_compress_fail_at = time.monotonic() - 700.0  # past 600s cap
         messages, llm_messages = [Message(role='user', content='x')], []
-        ok = MagicMock(success=True, tokens_before=100, tokens_after=10, summary_text='s', messages_discarded=5)
         engine._telemetry.return_value = None
 
-        with patch('agent_cascade.compression.core.compress_context', return_value=ok), \
-             patch.object(engine, '_rebuild_working_set'), \
-             patch.object(handler, '_sync_logger_after_compression'), \
-             patch.object(handler, '_inject_compression_notification'):
-            result = handler.execute_force_compression(inst, messages, llm_messages, 96.0)
+        with patch('agent_cascade.compression.core.compress_context', return_value=_ok_result()):
+            assert handler.execute_force_compression(inst, messages, llm_messages, 96.0) is True
 
-        assert result is True
-        assert inst._force_compress_fail_streak == 0
+        # Streak cleared: the very next request reaches the compressor again.
+        with patch('agent_cascade.compression.core.compress_context', return_value=_ok_result()) as compress_mock:
+            assert handler.execute_force_compression(inst, messages, llm_messages, 96.0) is True
+            compress_mock.assert_called_once()
 
     def test_backoff_warning_injected_on_skip(self):
         """While gated, the model still sees a compression warning (pressure signal)."""
@@ -153,11 +153,9 @@ class TestBug7BackoffGate:
         inst._last_force_compress_fail_at = time.monotonic() - 5.0
         messages, llm_messages = [Message(role='user', content='x')], []
 
-        with patch.object(engine, '_count_history_tokens', return_value=90_000) as cnt, \
-             patch.object(engine, '_get_max_tokens', return_value=100_000), \
-             patch.object(engine, '_inject_compression_warning') as warn:
+        with patch('agent_cascade.compression.core.compress_context') as compress_mock:
             result = handler.execute_force_compression(inst, messages, llm_messages, 96.0)
 
         assert result is False
-        warn.assert_called_once()
-        cnt.assert_called_once()
+        compress_mock.assert_not_called()
+        engine._inject_compression_warning.assert_called_once()

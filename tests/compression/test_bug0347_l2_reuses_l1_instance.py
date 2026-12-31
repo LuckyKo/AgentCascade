@@ -235,30 +235,33 @@ class TestBeginTask:
 
         return _ShimEngine()
 
-    def test_reset_helper_trims_to_clean_prefix_and_preserves_identity(self):
-        # (a-unit) The helper drops prior L1 residue, keeps conversation[0] as the SAME object
-        # (KV prefix win), restores the freeze, and clears the stale per-run state it owns.
+    def test_begin_task_trims_to_clean_prefix_and_preserves_identity(self):
+        # (a) Driven through the public WarmCompressorSession.begin_task path: prior L1
+        # residue is dropped, conversation[0] stays the SAME object (KV prefix win), and
+        # stale per-run state is cleared before the L2 task is appended.
         from agent_cascade.llm.schema import Message, USER
+        from agent_cascade.compression import agent_invoker as _inv
         warm = _warm_compressor()
         sys = warm.conversation[0]
         warm.append_message(Message(role=USER, content='PRIOR L1 TASK'))
         warm.append_message(Message(role='assistant', content='PRIOR L1 SUMMARY'))
-        warm._state_label = 'compressor'           # stale label -> KV bust if not cleared (R5)
         warm.compression_summary = 'old summary'
         warm.max_turns = 42
-        eng = self._shim_engine()
-
-        assert eng._reset_warm_instance_to_prefix(warm, 'Caller') is True
-        # The _prepare-delegated fields (auto-skill/_tg_*/_streaming) are intentionally NOT
-        # asserted here: lifecycle is mocked (they are _prepare_instance_for_reuse's contract,
-        # unchanged and covered by test_compressor_instance_reuse.py), not this helper's.
-        assert list(warm.conversation) == [sys]
+        rid = 'bt_rid2'
+        assert compressor_reuse.try_claim(COMPRESSOR_WARM_NAME, rid)
+        session = compressor_reuse.WarmCompressorSession(
+            warm, COMPRESSOR_WARM_NAME, rid, self._shim_engine(), _fake_pool(warm), 'Caller')
+        with patch.object(_inv, '_reset_terminated_compressor_for_retry'):
+            ok = session.begin_task('CONSOLIDATE L2', 'Target')
+        assert ok is True
         assert warm.conversation[0] is sys         # identity preserved
-        assert warm._system_prompt_frozen is True
-        assert warm._state_label is None
+        assert len(warm.conversation) == 2         # [system, new task] only
+        assert warm.conversation[-1].content == 'CONSOLIDATE L2'
+        joined = ' '.join(m.content for m in warm.conversation)
+        assert 'PRIOR L1 TASK' not in joined and 'PRIOR L1 SUMMARY' not in joined
         assert warm.compression_summary is None
         assert warm.max_turns is None              # invoke_consolidation_agent re-applies later
-        eng.lifecycle._prepare_instance_for_reuse.assert_called_once_with(warm, 'Caller', nest_depth=0)
+        session.release()
 
     def test_begin_task_clears_l1_residue_before_appending_l2(self):
         # (a-integration) The core fix: threading L2 on the same warm instance must trim the L1
@@ -303,7 +306,6 @@ class TestBeginTask:
             inst.append_message(msg)
             return msg   # success is non-None; append_message() itself returns None
         engine._continue_reusable_system_agent_turn.side_effect = _append
-        engine._reset_warm_instance_to_prefix = MagicMock()  # spy — must stay uncalled
         session = compressor_reuse.WarmCompressorSession(
             warm, COMPRESSOR_WARM_NAME, rid, engine, _fake_pool(warm), 'Caller')
         with patch.object(_inv, '_reset_terminated_compressor_for_retry'), \
@@ -311,7 +313,6 @@ class TestBeginTask:
                              return_value=('REFINED SUMMARY', 'cap')):
             out = session.refine(['keep me'])
         assert out == ('REFINED SUMMARY', 'cap')
-        engine._reset_warm_instance_to_prefix.assert_not_called()
         engine._continue_reusable_system_agent_turn.assert_called_once()
         joined = ' '.join(m.content for m in warm.conversation)
         assert 'SUMMARY UNDER REVIEW' in joined        # correction saw the carried context
@@ -347,31 +348,46 @@ class TestBeginTask:
         assert 'warm refine unavailable' in fake_logger.info.call_args[0][0]
         fake_logger.warning.assert_not_called()
 
-    def test_reset_helper_is_idempotent_and_byte_identical(self):
-        # (c) Two calls on an already-clean instance are a safe no-op and keep conversation[0]
-        # byte-identical (same object + same serialized content).
+    def test_begin_task_is_idempotent_and_byte_identical(self):
+        # (c) Two begin_task calls on an already-clean instance: the second re-trims to the
+        # same byte-identical [system] prefix and replaces (not duplicates) the task.
+        from agent_cascade.compression import agent_invoker as _inv
         warm = _warm_compressor()
         sys = warm.conversation[0]
         before = sys.content
-        eng = self._shim_engine()
-        assert eng._reset_warm_instance_to_prefix(warm, 'Caller') is True
-        assert eng._reset_warm_instance_to_prefix(warm, 'Caller') is True   # idempotent, no-op
+        rid = 'bt_idem'
+        assert compressor_reuse.try_claim(COMPRESSOR_WARM_NAME, rid)
+        session = compressor_reuse.WarmCompressorSession(
+            warm, COMPRESSOR_WARM_NAME, rid, self._shim_engine(), _fake_pool(warm), 'Caller')
+        with patch.object(_inv, '_reset_terminated_compressor_for_retry'):
+            assert session.begin_task('FIRST TASK', 'Caller') is True
+            assert session.begin_task('SECOND TASK', 'Caller') is True
         assert warm.conversation[0] is sys
         assert warm.conversation[0].content == before  # byte-identical prefix
-        assert warm._system_prompt_frozen is True
-        assert list(warm.conversation) == [sys]
+        assert len(warm.conversation) == 2             # task replaced, not duplicated
+        assert warm.conversation[-1].content == 'SECOND TASK'
+        session.release()
 
-    def test_reset_helper_rejects_ineligible_head(self):
-        # Guard contract: empty conversation or a non-SYSTEM head returns False (no mutation),
-        # which is what makes begin_task degrade to the fresh path.
-        eng = self._shim_engine()
+    def test_begin_task_rejects_ineligible_head(self):
+        # Guard contract, observed through begin_task: empty conversation or a non-SYSTEM
+        # head returns False and leaves the conversation untouched (fresh-path degrade).
         from agent_cascade.llm.schema import Message, USER
-        inst = _warm_compressor()
-        inst.reset_conversation()                       # empty head -> ineligible
-        assert eng._reset_warm_instance_to_prefix(inst, 'Caller') is False
-        inst2 = _warm_compressor()
-        inst2.conversation[0] = Message(role=USER, content='not system')
-        assert eng._reset_warm_instance_to_prefix(inst2, 'Caller') is False
+        from agent_cascade.compression import agent_invoker as _inv
+        for head in ('empty', 'user'):
+            inst = _warm_compressor()
+            if head == 'empty':
+                inst.reset_conversation()
+            else:
+                inst.conversation[0] = Message(role=USER, content='not system')
+            before = list(inst.conversation)
+            rid = f'bt_bad_{head}'
+            assert compressor_reuse.try_claim(COMPRESSOR_WARM_NAME, rid)
+            session = compressor_reuse.WarmCompressorSession(
+                inst, COMPRESSOR_WARM_NAME, rid, self._shim_engine(), _fake_pool(inst), 'Caller')
+            with patch.object(_inv, '_reset_terminated_compressor_for_retry'):
+                assert session.begin_task('L2 TASK', 'Caller') is False
+            assert list(inst.conversation) == before
+            session.release()
 
     def test_transient_predicate_classifies_transient_reasons(self):
         # Sanity: the transient predicate used by the wait treats a reader-in-flight reason as

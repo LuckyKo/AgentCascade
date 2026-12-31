@@ -31,10 +31,10 @@ from agent_cascade import settings
 from agent_cascade.compression.helpers import get_message_role
 from agent_cascade.compression.self_compressor import (
     SelfCompressionFailed,
-    _msg_content,
     summarize_self_compression,
 )
-from agent_cascade.compression.core import _self_compression_enabled, compress_context
+from agent_cascade.compression.core import compress_context
+from agent_cascade.utils.utils import msg_field
 from agent_cascade.exceptions import FallbackCompressionRequired
 from agent_cascade.llm.schema import ASSISTANT, Message, SYSTEM, USER
 from agent_cascade.prompts.dna import COMPRESSION_MARKER
@@ -143,7 +143,7 @@ def test_cache_hit_prefix_identity():
     # The trailing message is the appended instruction (a USER turn), NOT part of the prefix.
     assert get_message_role(captured[-1]) == USER
     # History is already in the KV prefix, so the instruction carries no re-embedded history.
-    assert _HISTORY_START_MARKER not in _msg_content(captured[-1])
+    assert _HISTORY_START_MARKER not in msg_field(captured[-1], 'content')
     assert body == structured
     assert caption == ''
     assert engine.ephemeral_flags == [True], 'helper must drive the engine in ephemeral mode'
@@ -160,24 +160,38 @@ def test_log_integrity_ephemeral_turn_absent():
     assert len(inst.conversation) == 3
 
 
-# ── 3. default-OFF toggle: live double-getattr read of pool.settings ──────────────────
+# ── 3. default-OFF toggle: driven through compress_context's gate ──────────────────
 def test_default_off_flag_flip_control_arm():
-    # SimpleNamespace (NOT MagicMock): a MagicMock would auto-create truthy children.
-    off_pool = type('P', (), {'settings': type('S', (), {'self_compression_enabled': False})})()
-    on_pool = type('P', (), {'settings': type('S', (), {'self_compression_enabled': True})})()
-    assert _self_compression_enabled(off_pool) is False
-    assert _self_compression_enabled(on_pool) is True
+    # Toggle read is observable via the gate: OFF → Compressor invoked, helper never
+    # entered; ON → helper entered, Compressor not invoked.
+    for enabled, helper_entered in ((False, False), (True, True)):
+        pool = _GatePool(_history(), enabled=enabled)
+        invocations, helpers = [], []
+        with patch('agent_cascade.compression.core.invoke_compression_agent',
+                   side_effect=_make_capture_invoke(invocations)), \
+             patch('agent_cascade.compression.self_compressor.summarize_self_compression',
+                   side_effect=_make_helper_spy(helpers)):
+            result = compress_context(pool, 'TestAgent', fraction=0.5, mode='auto',
+                                      trigger='user', engine=object())
+        assert result.success is True
+        assert bool(helpers) is helper_entered
+        assert bool(invocations) is not helper_entered
 
-    # Pool WITHOUT a settings attr must fall back to settings.SELF_COMPRESSION_ENABLED, never
-    # raise, and honor a flipped module flag (proves the fallback arm regardless of env default).
-    class _NoSettings:
-        pass
-    pool = _NoSettings()
+    # A pool WITHOUT a settings attr must fall back to the module flag, never raise.
+    pool = _GatePool(_history(), enabled=False)
+    del pool.settings
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(settings, 'SELF_COMPRESSION_ENABLED', False)
-        assert _self_compression_enabled(pool) is False
-        mp.setattr(settings, 'SELF_COMPRESSION_ENABLED', True)
-        assert _self_compression_enabled(pool) is True
+        for flag, helper_entered in ((False, False), (True, True)):
+            mp.setattr(settings, 'SELF_COMPRESSION_ENABLED', flag)
+            invocations, helpers = [], []
+            with patch('agent_cascade.compression.core.invoke_compression_agent',
+                       side_effect=_make_capture_invoke(invocations)), \
+                 patch('agent_cascade.compression.self_compressor.summarize_self_compression',
+                       side_effect=_make_helper_spy(helpers)):
+                result = compress_context(pool, 'TestAgent', fraction=0.5, mode='auto',
+                                          trigger='user', engine=object())
+            assert result.success is True
+            assert bool(helpers) is helper_entered
 
 
 # ── 4. N-turn exhaustion → SelfCompressionFailed, exactly max_turns calls ─────────────
@@ -208,6 +222,8 @@ def test_valid_same_agent_path():
 
 
 # ── 6. settings wiring: pool key, config handler, PoolSettings field default OFF ──────
+@pytest.mark.blackbox_exempt('registration invariant: pool-key registry has no public accessor; '
+                             'observable only via registry membership')
 def test_settings_wiring():
     from agent_cascade import config_handlers, settings_registry
     from agent_cascade.agent_instance import PoolSettings
@@ -370,7 +386,7 @@ class _GatePool(MockAgentPool):
 
 def _norm_messages(msgs):
     """Canonicalize a message list for byte-identity comparison across runs."""
-    return [(get_message_role(m), _msg_content(m)) for m in (msgs or [])]
+    return [(get_message_role(m), msg_field(m, 'content')) for m in (msgs or [])]
 
 
 def _make_capture_invoke(records):
@@ -437,7 +453,7 @@ def test_compress_context_toggle_on_same_agent_path():
     assert helpers[0]['compress_pct'] == 50
     # Marker built from the same-agent summary (COMPRESSION_MARKER present), summary threaded.
     assert result.marker_message is not None
-    assert COMPRESSION_MARKER in _msg_content(result.marker_message)
+    assert COMPRESSION_MARKER in msg_field(result.marker_message, 'content')
     assert result.summary_text == 'Self summary body'
 
 

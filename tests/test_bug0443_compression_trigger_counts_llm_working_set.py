@@ -13,21 +13,20 @@ compression only trims the small post-marker tail while the raw pre-marker histo
 The trigger must instead count the working set. ``instance._last_actual_token_count`` is
 already the LLM ground-truth prompt-token count over that same working set, so only the
 delta/full-recount input list needs to switch from ``messages`` to ``llm_messages``.
+
+Related: BUG_0443
 """
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from agent_cascade.llm.schema import USER, Message
 
-# Deterministic stub: every message counts as this many tokens, so the threshold math is
-# exact and independent of the real tokenizer.
-TOKENS_PER_MSG = 100
-
-MAX_TOKENS = 100_000
-RESERVE = 3000
-EFFECTIVE = MAX_TOKENS - RESERVE  # 97_000
+# Effective window used by the tests: the real counter charges ~10 tokens per
+# tiny message, so 80 messages (~870 tokens, ~9%) sit far below the force
+# threshold while 6000 messages (~77k tokens) sit far above it.
+WINDOW = 10_000
 
 FORCE_THRESHOLD = 95.0
 WARNING_THRESHOLD = 90.0
@@ -46,17 +45,37 @@ def _make_engine():
     instance._compression_lock = compression_lock
     instance.instance_name = 'test-agent'
     instance.agent_class = 'Coder'
+    # Plain-data state the trigger reads; no private methods are patched.
+    instance._tool_warnings = []
+    instance._current_turn = 1
+    instance._last_compression_warning_turn = -1
+    instance._last_compression_warning_bucket = None
+    instance._context_warning_full_shown = False
+    # Real token-count cache state (plain ints, so the real counter runs).
+    instance._last_token_count_conversation_length = -1
+    instance._cached_conversation_tokens = 0
+    instance._cached_token_count = 0
+    instance._last_actual_token_count = 0
+    instance._allocated_max_input_tokens = 0
+    instance._force_compress_count = 0
+    instance._last_force_compress_time = 0.0
 
     class Settings:
         compression_force_threshold = FORCE_THRESHOLD
         compression_warning_threshold = WARNING_THRESHOLD
         compression_proactive_threshold = PROACTIVE_THRESHOLD
-        compression_context_reserve_tokens = RESERVE
+        compression_context_reserve_tokens = 0
         compression_max_attempts = 100
         compression_force_cooldown = 0.0
+        compression_kv_precheckpoint = False
 
     pool.settings = Settings()
     engine = ExecutionEngine(pool)
+    # Stub only the downstream compression executor (the real one drives a
+    # compressor LLM call); the trigger, counter, cooldown and warning paths
+    # under test all run for real. Call/return observations here are at the
+    # handler boundary, not on the trigger itself.
+    engine.compression_handler.execute_force_compression = MagicMock(return_value=True)
     return engine, pool, instance
 
 
@@ -70,29 +89,8 @@ def _first_turn_instance(instance):
     instance._last_force_compress_time = 0.0
 
 
-def _count_recorder(seen):
-    """Stub for _count_history_tokens: records the message list it is asked to count and
-    returns len(list) * TOKENS_PER_MSG so usage_pct is a direct function of list length."""
-    def _fake(messages, instance=None, functions=None):
-        seen.append(list(messages))
-        return len(messages) * TOKENS_PER_MSG
-    return _fake
-
-
 def _msgs(n):
     return [Message(role=USER, content=f'm{i}') for i in range(n)]
-
-
-def _run_trigger(engine, instance, messages, llm_messages):
-    """Drive the pre-LLM guard, returning (triggered, _force_compression mock, seen_lists)."""
-    seen = []
-    with patch.object(engine, '_count_history_tokens', side_effect=_count_recorder(seen)), \
-         patch.object(engine, '_get_max_tokens', return_value=MAX_TOKENS), \
-         patch.object(engine, '_get_active_functions_for_counting', return_value=[]), \
-         patch.object(engine, '_inject_compression_warning') as warn, \
-         patch.object(engine, '_force_compression', return_value=True) as force:
-        triggered = engine._check_and_trigger_compression(instance, messages, llm_messages, None)
-    return triggered, force, seen
 
 
 class TestTriggerCountsWorkingSet:
@@ -102,15 +100,12 @@ class TestTriggerCountsWorkingSet:
         engine, pool, instance = _make_engine()
         _first_turn_instance(instance)
 
-        # 6000 msgs == 600_000 tokens vs 97_000 effective → ~618% >> force threshold.
         messages = llm_messages = _msgs(6000)
-        triggered, force, seen = _run_trigger(engine, instance, messages, llm_messages)
+        triggered = engine._check_and_trigger_compression(
+            instance, messages, llm_messages, None, assigned_max_tokens=WINDOW)
 
         assert triggered is True, ('An oversized working set must still force compression')
-        force.assert_called_once()
-        # Counted the working set itself (6000 msgs), not something smaller.
-        assert len(seen) == 1
-        assert len(seen[0]) == 6000
+        engine.compression_handler.execute_force_compression.assert_called_once()
 
     def test_large_raw_log_small_working_set_no_avalanche(self):
         """A huge raw log with a small culled working set must NOT force compression —
@@ -118,27 +113,26 @@ class TestTriggerCountsWorkingSet:
         engine, pool, instance = _make_engine()
         _first_turn_instance(instance)
 
-        # Raw log is 6000 msgs (would read ~618% and avalanche); working set is only 80
-        # msgs (8_000 tokens vs 97_000 → ~8%, far below the force threshold).
+        # Raw log is 6000 msgs (~77k tokens, would read ~770% and avalanche);
+        # working set is only 80 msgs (~870 tokens, ~9% of the window).
         messages = _msgs(6000)
         llm_messages = _msgs(80)
-        triggered, force, seen = _run_trigger(engine, instance, messages, llm_messages)
+        triggered = engine._check_and_trigger_compression(
+            instance, messages, llm_messages, None, assigned_max_tokens=WINDOW)
 
         assert triggered is False, ('Working set fits the window — counting the raw log '
                                     'would overcount and trigger a compression avalanche')
-        force.assert_not_called()
-        # The decisive assertion: it counted the 80-msg working set, never the 6000-msg log.
-        assert len(seen) == 1
-        assert len(seen[0]) == 80
+        engine.compression_handler.execute_force_compression.assert_not_called()
+        assert instance._tool_warnings == []
 
     def test_delta_path_slices_working_set_not_raw_log(self):
         """With a cached ground-truth base, the delta slice must come from llm_messages,
         not the raw log tail."""
         engine, pool, instance = _make_engine()
-        # Prior turn: LLM saw 80 msgs (~8000 ground-truth prompt tokens). Cache key was the
-        # working-set length, matching what _count_history_tokens now keys on.
+        # Prior turn: LLM saw 80 msgs (~8000 ground-truth prompt tokens). Cache key
+        # was the working-set length.
         instance._last_actual_token_count = 8000
-        instance._allocated_max_input_tokens = MAX_TOKENS
+        instance._allocated_max_input_tokens = WINDOW
         instance._last_token_count_conversation_length = 80
         instance._cached_token_count = 8000
         instance._force_compress_count = 0
@@ -147,31 +141,54 @@ class TestTriggerCountsWorkingSet:
         # Two new tool results appended to the working set; the raw log grew by thousands.
         llm_messages = _msgs(80) + _msgs(2)
         messages = _msgs(6002)
-        triggered, force, seen = _run_trigger(engine, instance, messages, llm_messages)
+        triggered = engine._check_and_trigger_compression(
+            instance, messages, llm_messages, None, assigned_max_tokens=WINDOW)
 
-        # current = base(8000) + delta(2*100) = 8200 vs 97_000 → ~8%, below force threshold.
+        # current = base(8000) + delta(~20) = ~8020 vs 10_000 → ~80%, below force
+        # threshold. Counting the raw-log tail would read ~600% and force it.
         assert triggered is False
-        force.assert_not_called()
-        # The delta slice passed to the counter is the 2 new working-set messages — NOT the
-        # raw-log tail (which would be 5922 messages and read ~600%).
-        assert len(seen) == 1
-        assert len(seen[0]) == 2
+        engine.compression_handler.execute_force_compression.assert_not_called()
+
+    def test_delta_path_oversized_delta_still_forces(self):
+        """Delta from the working set alone can push usage past the force threshold."""
+        engine, pool, instance = _make_engine()
+        instance._last_actual_token_count = 8000
+        instance._allocated_max_input_tokens = WINDOW
+        instance._last_token_count_conversation_length = 80
+        instance._cached_token_count = 8000
+        instance._force_compress_count = 0
+        instance._last_force_compress_time = 0.0
+
+        # 2000 new working-set messages (~20k tokens) on top of the 8000 base.
+        llm_messages = _msgs(80) + _msgs(2000)
+        triggered = engine._check_and_trigger_compression(
+            instance, llm_messages, llm_messages, None, assigned_max_tokens=WINDOW)
+
+        assert triggered is True
+        engine.compression_handler.execute_force_compression.assert_called_once()
 
     def test_proactive_check_counts_working_set(self):
         """The post-tool / async-drain proactive check must also measure the working set."""
         engine, pool, instance = _make_engine()
-        instance._compression_lock = MagicMock(
-            __enter__=MagicMock(), __exit__=MagicMock())
-        instance.instance_name = 'test-agent'
+        # Real max-tokens resolution reads the per-instance override first.
+        instance._generate_cfg_override = {'max_input_tokens': WINDOW}
+        instance._force_compress_count = 0
+        instance._last_force_compress_time = 0.0
 
-        seen = []
-        with patch.object(engine, '_count_history_tokens', side_effect=_count_recorder(seen)), \
-             patch.object(engine, '_get_max_tokens', return_value=MAX_TOKENS), \
-             patch.object(engine, '_get_active_functions_for_counting', return_value=[]), \
-             patch.object(engine, '_force_compression') as force:
-            engine._proactive_compression_check(instance, _msgs(6000), _msgs(80), None)
+        # 80 msgs → ~9% < proactive threshold → no compression, despite raw log.
+        result = engine._proactive_compression_check(instance, _msgs(6000), _msgs(80), None)
 
-        # 80 msgs → ~8% < proactive threshold → no compression.
-        force.assert_not_called()
-        assert len(seen) == 1
-        assert len(seen[0]) == 80
+        assert result is False
+        engine.compression_handler.execute_force_compression.assert_not_called()
+
+    def test_proactive_check_oversized_working_set_rebuilds(self):
+        """A genuinely-oversized working set triggers the proactive rebuild."""
+        engine, pool, instance = _make_engine()
+        instance._generate_cfg_override = {'max_input_tokens': WINDOW}
+        instance._force_compress_count = 0
+        instance._last_force_compress_time = 0.0
+
+        result = engine._proactive_compression_check(instance, _msgs(6000), _msgs(6000), None)
+
+        assert result is True
+        engine.compression_handler.execute_force_compression.assert_called_once()

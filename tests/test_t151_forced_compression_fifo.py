@@ -108,13 +108,12 @@ def _run_forced(handler, inst):
     seen = {}
 
     def fake_compress(agent_pool, target_agent_name, **kwargs):
-        seen['halted'] = set(agent_pool._compression_halted)
+        # Public halt observation for every registered instance, while running.
+        seen['halted'] = {n for n in agent_pool.instances
+                          if agent_pool.is_instance_halted(n)}
         return _ok_result()
 
-    with patch.object(_ccore, 'compress_context', side_effect=fake_compress), \
-         patch.object(handler.engine, '_rebuild_working_set'), \
-         patch.object(handler, '_sync_logger_after_compression'), \
-         patch.object(handler, '_inject_compression_notification'):
+    with patch.object(_ccore, 'compress_context', side_effect=fake_compress):
         result = handler.execute_force_compression(inst, [], [], 96.0)
     return result, seen.get('halted', set())
 
@@ -160,15 +159,15 @@ class TestForcedCompressionNoHalt:
         result, halted = _run_forced(handler, target)
 
         assert result is True
-        # THE t151b invariant: nothing was compression-halted at any point during the run.
-        assert halted == set(), \
+        # THE t151b invariant: compression halted NO ONE during the run — the
+        # only halted instance is the manually-halted sibling, as before.
+        assert halted == {'researcher'}, \
             f"forced compression must halt NOTHING (Compressor is a FIFO citizen); got {halted}"
-        # And the pool's compression-halt bookkeeping is empty afterwards.
-        assert pool._compression_halted == set(), \
-            f"pool._compression_halted must be empty after forced compression: {pool._compression_halted}"
-        # The manually-halted sibling was NOT resurrected by resume_all_instances().
-        assert 'researcher' in pool._halted_instances, \
-            'manual halt must be preserved (resume only clears compression halts)'
+        # Afterwards: only the manual halt remains, nothing new was halted.
+        assert {n for n in pool.instances if pool.is_instance_halted(n)} == {'researcher'}
+        assert pool.is_instance_halted('researcher')
+        assert not pool.is_instance_halted('coder')
+        assert not pool.is_instance_halted('writer')
 
 
 class TestCompressorFIFOGuards:
@@ -192,10 +191,12 @@ class TestCompressorFIFOGuards:
 
         # A normal agent acquires first and holds the shared permit (background thread).
         released = threading.Event()
+        held = threading.Event()
 
         def _hold():
             rel = pool._acquire_slot('coder', 'coder')
             assert rel is not None
+            held.set()
             try:
                 released.wait(timeout=30)
             finally:
@@ -203,58 +204,37 @@ class TestCompressorFIFOGuards:
 
         holder = threading.Thread(target=_hold, daemon=True)
         holder.start()
+        assert held.wait(timeout=5), 'holder never acquired the shared permit'
 
-        deadline = time.monotonic() + 5.0
-        shared = None
-        while time.monotonic() < deadline:
-            shared = router.scheduler._pools.get(SHARED_KEY)
-            if shared is not None and 'coder' in shared._running:
-                break
-            time.sleep(0.02)
-        assert shared is not None and 'coder' in shared._running, \
-            f"holder never held the shared permit: {getattr(shared, '_running', None)}"
-
-        # The Compressor goes through the SAME funnel — spy on scheduler.acquire to prove no bypass.
-        # Its acquire BLOCKS (pool full), so run it in a background thread and observe the FIFO
-        # ticket from the main thread; releasing the holder then grants it and unblocks the thread.
-        with patch.object(router.scheduler, 'acquire',
-                          wraps=router.scheduler.acquire) as spy:
-            comp_box = {}
-
-            def _comp_acquire():
-                try:
-                    comp_box['rel'] = pool._acquire_slot('Compressor', 'Compressor_t151')
-                except Exception as e:  # noqa: BLE001 — surface via assertion below
-                    comp_box['exc'] = e
-
-            comp_thread = threading.Thread(target=_comp_acquire, daemon=True)
-            comp_thread.start()
-
-        assert spy.called, 'Compressor must acquire through the router scheduler (no bypass)'
-        # Both resolved to the shared sequential slot.
+        # Both resolve to the shared sequential slot (public router query).
         comp_key = router.get_effective_slot_info('Compressor')['slot_key']
         coder_key = router.get_effective_slot_info('coder', instance_name='coder')['slot_key']
         assert comp_key == SHARED_KEY and coder_key == SHARED_KEY, \
             f"Compressor and normal agent must share the FIFO pool: {comp_key} vs {coder_key}"
 
-        # The Compressor is queued (not granted) behind the running holder.
-        deadline = time.monotonic() + 5.0
-        queued = False
-        while time.monotonic() < deadline:
-            if any(t.instance_name == 'Compressor_t151' for t in shared._waiters.values()):
-                queued = True
-                break
-            time.sleep(0.02)
-        assert queued, \
-            f"Compressor ticket not in FIFO waiters: {[t.instance_name for t in shared._waiters.values()]}"
+        # The Compressor's acquire BLOCKS behind the holder (observable: thread
+        # still alive, no release callback yet). A bypass or a different pool
+        # would grant immediately. Releasing the holder then grants it.
+        comp_box = {}
 
-        # Cleanup: release the holder so the Compressor's queued acquire is granted and returns.
+        def _comp_acquire():
+            try:
+                comp_box['rel'] = pool._acquire_slot('Compressor', 'Compressor_t151')
+            except Exception as e:  # noqa: BLE001 — surface via assertion below
+                comp_box['exc'] = e
+
+        comp_thread = threading.Thread(target=_comp_acquire, daemon=True)
+        comp_thread.start()
+        time.sleep(0.5)
+        assert comp_thread.is_alive() and 'rel' not in comp_box and 'exc' not in comp_box, \
+            'Compressor must queue behind the holder, not bypass or fail'
+
         released.set()
         holder.join(timeout=5)
         comp_thread.join(timeout=10)
         assert 'exc' not in comp_box, f"Compressor acquire raised: {comp_box.get('exc')!r}"
-        if comp_box.get('rel') is not None:
-            comp_box['rel']()
+        assert comp_box.get('rel') is not None, 'Compressor acquire must be granted after holder releases'
+        comp_box['rel']()
 
     def test_compressor_queued_behind_sibling_times_out_not_hangs(self, tmp_path):
         """✅ regression guard — bounded wait, never a hang.
@@ -280,10 +260,12 @@ class TestCompressorFIFOGuards:
         # must NOT acquire — a conc=0 pool is at capacity once one holder exists, so a direct
         # _acquire_slot here would block for QUEUE_WAIT_TIMEOUT and hang the suite.)
         released = threading.Event()
+        held = threading.Event()
 
         def _hold():
             rel = pool._acquire_slot('coder', 'coder')
             assert rel is not None
+            held.set()
             try:
                 released.wait(timeout=30)  # hold until told to finish
             finally:
@@ -291,17 +273,7 @@ class TestCompressorFIFOGuards:
 
         holder = threading.Thread(target=_hold, daemon=True)
         holder.start()
-
-        # Wait until the holder actually holds the shared permit.
-        deadline = time.monotonic() + 5.0
-        shared = None
-        while time.monotonic() < deadline:
-            shared = router.scheduler._pools.get(SHARED_KEY)
-            if shared is not None and 'coder' in shared._running:
-                break
-            time.sleep(0.02)
-        assert shared is not None and 'coder' in shared._running, \
-            f"holder never held the shared permit: {getattr(shared, '_running', None)}"
+        assert held.wait(timeout=5), 'holder never acquired the shared permit'
 
         # Shorten the acquire timeout so the bounded wait surfaces as a quick TimeoutError
         # instead of the 300s default. The effective timeout is resolved in
@@ -338,16 +310,23 @@ class TestCompressorFIFOGuards:
             assert isinstance(comp_box.get('exc'), TimeoutError), \
                 f"Compressor acquire must raise TimeoutError (bounded), got {comp_box!r}"
 
-            # And the handler path reports that failure honestly: False + fail-streak (BUG-7 gate).
-            with patch('agent_cascade.compression.core.compress_context',
-                       side_effect=TimeoutError('Compressor_t151 timed out')), \
-              patch.object(handler.engine, '_rebuild_working_set'), \
-              patch.object(handler, '_inject_compression_notification'):
-                result = handler.execute_force_compression(target, [], [], 96.0)
+            # And the handler path reports that failure honestly: False, and
+            # records the failure so the next immediate retry backs off
+            # (compress_context is NOT invoked a second time).
+            calls = []
 
-            assert result is False, 'a queued-behind-sibling timeout must report failure'
-            assert target._force_compress_fail_streak == 1, \
-                'fail-streak must be recorded so the BUG-7 backoff gate suppresses instant re-halt'
+            def _failing_compress(**kwargs):
+                calls.append(kwargs)
+                raise TimeoutError('Compressor_t151 timed out')
+
+            with patch('agent_cascade.compression.core.compress_context',
+                       side_effect=_failing_compress):
+                result = handler.execute_force_compression(target, [], [], 96.0)
+                assert result is False, 'a queued-behind-sibling timeout must report failure'
+                assert len(calls) == 1
+                second = handler.execute_force_compression(target, [], [], 96.0)
+                assert second is False, 'backoff gate must suppress the instant retry'
+                assert len(calls) == 1, 'backoff gate must not re-invoke compression'
         finally:
             _sched_mod.QUEUE_WAIT_TIMEOUT = old_timeout
             if old_slot_window is not None:
