@@ -504,18 +504,13 @@ class ToolSearch(BaseTool):
             _revived = [n for n in _unl if n in _loaded]
             for name in _revived:
                 _unl.remove(name)
-            # A re-unlock also grows the offered set (the name was suppressed, now offered
-            # again), so it counts as a toolset change for the seam below.
             if _revived:
                 grew = True
-        # Toolset-change seam: when the offered deferred set actually grew this turn, thaw
-        # conv[0] so the per-turn refresh MAY re-derive it and pick up any other stale content.
-        # This ONLY clears the freeze barrier — the single NOT-frozen branch in
-        # _refresh_system_prompt does the actual rebuild and _sync_turn_cache re-freezes at
-        # turn end. No-op when the unlock changed nothing (re-search of already-discovered
-        # tools with no re-unlock), so the freeze barrier survives a pointless search.
-        if grew:
-            instance.request_system_prompt_rebuild()
+        # Do NOT call instance.request_system_prompt_rebuild() on a per-instance deferred-tool
+        # unlock: conv[0]'s AVAILABLE AGENTS block is derived solely from enabled MCP config and
+        # template core tools (never from _discovered_mcp_tools / _unloaded_mcp_tools), so thawing
+        # conv[0] mid-run is inert for queued messages in the same run() and then forces a full
+        # system-prompt rebuild + KV-prefix prefill on the first post-run message.
         # Lazy connect (BUG_0310 follow-up, Q1 primary trigger): fire-and-forget pre-warm
         # of the parked server(s) behind the tools just unlocked, on a background daemon
         # thread, so THIS call never blocks on connect latency (tool_search itself runs in

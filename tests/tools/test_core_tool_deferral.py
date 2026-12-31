@@ -332,7 +332,7 @@ def _core_both_state():
 
 def test_tool_search_revives_discovered_then_unloaded_core():
     # T1 (the regression itself, core case): full ToolSearch.call must rank media_gen despite
-    # the stale discovery, pop it from _unloaded_mcp_tools, and thaw the toolset seam.
+    # the stale discovery and pop it from _unloaded_mcp_tools, without thawing conv[0] (BUG_0781).
     from agent_cascade.tools.search_tools.tool_search import (
         ToolSearch, TOOL_SEARCH_ENVELOPE_KEY, DISCOVERED_KEY)
     fm, pool, inst = _core_both_state()
@@ -341,7 +341,7 @@ def test_tool_search_revives_discovered_then_unloaded_core():
     inner = json.loads(res.strip().splitlines()[-1])[TOOL_SEARCH_ENVELOPE_KEY]
     assert 'media_gen' in inner[DISCOVERED_KEY]        # re-ranked despite the stale discovery
     assert 'media_gen' not in inst._unloaded_mcp_tools  # the re-unlock pop fired
-    assert inst.rebuild_count >= 1                      # toolset-change seam thawed
+    assert inst.rebuild_count == 0                      # BUG_0781: per-instance unlock keeps conv[0] frozen
 
 
 def test_active_discovery_stays_out_of_search_candidates():

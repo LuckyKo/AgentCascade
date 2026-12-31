@@ -10,12 +10,14 @@ so the thaw is bounded to exactly one rebuild.
 
 The mechanism is a single narrow helper, ``AgentInstance.request_system_prompt_rebuild``
 (sets ``_system_prompt_frozen = False`` and ``_last_config_version = -1`` under
-``_compression_lock``), called from the two change sites:
-  - ``ToolSearch.call`` (the deferred-tool unlock append site), gated on the offered
-    set actually growing.
+``_compression_lock``), called from:
   - ``TurnSetupMixin._reconcile_mcp_resources_block`` (MCP server surface change),
     inside the content-changed branch — it does NOT call the builder directly, so the
     single NOT-frozen branch remains the only conv[0] writer.
+
+Per-instance deferred-tool unlocks (``ToolSearch.call``) do NOT thaw ``conv[0]``:
+the ``## AVAILABLE AGENTS`` block never depends on per-instance unlock state, so a
+mid-run thaw only defers a spurious full system-prompt rebuild to the next ``run()``.
 
 These tests pin the seam's contract and, critically, its SCOPE: a turn with no
 toolset change must stay frozen + byte-identical (KV-safe). Harness reuse mirrors
@@ -183,15 +185,19 @@ class TestThawAndRefreeze:
 
 
 # ──────────────────────────────────────────────
-# T2 — a deferred-tool unlock unfreezes the prompt for that turn (real tool_search)
+# T2 — a per-instance deferred-tool unlock does NOT thaw conv[0]
 # ──────────────────────────────────────────────
 
 
-class TestDeferredUnlockUnfreezes:
+class TestDeferredUnlockKeepsPromptFrozen:
 
-    def test_unlock_unfreezes_then_refreezes(self, monkeypatch, tmp_path):
-        """A real tool_search unlock (toolset grows) thaws conv[0] (frozen False,
-        _last_config_version -1) and the next turn re-freezes."""
+    def test_unlock_keeps_prompt_frozen_and_cache_valid(self, monkeypatch, tmp_path):
+        """A per-instance tool_search unlock never changes conv[0] (the AVAILABLE AGENTS
+        block is derived from enabled MCP config and template core tools, not per-instance
+        unlock state), so it must NOT thaw conv[0] or invalidate _last_config_version.
+        Otherwise a thaw mid-run is inert for queued messages in the same run() and then
+        forces a full system-prompt rebuild + KV-prefix prefill on the first post-run
+        message."""
         _isolate_mcp(monkeypatch, tmp_path, {})
         inst = _make_instance()
         pool = _make_pool(config_version=0)
@@ -201,16 +207,19 @@ class TestDeferredUnlockUnfreezes:
 
         inst._last_config_version = -1
         _drive_setup_turn(engine, inst)
+        before_content = inst.conversation[0].content
         assert inst._system_prompt_frozen is True
         assert inst._discovered_mcp_tools == []
 
         _drive_deferred_unlock(pool, inst, query='thing')
         assert tool in inst._discovered_mcp_tools           # unlock happened
-        assert inst._system_prompt_frozen is False          # unfrozen for this turn
-        assert inst._last_config_version == -1
+        assert inst._system_prompt_frozen is True           # conv[0] stays frozen
+        assert inst._last_config_version == pool._config_version
 
+        _with_work_folder(pool, NEW_DIR)
         _drive_setup_turn(engine, inst)
-        assert inst._system_prompt_frozen is True           # re-frozen at turn end
+        assert inst.conversation[0].content == before_content  # byte-identical, no rebuild
+        assert inst._system_prompt_frozen is True
 
     def test_noop_research_does_not_unfreeze(self, monkeypatch, tmp_path):
         """A re-search that unlocks nothing new (toolset unchanged) must NOT clear the
@@ -227,16 +236,12 @@ class TestDeferredUnlockUnfreezes:
         assert inst._system_prompt_frozen is True
 
         _drive_deferred_unlock(pool, inst, query='thing')   # first unlock grows
-        # Now the tool is discovered; a second identical search matches nothing NEW.
-        _drive_deferred_unlock(pool, inst, query='thing')
-        assert inst._discovered_mcp_tools == [tool]         # still only one
-        # After the first (growing) unlock the flag is False; the second (no-growth) search
-        # must leave the instance in whatever state it's in WITHOUT forcing another rebuild.
-        # Prove no-NEW-rebuild by re-freezing via a turn, then re-searching once more.
-        _drive_setup_turn(engine, inst)
+        assert inst._discovered_mcp_tools == [tool]
         assert inst._system_prompt_frozen is True
-        _drive_deferred_unlock(pool, inst, query='thing')   # growth already happened → no-op
-        assert inst._system_prompt_frozen is True           # barrier NOT cleared by no-growth search
+
+        _drive_deferred_unlock(pool, inst, query='thing')   # no-growth re-search
+        assert inst._discovered_mcp_tools == [tool]
+        assert inst._system_prompt_frozen is True
 
 
 # ──────────────────────────────────────────────
