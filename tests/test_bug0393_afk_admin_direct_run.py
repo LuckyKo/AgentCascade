@@ -43,7 +43,7 @@ class _AfkPool:
         self._afk_nudge_lock = threading.Lock()
         self._afk_last_nudge_ts = 0.0
         self._afk_admin_in_flight_ts = 0.0
-        self._acquire_slot_calls = 0
+        self.acquire_slot_calls = 0
 
     def set_auto_security(self, value):
         self._auto_security = bool(value)
@@ -64,7 +64,7 @@ class _AfkPool:
         self._enqueue_calls.append((name, content))
 
     def _acquire_slot(self, *a, **k):
-        self._acquire_slot_calls += 1
+        self.acquire_slot_calls += 1
         return MagicMock()
 
     def is_instance_terminated(self, name):
@@ -221,7 +221,7 @@ def test_daemon_never_preacquires_slot(monkeypatch):
 
     _drive_dispatch(monkeypatch, pool)
 
-    assert pool._acquire_slot_calls == 0
+    assert pool.acquire_slot_calls == 0
 
 
 def test_supersede_resistance_survives_mid_run_gen_bump(monkeypatch):
