@@ -46,8 +46,15 @@ def repo_root():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def rel_to(path, base):
+    try:
+        return os.path.relpath(path, base).replace('\\', '/')
+    except ValueError:
+        return os.path.basename(path)
+
+
 def topdir(path, root):
-    rel = os.path.relpath(path, root).replace('\\', '/')
+    rel = rel_to(path, root)
     parts = rel.split('/')
     return parts[0] if len(parts) > 1 else 'tests/(root)'
 
@@ -121,7 +128,7 @@ class CensusVisitor(ast.NodeVisitor):
         if node.module and node.module.startswith('agent_cascade'):
             for alias in node.names:
                 if is_private_attr_name(alias.name):
-                    self.counts['private_helper_import'] += 1
+                    self.bump('private_helper_import')
         self.generic_visit(node)
 
     def visit_Assign(self, node):
@@ -288,17 +295,27 @@ def census_file(path, root, prod_texts):
 def collect_files(root, patterns):
     if patterns:
         found = []
+        matched = set()
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
             for name in filenames:
                 if not name.endswith('.py'):
                     continue
                 path = os.path.join(dirpath, name)
-                rel = os.path.relpath(path, root).replace('\\', '/')
-                rel_repo = os.path.relpath(path, repo_root()).replace('\\', '/')
-                if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel_repo, pat)
-                       or fnmatch.fnmatch(name, pat) for pat in patterns):
+                rel = rel_to(path, root)
+                rel_repo = rel_to(path, repo_root())
+                hit = False
+                for pat in patterns:
+                    if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel_repo, pat) \
+                            or fnmatch.fnmatch(name, pat):
+                        matched.add(pat)
+                        hit = True
+                if hit:
                     found.append(path)
+        unmatched = [pat for pat in patterns if pat not in matched]
+        if unmatched:
+            print(f"warn: {len(unmatched)} patterns matched 0 files: "
+                  f"{', '.join(unmatched)}")
         return sorted(found)
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
@@ -320,12 +337,13 @@ def run(root, patterns):
     exempt_shape_funcs = collections.Counter()
     any_shape_funcs = set()
     non_exempt_any = set()
+    attributed_hits = collections.Counter()
     file_rows = []
     for path in files:
         visitor = census_file(path, root, prod_texts)
         if visitor is None:
             continue
-        rel = os.path.relpath(path, repo_root()).replace('\\', '/')
+        rel = rel_to(path, repo_root())
         td = topdir(path, root)
         per_dir[td].update(visitor.counts)
         for shape in SHAPES:
@@ -334,6 +352,7 @@ def run(root, patterns):
                 per_shape_files[shape] += 1
         funcs_with = set()
         for name, counts in visitor.per_func.items():
+            attributed_hits.update(counts)
             if any(counts[s] for s in SHAPES):
                 funcs_with.add(name)
                 for shape in SHAPES:
@@ -355,9 +374,16 @@ def run(root, patterns):
         file_rows.append({'file': rel, 'dir': td,
                           'hits': dict(visitor.counts),
                           'exempt_functions': sorted(visitor.exempt_funcs)})
+    try:
+        root_rel = os.path.relpath(root, repo_root()).replace('\\', '/') \
+            if os.path.commonpath([root, repo_root()]) == repo_root() else root
+    except ValueError:
+        root_rel = root
+    unattributed_hits = {s: per_shape_hits[s] - attributed_hits[s]
+                         for s in SHAPES if per_shape_hits[s] > attributed_hits[s]}
     return {
-        'root': os.path.relpath(root, repo_root()).replace('\\', '/')
-        if os.path.commonpath([root, repo_root()]) == repo_root() else root,
+        'root': root_rel,
+        'unattributed_hits': unattributed_hits,
         'files_scanned': len(file_rows),
         'shapes': {s: {'assert_hits': per_shape_hits[s],
                        'distinct_funcs': per_shape_funcs[s],
@@ -385,6 +411,9 @@ def print_table(result):
     print(f"{'ANY_SHAPE':26s} {'':>6s} {result['any_shape']['distinct_funcs']:6d}")
     print(f"{'ANY_SHAPE_NON_EXEMPT':26s} {'':>6s} "
           f"{result['any_shape_non_exempt']['distinct_funcs']:6d}")
+    unattributed = result.get('unattributed_hits', {})
+    print(f"unattributed hits: {sum(unattributed.values())} "
+          f"({', '.join(f'{k}:{v}' for k, v in sorted(unattributed.items())) or 'none'})")
     print(f"exempt functions: {len(result['exempt']['functions'])}")
     for entry in result['exempt']['functions']:
         print(f"  EXEMPT {entry['file']}::{entry['function']}  {entry['reason']}")
