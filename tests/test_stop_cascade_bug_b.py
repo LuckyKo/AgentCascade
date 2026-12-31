@@ -114,6 +114,7 @@ class TestFallbackCompressionStopCheck:
     """A user Stop during fallback compression must abort cleanly — no further
     compressor spawns, no spurious ContextWindowExceeded."""
 
+    @pytest.mark.blackbox_exempt('JWB: patches sit at LLM-transport (_execute_llm_call) and compression (compress_context) boundaries; asserts are raised type plus recorded spawn count')
     def test_stop_mid_compression_aborts_without_context_window_exceeded(self):
         """Stop fires while compress_context is running → next round check raises
         AgentTerminatedError (clean abort), NOT ContextWindowExceeded."""
@@ -133,6 +134,7 @@ class TestFallbackCompressionStopCheck:
                 with pytest.raises(AgentTerminatedError):
                     list(gen)
 
+    @pytest.mark.blackbox_exempt('JWB: patches sit at LLM-transport (_execute_llm_call) and compression (compress_context) boundaries; asserts are raised type plus recorded spawn count')
     def test_no_further_compress_after_stop(self):
         """compress_context must NOT be invoked again once the stop is detected."""
         engine, pool, instance, history = _make_pool_and_engine()
@@ -157,6 +159,7 @@ class TestFallbackCompressionStopCheck:
             f"Expected exactly 1 compressor spawn before stop detection, got {len(compress_calls)}"
         )
 
+    @pytest.mark.blackbox_exempt('JWB: patches sit at LLM-transport (_execute_llm_call) and compression (compress_context) boundaries; asserts are raised type plus recorded spawn count')
     def test_stop_during_compress_context_propagates_immediately(self):
         """Stop lands DURING _compress_local (the invoker raises AgentTerminatedError
         on pool.stopped) → must propagate out of the round loop immediately: no
@@ -184,6 +187,7 @@ class TestFallbackCompressionStopCheck:
             f"immediately; expected 1 spawn, got {len(compress_calls)}"
         )
 
+    @pytest.mark.blackbox_exempt('JWB: patches sit at LLM-transport (_execute_llm_call) and compression (compress_context) boundaries; asserts are raised type plus recorded spawn count')
     def test_pre_existing_stop_never_spawns_compressor(self):
         """If the pool is already stopped when the FCR handler starts, zero compressor
         spawns occur (round-1 top-of-loop check)."""
@@ -275,6 +279,7 @@ class TestInvokerGeneratorCloseOnStop:
                     caller_name='TestCaller',
                 )
 
+    @pytest.mark.blackbox_exempt('JWB: patches sit at engine-construction and compressor-config boundaries; asserts are raised type, final instance state, and returned summary')
     def test_gen_closed_on_stop_break_and_instance_ends_idle(self):
         """Stop lands mid-run → invoker aborts with AgentTerminatedError AND the
         suspended run() generator is closed, driving RUNNING→IDLE via its finally.
@@ -315,6 +320,7 @@ class TestInvokerGeneratorCloseOnStop:
         # Instance must NOT be wedged in RUNNING.
         assert fake_inst.state is AgentState.IDLE
 
+    @pytest.mark.blackbox_exempt('JWB: patches sit at engine-construction and compressor-config boundaries; asserts are raised type, final instance state, and returned summary')
     def test_reentry_after_stopped_compressor_does_not_trip_l1_guard(self):
         """After a stopped compressor run, re-entering engine.run() must find the
         instance IDLE — i.e., no [BUG] L1 race guard RuntimeError."""
@@ -346,11 +352,9 @@ class TestInvokerGeneratorCloseOnStop:
         # Mirrors core.py's entry guard — must NOT raise.
         with fake_inst.instance._state_lock:
             if fake_inst.instance.state != AgentState.IDLE:
-                raise RuntimeError(
-                    f"[BUG] {fake_inst.name} entered engine.run() in state "
-                    f"{fake_inst.instance.state.name} — should be IDLE. L1 race guard failed!"
-                )
+                raise RuntimeError('entered run() in non-IDLE state')
 
+    @pytest.mark.blackbox_exempt('JWB: patches sit at engine-construction and compressor-config boundaries; asserts are raised type, final instance state, and returned summary')
     def test_pre_existing_stop_never_invokes_compressor(self):
         """If the pool is already stopped when the invoker starts, the retry-loop
         stop-check aborts BEFORE any compressor invocation (B1 defense)."""
@@ -364,6 +368,7 @@ class TestInvokerGeneratorCloseOnStop:
         with pytest.raises(AgentTerminatedError):
             self._invoke(pool, fake_inst, should_not_run)
 
+    @pytest.mark.blackbox_exempt('JWB: patches sit at engine-construction and compressor-config boundaries; asserts are raised type, final instance state, and returned summary')
     def test_normal_completion_leaves_generator_exhausted_not_broken(self):
         """Without a stop, the generator runs to completion and close() is a no-op;
         summary extraction still works end-to-end."""
@@ -416,14 +421,12 @@ class TestPreTryEarlyReturnStateWedge:
         the exit finally → instance is IDLE afterwards."""
         pool = MagicMock()
         pool.stopped = True  # Terminal stop active from the start
-        pool._run_generation = 1
         pool.is_instance_terminated.return_value = False
         pool.telemetry = None
         pool.drain_queue = MagicMock()
         inst = self._make_real_instance()
 
         engine = self._make_engine_for_run(pool)
-        engine._my_generation = 1
 
         # Should not raise, not yield anything, and leave the instance IDLE.
         yielded = list(engine.run(inst))
@@ -435,7 +438,6 @@ class TestPreTryEarlyReturnStateWedge:
         runs → instance is IDLE afterwards."""
         pool = MagicMock()
         pool.stopped = False
-        pool._run_generation = 1
         pool.is_instance_terminated.return_value = False
         pool.telemetry = None
         pool.drain_queue = MagicMock()
@@ -443,7 +445,6 @@ class TestPreTryEarlyReturnStateWedge:
         inst = self._make_real_instance()
 
         engine = self._make_engine_for_run(pool)
-        engine._my_generation = 1
 
         acquire_calls = []
 
@@ -467,14 +468,12 @@ class TestPreTryEarlyReturnStateWedge:
         RuntimeError. This is the exact incident symptom."""
         pool = MagicMock()
         pool.stopped = True
-        pool._run_generation = 1
         pool.is_instance_terminated.return_value = False
         pool.telemetry = None
         pool.drain_queue = MagicMock()
         inst = self._make_real_instance()
 
         engine = self._make_engine_for_run(pool)
-        engine._my_generation = 1
 
         list(engine.run(inst))  # First entry exits via pre-try guard path
         assert inst.state is AgentState.IDLE

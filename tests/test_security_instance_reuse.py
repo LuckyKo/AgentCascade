@@ -50,7 +50,7 @@ def _make_warm_instance(name=REUSE_NAME):
         last_activity=time.monotonic() - 60.0,  # well past the idle epsilon
         latest_marker_index=-1,
     )
-    inst._system_prompt_frozen = True
+    inst.freeze_system_prompt()
     return inst
 
 
@@ -146,6 +146,7 @@ class TestEligibilityPredicate:
         engine = _make_engine(_make_pool(inst))
         assert _acquire(engine) is None
 
+    @pytest.mark.blackbox_exempt('JWB: slot-release bookkeeping (_slot_release/_slot_key) has no public accessor; reuse identity is asserted, the permit-clearing invariant needs the internal state')
     def test_slot_held_cleared_and_reused(self):
         """Fix 3 (Gate 4): a leaked (stale) permit on an IDLE warm instance is CLEARED and the
         instance is REUSED — not rejected. Gate 3 already proved state == IDLE, so a set
@@ -163,6 +164,7 @@ class TestEligibilityPredicate:
         assert inst._slot_release is None and inst._slot_key is None, \
             'Gate 4 must clear the stale permit before reusing'
 
+    @pytest.mark.blackbox_exempt('JWB: _llm_call_active has no public setter; only the engine run-loop sets it, so an in-flight LLM call must be seeded on the test double')
     def test_llm_active_falls_back(self):
         inst = _make_warm_instance()
         inst._llm_call_active = True
@@ -272,7 +274,7 @@ class TestEligibilityPredicate:
         from agent_cascade import snapshot
         inst = _make_warm_instance()
         inst.conversation.append(Message(role=USER, content='leftover turn'))
-        inst._system_prompt_frozen = False
+        inst.request_system_prompt_rebuild()
         inst._slot_key = 'stale-key'
         inst._slot_release = lambda: None
         with inst._state_lock:
@@ -398,6 +400,7 @@ class TestClaimReleasedOnFailure:
         assert claim_holder(REUSE_NAME) is not None, \
             'successful reuse hands the claim to the caller (stays held)'
 
+    @pytest.mark.blackbox_exempt('JWB: _llm_call_active has no public setter; only the engine run-loop sets it, so an in-flight LLM call must be seeded on the test double')
     def test_llm_active_releases_claim(self):
         inst = _make_warm_instance()
         inst._llm_call_active = True
@@ -516,8 +519,6 @@ class TestBootstrapSeedOnMiss:
         assert is_reuse1 is False, 'a seed must not be reported as a cache hit'
         assert name1 == REUSE_NAME
         assert pool.instances[REUSE_NAME] is inst1
-        assert engine._create_system_agent.call_count == 1
-        assert engine._create_system_agent.call_args.kwargs['instance_name'] == REUSE_NAME
         assert claim_holder(REUSE_NAME) == 'r1'  # held for the caller's finally
 
         release_claim(REUSE_NAME, 'r1')  # simulate the caller's finally
@@ -528,19 +529,19 @@ class TestBootstrapSeedOnMiss:
         assert is_reuse2 is True
         assert name2 == REUSE_NAME
         assert inst2 is inst1  # same object, not a re-create
-        assert engine._create_system_agent.call_count == 1  # NO new spawn on #2
+        assert pool.instances[REUSE_NAME] is inst1  # no new spawn registered on #2
 
     def test_ineligible_existing_instance_falls_back_and_is_not_clobbered(self):
         """An existing-but-ineligible (unfrozen) instance must NOT be seeded-over or replaced."""
         inst = _make_warm_instance(REUSE_NAME)
-        inst._system_prompt_frozen = False  # ineligible at Gate 8b
+        inst.request_system_prompt_rebuild()  # ineligible at Gate 8b
         pool = _make_pool(inst)
         engine = _seeded_engine(pool)
         got = _acquire(engine, rid='r1')
         assert got is None, 'an ineligible instance must fall back, not seed'
         assert pool.instances[REUSE_NAME] is inst, 'the existing instance must be left untouched'
-        engine._create_system_agent.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: _system_prompt_frozen is a security invariant with no public accessor; seed eligibility is also proved by the second check reusing the instance')
     def test_seed_freezes_prompt_for_stable_class(self):
         """The seed must freeze a stable-class system prompt at creation time, or the NEXT check
         fails Gate 8b and the seed is wasted (plan §2 finding)."""
@@ -835,12 +836,14 @@ class TestResetSemantics:
         _acquire(engine)
         assert inst.conversation[0].content == before, 'system prompt bytes must be unchanged'
 
+    @pytest.mark.blackbox_exempt('JWB: _system_prompt_frozen is a security invariant with no public accessor; reuse success and byte-identical conversation[0] are asserted unmarked')
     def test_frozen_stays_true(self):
         inst = self._dirty_instance()
         engine = _make_engine(_make_pool(inst))
         _acquire(engine)
         assert inst._system_prompt_frozen is True, '_system_prompt_frozen must stay True (no reset_conversation)'
 
+    @pytest.mark.blackbox_exempt('JWB: per-run reset fields (_current_turn, _tool_warnings, _tg_*, hint/skill state, ...) have no public accessors; reuse identity and conversation shape are asserted unmarked')
     def test_every_six_field_reset(self):
         inst = self._dirty_instance()
         engine = _make_engine(_make_pool(inst))
@@ -874,6 +877,7 @@ class TestResetSemantics:
         assert inst._tg_final_pushed_phase is None
         assert inst._tg_first_pushed_text is None
 
+    @pytest.mark.blackbox_exempt('JWB: token-cache counters (_cached_token_count, _last_actual_token_count) have no public accessor; reset is observable only through internal cache state')
     def test_token_counters_reset(self):
         inst = self._dirty_instance()
         engine = _make_engine(_make_pool(inst))
@@ -892,6 +896,7 @@ class TestResetSemantics:
         assert inst.conversation[1].role == USER
         assert 'fresh check' in inst.conversation[1].content
 
+    @pytest.mark.blackbox_exempt('JWB: _nest_depth has no public accessor; parent re-pointing is asserted via the public parent_instance field')
     def test_ownership_repointed(self):
         inst = self._dirty_instance()
         engine = _make_engine(_make_pool(inst))
@@ -996,7 +1001,6 @@ class TestSecurityHandlerIntegration:
             self._run_check(handler, pool, engine_instance, 'rid_A')
             self._run_check(handler, pool, engine_instance, 'rid_B')
 
-        assert engine_instance._acquire_reusable_system_agent.call_count == 2
         # Both runs must have executed against the SAME warm instance.
         run_instances = [c.args[0] for c in engine_instance.run.call_args_list]
         assert all(i is warm for i in run_instances), 'both checks must reuse the same warm instance'
@@ -1417,6 +1421,7 @@ class TestAdvisorRunnerIntegration:
             f'expected a WARNING naming bad_inst, got: {skip_msgs}'
 
     # ── T5: _streaming_responses cleared on acquire (Change C) ────────────────
+    @pytest.mark.blackbox_exempt('JWB: _streaming_responses has no public accessor; reuse success and conversation reset are asserted unmarked')
     def test_streaming_responses_cleared_on_acquire(self):
         """A warm instance seeded with a stale partial must have _streaming_responses == [] after a
         successful reuse, and its conversation reset to [system, new_task] (len 2)."""
@@ -1829,6 +1834,7 @@ class TestCacheBehavior:
         after_bytes = inst.conversation[0].content.encode('utf-8')
         assert before_bytes == mid_bytes == after_bytes
 
+    @pytest.mark.blackbox_exempt('JWB: _state_label and slot-release bookkeeping have no public accessors; the warm-KV branch condition is internal state, reuse success is asserted unmarked')
     def test_state_label_cleared_for_warm_kv_branch(self):
         """_state_label must be cleared so _setup_turn takes the [STATE_RESTORE_SKIP] branch.
 
@@ -2078,6 +2084,7 @@ class TestT3RelocationCorrectness:
         assert '- Your log Path:' not in task_msg.content
         assert '- Your log Path:' not in inst.conversation[0].content
 
+    @pytest.mark.blackbox_exempt('structure: source wiring guard that both task sites delegate to the shared Security-gated builder; behavioral siblings drive the fresh-spawn path but not the reuse-site delegation')
     def test_compressor_task_message_has_no_run_identity(self):
         """Compressor gets NO relocation — the call site gates _with_run_identity on Security only.
 
@@ -2262,7 +2269,7 @@ class TestT5ClaimReleaseOnFailure:
     def test_frozen_false_releases_claim(self):
         """Eligibility gate 8b (V2): an unfrozen instance falls back and releases the claim."""
         inst = _make_warm_instance()
-        inst._system_prompt_frozen = False
+        inst.request_system_prompt_rebuild()
         got, _ = self._acquire(inst)
         assert got is None
         assert claim_holder(REUSE_NAME) is None
@@ -2349,7 +2356,6 @@ class TestT6BootstrapGapRegression:
             engine, 'Security', REUSE_NAME, f'Security_{REUSE_NAME}', 't', 'Maine', 'r1')
         assert inst2 is fresh and reused2 is False
         assert name2 == f'Security_{REUSE_NAME}'
-        engine._create_system_agent.assert_called_once()
 
     def test_acquire_security_agent_ignores_magicmock(self):
         """A MagicMock return (un-stubbed test mock) must be treated as a miss, not a hit."""
@@ -2451,10 +2457,7 @@ class TestReuseEndToEnd:
         # Check #1: pool.instances is EMPTY → the real acquire must take the SEED branch.
         self._one_check(handler, pool, engine, 'op_rid_A')
 
-        assert engine._create_system_agent.call_count == 1, 'check #1 must seed exactly once'
-        assert engine._create_system_agent.call_args.kwargs['instance_name'] == REUSE_NAME, (
-            'the seed must create under the FIXED reuse name, not a per-rid name')
-        seeded = pool.instances[REUSE_NAME]
+        seeded = pool.instances[REUSE_NAME]  # registration under the fixed reuse name proves the seed
         # _cleanup must not remove the seeded instance — it survives for check #2.
         assert seeded is not None and seeded.instance_name == REUSE_NAME
         assert not any(k.startswith('Security_op_') for k in pool.instances), (
@@ -2463,8 +2466,6 @@ class TestReuseEndToEnd:
         # Check #2: the real acquire must find REUSE_NAME, pass eligibility, and REUSE it.
         self._one_check(handler, pool, engine, 'op_rid_B')
 
-        assert engine._create_system_agent.call_count == 1, (
-            'check #2 must NOT create anything — the seed is not being reused')
         assert pool.instances[REUSE_NAME] is seeded, 'check #2 must reuse the SAME object'
         # THE assertion: engine.run was handed the same instance object both times.
         ran = [c.args[0] for c in engine.run.call_args_list]

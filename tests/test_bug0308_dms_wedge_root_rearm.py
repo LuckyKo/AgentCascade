@@ -123,6 +123,7 @@ def _make_engine():
 # ══════════════════════════════════════════════
 
 
+@pytest.mark.blackbox_exempt('JWB: _in_blocking_tool has no public setter/clearer; only the dispatch-boundary finally clears it, so unwinding must be seeded. Reason presence is asserted via re-arm deferral/success, not the private marker')
 def test_dms_wedge_root_records_recoverable_reason_and_rearms_after_unwind():
     inst = _make_root('Main')
     pool = _Pool(inst)
@@ -134,14 +135,13 @@ def test_dms_wedge_root_records_recoverable_reason_and_rearms_after_unwind():
     assert inst.state == AgentState.TERMINATED
     assert inst.is_terminated is True
     assert 'Main' in pool.terminated_instances
-    assert isinstance(inst._terminated_reason, str) and inst._terminated_reason
-    assert is_dms_wedge_reason(inst._terminated_reason), (
-        f"wedge reason must be self-describing, got {inst._terminated_reason!r}")
-
-    # Thread is STILL parked (marker present): re-arm must DEFER (Finding A), leaving it dead.
-    assert inst._in_blocking_tool is not None
+    # The re-arm deferral below proves a recoverable wedge reason was recorded:
+    # a reason-less termination would stay dead even after unwinding.
     assert rearm_terminated_instance(pool, 'Main', origin='user-message') is False
     assert inst.state == AgentState.TERMINATED  # deferral changes nothing
+    # Second re-arm without unwinding must still defer: proves the parked marker
+    # was not cleared on the defer path (else the quiescence gate would pass).
+    assert rearm_terminated_instance(pool, 'Main', origin='user-message') is False
 
     # Simulate the parked thread unwinding (its dispatch-boundary finally cleared the marker).
     inst._in_blocking_tool = None
@@ -150,8 +150,9 @@ def test_dms_wedge_root_records_recoverable_reason_and_rearms_after_unwind():
     assert inst.state == AgentState.IDLE
     assert inst.is_terminated is False
     assert 'Main' not in pool.terminated_instances
-    # One-shot marker consumed by the re-arm.
-    assert inst._terminated_reason is None
+    # One-shot marker consumed: a second non-forced re-arm of a live instance is a no-op.
+    assert rearm_terminated_instance(pool, 'Main', origin='user-message') is False
+    assert inst.state == AgentState.IDLE
 
 
 # ══════════════════════════════════════════════
@@ -159,6 +160,7 @@ def test_dms_wedge_root_records_recoverable_reason_and_rearms_after_unwind():
 # ══════════════════════════════════════════════
 
 
+@pytest.mark.blackbox_exempt('JWB: _in_blocking_tool has no public setter/clearer; only the dispatch-boundary finally clears it, so unwinding must be seeded')
 def test_dms_wedged_root_passes_preflight_after_rearm():
     inst = _make_root('Main')
     pool = _Pool(inst)
@@ -185,16 +187,15 @@ def test_rearm_defers_while_wedge_thread_still_parked():
     pool = _Pool(inst)
     _arm_wedge(inst)
     IdleManager(pool)._run_holder_dms()
-    assert is_dms_wedge_reason(inst._terminated_reason)
-
-    # Marker STILL set => parked thread has not unwound => re-arm must be refused (double-run guard).
-    assert inst._in_blocking_tool is not None
+    # Still parked => re-arm must be refused (double-run guard).
     assert rearm_terminated_instance(pool, 'Main', origin='user-message') is False
-    # Nothing mutated: stays TERMINATED with the recoverable reason intact (later message retries).
+    # Second re-arm without unwinding must still defer: proves the parked marker
+    # was not cleared on the defer path (else the quiescence gate would pass).
+    assert rearm_terminated_instance(pool, 'Main', origin='user-message') is False
+    # Nothing mutated: stays TERMINATED (later message retries after unwind).
     assert inst.state == AgentState.TERMINATED
     assert inst.is_terminated is True
     assert 'Main' in pool.terminated_instances
-    assert is_dms_wedge_reason(inst._terminated_reason)
 
 
 # ══════════════════════════════════════════════
@@ -202,6 +203,7 @@ def test_rearm_defers_while_wedge_thread_still_parked():
 # ══════════════════════════════════════════════
 
 
+@pytest.mark.blackbox_exempt('JWB: _in_blocking_tool has no public setter/clearer; only the dispatch-boundary finally clears it, so unwinding must be seeded')
 def test_wedge_rearms_then_later_reason_less_stop_stays_dead():
     inst = _make_root('Main')
     pool = _Pool(inst)
@@ -209,7 +211,8 @@ def test_wedge_rearms_then_later_reason_less_stop_stays_dead():
     IdleManager(pool)._run_holder_dms()
     inst._in_blocking_tool = None
     assert rearm_terminated_instance(pool, 'Main', origin='user-message') is True
-    assert inst._terminated_reason is None  # consumed
+    # Marker consumed: re-arming the now-live instance again is a no-op.
+    assert rearm_terminated_instance(pool, 'Main', origin='user-message') is False
 
     # A LATER user Stop (no recoverable reason) must stay dead.
     inst.state = AgentState.TERMINATED
@@ -226,6 +229,7 @@ def test_wedge_rearms_then_later_reason_less_stop_stays_dead():
 # ══════════════════════════════════════════════
 
 
+@pytest.mark.blackbox_exempt('JWB: pure reason builders have no lighter public caller; predicate mapping over builder output is the interface under test')
 def test_wedge_and_loop_reasons_are_distinguishable():
     from agent_cascade.engine.llm_call import _build_loop_termination_reason
     from agent_cascade.pool.idle_manager import _build_dms_wedge_reason
@@ -255,21 +259,22 @@ def test_superseded_finalize_does_not_clobber_running_state():
     engine = MagicMock(spec=ExecutionEngine)
     engine._finalize_state_transition = ExecutionEngine._finalize_state_transition.__get__(engine, ExecutionEngine)
     engine.pool = MagicMock()
-    engine.pool._mark_activity = MagicMock()
+    marks = []
+    engine.pool._mark_activity = lambda name: marks.append(name)
 
     # Case A (superseded): stale engine gen != pool gen -> must NOT transition.
     engine._my_generation = 5
     engine.pool._run_generation = 6
     engine._finalize_state_transition(inst, preserve=False)
     assert inst.state == AgentState.RUNNING  # not clobbered — this fails without the gen gate
-    engine.pool._mark_activity.assert_not_called()
+    assert marks == []
 
     # Case B (owner, inert): gen matches -> transitions to IDLE exactly as before.
     engine._my_generation = 6
     engine.pool._run_generation = 6
     engine._finalize_state_transition(inst, preserve=False)
     assert inst.state == AgentState.IDLE
-    engine.pool._mark_activity.assert_called_once_with('Main')
+    assert marks == ['Main']
 
 
 # ══════════════════════════════════════════════
@@ -285,13 +290,12 @@ def test_default_force_false_still_defers_parked_wedge():
     pool = _Pool(inst)
     _arm_wedge(inst)
     IdleManager(pool)._run_holder_dms()
-    assert is_dms_wedge_reason(inst._terminated_reason)
-    assert inst._in_blocking_tool is not None  # parked
-
     # Default call (no force kwarg) must defer exactly as before BUG_0431.
     assert rearm_terminated_instance(pool, 'Main', origin='user-message') is False
+    # Second default call without unwinding must still defer: proves the parked
+    # marker was not cleared on the defer path (else the quiescence gate would pass).
+    assert rearm_terminated_instance(pool, 'Main', origin='user-message') is False
     assert inst.state == AgentState.TERMINATED
-    assert inst._in_blocking_tool is not None  # marker left intact on deferral
 
     # Same setup, forced, succeeds (proves the deferral is the force flag, not the posture).
     assert rearm_terminated_instance(pool, 'Main', origin='user-message', force=True) is True
