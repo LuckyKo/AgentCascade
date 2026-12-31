@@ -94,10 +94,11 @@ class TestIdempotency:
                             lambda args: delegations.append(args))
         cf.install(log_path=forensic_path, install_native=False)
         installed = threading.excepthook
-        assert installed is not cf.__dict__.get('_prev', sentinel)
+        assert installed is not sentinel  # wrapper replaces the previous hook
         installed(_make_exc_args())
         assert len(delegations) == 1, 'wrapper must delegate to the previous hook once'
 
+    @pytest.mark.blackbox_exempt('JWB: module _NATIVE_FILTER_INSTALLED flag has no public accessor; install() return asserted')
     def test_native_layer_b_noop_on_non_windows(self, forensic_path):
         """On non-Windows, install() arms no Layer-B filter (verified no-op)."""
         if os.name == 'nt':
@@ -181,6 +182,7 @@ class _FakeDbgHelp:
 
 class TestNativeFilterWiring:
 
+    @pytest.mark.blackbox_exempt('JWB: private _install_native_fatal_filter/_build_exception_structs/_NATIVE_FILTER_RAW seams; forensic file output asserted')
     def test_filter_reads_correct_offsets_real_struct(self, forensic_path):
         """The filter callback is registered, held at module level, reads code/addr
         through the DOUBLE .contents deref (B1), and returns EXCEPTION_EXECUTE_HANDLER."""
@@ -360,6 +362,7 @@ class TestSignalDumpHook:
         assert '[FOR] DUMP_ALL_THREADS_END' in raw
         assert re.search(r'frames=\d+', raw) and 'thread ' in raw
 
+    @pytest.mark.blackbox_exempt('JWB: Q3 structure guard: dump-before-graceful-shutdown ordering has no public observer')
     def test_handle_shutdown_first_action_is_dump(self):
         """Source pin: handle_shutdown's first action calls dump_all_threads (so a
         console-originated kill leaves a where-was-I snapshot before the graceful path)."""
@@ -403,6 +406,7 @@ class TestHeartbeatLastState:
         assert 'state=restore=MainAC_20261202_135034' in raw, \
             'the descriptor value must appear in the heartbeat marker'
 
+    @pytest.mark.blackbox_exempt('JWB: module _HEARTBEAT_THREAD/_HEARTBEAT_STARTED state has no public accessor; heartbeat file lines asserted elsewhere')
     def test_start_heartbeat_idempotent_single_daemon(self, forensic_path):
         """(b) start_heartbeat() is idempotent: a second call spawns no new thread,
         and the heartbeat thread is a daemon (never blocks interpreter exit)."""
@@ -464,6 +468,7 @@ class TestCompressRssSampler:
             time.sleep(0.02)
         return raw
 
+    @pytest.mark.blackbox_exempt('JWB: module _COMPRESS_SAMPLER_THREAD/_STARTED state has no public accessor; heartbeat file lines asserted')
     def test_start_idempotent_single_daemon(self, forensic_path):
         """start_compress_sampler() is idempotent: second call spawns no new thread
         and the sampler thread is a daemon."""
@@ -476,6 +481,7 @@ class TestCompressRssSampler:
         assert cf._COMPRESS_SAMPLER_THREAD is first, 'second start must not spawn a new thread'
         cf.stop_compress_sampler()
 
+    @pytest.mark.blackbox_exempt('JWB: module _COMPRESS_SAMPLER_* state has no public accessor; quiet-window absence of HEARTBEAT lines asserted')
     def test_stop_stops_sampling_and_is_idempotent(self, forensic_path):
         """After stop_compress_sampler() the sampler stops emitting HEARTBEAT lines
         (a bounded quiet window, longer than the 1 s interval, proves it — no new
@@ -518,6 +524,7 @@ class TestCompressRssSampler:
 
 class TestCompressForensicsKillSwitch:
 
+    @pytest.mark.blackbox_exempt('JWB: module _COMPRESS_SAMPLER_* state has no public accessor; absence of COMPRESS_LLM_CALL line asserted')
     def test_kill_switch_disables_bracket_and_sampler(self, forensic_path, monkeypatch):
         """With CRASH_FORENSICS == 0, compress_rss_bracket writes nothing and
         start_compress_sampler spawns no thread (mirror of the install() kill switch).
