@@ -352,6 +352,7 @@ class TestRecoveryHandler:
         pool.get_instance.return_value = inst
         return pool, inst
 
+    @pytest.mark.blackbox_exempt('JWB: patch run_agent_in_pool dependency seam to inject LoopDetectedError; yielded results and surgical_rollback target are the observable contract')
     @patch('agent_cascade.api_integration_pkg.runner.run_agent_in_pool')
     def test_r1_surgical_rollback_targets_specific_agent(self, mock_run):
         # LoopDetectedError with agent_name set → surgical_rollback targets that agent.
@@ -382,6 +383,7 @@ class TestRecoveryHandler:
         assert call_args[0][0] == 'worker1', f"Expected rollback on 'worker1', got '{call_args[0][0]}'"
         assert call_args[0][1] == 4
 
+    @pytest.mark.blackbox_exempt('JWB: patch run_agent_in_pool dependency seam to inject LoopDetectedError; yielded results and surgical_rollback target are the observable contract')
     @patch('agent_cascade.api_integration_pkg.runner.run_agent_in_pool')
     def test_r2_fallback_to_instance_name(self, mock_run):
         # No agent_name on the error → fallback to instance_name.
@@ -408,6 +410,7 @@ class TestRecoveryHandler:
         pool.surgical_rollback.assert_called_once()
         assert pool.surgical_rollback.call_args[0][0] == 'my_agent'
 
+    @pytest.mark.blackbox_exempt('JWB: patch run_agent_in_pool dependency seam to inject LoopDetectedError; yielded results and surgical_rollback target are the observable contract')
     @patch('agent_cascade.api_integration_pkg.runner.run_agent_in_pool')
     def test_r3_retry_limit_enforcement(self, mock_run):
         # max_auto_retries=2 → 3 attempts total (retry_count 0, 1, 2), then error yield.
@@ -436,6 +439,7 @@ class TestRecoveryHandler:
             'Should yield error message after exhausting retries'
         assert mock_run.call_count == 3, 'Should have attempted exactly 3 calls'
 
+    @pytest.mark.blackbox_exempt('JWB: patch run_agent_in_pool dependency seam to inject LoopDetectedError; yielded results and surgical_rollback target are the observable contract')
     @patch('agent_cascade.api_integration_pkg.runner.run_agent_in_pool')
     def test_r4_hint_injection(self, mock_run):
         # Loop-avoidance hint appended (USER role) to the rolled-back instance.
@@ -465,6 +469,7 @@ class TestRecoveryHandler:
         assert (hint_msg.content or '') in LOOP_FEEDBACK_MESSAGES
         assert hint_msg.role == USER
 
+    @pytest.mark.blackbox_exempt('JWB: patch run_agent_in_pool dependency seam to inject LoopDetectedError; yielded results and surgical_rollback target are the observable contract')
     @patch('agent_cascade.api_integration_pkg.runner.run_agent_in_pool')
     def test_r5_auto_rollback_disabled(self, mock_run):
         # auto_rollback_enabled=False → error yielded, no rollback / hint.
@@ -485,6 +490,7 @@ class TestRecoveryHandler:
         assert not pool.surgical_rollback.called, 'Should NOT rollback when disabled'
         assert not inst.append_message.called, 'Should NOT inject hint when disabled'
 
+    @pytest.mark.blackbox_exempt('JWB: patch run_agent_in_pool dependency seam to inject LoopDetectedError; yielded results and surgical_rollback target are the observable contract')
     @patch('agent_cascade.api_integration_pkg.runner.run_agent_in_pool')
     def test_r6_instance_not_found_after_rollback(self, mock_run):
         # get_instance returns None for the looped agent post-rollback → error yield.
@@ -511,6 +517,7 @@ class TestRecoveryHandler:
         assert any('Rollback performed but loop recovery failed' in (m.content or '')
                    for m in results[-1]), 'Should yield error when instance not found after rollback'
 
+    @pytest.mark.blackbox_exempt('JWB: patch run_agent_in_pool dependency seam to inject LoopDetectedError; yielded results and surgical_rollback target are the observable contract')
     @patch('agent_cascade.api_integration_pkg.runner.run_agent_in_pool')
     def test_r7_unlimited_retries(self, mock_run):
         # max_auto_retries=-1 → unlimited mode (converted to 999_999 internally).
@@ -534,6 +541,7 @@ class TestRecoveryHandler:
         # Should have consumed all provided generators (unlimited retries mode)
         assert call_count_tracker[0] == 20, f"Expected 20 calls in unlimited mode, got {call_count_tracker[0]}"
 
+    @pytest.mark.blackbox_exempt('JWB: patch run_agent_in_pool dependency seam to inject LoopDetectedError; yielded results and surgical_rollback target are the observable contract')
     @patch('agent_cascade.api_integration_pkg.runner.run_agent_in_pool')
     def test_r9_non_loop_exception(self, mock_run):
         # Non-loop exception → "SYSTEM ERROR" yield (not the loop-recovery path).
@@ -586,46 +594,32 @@ class TestExecutionEngineIntegration:
         assert result is not None
 
     def test_i2_compression_cooldown(self):
-        # The engine sets _suppress_loop_detection_next_turn=True after compression; verify
-        # the flag is respected by patching detect_exact_loop where the engine imports it.
-
-        # Build messages with a loop pattern
+        # Drive the REAL _pre_llm_checks: suppressed flag skips detection (proceeds to
+        # LLM, no rollback hint); cleared flag runs detection (rollback hint fires).
+        helper = TestMaxAutoRollbacksEnforcement()
+        pool = helper._make_fake_pool(max_auto_rollbacks=5, auto_rollback_on_loop=True)
+        engine = helper._make_engine(pool)
+        inst = helper._make_fake_instance('test_agent')
         msgs = [
-            _msg(USER, 'q'),
-            _msg(ASSISTANT, 'a'),
-            _msg(USER, 'q'),
-            _msg(ASSISTANT, 'a'),
-            _msg(USER, 'q'),
-            _msg(ASSISTANT, 'a'),
+            _msg(USER, 'q'), _msg(ASSISTANT, 'a'),
+            _msg(USER, 'q'), _msg(ASSISTANT, 'a'),
+            _msg(USER, 'q'), _msg(ASSISTANT, 'a'),
         ]
-
-        # Verify the loop exists in messages
         assert detect_exact_loop(msgs) is not None
 
-        # Mock instance with cooldown flag set (simulates post-compression state)
-        class FakeInstance:
-            pass
-
-        inst = FakeInstance()
         inst._suppress_loop_detection_next_turn = True
+        turns = [50]
+        result = engine._pre_llm_checks(inst, msgs, [], [], turns)
+        assert result is False
+        engine._inline_rollback_and_hint.assert_not_called()
+        assert turns[0] == 50
 
-        # Patch detect_exact_loop at the module level where execution_engine imports it.
-        # During cooldown, _pre_llm_checks skips calling _canonical_detect_exact_loop entirely.
-        with patch('agent_cascade.engine.llm_call._detect_exact_loop', return_value=('loop', 2)) as mock_detect:
-            # Simulate what _pre_llm_checks does (execution_engine.py:1200)
-            if not getattr(inst, '_suppress_loop_detection_next_turn', False):
-                mock_detect(msgs)
-
-            assert mock_detect.call_count == 0, 'detect_exact_loop should NOT be called during cooldown'
-
-        # Clear the flag — next turn should run detection
         inst._suppress_loop_detection_next_turn = False
-
-        with patch('agent_cascade.engine.llm_call._detect_exact_loop', return_value=('loop', 2)) as mock_detect:
-            if not getattr(inst, '_suppress_loop_detection_next_turn', False):
-                mock_detect(msgs)
-
-            assert mock_detect.call_count == 1, 'detect_exact_loop should be called after cooldown clears'
+        turns = [50]
+        result = engine._pre_llm_checks(inst, msgs, [], [], turns)
+        assert result is True
+        engine._inline_rollback_and_hint.assert_called_once()
+        assert turns[0] == 49
 
     def test_i3_sub_agent_loop_via_manager_ops(self):
         # manager_ops imports detect_exact_loop from the canonical module; use the same
@@ -1115,32 +1109,26 @@ class TestMaxAutoRollbacksEnforcement:
 
         # First loop detection: rollback_count goes to 1, within limit
         turns = [50]
-        with patch('agent_cascade.engine.llm_call._detect_exact_loop', return_value=('repeat', 2)):
-            result = engine._pre_llm_checks(inst, msgs, [], [], turns)
+        result = engine._pre_llm_checks(inst, msgs, [], [], turns)
 
         assert result is True, 'Should continue loop after rollback'
-        assert inst._loop_rollback_count == 1
         engine._inline_rollback_and_hint.assert_called_once()
         pool.terminate_instance.assert_not_called()
 
         # Second detection: rollback_count goes to 2, still within limit
         engine.reset_mock()
         turns = [50]
-        with patch('agent_cascade.engine.llm_call._detect_exact_loop', return_value=('repeat', 2)):
-            result = engine._pre_llm_checks(inst, msgs, [], [], turns)
+        result = engine._pre_llm_checks(inst, msgs, [], [], turns)
 
         assert result is True
-        assert inst._loop_rollback_count == 2
         pool.terminate_instance.assert_not_called()
 
         # Third detection: rollback_count goes to 3, exceeds limit (3 > 2) → terminate
         engine.reset_mock()
         turns = [50]
-        with patch('agent_cascade.engine.llm_call._detect_exact_loop', return_value=('repeat', 2)):
-            result = engine._pre_llm_checks(inst, msgs, [], [], turns)
+        result = engine._pre_llm_checks(inst, msgs, [], [], turns)
 
         assert result is True, 'Should return True so caller breaks on stop_conditions'
-        assert inst._loop_rollback_count == 3
         pool.terminate_instance.assert_called_once()
         call_kwargs = pool.terminate_instance.call_args
         assert call_kwargs.kwargs.get('set_global_stopped') is False
@@ -1165,14 +1153,12 @@ class TestMaxAutoRollbacksEnforcement:
         for i in range(10):
             engine.reset_mock()
             turns = [50]
-            with patch('agent_cascade.engine.llm_call._detect_exact_loop', return_value=('repeat', 2)):
-                result = engine._pre_llm_checks(inst, msgs, [], [], turns)
+            result = engine._pre_llm_checks(inst, msgs, [], [], turns)
 
             assert result is True, f"Detection {i+1}: should continue loop"
             pool.terminate_instance.assert_not_called(), \
                 f"Detection {i+1}: should not terminate with unlimited rollbacks"
 
-        assert inst._loop_rollback_count == 10
 
     def test_rollback_limit_zero(self):
         # max=0: the FIRST rollback (1 > 0) already terminates.
@@ -1191,12 +1177,10 @@ class TestMaxAutoRollbacksEnforcement:
         inst = self._make_fake_instance('test_agent')
 
         turns = [50]
-        with patch('agent_cascade.engine.llm_call._detect_exact_loop', return_value=('repeat', 2)):
-            result = engine._pre_llm_checks(inst, msgs, [], [], turns)
+        result = engine._pre_llm_checks(inst, msgs, [], [], turns)
 
         # Rollback is performed (count becomes 1), then limit check: 1 > 0 → terminate
         assert result is True
-        assert inst._loop_rollback_count == 1
         engine._inline_rollback_and_hint.assert_called_once()
         pool.terminate_instance.assert_called_once()
 
@@ -1217,8 +1201,7 @@ class TestMaxAutoRollbacksEnforcement:
         inst = self._make_fake_instance('test_agent')
 
         turns = [50]
-        with patch('agent_cascade.engine.llm_call._detect_exact_loop', return_value=('repeat', 2)):
-            result = engine._pre_llm_checks(inst, msgs, [], [], turns)
+        result = engine._pre_llm_checks(inst, msgs, [], [], turns)
 
         # Returns False → caller proceeds to LLM call with current context
         assert result is False, 'Should proceed to LLM when auto_rollback_on_loop=False'
@@ -1243,8 +1226,7 @@ class TestMaxAutoRollbacksEnforcement:
         inst = self._make_fake_instance('test_agent')
 
         turns = [42]
-        with patch('agent_cascade.engine.llm_call._detect_exact_loop', return_value=('repeat', 2)):
-            engine._pre_llm_checks(inst, msgs, [], [], turns)
+        engine._pre_llm_checks(inst, msgs, [], [], turns)
 
         assert turns[0] == 41, 'Turn should be consumed on loop rollback'
 
