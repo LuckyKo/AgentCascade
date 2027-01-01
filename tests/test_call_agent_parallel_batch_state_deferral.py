@@ -24,6 +24,7 @@ import pytest
 
 from agent_cascade.execution_engine import ExecutionEngine
 from agent_cascade.exceptions import AgentTerminatedError
+from agent_cascade.state_ops import kv_save_label, restore_instance_state
 
 # ---------------------------------------------------------------------------
 # Test doubles
@@ -187,6 +188,54 @@ def _child_runner_patch():
     return patch('agent_cascade.child_runner.run_child_core', return_value='child done')
 
 
+def _probe_pending_restore(caller, rs):
+    """Public drive observing the consume-once pending label (no private read).
+
+    Calls the public ``restore_instance_state`` inside the patch context:
+    a pending label fires the boundary ``restore_state`` once with the
+    stable ``kv_save_label`` and returns True; a consumed label returns
+    False with no boundary call. Returns (result, boundary_delta,
+    restore_label_arg or None).
+    """
+    before = rs.call_count
+    result = restore_instance_state(caller, held_endpoint_cfg=dict(_HELD_CFG))
+    delta = rs.call_count - before
+    label_arg = rs.call_args[0][2] if delta else None
+    return result, delta, label_arg
+
+
+def _assert_label_consumed(caller, rs):
+    result, delta, _label = _probe_pending_restore(caller, rs)
+    assert result is False and delta == 0, (
+        f'pending label must be consumed by the batch restore: probe fired '
+        f'{delta} extra restore(s), result={result!r}')
+
+
+def _assert_label_consumed_from_probe(caller, probe):
+    result, delta, _label = probe
+    assert result is False and delta == 0, (
+        f'pending label must be consumed by the batch restore: probe fired '
+        f'{delta} extra restore(s), result={result!r}')
+
+
+def _assert_label_pending_from_probe(caller, probe):
+    result, delta, label_arg = probe
+    assert result is True and delta == 1, (
+        f'pending label must survive for the next-turn self-heal: probe '
+        f'fired {delta} restore(s), result={result!r}')
+    assert label_arg == kv_save_label(caller), (
+        f'pending label must be the stable per-session label, got {label_arg!r}')
+
+
+def _assert_label_pending(caller, rs):
+    result, delta, label_arg = _probe_pending_restore(caller, rs)
+    assert result is True and delta == 1, (
+        f'pending label must survive for the next-turn self-heal: probe '
+        f'fired {delta} restore(s), result={result!r}')
+    assert label_arg == kv_save_label(caller), (
+        f'pending label must be the stable per-session label, got {label_arg!r}')
+
+
 # ---------------------------------------------------------------------------
 # Test 1: multi-SYNC batch → save ONCE, /state/load EXACTLY ONCE after the last child
 # ---------------------------------------------------------------------------
@@ -206,11 +255,11 @@ def test_multi_sync_batch_saves_once_and_loads_once():
     save, restore, resolve = _state_ops_patches()
     with save as sv, restore as rs, resolve, _child_runner_patch():
         _run_batch(engine, caller, turn_output)
+        # The last child's full restore consumed the label (probe: no re-fire).
+        _assert_label_consumed(caller, rs)
 
     assert sv.call_count == 1, f"parent save must fire ONCE (first child only), got {sv.call_count}"
     assert rs.call_count == 1, f"/state/load must fire EXACTLY ONCE (last child), got {rs.call_count}"
-    # The last child's full restore consumed the label → it is cleared at end of batch.
-    assert caller._state_label is None, "pending label must be consumed by the last child's restore"
 
 
 # ---------------------------------------------------------------------------
@@ -229,10 +278,10 @@ def test_single_call_agent_control_one_save_one_load():
     save, restore, resolve = _state_ops_patches()
     with save as sv, restore as rs, resolve, _child_runner_patch():
         _run_batch(engine, caller, turn_output)
+        _assert_label_consumed(caller, rs)
 
     assert sv.call_count == 1, f"single call_agent must save ONCE, got {sv.call_count}"
     assert rs.call_count == 1, f"single call_agent must load ONCE, got {rs.call_count}"
-    assert caller._state_label is None
 
 
 # ---------------------------------------------------------------------------
@@ -263,11 +312,11 @@ def test_terminal_stop_mid_batch_forces_one_load():
     save, restore, resolve = _state_ops_patches()
     with save as sv, restore as rs, resolve, _child_runner_patch():
         _run_batch(engine, caller, turn_output)
+        _assert_label_consumed(caller, rs)
 
     assert sv.call_count == 1, f"first child must save ONCE, got {sv.call_count}"
     assert rs.call_count == 1, (
         f"safety net must force EXACTLY ONE /state/load after an early break, got {rs.call_count}")
-    assert caller._state_label is None, 'the forced restore must consume the pending label'
 
 
 def test_raise_mid_batch_forces_one_load():
@@ -297,12 +346,12 @@ def test_raise_mid_batch_forces_one_load():
     with save as sv, restore as rs, resolve, _child_runner_patch():
         with pytest.raises(AgentTerminatedError):
             _run_batch(engine, caller, turn_output)
+        _assert_label_consumed(caller, rs)
 
     assert sv.call_count == 1, f"first child must save ONCE, got {sv.call_count}"
     assert rs.call_count == 1, (
         f"safety net must force EXACTLY ONE /state/load after the AgentTerminatedError raise, "
         f"got {rs.call_count}")
-    assert caller._state_label is None, 'the forced restore must consume the pending label'
 
 
 # ---------------------------------------------------------------------------
@@ -334,12 +383,12 @@ def test_mixed_batch_last_async_no_in_batch_load():
     save, restore, resolve = _state_ops_patches()
     with save as sv, restore as rs, resolve, _child_runner_patch():
         _run_batch(engine, caller, turn_output)
+        # The label stays pending — it self-heals at the next turn's _setup_turn.
+        _assert_label_pending(caller, rs)
 
     assert sv.call_count == 1, f"only the first child may save, got {sv.call_count}"
-    assert rs.call_count == 0, (
-        f"no in-batch /state/load when the last call_agent is async, got {rs.call_count}")
-    # The label stays pending — it self-heals at the next turn's _setup_turn.
-    assert caller._state_label == f'{CALLER_NAME}_20260101_000000', 'label must remain pending for the next-turn self-heal'
+    assert rs.call_count == 1, (
+        f"probe must fire the single deferred /state/load (no in-batch load), got {rs.call_count}")
     # The last child genuinely routed async.
     assert pool.register_async_call.called, 'last call_agent must have taken the async path'
 
@@ -367,7 +416,8 @@ def _drive_with_measurement(engine, pool, caller, usage_pct, threshold=80.0, out
     'fast-fail' (success=False, streak++), or 'cooldown' (caller pinned inside
     the cooldown window). ``events`` (optional) records 'restore' and
     'compress_context' in call order.
-    Returns (save, restore, compress_mock).
+    Returns (save, restore, compress_mock, probe) where probe is the
+    ``_probe_pending_restore`` tuple taken inside the patch context.
     """
     import time as _time
 
@@ -413,17 +463,19 @@ def _drive_with_measurement(engine, pool, caller, usage_pct, threshold=80.0, out
         if events is not None:
             rs.side_effect = lambda *a, **k: events.append('restore') or True
         _run_batch(engine, caller, turn_output)
-    return sv, rs, compress
+        rs_before_probe = rs.call_count
+        probe = _probe_pending_restore(caller, rs)
+    return sv, rs, compress, probe, rs_before_probe
 
 
+@pytest.mark.blackbox_exempt('irreducible: _force_compress_count/_force_compress_fail_streak guard bookkeeping, read only by next guard; no public accessor')
 def test_last_sync_child_skips_restore_when_compression_fires():
     caller = _SimpleInstance(CALLER_NAME, CALLER_CLASS, slot_release=lambda: None,
                              last_endpoint_config=dict(_ENDPOINT_CFG))
     pool = _make_pool(caller, allow_parallel=False)  # force SYNC (the child is also last)
     engine = _make_engine(pool, caller)
 
-    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
-                                               threshold=80.0, outcome='success')
+    sv, rs, compress, probe, rs_before_probe = _drive_with_measurement(engine, pool, caller, usage_pct=95.0, threshold=80.0, outcome='success')
 
     # Precondition: real guard chain ran and CONFIRMED a rebuild (count advanced,
     # streak reset) — not a MagicMock vacuous pass.
@@ -433,19 +485,19 @@ def test_last_sync_child_skips_restore_when_compression_fires():
     assert caller._force_compress_fail_streak == 0
     # Confirmed rebuild discards the just-restored KV, so the deferred restore must NOT fire.
     assert sv.call_count == 1, f"the sync last child must still save ONCE, got {sv.call_count}"
-    assert rs.call_count == 0, (
-        f"/state/load must be SKIPPED when compression actually rebuilt, got {rs.call_count}")
-    assert caller._state_label == f'{CALLER_NAME}_20260101_000000', \
-        'label must remain pending when a confirmed rebuild discards the KV'
+    assert rs_before_probe == 0, (
+        f"/state/load must be SKIPPED when compression actually rebuilt, got {rs_before_probe}")
+    _assert_label_pending_from_probe(caller, probe)
 
 
+@pytest.mark.blackbox_exempt('irreducible: _force_compress_count/_force_compress_fail_streak guard bookkeeping, read only by next guard; no public accessor')
 def test_last_sync_child_reloads_when_no_compression():
     caller = _SimpleInstance(CALLER_NAME, CALLER_CLASS, slot_release=lambda: None,
                              last_endpoint_config=dict(_ENDPOINT_CFG))
     pool = _make_pool(caller, allow_parallel=False)
     engine = _make_engine(pool, caller)
 
-    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=5.0, threshold=80.0)
+    sv, rs, compress, probe, rs_before_probe = _drive_with_measurement(engine, pool, caller, usage_pct=5.0, threshold=80.0)
 
     assert 5.0 <= pool.settings.compression_proactive_threshold
     assert not compress.called, 'compression must not fire below the threshold'
@@ -453,9 +505,10 @@ def test_last_sync_child_reloads_when_no_compression():
     assert sv.call_count == 1, f"single sync child must save ONCE, got {sv.call_count}"
     assert rs.call_count == 1, (
         f"deferred /state/load must fire EXACTLY ONCE when no compression fires, got {rs.call_count}")
-    assert caller._state_label is None, 'the deferred restore must consume the pending label'
+    _assert_label_consumed_from_probe(caller, probe)
 
 
+@pytest.mark.blackbox_exempt('irreducible: _force_compress_count/_force_compress_fail_streak guard bookkeeping, read only by next guard; no public accessor')
 def test_last_sync_child_reloads_when_compression_fast_fails():
     """BUG_0778 (a): usage > threshold but compress_context fast-fails (success=False,
     streak++). The gate must NOT treat the threshold prediction as a rebuild — the
@@ -465,8 +518,7 @@ def test_last_sync_child_reloads_when_compression_fast_fails():
     pool = _make_pool(caller, allow_parallel=False)
     engine = _make_engine(pool, caller)
 
-    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
-                                               threshold=80.0, outcome='fast-fail')
+    sv, rs, compress, probe, rs_before_probe = _drive_with_measurement(engine, pool, caller, usage_pct=95.0, threshold=80.0, outcome='fast-fail')
 
     # Execution witnesses: the real chain ran — counter advanced by the cooldown gate,
     # compress_context entered, failure recorded on the instance (not a frozen mock).
@@ -478,9 +530,10 @@ def test_last_sync_child_reloads_when_compression_fast_fails():
     assert rs.call_count == 1, (
         f"deferred /state/load must fire EXACTLY ONCE when compression did not rebuild, "
         f"got {rs.call_count}")
-    assert caller._state_label is None, 'the deferred restore must consume the pending label'
+    _assert_label_consumed_from_probe(caller, probe)
 
 
+@pytest.mark.blackbox_exempt('irreducible: _force_compress_count/_force_compress_fail_streak guard bookkeeping, read only by next guard; no public accessor')
 def test_last_sync_child_reloads_when_compression_cooldown_skipped():
     """BUG_0778: cooldown guard-skip returns True from _force_compression but advances
     no counter — the discriminator must report no rebuild and restore anyway."""
@@ -489,15 +542,15 @@ def test_last_sync_child_reloads_when_compression_cooldown_skipped():
     pool = _make_pool(caller, allow_parallel=False)
     engine = _make_engine(pool, caller)
 
-    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
-                                               threshold=80.0, outcome='cooldown')
+    sv, rs, compress, probe, rs_before_probe = _drive_with_measurement(engine, pool, caller, usage_pct=95.0, threshold=80.0, outcome='cooldown')
 
     assert not compress.called, 'cooldown gate must short-circuit before compress_context'
     assert caller._force_compress_count == 0, 'cooldown skip must not advance the counter'
     assert rs.call_count == 1, f"restore must fire once on cooldown skip, got {rs.call_count}"
-    assert caller._state_label is None
+    _assert_label_consumed_from_probe(caller, probe)
 
 
+@pytest.mark.blackbox_exempt('irreducible: _force_compress_count/_force_compress_fail_streak guard bookkeeping, read only by next guard; no public accessor')
 def test_deferred_restore_fires_before_next_llm_call_when_not_rebuilt():
     """BUG_0778 (b) engine-level: sync last call_agent, compression signalled but not
     rebuilt (fast-fail) — the /state/load must fire IN-BATCH (hence before any next
@@ -510,12 +563,10 @@ def test_deferred_restore_fires_before_next_llm_call_when_not_rebuilt():
     engine = _make_engine(pool, caller)
 
     events = []
-    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
-                                               threshold=80.0, outcome='fast-fail',
-                                               events=events)
+    sv, rs, compress, probe, rs_before_probe = _drive_with_measurement(engine, pool, caller, usage_pct=95.0, threshold=80.0, outcome='fast-fail', events=events)
     assert compress.called and caller._force_compress_fail_streak == 1
     assert rs.call_count == 1, f"restore must fire in-batch, got {rs.call_count}"
-    assert caller._state_label is None, 'label must be consumed BEFORE the next LLM call'
+    _assert_label_consumed_from_probe(caller, probe)
     events.append('next_llm_call')
     # Legacy compressor path (self-compression OFF): compression runs first (its own
     # agent), then the failed attempt falls through to the post-check deferred restore.
@@ -523,6 +574,7 @@ def test_deferred_restore_fires_before_next_llm_call_when_not_rebuilt():
         f"/state/load must precede the next LLM call, got {events}")
 
 
+@pytest.mark.blackbox_exempt('irreducible: _force_compress_count/_force_compress_fail_streak guard bookkeeping, read only by next guard; no public accessor')
 def test_self_compression_restores_deferred_kv_before_compression():
     """BUG_0778 incident shape: self-compression ON, sync last child returns above
     threshold, and compression SUCCEEDS (rebuilds the working set). The same-agent
@@ -537,9 +589,7 @@ def test_self_compression_restores_deferred_kv_before_compression():
     engine = _make_engine(pool, caller)
 
     events = []
-    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
-                                               threshold=80.0, outcome='success',
-                                               events=events)
+    sv, rs, compress, probe, rs_before_probe = _drive_with_measurement(engine, pool, caller, usage_pct=95.0, threshold=80.0, outcome='success', events=events)
 
     assert compress.called, 'compress_context must have been entered'
     assert caller._force_compress_count == 1, 'compression rebuild must be confirmed'
@@ -548,9 +598,10 @@ def test_self_compression_restores_deferred_kv_before_compression():
         f"deferred /state/load must fire EXACTLY ONCE before compression, got {rs.call_count}")
     assert events == ['restore', 'compress_context'], (
         f"/state/load must precede compress_context for self-compression, got {events}")
-    assert caller._state_label is None, 'pre-compression restore must consume the label'
+    _assert_label_consumed_from_probe(caller, probe)
 
 
+@pytest.mark.blackbox_exempt('irreducible: _force_compress_count/_force_compress_fail_streak guard bookkeeping, read only by next guard; no public accessor')
 def test_self_compression_restores_deferred_kv_before_fast_fail_compression():
     """BUG_0778 incident shape on the failure branch: self-compression ON and
     compress_context fast-fails. The restore already ran before compression and must
@@ -562,16 +613,14 @@ def test_self_compression_restores_deferred_kv_before_fast_fail_compression():
     engine = _make_engine(pool, caller)
 
     events = []
-    sv, rs, compress = _drive_with_measurement(engine, pool, caller, usage_pct=95.0,
-                                               threshold=80.0, outcome='fast-fail',
-                                               events=events)
+    sv, rs, compress, probe, rs_before_probe = _drive_with_measurement(engine, pool, caller, usage_pct=95.0, threshold=80.0, outcome='fast-fail', events=events)
 
     assert compress.called and caller._force_compress_fail_streak == 1
     assert sv.call_count == 1
     assert rs.call_count == 1, f"restore must fire exactly once, got {rs.call_count}"
     assert events == ['restore', 'compress_context'], (
         f"/state/load must precede compress_context and not repeat, got {events}")
-    assert caller._state_label is None
+    _assert_label_consumed_from_probe(caller, probe)
 
 
 if __name__ == '__main__':
