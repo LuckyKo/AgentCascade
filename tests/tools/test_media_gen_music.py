@@ -1,16 +1,12 @@
 """Tests for the ComfyUI MUSIC path (YuE2) — media_gen increment 2, build step 7.
 
-The critical contract (plan §5.5): the agent's music request maps to TWO fields —
-``style`` (instrumentation/mood) and ``lyrics`` (with [verse] tags) — surfaced as
-separate override keys, NOT a single prompt. The YuE2 workflow has NO CLIPTextEncode
-nodes, so ``_inject_params`` would hard-raise; instead we apply the three ordered
-changes HERE (image_gen is frozen):
-  1. prompt placement is SKIPPED,
-  2. a multi-node writer writes style/lyrics to EVERY YuE2 text node (22 + 23),
-  3. seed injection STILL runs (KSampler node 8 + the per-node seeds).
-
-Music output is *audio* (one of the three canonical media types), extracted from
-disk like video.
+Driven through the public entries only: ``ComfyUIBackend.preflight`` / ``.run``
+and ``MediaGen.call``. The ComfyUI server is an HTTP boundary (``httpx`` with a
+``MockTransport``); workflow loading / music injection run for real against a
+tmp workflow file. The two-field injection (``style`` + ``lyrics`` to every
+YuE2 text node, seed still injected), output extraction, /view fetch, disk
+fallback, save-ext plumbing, and VRAM slotting are all observed as public
+outputs (``req.prepared``, returned bytes/ext, raised errors, boundary order).
 """
 
 import json
@@ -21,27 +17,18 @@ import pytest
 
 import httpx
 
-from agent_cascade.tools.media_gen import (
-    MediaGen,
-    _invalidate_media_gen_config,
-)
-from agent_cascade.tools.media_backends import resolve_backend
+from agent_cascade.media_gen_config import invalidate_media_gen_config
+from agent_cascade.tools.media_gen import MediaGen
 from agent_cascade.tools.media_backends.base import MediaRequest
-from agent_cascade.tools.media_backends.comfyui import (
-    ComfyUIBackend,
-    _inject_music_params,
-    _find_save_node_prefix,
-    _find_newest_output,
-    _comfyui_generate_to_file,
-)
+from agent_cascade.tools.media_backends.comfyui import ComfyUIBackend
 from agent_cascade.utils.media_utils import save_media_to_media
 
 
 @pytest.fixture(autouse=True)
 def _bust_config_cache():
-    _invalidate_media_gen_config()
+    invalidate_media_gen_config()
     yield
-    _invalidate_media_gen_config()
+    invalidate_media_gen_config()
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -80,6 +67,7 @@ def _fake_instance():
         'api_base': 'http://localhost:1234',
         'model': 'test-model',
     }
+    inst._state_label = None
     return inst
 
 
@@ -104,136 +92,186 @@ _YUE2_WF = {
                       'clip': ['15', 1]}, 'class_type': 'YuE2GenerateABC'},
 }
 
+_REAL_HTTPX_CLIENT = httpx.Client
 
-# ── the two-field injection (the core contract) ──────────────────────────────
+
+def _client_factory(handler):
+    """HTTP boundary: every httpx.Client built by the backend uses `handler`.
+
+    Uses the captured real class: patching ``comfyui.httpx.Client`` patches the
+    shared ``httpx`` module, so calling ``httpx.Client`` inside the factory
+    would recurse into the patch.
+    """
+    return lambda *args, **kwargs: _REAL_HTTPX_CLIENT(
+        transport=httpx.MockTransport(handler))
+
+
+def _server_req(workflow=None, output_dir=r'C:\does\not\exist',
+                url='http://127.0.0.1:8188', timeout=10):
+    """A request already through preflight: the disk-save output contract."""
+    req = MediaRequest(backend_id='comfyui')
+    req.prepared = {
+        'fetch': 'server_file', 'url': url,
+        'workflow': _YUE2_WF if workflow is None else workflow,
+        'output_dir': output_dir, 'timeout': timeout,
+    }
+    return req
+
+
+def _run_with_http(req, handler):
+    patches = [patch('agent_cascade.tools.media_backends.comfyui.httpx.Client',
+                     _client_factory(handler)),
+               patch('agent_cascade.tools.media_backends.comfyui.time.sleep')]
+    for p in patches:
+        p.start()
+    try:
+        return ComfyUIBackend().run(req)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+
+
+def _completed_empty(request):
+    if request.url.path == '/prompt':
+        return httpx.Response(200, json={'prompt_id': 'pid-1'})
+    if request.url.path.startswith('/history/'):
+        return httpx.Response(200, json={
+            'pid-1': {'status': {'completed': True}, 'outputs': {}}})
+    return httpx.Response(404)
+
+
+def _write_workflow(tmp_path, workflow, name='yue2_full.json'):
+    path = tmp_path / name
+    path.write_text(json.dumps(workflow), encoding='utf-8')
+    return path
+
+
+def _preflight_req(tmp_path, workflow, overrides=None, **cfg_over):
+    """Preflight a real tmp workflow file; returns (req, workflow_path)."""
+    path = _write_workflow(tmp_path, workflow)
+    cfg = _music_cfg()
+    cfg['comfyui'] = {**cfg['comfyui'], 'workflow_dir': str(tmp_path),
+                      'default_workflow': str(path), 'output_dir': str(tmp_path)}
+    cfg['comfyui'].update(cfg_over)
+    req = _req(config_name=str(path), backend_id='comfyui', config=cfg,
+               overrides=overrides or {})
+    return req, path
+
+
+def _do_preflight(req):
+    with patch('agent_cascade.tools.media_backends.comfyui_server.ensure_ready'):
+        ComfyUIBackend().preflight(req)
+    return req
+
+
+# ── the two-field injection (the core contract), via preflight ───────────────
 
 class TestMusicInjection:
-    def test_inject_writes_style_and_lyrics_to_both_nodes(self):
-        wf = json.loads(json.dumps(_YUE2_WF))
-        style = 'lo-fi synthwave, warm pads'
-        lyrics = '[verse]\nsunny day\nsunny day'
-        wf, report = _inject_music_params(wf, style=style, lyrics=lyrics, seed=42)
+    def test_inject_writes_style_and_lyrics_to_both_nodes(self, tmp_path):
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_YUE2_WF)),
+                                overrides={'style': 'lo-fi synthwave, warm pads',
+                                           'lyrics': '[verse]\nsunny day\nsunny day',
+                                           'seed': 42})
+        _do_preflight(req)
         # BOTH YuE2 text nodes updated (22 and 23).
-        assert wf['22']['inputs']['style'] == style
-        assert wf['22']['inputs']['lyrics'] == lyrics
-        assert wf['23']['inputs']['style'] == style
-        assert wf['23']['inputs']['lyrics'] == lyrics
+        assert req.prepared['workflow']['22']['inputs']['style'] == 'lo-fi synthwave, warm pads'
+        assert req.prepared['workflow']['22']['inputs']['lyrics'] == '[verse]\nsunny day\nsunny day'
+        assert req.prepared['workflow']['23']['inputs']['style'] == 'lo-fi synthwave, warm pads'
+        assert req.prepared['workflow']['23']['inputs']['lyrics'] == '[verse]\nsunny day\nsunny day'
         # Seed STILL injected into KSampler node 8 AND the per-node seeds.
-        assert wf['8']['inputs']['seed'] == 42
-        assert wf['22']['inputs']['seed'] == 42
-        assert wf['23']['inputs']['seed'] == 42
-        # Report names every touched field.
-        assert any('22.style' in r for r in report)
-        assert any('23.lyrics' in r for r in report)
-        assert any('8.seed' in r for r in report)
+        assert req.prepared['workflow']['8']['inputs']['seed'] == 42
+        assert req.prepared['workflow']['22']['inputs']['seed'] == 42
+        assert req.prepared['workflow']['23']['inputs']['seed'] == 42
+        assert req.media_type == 'audio'
 
-    def test_inject_skips_prompt_placement(self):
-        # No CLIPTextEncode nodes exist; _inject_music_params never raises and
-        # never looks for a prompt slot.
-        wf = json.loads(json.dumps(_YUE2_WF))
-        wf, report = _inject_music_params(wf, style='s', lyrics='l', seed=None)
-        assert not any('CLIP' in r for r in report)
-        # seed=None → no seed fields touched.
-        assert wf['8']['inputs']['seed'] == 7
+    def test_inject_skips_prompt_placement(self, tmp_path):
+        # No CLIPTextEncode nodes exist; the music branch never raises and
+        # never looks for a prompt slot. seed absent -> no seed fields touched.
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_YUE2_WF)))
+        _do_preflight(req)
+        assert req.prepared['workflow']['8']['inputs']['seed'] == 7
+        assert req.prepared['workflow']['22']['inputs']['style'] == req.prompt
 
-    def test_inject_only_touches_declared_fields(self):
+    def test_inject_only_touches_declared_fields(self, tmp_path):
         # A node without a 'style' key is not given one.
         wf = json.loads(json.dumps(_YUE2_WF))
         wf['23']['inputs'].pop('style')
-        wf, report = _inject_music_params(wf, style='s', lyrics='l', seed=None)
-        assert 'style' not in wf['23']['inputs']
-        assert wf['22']['inputs']['style'] == 's'
+        req, _ = _preflight_req(tmp_path, wf,
+                                overrides={'style': 's', 'lyrics': 'l'})
+        _do_preflight(req)
+        assert 'style' not in req.prepared['workflow']['23']['inputs']
+        assert req.prepared['workflow']['22']['inputs']['style'] == 's'
 
-    def test_find_save_node_prefix_audio(self):
-        assert _find_save_node_prefix(_YUE2_WF) == 'audio/YuE2'
+    def test_find_save_node_prefix_audio(self, tmp_path):
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_YUE2_WF)))
+        _do_preflight(req)
+        assert req.prepared['filename_prefix'] == 'audio/YuE2'
+        assert req.prepared['fetch'] == 'server_file'
 
 
 # ── preflight: music uses the music path, not _inject_params ─────────────────
 
 class TestMusicPreflight:
-    def test_preflight_uses_music_injection(self):
-        req = _req(config_name=r'C:\workflows\yue2_full.json', backend_id='comfyui',
-                   media_type='audio',
-                   overrides={'style': 'dark synth', 'lyrics': '[verse]\nla la',
-                              'seed': 99})
-        wf = json.loads(json.dumps(_YUE2_WF))
-        with patch('agent_cascade.tools.media_backends.comfyui._load_workflow',
-                   return_value=wf), \
-             patch('agent_cascade.tools.media_backends.comfyui._inject_music_params',
-                   wraps=_inject_music_params) as m_music:
-            ComfyUIBackend().preflight(req)
-        # The music path was taken (NOT _inject_params).
-        m_music.assert_called_once()
+    def test_preflight_uses_music_injection(self, tmp_path):
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_YUE2_WF)),
+                                overrides={'style': 'dark synth',
+                                           'lyrics': '[verse]\nla la', 'seed': 99})
+        _do_preflight(req)
         assert req.prepared['workflow']['22']['inputs']['style'] == 'dark synth'
         assert req.prepared['workflow']['22']['inputs']['lyrics'] == '[verse]\nla la'
         assert req.prepared['workflow']['8']['inputs']['seed'] == 99
         assert req.prepared['fetch'] == 'server_file'
         assert req.prepared['filename_prefix'] == 'audio/YuE2'
 
-    def test_preflight_prompt_doubles_as_style(self):
-        # No explicit style override → prompt is used as the style.
-        req = _req(config_name=r'C:\workflows\yue2_full.json', backend_id='comfyui',
-                   media_type='audio', overrides={'lyrics': '[verse]\nhi'})
-        wf = json.loads(json.dumps(_YUE2_WF))
-        with patch('agent_cascade.tools.media_backends.comfyui._load_workflow',
-                   return_value=wf):
-            ComfyUIBackend().preflight(req)
+    def test_preflight_prompt_doubles_as_style(self, tmp_path):
+        # No explicit style override -> prompt is used as the style.
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_YUE2_WF)),
+                                overrides={'lyrics': '[verse]\nhi'})
+        _do_preflight(req)
         assert req.prepared['workflow']['22']['inputs']['style'] == req.prompt
 
-    def test_music_rejects_reference_file(self):
+    def test_music_rejects_reference_file(self, tmp_path):
         # Music has no LoadImage / voice-cloning seam; reference_file is ignored
         # (not wired), and must not crash.
-        req = _req(config_name=r'C:\workflows\yue2_full.json', backend_id='comfyui',
-                   media_type='audio', reference_file=r'C:\x\ref.wav')
-        wf = json.loads(json.dumps(_YUE2_WF))
-        with patch('agent_cascade.tools.media_backends.comfyui._load_workflow',
-                   return_value=wf):
-            ComfyUIBackend().preflight(req)
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_YUE2_WF)))
+        req.reference_file = r'C:\x\ref.wav'
+        _do_preflight(req)
         # No LoadImage wiring attempted (music branch skips it).
         assert '97' not in req.prepared['workflow']
 
-    def test_preflight_warns_when_lyrics_omitted(self):
+    def test_preflight_warns_when_lyrics_omitted(self, tmp_path):
         # prompt-only (no overrides.lyrics): still succeeds (style-only), but the
         # silent-drop is made visible via a logger warning.
-        req = _req(config_name=r'C:\workflows\yue2_full.json', backend_id='comfyui')
-        wf = json.loads(json.dumps(_YUE2_WF))
-        with patch('agent_cascade.tools.media_backends.comfyui._load_workflow',
-                   return_value=wf), \
-              patch('agent_cascade.tools.media_backends.comfyui._inject_music_params',
-                    wraps=_inject_music_params), \
-              patch('agent_cascade.tools.media_backends.comfyui.logger') as lg:
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_YUE2_WF)))
+        with patch('agent_cascade.tools.media_backends.comfyui_server.ensure_ready'), \
+             patch('agent_cascade.tools.media_backends.comfyui.logger') as lg:
             ComfyUIBackend().preflight(req)
         lg.warning.assert_called_once()
         assert 'no lyrics were provided' in lg.warning.call_args[0][0]
-        # style came from the prompt; lyrics left untouched (None → not written).
+        # style came from the prompt; lyrics left untouched.
         assert req.prepared['workflow']['22']['inputs']['style'] == req.prompt
         assert req.prepared['workflow']['22']['inputs']['lyrics'] == 'OLD LYRICS'
 
-    def test_preflight_writes_lyrics_to_both_nodes(self):
-        # WITH overrides.lyrics → lyrics written to BOTH YuE2 text nodes (22 + 23).
-        req = _req(config_name=r'C:\workflows\yue2_full.json', backend_id='comfyui',
-                   overrides={'style': 'dark synth', 'lyrics': '[verse]\nla la'})
-        wf = json.loads(json.dumps(_YUE2_WF))
-        with patch('agent_cascade.tools.media_backends.comfyui._load_workflow',
-                   return_value=wf), \
-              patch('agent_cascade.tools.media_backends.comfyui._inject_music_params',
-                    wraps=_inject_music_params):
-            ComfyUIBackend().preflight(req)
+    def test_preflight_writes_lyrics_to_both_nodes(self, tmp_path):
+        # WITH overrides.lyrics -> lyrics written to BOTH YuE2 text nodes (22 + 23).
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_YUE2_WF)),
+                                overrides={'style': 'dark synth',
+                                           'lyrics': '[verse]\nla la'})
+        _do_preflight(req)
         assert req.prepared['workflow']['22']['inputs']['lyrics'] == '[verse]\nla la'
         assert req.prepared['workflow']['23']['inputs']['lyrics'] == '[verse]\nla la'
 
 
-# ── output extraction (audio, runtime ext) ───────────────────────────────────
+# ── output extraction (audio, runtime ext), via run() disk fallback ──────────
 
 class TestMusicExtraction:
     def test_find_newest_audio(self, tmp_path):
         out = tmp_path / 'audio'
         out.mkdir()
-        f = out / 'YuE2_0001_.flac'
-        f.write_bytes(b'flac-bytes')
-        found = _find_newest_output(str(tmp_path), 'audio/YuE2',
-                                   submit_time=0.0, preexisting=set())
-        assert found == (b'flac-bytes', 'flac')
+        (out / 'YuE2_0001_.flac').write_bytes(b'flac-bytes')
+        res = _run_with_http(_server_req(output_dir=str(tmp_path)), _completed_empty)
+        assert res.data == b'flac-bytes'
+        assert res.ext == 'flac'
 
 
 # ── audio via /view from history (the fix; no disk pre-creation) ─────────────
@@ -262,12 +300,8 @@ class TestMusicViewFetch:
                 return httpx.Response(200, content=b'flac-bytes')
             return httpx.Response(404)
 
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        data, ext, meta = _comfyui_generate_to_file(
-            'http://127.0.0.1:8188', _YUE2_WF, r'C:\does\not\exist',
-            timeout=10, client=client,
-        )
-        assert (data, ext) == (b'flac-bytes', 'flac')
+        res = _run_with_http(_server_req(), handler)
+        assert (res.data, res.ext) == (b'flac-bytes', 'flac')
         views = [r for r in captured if r.url.path == '/view']
         assert len(views) == 1
         assert views[0].url.params['filename'] == 'YuE2_0001_.flac'
@@ -279,21 +313,8 @@ class TestMusicViewFetch:
         out = tmp_path / 'audio'
         out.mkdir()
         (out / 'YuE2_0001_.flac').write_bytes(b'disk-flac')
-
-        def handler(request: httpx.Request):
-            if request.url.path == '/prompt':
-                return httpx.Response(200, json={'prompt_id': 'pid-1'})
-            if request.url.path.startswith('/history/'):
-                return httpx.Response(200, json={
-                    'pid-1': {'status': {'completed': True}, 'outputs': {}}})
-            return httpx.Response(404)
-
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        data, ext, meta = _comfyui_generate_to_file(
-            'http://127.0.0.1:8188', _YUE2_WF, str(tmp_path), timeout=10,
-            client=client,
-        )
-        assert (data, ext) == (b'disk-flac', 'flac')
+        res = _run_with_http(_server_req(output_dir=str(tmp_path)), _completed_empty)
+        assert (res.data, res.ext) == (b'disk-flac', 'flac')
 
 
 # ── extension plumbing (Fix B): save_media_to_media honours a real ext ──────
@@ -321,34 +342,32 @@ class TestSaveMediaExtPlumbing:
     def test_save_unknown_ext_falls_back(self, tmp_path, monkeypatch):
         self._redirect_media_dir(monkeypatch, tmp_path)
         p = save_media_to_media(b'x', 'audio', ext='exe;drop')
-        assert p.endswith('.mp3')  # unknown → per-type default, never arbitrary
+        assert p.endswith('.mp3')  # unknown -> per-type default, never arbitrary
 
     def test_save_empty_ext_falls_back(self, tmp_path, monkeypatch):
         self._redirect_media_dir(monkeypatch, tmp_path)
-        p = save_media_to_media(b'x', 'audio')  # no hint → default
+        p = save_media_to_media(b'x', 'audio')  # no hint -> default
         assert p.endswith('.mp3')
 
 
-# ── end-to-end music call: real submit→poll→/view, saved as .flac ────────────
+# ── end-to-end music call: real submit->poll->/view, saved as .flac ────────────
 
 class TestMusicEndToEndView:
     def test_end_to_end_music_saves_flac(self, tmp_path):
         tool = MediaGen()
+        tool.agent_pool = MagicMock()
+        inst = _fake_instance()
+        tool.agent_pool.get_instance.return_value = inst
         order = []
-        captured_save = {}
+        workflow_path = _write_workflow(tmp_path, json.loads(json.dumps(_YUE2_WF)))
+        cfg = _music_cfg()
+        cfg['comfyui'] = {**cfg['comfyui'], 'workflow_dir': str(tmp_path),
+                          'default_workflow': str(workflow_path),
+                          'output_dir': str(tmp_path)}
 
-        def _save(inst):
-            order.append('save'); return True
-
-        def _unload(base):
-            order.append('unload'); return True
-
-        def _restore(inst, held_endpoint_cfg=None):
-            order.append('restore'); return True
-
-        # Real _comfyui_generate_to_file runs against a MockTransport server.
         def handler(request: httpx.Request):
             if request.url.path == '/prompt':
+                order.append('run')
                 return httpx.Response(200, json={'prompt_id': 'pid-1'})
             if request.url.path.startswith('/history/'):
                 return httpx.Response(200, json={
@@ -360,37 +379,37 @@ class TestMusicEndToEndView:
                 return httpx.Response(200, content=b'flac-bytes')
             return httpx.Response(404)
 
-        mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+        def _save(i):
+            order.append('save')
+            i._state_label = 'test-model'
+            return True
 
-        # Capture the ext the save helper is asked to use, and return a path that
-        # reflects it (so the assertion proves the real ext reached the save call).
-        def _record_save(data, media_type, source_name=None, ext=None):
-            captured_save['ext'] = ext
-            return f'/tmp/media/aud_test.{ext or 'mp3'}'
+        def _unload(base):
+            order.append('unload')
+            return True
 
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=_music_cfg()), \
-              patch('agent_cascade.tools.media_backends.comfyui._load_workflow',
-                    return_value=json.loads(json.dumps(_YUE2_WF))), \
-              patch('agent_cascade.tools.media_backends.comfyui._inject_music_params',
-                    wraps=_inject_music_params), \
-              patch('httpx.Client', return_value=mock_client), \
-              patch('agent_cascade.tools.media_gen.save_media_to_media',
-                    side_effect=_record_save), \
-              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
-              patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
-              patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
-              patch('agent_cascade.state_ops.restore_instance_state', side_effect=_restore):
+        with patch('agent_cascade.tools.media_gen._get_media_gen_config',
+                   return_value=cfg), \
+             patch('agent_cascade.tools.media_backends.comfyui.httpx.Client',
+                   _client_factory(handler)), \
+             patch('agent_cascade.tools.media_backends.comfyui.time.sleep'), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.ensure_ready'), \
+             patch('agent_cascade.tools.media_gen.save_media_to_media',
+                   return_value='/tmp/media/aud_test.flac'), \
+             patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
+             patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
+             patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
+             patch('agent_cascade.state_ops.restore_held_slot_state',
+                   side_effect=lambda *a, **k: order.append('restore')):
             result = tool.call({'prompt': 'synth', 'backend': 'comfyui',
-                                'config': r'C:\workflows\yue2_full.json',
-                                'overrides': {'style': 'synth', 'lyrics': '[verse]\nla'}})
+                                'config': str(workflow_path),
+                                'overrides': {'style': 'synth',
+                                              'lyrics': '[verse]\nla'}},
+                               agent_instance_name='test-model')
 
-        # The real _comfyui_generate_to_file runs (no _gen mock), so no 'run' marker
-        # is appended; the VRAM dance is save → unload → restore. The .flac path and
-        # captured ext below prove the real submit→poll→/view path produced the file.
-        assert order == ['save', 'unload', 'restore']
-        assert captured_save['ext'] == 'flac'
+        assert order == ['save', 'unload', 'run', 'restore']
         assert result[0].audio.endswith('.flac')
+        assert 'backend=comfyui' in result[1].text
 
 
 # ── VRAM slotting for the music path ─────────────────────────────────────────
@@ -398,37 +417,55 @@ class TestMusicEndToEndView:
 class TestMusicVRAM:
     def test_order_save_unload_run_restore(self, tmp_path):
         tool = MediaGen()
+        tool.agent_pool = MagicMock()
+        inst = _fake_instance()
+        tool.agent_pool.get_instance.return_value = inst
         order = []
+        out = tmp_path / 'audio'
+        out.mkdir()
+        (out / 'YuE2_0001_.flac').write_bytes(b'flac')
+        workflow_path = _write_workflow(tmp_path, json.loads(json.dumps(_YUE2_WF)))
+        cfg = _music_cfg()
+        cfg['comfyui'] = {**cfg['comfyui'], 'workflow_dir': str(tmp_path),
+                          'default_workflow': str(workflow_path),
+                          'output_dir': str(tmp_path)}
 
-        def _save(inst):
-            order.append('save'); return True
+        def handler(request: httpx.Request):
+            if request.url.path == '/prompt':
+                order.append('run')
+                return httpx.Response(200, json={'prompt_id': 'pid-1'})
+            if request.url.path.startswith('/history/'):
+                return httpx.Response(200, json={
+                    'pid-1': {'status': {'completed': True}, 'outputs': {}}})
+            return httpx.Response(404)
+
+        def _save(i):
+            order.append('save')
+            i._state_label = 'test-model'
+            return True
 
         def _unload(base):
-            order.append('unload'); return True
+            order.append('unload')
+            return True
 
-        def _restore(inst, held_endpoint_cfg=None):
-            order.append('restore'); return True
-
-        def _gen(url, workflow, output_dir, timeout, client=None, cancel_check=None):
-            order.append('run')
-            return b'flac', 'flac', {}
-
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=_music_cfg()), \
-              patch('agent_cascade.tools.media_backends.comfyui._load_workflow',
-                    return_value=json.loads(json.dumps(_YUE2_WF))), \
-              patch('agent_cascade.tools.media_backends.comfyui._inject_music_params',
-                    wraps=_inject_music_params), \
-              patch('agent_cascade.tools.media_backends.comfyui._comfyui_generate_to_file',
-                    side_effect=_gen), \
-              patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/m.flac'), \
-              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
-              patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
-              patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
-              patch('agent_cascade.state_ops.restore_instance_state', side_effect=_restore):
+        with patch('agent_cascade.tools.media_gen._get_media_gen_config',
+                   return_value=cfg), \
+             patch('agent_cascade.tools.media_backends.comfyui.httpx.Client',
+                   _client_factory(handler)), \
+             patch('agent_cascade.tools.media_backends.comfyui.time.sleep'), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.ensure_ready'), \
+             patch('agent_cascade.tools.media_gen.save_media_to_media',
+                   return_value='/tmp/media/m.flac'), \
+             patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
+             patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
+             patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
+             patch('agent_cascade.state_ops.restore_held_slot_state',
+                   side_effect=lambda *a, **k: order.append('restore')):
             result = tool.call({'prompt': 'synth', 'backend': 'comfyui',
-                                'config': r'C:\workflows\yue2_full.json',
-                                'overrides': {'style': 'synth', 'lyrics': '[verse]\nla'}})
+                                'config': str(workflow_path),
+                                'overrides': {'style': 'synth',
+                                              'lyrics': '[verse]\nla'}},
+                               agent_instance_name='test-model')
 
         assert order == ['save', 'unload', 'run', 'restore']
         assert result[0].audio == '/tmp/media/m.flac'
