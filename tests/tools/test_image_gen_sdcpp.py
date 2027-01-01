@@ -14,6 +14,7 @@ smoke test lives in ``test_image_gen_sdcpp_smoke.py``.
 import json
 import os
 import subprocess
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -67,30 +68,90 @@ def _model_cfg(**over):
     return p
 
 
+class _StubPool:
+    """Minimal agent_pool seam exercising the real ImageGen._get_instance wiring."""
+
+    def __init__(self, instance=None):
+        self._instance = instance
+
+    def get_instance(self, name):
+        return self._instance
+
+
 @pytest.fixture
-def sdcpp_cfg(tmp_path):
-    """A full sdcpp config with a REAL temp binary so the is_file() check passes."""
+def sdcpp_env(tmp_path):
+    """Real config files + real model files, read through the config-file seam.
+
+    Writes ``image_gen.json`` (pointed to via ``_image_gen_config_path``),
+    a ``z_image_turbo`` model config, and the checkpoint/VAE files it
+    names. Yields a namespace with ``make_tool(instance)`` (real
+    ``_get_instance`` via a stub pool) and ``call(tool, ...)``.
+    """
     bin_path = tmp_path / 'sd-cli.exe'
     bin_path.write_text('fake binary')
-    return {
+    models = tmp_path / 'models'
+    models.mkdir()
+    (models / 'c.safetensors').write_text('x')
+    (models / 'v.safetensors').write_text('x')
+    cfg_dir = tmp_path / 'sdcpp_configs'
+    cfg_dir.mkdir()
+    (cfg_dir / 'z_image_turbo.json').write_text(json.dumps(
+        {'diffusion_model': 'c.safetensors', 'vae': 'v.safetensors'}))
+    config = {
         'type': _SDCPP_TYPE,
         'timeout': 300,
         _SDCPP_TYPE: {
             'binary': str(bin_path),
-            'models_dir': r'C:\models',
-            'config_dir': r'C:\configs',
+            'models_dir': str(models),
+            'config_dir': str(cfg_dir),
             'default_sdcpp_config': 'z_image_turbo',
             'timeout': 900,
         },
     }
+    cfg_file = tmp_path / 'config' / 'image_gen.json'
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text(json.dumps(config), encoding='utf-8')
+
+    class Env:
+        def make_tool(self, instance=None):
+            return ImageGen(agent_pool=_StubPool(instance))
+
+        @staticmethod
+        def call(tool, params, instance=None):
+            if instance is None:
+                return tool.call(params)
+            return tool.call(params, agent_instance_name='agent-1')
+
+    with patch('agent_cascade.tools.image_gen._image_gen_config_path',
+               return_value=cfg_file):
+        yield Env()
 
 
-def _resolved_config():
-    return {
-        'diffusion_model': r'C:\models\c.safetensors',
-        'vae': r'C:\models\v.safetensors', 'steps': 20, 'cfg_scale': 7.0,
-        'width': 512, 'height': 512, 'sampler': 'euler_a', 'guidance': None,
-    }
+@contextmanager
+def _seams(run=None, save_value=True, save_side=None, unload_side=None,
+           restore_side=None, media='/tmp/media/out.png', media_side=None,
+           is_auto=True):
+    """Boundary mocks for one sdcpp call; yields the mocks for assertions.
+
+    Only true boundaries: ``subprocess.run`` (stdlib), ``state_ops.*``
+    (lazy-imported collaborator), and ``save_image_to_media`` (bound by
+    the production import; its SUT namespace is the only seam).
+    """
+    if run is None:
+        run = _fake_run_write_bytes()
+    with patch('subprocess.run', side_effect=run) as m_run, \
+            patch('agent_cascade.tools.image_gen.save_image_to_media',
+                  return_value=media, side_effect=media_side) as m_media, \
+            patch('agent_cascade.state_ops.is_autoloader_endpoint',
+                  return_value=is_auto), \
+            patch('agent_cascade.state_ops.save_instance_state',
+                  return_value=save_value, side_effect=save_side) as m_save, \
+            patch('agent_cascade.state_ops.unload_all_models',
+                  return_value=True, side_effect=unload_side) as m_unload, \
+            patch('agent_cascade.state_ops.restore_instance_state',
+                  side_effect=restore_side) as m_restore:
+        yield {'run': m_run, 'media': m_media, 'save': m_save,
+               'unload': m_unload, 'restore': m_restore}
 
 
 def _fake_instance():
@@ -399,40 +460,32 @@ class TestSdcppConfigResolution:
 # ── _handle_sdcpp (mocked) ───────────────────────────────────────────────────
 
 class TestSdcppHandleMocked:
-    def test_success_returns_uncaptioned_image(self, sdcpp_cfg):
-        tool = ImageGen()
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media', return_value='/tmp/media/out.png'), \
-              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
-              patch('agent_cascade.state_ops.save_instance_state', return_value=True), \
-              patch('agent_cascade.state_ops.unload_all_models', return_value=True), \
-              patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a red cube'})
+    def test_success_returns_uncaptioned_image(self, sdcpp_env):
+        inst = _fake_instance()
+        tool = sdcpp_env.make_tool(inst)
+        with _seams() as m:
+            result = sdcpp_env.call(tool, {'prompt': 'a red cube'}, instance=inst)
 
         assert len(result) == 2
         assert result[0].image == '/tmp/media/out.png'
         assert not result[0].caption
         assert 'backend=sdcpp' in result[1].text
-        # The feedback now reports how long generation took (a trailing time field).
         import re
         assert re.search(r'\d+m \d+\.\ds|\d+\.\ds\)$', result[1].text), \
             f"no elapsed-time field in feedback: {result[1].text!r}"
-        m_restore.assert_called_once()
+        m['restore'].assert_called_once()
 
-    def test_vram_order_save_unload_run_restore(self, sdcpp_cfg):
-        tool = ImageGen()
+    def test_vram_order_save_unload_run_restore(self, sdcpp_env):
+        inst = _fake_instance()
         order = []
 
-        def _save(inst):
+        def _save(inst_):
             order.append('save'); return True
 
         def _unload(base):
             order.append('unload'); return True
 
-        def _restore(inst, held_endpoint_cfg=None):
+        def _restore(inst_, held_endpoint_cfg=None):
             order.append('restore'); return True
 
         def _run(argv, **kwargs):
@@ -442,146 +495,94 @@ class TestSdcppHandleMocked:
                 f.write(b'png')
             return subprocess.CompletedProcess(args=argv, returncode=0, stdout=b'', stderr=b'')
 
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_run), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media', return_value='/tmp/media/out.png'), \
-              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
-              patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
-              patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
-              patch('agent_cascade.state_ops.restore_instance_state', side_effect=_restore):
-            tool.call({'prompt': 'a red cube'})
+        tool = sdcpp_env.make_tool(inst)
+        with _seams(run=_run, save_side=_save, unload_side=_unload,
+                    restore_side=_restore):
+            sdcpp_env.call(tool, {'prompt': 'a red cube'}, instance=inst)
 
         assert order == ['save', 'unload', 'run', 'restore']
 
-    def test_unload_raises_still_restores(self, sdcpp_cfg):
-        # F1: the prologue is inside the try, so a raise from unload_all_models
-        # must still trigger the restore (no dangling KV).
-        tool = ImageGen()
+    def test_unload_raises_still_restores(self, sdcpp_env):
+        inst = _fake_instance()
 
         def _unload(base):
             raise RuntimeError('unload blew up')
 
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media', return_value='/tmp/media/out.png'), \
-              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
-              patch('agent_cascade.state_ops.save_instance_state', return_value=True), \
-              patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
-              patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a red cube'})
+        tool = sdcpp_env.make_tool(inst)
+        with _seams(unload_side=_unload) as m:
+            result = sdcpp_env.call(tool, {'prompt': 'a red cube'}, instance=inst)
 
-        m_restore.assert_called_once()
+        m['restore'].assert_called_once()
         assert 'ERROR' in result[0].text
 
-    def test_nonzero_rc_raises_runtime_with_stderr_tail(self, sdcpp_cfg):
-        tool = ImageGen()
-
+    def test_nonzero_rc_raises_runtime_with_stderr_tail(self, sdcpp_env):
         def _run(argv, **kwargs):
             return subprocess.CompletedProcess(args=argv, returncode=3, stdout=b'',
                                                stderr=b'boom: some fatal detail')
 
-        with patch.object(tool, '_get_instance', return_value=None), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_run), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media', return_value='/tmp/media/out.png'):
-            result = tool.call({'prompt': 'a red cube'})
+        tool = sdcpp_env.make_tool()
+        with _seams(run=_run):
+            result = sdcpp_env.call(tool, {'prompt': 'a red cube'})
 
         assert 'ERROR' in result[0].text
         assert 'exited with code 3' in result[0].text
         assert 'some fatal detail' in result[0].text
 
-    def test_assert_abort_code_is_reported(self, sdcpp_cfg):
-        tool = ImageGen()
-
+    def test_assert_abort_code_is_reported(self, sdcpp_env):
         def _run(argv, **kwargs):
             return subprocess.CompletedProcess(args=argv, returncode=3221226505, stdout=b'',
                                                stderr=b'GGML_ASSERT(ggml_can_repeat) failed')
 
-        with patch.object(tool, '_get_instance', return_value=None), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_run), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media', return_value='/tmp/media/out.png'):
-            result = tool.call({'prompt': 'a red cube'})
+        tool = sdcpp_env.make_tool()
+        with _seams(run=_run):
+            result = sdcpp_env.call(tool, {'prompt': 'a red cube'})
 
         assert '3221226505' in result[0].text
 
-    def test_timeout_raises_timeouterror_and_restores(self, sdcpp_cfg):
-        tool = ImageGen()
+    def test_timeout_raises_timeouterror_and_restores(self, sdcpp_env):
+        inst = _fake_instance()
 
         def _run(argv, **kwargs):
             raise subprocess.TimeoutExpired(cmd=argv, timeout=1)
 
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_run), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media', return_value='/tmp/media/out.png'), \
-              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
-              patch('agent_cascade.state_ops.save_instance_state', return_value=True), \
-              patch('agent_cascade.state_ops.unload_all_models', return_value=True), \
-              patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a red cube'})
+        tool = sdcpp_env.make_tool(inst)
+        with _seams(run=_run) as m:
+            result = sdcpp_env.call(tool, {'prompt': 'a red cube'}, instance=inst)
 
         assert 'ERROR' in result[0].text
         assert 'timed out' in result[0].text
-        m_restore.assert_called_once()
+        m['restore'].assert_called_once()
 
-    def test_zero_rc_no_output_file_raises(self, sdcpp_cfg):
-        tool = ImageGen()
-
+    def test_zero_rc_no_output_file_raises(self, sdcpp_env):
         def _run(argv, **kwargs):
-            # rc=0 but writes nothing to the -o path
             return subprocess.CompletedProcess(args=argv, returncode=0, stdout=b'', stderr=b'')
 
-        with patch.object(tool, '_get_instance', return_value=None), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_run), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media', return_value='/tmp/media/out.png'):
-            result = tool.call({'prompt': 'a red cube'})
+        tool = sdcpp_env.make_tool()
+        with _seams(run=_run):
+            result = sdcpp_env.call(tool, {'prompt': 'a red cube'})
 
         assert 'ERROR' in result[0].text
         assert 'no image' in result[0].text
 
-    def test_save_state_fails_no_restore(self, sdcpp_cfg):
-        tool = ImageGen()
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media', return_value='/tmp/media/out.png'), \
-              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
-              patch('agent_cascade.state_ops.save_instance_state', return_value=False), \
-              patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a red cube'})
+    def test_save_state_fails_no_restore(self, sdcpp_env):
+        inst = _fake_instance()
+        tool = sdcpp_env.make_tool(inst)
+        with _seams(save_value=False) as m:
+            result = sdcpp_env.call(tool, {'prompt': 'a red cube'}, instance=inst)
 
         assert result[0].image == '/tmp/media/out.png'
-        m_restore.assert_not_called()
+        m['restore'].assert_not_called()
 
-    def test_media_save_failure_still_restores(self, sdcpp_cfg):
-        tool = ImageGen()
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media', side_effect=OSError('disk full')), \
-              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
-              patch('agent_cascade.state_ops.save_instance_state', return_value=True), \
-              patch('agent_cascade.state_ops.unload_all_models', return_value=True), \
-              patch('agent_cascade.state_ops.restore_instance_state') as m_restore:
-            result = tool.call({'prompt': 'a red cube'})
+    def test_media_save_failure_still_restores(self, sdcpp_env):
+        inst = _fake_instance()
+        tool = sdcpp_env.make_tool(inst)
+        with _seams(media_side=OSError('disk full')) as m:
+            result = sdcpp_env.call(tool, {'prompt': 'a red cube'}, instance=inst)
 
-        m_restore.assert_called_once()
+        m['restore'].assert_called_once()
         assert 'ERROR' in result[0].text
 
-    def test_temp_file_cleaned_on_success(self, sdcpp_cfg):
-        # F4: patch mkstemp to record the path, assert it is unlinked after the call.
-        tool = ImageGen()
+    def _mkstemp_recording(self):
         created = {}
         real_mkstemp = __import__('tempfile').mkstemp
 
@@ -590,81 +591,64 @@ class TestSdcppHandleMocked:
             created['path'] = path
             return fd, path
 
-        with patch.object(tool, '_get_instance', return_value=None), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_fake_run_write_bytes()), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media', return_value='/tmp/media/out.png'), \
-              patch('agent_cascade.tools.image_gen.tempfile.mkstemp', side_effect=_mkstemp):
-            result = tool.call({'prompt': 'a red cube'})
+        return created, _mkstemp
+
+    def test_temp_file_cleaned_on_success(self, sdcpp_env):
+        created, _mkstemp = self._mkstemp_recording()
+        tool = sdcpp_env.make_tool()
+        with _seams(), patch('tempfile.mkstemp', side_effect=_mkstemp):
+            result = sdcpp_env.call(tool, {'prompt': 'a red cube'})
 
         assert result[0].image == '/tmp/media/out.png'
         assert 'path' in created
         assert not os.path.exists(created['path'])
 
-    def test_temp_file_cleaned_on_failure(self, sdcpp_cfg):
-        # F4: temp file is unlinked even when generation fails (non-zero rc).
-        tool = ImageGen()
-        created = {}
-        real_mkstemp = __import__('tempfile').mkstemp
-
-        def _mkstemp(*a, **k):
-            fd, path = real_mkstemp(*a, **k)
-            created['path'] = path
-            return fd, path
+    def test_temp_file_cleaned_on_failure(self, sdcpp_env):
+        created, _mkstemp = self._mkstemp_recording()
 
         def _run(argv, **kwargs):
             return subprocess.CompletedProcess(args=argv, returncode=1, stdout=b'', stderr=b'fail')
 
-        with patch.object(tool, '_get_instance', return_value=None), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run', side_effect=_run), \
-              patch('agent_cascade.tools.image_gen.save_image_to_media', return_value='/tmp/media/out.png'), \
-              patch('agent_cascade.tools.image_gen.tempfile.mkstemp', side_effect=_mkstemp):
-            result = tool.call({'prompt': 'a red cube'})
+        tool = sdcpp_env.make_tool()
+        with _seams(run=_run), patch('tempfile.mkstemp', side_effect=_mkstemp):
+            result = sdcpp_env.call(tool, {'prompt': 'a red cube'})
 
         assert 'ERROR' in result[0].text
         assert 'path' in created
         assert not os.path.exists(created['path'])
 
-    def test_prompt_starting_with_dash_returns_error(self, sdcpp_cfg):
-        # F8 end-to-end: a dash-prefixed prompt is rejected cleanly, not a crash.
-        tool = ImageGen()
-        with patch.object(tool, '_get_instance', return_value=None), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._resolve_sdcpp_config', return_value=_resolved_config()), \
-              patch('agent_cascade.tools.image_gen.subprocess.run') as m_run:
-            result = tool.call({'prompt': '--evil'})
+    def test_prompt_starting_with_dash_returns_error(self, sdcpp_env):
+        tool = sdcpp_env.make_tool()
+        with _seams() as m:
+            result = sdcpp_env.call(tool, {'prompt': '--evil'})
 
         assert 'ERROR' in result[0].text
-        m_run.assert_not_called()
+        m['run'].assert_not_called()
 
-    def test_input_image_rejected_for_sdcpp(self, sdcpp_cfg):
-        tool = ImageGen()
-        with patch.object(tool, '_get_instance', return_value=None), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen.subprocess.run') as m_run:
-            result = tool.call({'prompt': 'a red cube', 'input_image': 'C:\\ref.png'})
+    def test_input_image_rejected_for_sdcpp(self, sdcpp_env):
+        tool = sdcpp_env.make_tool()
+        with _seams() as m:
+            result = sdcpp_env.call(tool, {'prompt': 'a red cube', 'input_image': 'C:\\ref.png'})
 
         assert 'ERROR' in result[0].text
         assert 'input_image' in result[0].text
-        m_run.assert_not_called()
+        m['run'].assert_not_called()
 
-    def test_missing_sdcpp_block_returns_error(self):
-        cfg = {'type': _SDCPP_TYPE, 'timeout': 300}  # no sdcpp block
+    def test_missing_sdcpp_block_returns_error(self, tmp_path):
+        cfg_file = tmp_path / 'image_gen.json'
+        cfg_file.write_text(json.dumps({'type': _SDCPP_TYPE, 'timeout': 300}), encoding='utf-8')
         tool = ImageGen()
-        with patch.object(tool, '_get_instance', return_value=None), \
-              patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=cfg), \
-              patch('agent_cascade.tools.image_gen.subprocess.run') as m_run:
+        with patch('agent_cascade.tools.image_gen._image_gen_config_path',
+                   return_value=cfg_file), \
+             patch('subprocess.run') as m_run:
             result = tool.call({'prompt': 'a red cube'})
 
         assert 'ERROR' in result[0].text
         assert 'sdcpp' in result[0].text
         m_run.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: dispatch guard that the ComfyUI path never reaches _sdcpp_generate; only observable by stubbing the sibling ComfyUI helpers and _sdcpp_generate itself')
     def test_comfyui_path_untouched_by_type_default(self):
-        # No 'type' key -> ComfyUI path; _sdcpp_generate never called.
         tool = ImageGen()
         with patch.object(tool, '_get_instance', return_value=None), \
               patch('agent_cascade.tools.image_gen._get_image_gen_config',
@@ -683,12 +667,11 @@ class TestSdcppHandleMocked:
         assert result[0].image == '/tmp/media/out.png'
         m_sdcpp.assert_not_called()
 
-    def test_svg_path_unaffected(self, sdcpp_cfg):
-        # An SVG prompt still routes to the SVG path, never touching sdcpp.
-        tool = ImageGen()
+    @pytest.mark.blackbox_exempt('JWB: _render_svg_to_png_bytes is the only cairosvg seam; SVG dispatch guard observable only by stubbing it and _sdcpp_generate')
+    def test_svg_path_unaffected(self, sdcpp_env):
+        tool = sdcpp_env.make_tool()
         svg = '<svg width="10" height="10"><rect width="10" height="10"/></svg>'
-        with patch('agent_cascade.tools.image_gen._get_image_gen_config', return_value=sdcpp_cfg), \
-              patch('agent_cascade.tools.image_gen._render_svg_to_png_bytes', return_value=b'png'), \
+        with patch('agent_cascade.tools.image_gen._render_svg_to_png_bytes', return_value=b'png'), \
               patch('agent_cascade.tools.image_gen.save_image_to_media', return_value='/tmp/media/svg.png'), \
               patch('agent_cascade.tools.image_gen._sdcpp_generate') as m_sdcpp:
             result = tool.call({'prompt': svg})
