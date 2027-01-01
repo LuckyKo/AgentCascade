@@ -5,11 +5,14 @@ Covers the producer side of prompt-cache locality:
   * Lifecycle reuse keeps the key; force_fresh / active replacement mints a new one.
   * Snapshot capture/restore and bare-log session restore carry the key verbatim;
     legacy envelopes without it fall back to a fresh mint.
-  * ``_build_merged_cfg`` injects the instance key for OAI-compatible backends and
-    lets an explicit template / override / endpoint / extra_body key win.
+  * The merged-config injection (driven through ``_execute_llm_call`` -> ``chat()``
+    -> ``_chat_complete_create``) injects the instance key for OAI-compatible
+    backends and lets an explicit template / override / endpoint / extra_body
+    key win.
   * The OAI allowlist passes the key through ``_chat_stream`` and ``_chat_no_stream``.
 """
 
+import contextlib
 import json
 import threading
 import time
@@ -108,58 +111,155 @@ def test_lifecycle_force_fresh_and_active_replacement_mint_new_key():
     _assert_uuid4_hex(replaced.prompt_cache_key)
 
 
-# ── Merge injection & explicit-key precedence ────────────────────────────────
+# ── Merge injection & explicit-key precedence (wire boundary) ───────────────
 
 
-class _FakeLLM:
-    def __init__(self, generate_cfg=None, support_prompt_cache_key=True):
-        self.generate_cfg = generate_cfg or {}
-        self.support_prompt_cache_key = support_prompt_cache_key
+class _UnsupportedOAI(oai_mod.TextChatAtOAI):
+    """Real OAI wire backend that does not accept ``prompt_cache_key``."""
+
+    @property
+    def support_prompt_cache_key(self):
+        return False
 
 
-def _fake_instance(override=None, key=INSTANCE_KEY):
-    return SimpleNamespace(
-        prompt_cache_key=key,
-        _generate_cfg_override=override,
-        _pool_ref=None,
-        agent_class='coder',
-    )
+class _EndpointRouter:
+    """Stands in for the API router: feeds one fixed endpoint layer to the call."""
+
+    def __init__(self, endpoint_cfg):
+        self.endpoint_cfg = endpoint_cfg
+
+    def get_effective_max_tokens(self, *args, **kwargs):
+        return None
+
+    def call_with_fallback(self, agent_type, do_call, **kwargs):
+        return do_call(self.endpoint_cfg)
 
 
-class TestBuildMergedCfgPromptCacheKey:
+class _LLMCallHost(LLMCallMixin):
+    def __init__(self, pool):
+        self.pool = pool
+
+    def _telemetry(self):
+        return None
+
+
+def _wire_kwargs(generate_cfg=None, override=None, instance_key=INSTANCE_KEY,
+                 endpoint_cfg=None, llm_cls=None):
+    """Drive ``_execute_llm_call`` -> ``chat()`` -> ``_chat_complete_create``.
+
+    Returns the kwargs actually sent on the wire. ``endpoint_cfg=None`` uses
+    the direct (no-router) path; otherwise a stub router supplies it as the
+    endpoint layer. Template defaults ride on the LLM's ``generate_cfg``.
+    """
+    llm = (llm_cls or oai_mod.TextChatAtOAI)(
+        {'api_base': 'http://127.0.0.1:9/v1', 'api_key': 'EMPTY',
+         'model': 'fake-model', 'generate_cfg': generate_cfg or {}})
+    captured = {}
+
+    def _create(*args, **kwargs):
+        captured['kwargs'] = kwargs
+        return _StreamResp()
+
+    llm._chat_complete_create = _create
+    instance = _make_instance('worker')
+    instance.prompt_cache_key = instance_key
+    instance._generate_cfg_override = override
+    template = SimpleNamespace(name='coder', llm=llm)
+    pool = SimpleNamespace(
+        api_router=_EndpointRouter(endpoint_cfg) if endpoint_cfg is not None else None,
+        settings=None, telemetry=None)
+    with patch('agent_cascade.utils.streaming.watch_stream',
+               side_effect=lambda it, *a, **k: iter(it)):
+        list(_LLMCallHost(pool)._execute_llm_call(
+            instance, template, [Message('user', 'hi')], None))
+    return captured['kwargs']
+
+
+class TestPromptCacheKeyWirePrecedence:
     def test_injects_instance_key_for_supporting_backend(self):
-        merged = LLMCallMixin._build_merged_cfg(_FakeLLM(), _fake_instance())
-        assert merged.get('prompt_cache_key') == INSTANCE_KEY
+        """Regression: BUG_0788 instance key must reach the wire.
+
+        Bug: per-instance ``prompt_cache_key`` never left the engine, so all
+        instances shared one prompt-cache namespace.
+        Fix: merged-config injection sends the instance key to ``chat()``.
+        """
+        assert _wire_kwargs()['prompt_cache_key'] == INSTANCE_KEY
 
     def test_absent_for_unsupported_backend(self):
-        merged = LLMCallMixin._build_merged_cfg(
-            _FakeLLM(support_prompt_cache_key=False), _fake_instance())
-        assert 'prompt_cache_key' not in merged
+        """Regression: BUG_0788 unsupported backends must not receive the key.
+
+        Bug: injecting the key for backends that reject unknown fields would
+        break local/non-OAI calls.
+        Fix: injection is gated on backend support; wire kwargs omit the key.
+        """
+        assert 'prompt_cache_key' not in _wire_kwargs(llm_cls=_UnsupportedOAI)
 
     def test_template_default_wins(self):
-        merged = LLMCallMixin._build_merged_cfg(
-            _FakeLLM({'prompt_cache_key': 'template-key'}), _fake_instance())
-        assert merged.get('prompt_cache_key') == 'template-key'
+        """Regression: BUG_0788 explicit template key beats instance injection.
+
+        Bug: injection overwrote an explicitly configured template key.
+        Fix: a non-empty explicit key from any layer suppresses injection.
+        """
+        kwargs = _wire_kwargs(generate_cfg={'prompt_cache_key': 'template-key'})
+        assert kwargs['prompt_cache_key'] == 'template-key'
 
     def test_instance_override_wins(self):
-        merged = LLMCallMixin._build_merged_cfg(
-            _FakeLLM({'prompt_cache_key': 'template-key'}),
-            _fake_instance(override={'prompt_cache_key': 'override-key'}))
-        assert merged.get('prompt_cache_key') == 'override-key'
+        """Regression: BUG_0788 instance override beats template key.
+
+        Bug: merge precedence let the template default mask a per-instance
+        override.
+        Fix: override layer outranks template; wire carries the override key.
+        """
+        kwargs = _wire_kwargs(
+            generate_cfg={'prompt_cache_key': 'template-key'},
+            override={'prompt_cache_key': 'override-key'})
+        assert kwargs['prompt_cache_key'] == 'override-key'
 
     def test_endpoint_layer_wins(self):
-        merged = LLMCallMixin._build_merged_cfg(
-            _FakeLLM({'prompt_cache_key': 'template-key'}),
-            _fake_instance(override={'prompt_cache_key': 'override-key'}),
+        """Regression: BUG_0788 endpoint key beats template and override.
+
+        Bug: endpoint sampler overrides were applied before injection, so a
+        lower-layer key leaked through instead of the endpoint's.
+        Fix: endpoint layer is highest precedence; wire carries its key.
+        """
+        kwargs = _wire_kwargs(
+            generate_cfg={'prompt_cache_key': 'template-key'},
+            override={'prompt_cache_key': 'override-key'},
             endpoint_cfg={'prompt_cache_key': 'endpoint-key'})
-        assert merged.get('prompt_cache_key') == 'endpoint-key'
+        assert kwargs['prompt_cache_key'] == 'endpoint-key'
 
     def test_explicit_key_in_endpoint_extra_body_suppresses_injection(self):
-        merged = LLMCallMixin._build_merged_cfg(
-            _FakeLLM(), _fake_instance(),
+        """Regression: BUG_0788 extra_body key suppresses top-level injection.
+
+        Bug: an explicit key nested in ``extra_body`` did not count as
+        explicit, so the instance key was also injected top-level.
+        Fix: nested non-empty key suppresses injection; only ``extra_body``
+        carries the key on the wire.
+        """
+        kwargs = _wire_kwargs(
             endpoint_cfg={'extra_body': {'prompt_cache_key': 'extra-key'}})
-        assert merged.get('extra_body', {}).get('prompt_cache_key') == 'extra-key'
-        assert merged.get('prompt_cache_key') != INSTANCE_KEY
+        assert kwargs['extra_body']['prompt_cache_key'] == 'extra-key'
+        assert 'prompt_cache_key' not in kwargs
+
+    @pytest.mark.parametrize('blank', ['', '   '])
+    def test_blank_explicit_key_falls_back_to_instance_key(self, blank):
+        """Regression: BUG_0788 blank explicit keys are not explicit keys.
+
+        Bug: an empty/whitespace ``prompt_cache_key`` in the template layer
+        was treated as explicit, suppressing the instance key.
+        Fix: only non-blank explicit keys win; blank falls back to injection.
+        """
+        kwargs = _wire_kwargs(generate_cfg={'prompt_cache_key': blank})
+        assert kwargs['prompt_cache_key'] == INSTANCE_KEY
+
+    def test_missing_instance_key_sends_no_key(self):
+        """Regression: BUG_0788 instance without a key sends no key.
+
+        Bug: injection could emit an empty ``prompt_cache_key`` when the
+        instance had no minted key.
+        Fix: blank/absent instance key injects nothing; wire omits the key.
+        """
+        assert 'prompt_cache_key' not in _wire_kwargs(instance_key='')
 
 
 # ── Snapshot capture/restore ─────────────────────────────────────────────────
@@ -362,6 +462,13 @@ def test_prompt_cache_key_in_allowed_llm_params():
 
 @pytest.mark.parametrize('stream', [True, False])
 def test_prompt_cache_key_reaches_create_for_stream_and_non_stream(stream):
+    """Regression: BUG_0788 key must reach ``_chat_complete_create`` both ways.
+
+    Bug: ``prompt_cache_key`` was dropped by the OAI allowlist filter, so
+    neither ``_chat_stream`` nor ``_chat_no_stream`` forwarded it.
+    Fix: allowlist passes it through; the ``_create`` capture covers both
+    paths (the non-stream path needs no extra patch).
+    """
     captured = {}
     llm = _oai_client()
 
@@ -370,10 +477,11 @@ def test_prompt_cache_key_reaches_create_for_stream_and_non_stream(stream):
         return _StreamResp() if stream else _NonStreamResp()
 
     llm._chat_complete_create = _create
-    ctx = (patch('agent_cascade.utils.streaming.watch_stream',
-                 side_effect=lambda it, *a, **k: iter(it))
-           if stream else patch.object(oai_mod, 'ALLOWED_LLM_PARAMS',
-                                       oai_mod.ALLOWED_LLM_PARAMS))
+    if stream:
+        ctx = patch('agent_cascade.utils.streaming.watch_stream',
+                    side_effect=lambda it, *a, **k: iter(it))
+    else:
+        ctx = contextlib.nullcontext()
     with ctx:
         result = llm.chat(messages=[Message('user', 'hi')], stream=stream,
                           extra_generate_cfg={'prompt_cache_key': INSTANCE_KEY})
