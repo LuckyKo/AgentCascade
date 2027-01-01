@@ -6,6 +6,8 @@ import hashlib
 
 from typing import List, Set
 
+from agent_cascade.settings import EFFORT_LEVELS
+
 # ── DNA Version (single source of truth for the A/B DNA label) ───────────────
 # Semantic version of the DNA prompt/instruction content defined in this module.
 # Bump convention (keep it meaningful — see ac-codebase-conventions versioning):
@@ -1234,21 +1236,12 @@ TOOL_METADATA = {
                 'description':
                     'Optional JSONL log path to restore an old session before starting.'
             },
-            'max_turns': {
+            'effort_level': {
                 'type':
-                    'integer',
-                'minimum':
-                    1,
+                    'string',
+                'enum': list(EFFORT_LEVELS),
                 'description':
-                    'Optional turn limit for the sub-agent. Defaults to the user selected effort level. Use only if a tighter limit is necessary.'
-            },
-            'token_budget': {
-                'type':
-                    'integer',
-                'minimum':
-                    1,
-                'description':
-                    'Optional generated-token budget (only when agent budgeting is enabled). Defaults to the caller\'s budget.'
+                    'Optional effort level for the sub-agent. Defaults to the caller\'s effort level and may only be the same or lower than the caller\'s; a higher or invalid value is clamped down to the caller\'s level.'
             },
             'load_skill': {
                 'oneOf': [{

@@ -71,6 +71,34 @@ _SPAWN_BRIEF_SIZE_WARN = 5400
 _SPAWN_BRIEF_SIZE_WARN_PATHOLOGICAL = 2 * _SPAWN_BRIEF_SIZE_WARN
 
 
+def _clamp_effort_notch(notch: str, ceiling: str) -> str:
+    """Clamp an effort notch to a ceiling notch (order = settings.EFFORT_LEVELS)."""
+    if settings.EFFORT_LEVELS.index(notch) > settings.EFFORT_LEVELS.index(ceiling):
+        return ceiling
+    return notch
+
+
+def _set_explicit_effort_override(instance, raw_value, ceiling: str) -> str:
+    """Apply a call_agent effort_level request onto the child, clamped to ``ceiling``.
+
+    Invalid values and requests above the ceiling clamp down to ``ceiling`` (never
+    raise), mirroring the caller-clamped numeric budget behavior.
+    """
+    name = getattr(instance, 'instance_name', '?')
+    raw = raw_value.strip().lower() if isinstance(raw_value, str) else ''
+    if raw not in settings.EFFORT_LEVELS:
+        logger.debug("Invalid effort_level=%r for %s, using caller's effort '%s'",
+                     raw_value, name, ceiling)
+        target = ceiling
+    else:
+        target = _clamp_effort_notch(raw, ceiling)
+        if target != raw:
+            logger.debug("effort_level='%s' for %s exceeds caller's '%s'; clamping to '%s'",
+                         raw, name, ceiling, target)
+    instance.effort_level_override = target
+    return target
+
+
 class PrefixStabilityError(RuntimeError):
     """Raised by _lint_stable_prefix when a volatile field renders into a stable-class
     conversation[0] Session Metadata section.
@@ -892,13 +920,20 @@ class AgentLifecycleManager:
     def _resolve_dispatch_budget(self, instance, caller, agent_class, call_agent_args=None):
         """Resolve a call_agent child's budget BEFORE its task message is built.
 
-        Single source for the auto-effort override, ``instance.max_turns`` and
+        Single source for the effort override, ``instance.max_turns`` and
         ``instance.token_budget``/``budget_unit`` that ``propagate_settings``
         used to compute after the fact. Returns
         ``(resolved_max_turns, effort_level, token_budget, budget_unit)`` where
         ``resolved_max_turns`` is the caller-clamped (not yet notch-clamped)
         bound; the caller applies ``settings.effective_turn_cap`` to it, the
         same formula ``run_loop._effort_max_turns`` enforces.
+
+        ``call_agent`` exposes only ``effort_level`` (same-or-lower than the
+        caller's effective notch). Explicit ``effort_level`` wins over
+        auto-effort; omitted inherits the caller's effective effort. The
+        hidden legacy numeric ``max_turns`` / ``token_budget`` args still
+        resolve through the old caller-clamped path for in-flight callers
+        (back-compat), gated by ``enable_agent_budgeting``.
 
         Early-return parity: when there is no ``api_router`` / caller /
         caller template, ``propagate_settings`` never writes ``max_turns``,
@@ -912,6 +947,16 @@ class AgentLifecycleManager:
         _fallback = (None, effective_effort_level(_pool_dial, instance),
                      getattr(instance, 'token_budget', 0) or 0,
                      getattr(instance, 'budget_unit', 'turns'))
+        _fallback_dial = effective_effort_level(_pool_dial, None)
+        if call_agent_args is not None and call_agent_args.get('effort_level') is not None:
+            # No caller lookup available: clamp to the pool dial (the caller's
+            # notch is the dial when it has no per-instance override).
+            _target = _set_explicit_effort_override(
+                instance, call_agent_args.get('effort_level'), _fallback_dial)
+            instance.auto_effort_score = None
+            _fallback = (None, _target,
+                         getattr(instance, 'token_budget', 0) or 0,
+                         getattr(instance, 'budget_unit', 'turns'))
         if pool is None or not hasattr(pool, 'api_router') or not pool.api_router:
             return _fallback
         try:
@@ -928,9 +973,16 @@ class AgentLifecycleManager:
             return _fallback
 
         caller_max_turns = getattr(caller_inst, 'max_turns', None) or DEFAULT_MAX_TURNS
+        _pool_dial_norm = effective_effort_level(_pool_dial, None)
+        caller_effort = effective_effort_level(_pool_dial, caller_inst)
 
         if call_agent_args is not None:
-            if getattr(_pool_settings, 'auto_effort_enabled', False):
+            explicit_effort = call_agent_args.get('effort_level')
+            if explicit_effort is not None:
+                # Explicit selection wins over auto-effort for this dispatch.
+                instance.auto_effort_score = None
+                _set_explicit_effort_override(instance, explicit_effort, caller_effort)
+            elif getattr(_pool_settings, 'auto_effort_enabled', False):
                 from agent_cascade.effort_estimator import apply_auto_effort
                 apply_auto_effort(
                     pool, instance,
@@ -938,9 +990,27 @@ class AgentLifecycleManager:
                     context=str(call_agent_args.get('context') or ''),
                     agent_class=agent_class,
                 )
+                _auto_override = getattr(instance, 'effort_level_override', None)
+                _auto_norm = (_auto_override.strip().lower()
+                              if isinstance(_auto_override, str) else '')
+                if _auto_norm in settings.EFFORT_LEVELS:
+                    _clamped = _clamp_effort_notch(_auto_norm, caller_effort)
+                    if _clamped != _auto_norm:
+                        logger.debug("Auto-effort notch '%s' for %s exceeds caller's '%s'; "
+                                     "clamping to '%s'", _auto_norm,
+                                     getattr(instance, 'instance_name', '?'),
+                                     caller_effort, _clamped)
+                    instance.effort_level_override = _clamped
+                else:
+                    # Estimator inert/failed: inherit caller's effective notch.
+                    instance.effort_level_override = (
+                        caller_effort if caller_effort != _pool_dial_norm else None)
             else:
-                instance.effort_level_override = None
                 instance.auto_effort_score = None
+                # Omitted: inherit the caller's effective effort. Keep the override
+                # unset when it equals the pool dial (byte-identical to old behavior).
+                instance.effort_level_override = (
+                    caller_effort if caller_effort != _pool_dial_norm else None)
 
         _effort = effective_effort_level(
             getattr(_pool_settings, 'effort_level', EFFORT_LEVEL_DEFAULT), instance)
