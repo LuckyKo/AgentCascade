@@ -2,7 +2,7 @@
 name: orchestrator-workflow-low
 description: "Orchestrator workflow at the low effort notch: solo self plan + self build + self review/polish — zero sub-agents (delegation is rejected); the quality bar never drops."
 source: curated
-version: "1.1.0"
+version: "1.1.1"
 triggers:
   - "orchestrator workflow low"
   - "delegate and review protocol"
@@ -11,7 +11,7 @@ triggers:
 ---
 
 ## Workflow
-Current setting: LOW effort. At this notch you may spawn ZERO sub-agents (`call_agent` is rejected by the nesting-depth gate), so do every step yourself. You must follow the following workflow — no exceptions, no improvisation. Deviate only when the user explicitly overrides it, and if you do, say so in your report.
+Current setting: LOW effort. At this notch you may spawn NO sub-agents, so do every step yourself. You must follow the following workflow — no exceptions, no improvisation. Deviate only when the user explicitly overrides it, and if you do, say so in your report.
 
 Invariants — never break them:
 1. Commit ONLY after your own explicit self-review PASS. No PASS, no commit.
