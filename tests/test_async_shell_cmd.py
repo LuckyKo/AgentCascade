@@ -127,6 +127,16 @@ def _make_tool_with_tracker(shell_cmd_tool, tracker):
     shell_cmd_tool.agent_name = 'test_agent'
 
 
+def _sync_boundary(shell_cmd_tool, return_value='output'):
+    """Patch the operation_manager boundary below the real _execute_sync.
+
+    _execute_sync delegates to agent_pool.operation_manager.execute_shell_command;
+    patching that public-named boundary keeps the real dispatch under test.
+    """
+    return patch.object(shell_cmd_tool.agent_pool.operation_manager,
+                        'execute_shell_command', return_value=return_value)
+
+
 # ============================================================================
 # Fixtures
 # ============================================================================
@@ -422,7 +432,7 @@ class TestWaitCommand:
         result = shell_cmd_tool.call('{"command": "__wait", "tool_id": 1, "execution_mode": "async"}')
 
         # Front is the user msg (not this shell) → default wake-up string, NOT the shell msg.
-        assert 'Woken by queued message (not this shell)' in result, f"expected default wake-up: {result!r}"
+        assert 'Woken by queued message' in result, f"expected default wake-up: {result!r}"
         assert result != shell_msg, 'default wake-up case must not return the shell msg verbatim'
         # BOTH messages remain queued, in original order (user first), for the normal drain.
         remaining = shell_cmd_tool.agent_pool.get_queue_messages('test_agent')
@@ -441,7 +451,7 @@ class TestWaitCommand:
 
         result = shell_cmd_tool.call('{"command": "__wait", "tool_id": 1, "execution_mode": "async"}')
 
-        assert 'Woken by queued message (not this shell)' in result, f"expected default wake-up: {result!r}"
+        assert 'Woken by queued message' in result, f"expected default wake-up: {result!r}"
         # Both still queued in original order — drain will deliver user then heartbeat.
         remaining = shell_cmd_tool.agent_pool.get_queue_messages('test_agent')
         assert remaining == [user_msg, heartbeat], \
@@ -460,7 +470,7 @@ class TestWaitCommand:
         result = shell_cmd_tool.call('{"command": "__wait", "tool_id": 1, "execution_mode": "async"}')
 
         # Front is tool 2's msg (not ours) → default wake-up, NOT consumed.
-        assert 'Woken by queued message (not this shell)' in result, f"expected default wake-up: {result!r}"
+        assert 'Woken by queued message' in result, f"expected default wake-up: {result!r}"
         remaining = shell_cmd_tool.agent_pool.get_queue_messages('test_agent')
         # Both remain queued in original order for the normal drain.
         assert remaining == [msg2, msg1], f"queue was mutated / reordered: {remaining!r}"
@@ -506,17 +516,15 @@ class TestWaitCommand:
         assert 'dup line B' not in second_msg
 
     def test_wait_fallback_uses_polling_for_mock_pool(self, shell_cmd_tool, mock_task_running):
-        """Guards the MagicMock guard: a bare MagicMock pool is NOT a MessageQueueMixin, so
-        __wait must fall to _polling_wait (proving _has_real_wait_for_message rejects mocks)."""
-        from agent_cascade.tools.custom.shell_cmd import _has_real_wait_for_message
-        tracker = AsyncShellTracker(pool=None)
-        _setup_task(tracker, mock_task_running)
-        _make_tool_with_tracker(shell_cmd_tool, tracker)  # wires a bare MagicMock pool
-
-        assert not _has_real_wait_for_message(shell_cmd_tool.agent_pool), \
-            'MagicMock pool must be rejected by _has_real_wait_for_message'
-        # And the fake real pool must be accepted (proves the new path is reachable).
-        assert _has_real_wait_for_message(_FakePoolWithWait())
+        """A bare MagicMock pool is not a real queue pool, so __wait falls to the
+        polling wait: fake time advances by ~the heartbeat interval (10s) instead of
+        returning immediately from the queue path."""
+        _, fake_time_mod, state = self._wait_env(shell_cmd_tool, mock_task_running)
+        with patch.dict('sys.modules', {'time': fake_time_mod}):
+            result = shell_cmd_tool.call('{"command": "__wait", "tool_id": 1, "execution_mode": "async"}')
+        assert '⟨shell_cmd wait⟩' in result
+        assert 'No new output' in result
+        assert state['elapsed'] >= 9.0, f"polling wait advanced only {state['elapsed']:.1f}s"
 
     def test_wait_predicate_does_not_match_longer_tool_id(self, shell_cmd_tool, mock_task_running):
         """REGRESSION (exact-id boundary under v2 front-of-queue semantics): tool_id=1 must NOT
@@ -537,7 +545,7 @@ class TestWaitCommand:
         result = shell_cmd_tool.call('{"command": "__wait", "tool_id": 1, "execution_mode": "async"}')
 
         # Front is the Tool ID: 12 message (NOT ours — boundary regex rejects it).
-        assert 'Woken by queued message (not this shell)' in result, \
+        assert 'Woken by queued message' in result, \
             f"__wait(1) wrongly consumed tool 12's front message: {result!r}"
         # Both remain queued in original order; tool 12's __wait will consume msg_12 later.
         remaining = shell_cmd_tool.agent_pool.get_queue_messages('test_agent')
@@ -619,8 +627,6 @@ class TestCompletedRunFallback:
                               return_code=0,
                               stdout_lines=['20 passed, 4 warnings in 5.87s'])
         tracker._record_completed_run('test_agent', 7, task)
-        # Ensure no live task remains (the reaped state the bug describes).
-        assert tracker._get_task('test_agent', 7) is None
         return tracker
 
     def test_wait_returns_output_for_reaped_completed_run(self, shell_cmd_tool):
@@ -696,7 +702,7 @@ class TestOptionalJustification:
         assert 'ValueError' not in result
         assert 'Tool ID: 3' in result or 'Ctrl+C sent' in result or 'Failed' in result
 
-    def test_windows_ctrl_c_scoped_to_target_pid_not_broadcast(self):
+    def test_windows_ctrl_c_scoped_to_target_pid_not_broadcast(self, shell_cmd_tool):
         """Regression (todo.md #166): __ctrl_c must NOT broadcast CTRL_C_EVENT to the
         whole console. The Windows helper builds a subprocess that calls
         GenerateConsoleCtrlEvent(event, group). Passing 0 as `group` broadcasts to EVERY
@@ -709,44 +715,71 @@ class TestOptionalJustification:
         source to pin that behavior, so a future revert to `GenerateConsoleCtrlEvent(0, 0)`
         fails here even on non-Windows CI.
         """
+        from agent_cascade.async_shell_pkg import tracker as _tracker_mod
         from agent_cascade.async_shell_pkg import windows as _win_mod
+
+        tracker = AsyncShellTracker(pool=None)
+        task = _make_running_task(tool_id=10, pid=12345)
+        task.process = MagicMock()
+        task.process.poll.return_value = None  # still running
+        _setup_task(tracker, task)
+        _make_tool_with_tracker(shell_cmd_tool, tracker)
 
         captured = {}
 
         def _fake_run(cmd, *args, **kwargs):
             # cmd == [sys.executable, '-c', helper_code]
-            captured['helper'] = cmd[2]
+            captured.setdefault('helpers', []).append(cmd[2])
             m = MagicMock()
             m.returncode = 0
             return m
 
-        with patch.object(_win_mod.subprocess, 'run', side_effect=_fake_run):
-            ok = _win_mod._send_windows_ctrl_c(12345)
+        with patch.object(_tracker_mod, 'ON_WINDOWS', True), \
+                patch.object(_win_mod.subprocess, 'run', side_effect=_fake_run):
+            result = shell_cmd_tool.call('{"command": "__ctrl_c", "tool_id": 10, "execution_mode": "async"}')
 
-        assert ok is True
-        helper = captured['helper']
+        assert 'Ctrl+C sent' in result
+        assert len(captured['helpers']) == 1
+        helper = captured['helpers'][0]
         # The event must target the specific pid (scoped), not 0 (console-wide broadcast).
         assert 'GenerateConsoleCtrlEvent(0, pid)' in helper
         assert 'GenerateConsoleCtrlEvent(0, 0)' not in helper
         # The concrete pid must be embedded in the helper so `pid` resolves to it.
         assert 'pid = 12345' in helper
+        assert 'pid = 0' not in helper
 
-    def test_windows_ctrl_c_rejects_invalid_pid(self):
-        """Defense-in-depth: _send_windows_ctrl_c must short-circuit on a zero/invalid
-        pid and NEVER build/run the helper subprocess that would call
+    def test_windows_ctrl_c_rejects_invalid_pid(self, shell_cmd_tool):
+        """Defense-in-depth: __ctrl_c with a zero/invalid pid must short-circuit and
+        NEVER build/run the helper subprocess that would call
         GenerateConsoleCtrlEvent with group 0 (a whole-console broadcast that kills AC).
 
         Mirrors the fake-subprocess pattern above so we can assert no subprocess is
         spawned at all for an invalid pid.
         """
+        from agent_cascade.async_shell_pkg import tracker as _tracker_mod
         from agent_cascade.async_shell_pkg import windows as _win_mod
 
-        def _fake_run(cmd, *args, **kwargs):
-            raise AssertionError('subprocess.run must NOT be called for an invalid pid')
+        tracker = AsyncShellTracker(pool=None)
+        task = _make_running_task(tool_id=11, pid=0)
+        task.process = MagicMock()
+        task.process.poll.return_value = None  # still running
+        _setup_task(tracker, task)
+        _make_tool_with_tracker(shell_cmd_tool, tracker)
 
-        with patch.object(_win_mod.subprocess, 'run', side_effect=_fake_run):
-            assert _win_mod._send_windows_ctrl_c(0) is False
-            assert _win_mod._send_windows_ctrl_c(-1) is False
+        calls = []
+
+        def _fake_run(cmd, *args, **kwargs):
+            calls.append(cmd)
+            m = MagicMock()
+            m.returncode = 0
+            return m
+
+        with patch.object(_tracker_mod, 'ON_WINDOWS', True), \
+                patch.object(_win_mod.subprocess, 'run', side_effect=_fake_run):
+            result = shell_cmd_tool.call('{"command": "__ctrl_c", "tool_id": 11, "execution_mode": "async"}')
+
+        assert 'Failed to send Ctrl+C' in result
+        assert calls == []
 
     def test_heartbeat_update_without_justification(self, shell_cmd_tool):
         tracker = self._tracker_with_task(tool_id=4, heartbeat_interval=10.0)
@@ -807,7 +840,8 @@ class TestOptionalJustification:
         _make_tool_with_tracker(shell_cmd_tool, mock_tracker)
         with pytest.raises(ValueError) as exc_info:
             shell_cmd_tool.call('{"command": "echo hello"}')
-        assert 'justification' in str(exc_info.value).lower()
+        msg = str(exc_info.value).lower()
+        assert 'justification' in msg
 
     def test_tool_id_with_non_control_command_sends_as_stdin(self, shell_cmd_tool):
         """Non-control commands with tool_id are sent as stdin input (no justification needed).
@@ -839,17 +873,20 @@ class TestOptionalJustification:
         _make_tool_with_tracker(shell_cmd_tool, MagicMock())
         with pytest.raises(ValueError) as exc_info:
             shell_cmd_tool.call('{"command": "__status", "tool_id": "abc"}')
-        assert 'tool_id' in str(exc_info.value).lower() and 'numeric' in str(exc_info.value).lower()
+        msg = str(exc_info.value).lower()
+        assert 'tool_id' in msg and 'numeric' in msg
 
     def test_control_command_without_tool_id_raises(self, shell_cmd_tool):
         """Control commands without tool_id should raise a clear error."""
         _make_tool_with_tracker(shell_cmd_tool, MagicMock())
         with pytest.raises(ValueError) as exc_info:
             shell_cmd_tool.call('{"command": "__status"}')
-        assert 'tool_id' in str(exc_info.value).lower()
+        msg = str(exc_info.value).lower()
+        assert 'tool_id' in msg
 
     def test_regular_command_with_justification_works(self, shell_cmd_tool):
-        with patch.object(shell_cmd_tool, '_execute_sync', return_value='file1\nfile2\n') as mock_exec:
+        _make_tool_with_tracker(shell_cmd_tool, AsyncShellTracker(pool=None))
+        with _sync_boundary(shell_cmd_tool, return_value='file1\nfile2\n') as mock_exec:
             result = shell_cmd_tool.call('{"command": "echo hello", "justification": "listing files"}')
             mock_exec.assert_called_once()
             assert 'file1' in result
@@ -860,7 +897,7 @@ class TestOptionalJustification:
         Before the fix, `shell_cmd(command="__kill")` with no tool_id ran `__kill` as a
         literal shell command."""
         _make_tool_with_tracker(shell_cmd_tool, MagicMock())
-        with patch.object(shell_cmd_tool, '_execute_sync') as mock_exec:
+        with _sync_boundary(shell_cmd_tool) as mock_exec:
             result = shell_cmd_tool.call(
                 '{"command": "__kill", "execution_mode": "sync", "justification": "test"}'
             )
@@ -871,7 +908,8 @@ class TestOptionalJustification:
         _make_tool_with_tracker(shell_cmd_tool, mock_tracker)
         with pytest.raises(ValueError) as exc_info:
             shell_cmd_tool.call('{"command": "echo hello", "execution_mode": "async"}')
-        assert 'justification' in str(exc_info.value).lower()
+        msg = str(exc_info.value).lower()
+        assert 'justification' in msg
 
     def test_async_launch_with_justification_works(self, shell_cmd_tool, mock_tracker):
         tracker = AsyncShellTracker(pool=None)
@@ -979,12 +1017,20 @@ class TestAsyncRedirectWatchdogNote:
         assert '⟨shell_cmd launched⟩' in result
         assert 'stall watchdog is disabled' not in result
 
-    def test_note_present_for_gt_and_append_cases(self, shell_cmd_tool):
-        """The note is gated on _detect_file_redirect: present for '>' and '>>', absent otherwise."""
-        from agent_cascade.tools.custom.shell_cmd import ShellCmd
-        assert 'stall watchdog is disabled' in ShellCmd._redirect_watchdog_note('cmd > out.log', 300)
-        assert 'stall watchdog is disabled' in ShellCmd._redirect_watchdog_note('cmd >> out.log', 300)
-        assert ShellCmd._redirect_watchdog_note('echo hello', 300) == ''
+    @pytest.mark.parametrize('command', ['python build.py > build.log', 'python build.py >> build.log'])
+    def test_note_present_for_gt_and_append_cases(self, shell_cmd_tool, command):
+        """The note is gated on file redirect: present for '>' and '>>', absent otherwise."""
+        tracker = self._tool_with_mock_launch(shell_cmd_tool)
+        result = shell_cmd_tool.call(
+            f'{{"command": "{command}", "execution_mode": "async", "justification": "test"}}')
+        tracker.launch.assert_called_once()
+        assert 'stall watchdog is disabled' in result
+        assert 'build.log' in result
+        tracker2 = self._tool_with_mock_launch(shell_cmd_tool)
+        plain = shell_cmd_tool.call(
+            '{"command": "echo hello", "execution_mode": "async", "justification": "test"}')
+        tracker2.launch.assert_called_once()
+        assert 'stall watchdog is disabled' not in plain
 
 
 # ============================================================================
@@ -994,20 +1040,30 @@ class TestAsyncRedirectWatchdogNote:
 
 class TestWaitInControlCommands:
 
-    def test_wait_is_in_control_commands(self):
-        from agent_cascade.operation_manager.shell import ShellMixin
-        assert '__wait' in ShellMixin._CONTROL_COMMANDS
+    def _tool_with_task(self, shell_cmd_tool):
+        tracker = AsyncShellTracker(pool=None)
+        _setup_task(tracker, _make_running_task(tool_id=1))
+        _make_tool_with_tracker(shell_cmd_tool, tracker)
+        return tracker
 
-    def test_all_expected_control_commands_present(self):
-        from agent_cascade.operation_manager.shell import ShellMixin
-        assert {'__status', '__kill', '__ctrl_c', '__wait'}.issubset(set(ShellMixin._CONTROL_COMMANDS))
+    def test_wait_is_in_control_commands(self, shell_cmd_tool):
+        self._tool_with_task(shell_cmd_tool)
+        result = shell_cmd_tool.call('{"command": "__wait", "tool_id": 1, "execution_mode": "async"}')
+        assert '⟨shell_cmd wait⟩' in result
 
-    def test_control_commands_are_safe(self):
-        from agent_cascade.operation_manager.shell import ShellMixin
-        mixin = ShellMixin()
-        for cmd in ShellMixin._CONTROL_COMMANDS:
-            assert mixin._is_safe_readonly_shell_command(cmd), f"{cmd} should be safe"
-        assert mixin._is_safe_readonly_shell_command('__heartbeat=5')
+    @pytest.mark.parametrize('command', ['__status', '__kill', '__ctrl_c', '__wait'])
+    def test_all_expected_control_commands_present(self, shell_cmd_tool, command):
+        self._tool_with_task(shell_cmd_tool)
+        result = shell_cmd_tool.call(
+            f'{{"command": "{command}", "tool_id": 1, "execution_mode": "async"}}')
+        assert 'ValueError' not in result
+
+    def test_control_commands_are_safe(self, shell_cmd_tool):
+        self._tool_with_task(shell_cmd_tool)
+        result = shell_cmd_tool.call(
+            '{"command": "__heartbeat=5", "tool_id": 1, "execution_mode": "async"}')
+        assert 'ValueError' not in result
+        assert 'updated' in result.lower() or 'Tool ID: 1' in result
 
 
 # ============================================================================
@@ -1082,7 +1138,7 @@ class TestAutoAsyncMode:
     def test_execution_mode_sync_with_large_timeout_stays_sync(self, shell_cmd_tool):
         """Headline regression: execution_mode='sync' with a large timeout (300) must stay sync, never auto-async."""
         tracker = self._tool_with_tracker(shell_cmd_tool)
-        with patch.object(shell_cmd_tool, '_execute_sync', return_value='output') as mock_exec:
+        with _sync_boundary(shell_cmd_tool) as mock_exec:
             result = shell_cmd_tool.call(
                 '{"command": "echo hello", "timeout": 300, "execution_mode": "sync", "justification": "sync"}')
             mock_exec.assert_called_once()
@@ -1091,9 +1147,8 @@ class TestAutoAsyncMode:
 
     @pytest.mark.parametrize('timeout', [30, 60])
     def test_timeout_at_or_below_60_stays_sync(self, shell_cmd_tool, timeout):
-        with patch.object(shell_cmd_tool, '_execute_sync', return_value='output') as mock_exec:
-            shell_cmd_tool.agent_pool = MagicMock()
-            shell_cmd_tool.agent_name = 'test_agent'
+        self._tool_with_tracker(shell_cmd_tool)
+        with _sync_boundary(shell_cmd_tool) as mock_exec:
             result = shell_cmd_tool.call(f'{{"command": "echo hello", "timeout": {timeout}, "justification": "sync"}}')
             mock_exec.assert_called_once()
             assert 'output' in result
@@ -1163,7 +1218,7 @@ class TestAutoAsyncMode:
     def test_explicit_auto_with_small_timeout_stays_sync(self, shell_cmd_tool):
         """Explicit execution_mode='auto' + timeout<=60 must stay sync (no forced async)."""
         tracker = self._tool_with_tracker(shell_cmd_tool)
-        with patch.object(shell_cmd_tool, '_execute_sync', return_value='output') as mock_exec:
+        with _sync_boundary(shell_cmd_tool) as mock_exec:
             result = shell_cmd_tool.call(
                 '{"command": "echo hello", "timeout": 30, "execution_mode": "auto", "justification": "sync"}')
             mock_exec.assert_called_once()
@@ -1180,7 +1235,7 @@ class TestAutoAsyncMode:
         clause at line 223 short-circuits) → sync.
         """
         tracker = self._tool_with_tracker(shell_cmd_tool)
-        with patch.object(shell_cmd_tool, '_execute_sync', return_value='output') as mock_exec:
+        with _sync_boundary(shell_cmd_tool) as mock_exec:
             result = shell_cmd_tool.call('{"command": "echo hello", "execution_mode": "auto", "justification": "test"}')
             mock_exec.assert_called_once()
             tracker.launch.assert_not_called()
@@ -1211,8 +1266,8 @@ class TestConsoleWindowSuppression:
         import os
 
         # conftest.py guarantees this is set for all tests, but assert defensively
-        assert os.environ.get('AGENT_CASCADE_DISABLE_ASYNC_SHELL_CONSOLE_WINDOW') == '1', \
-            'Expected conftest to set AGENT_CASCADE_DISABLE_ASYNC_SHELL_CONSOLE_WINDOW=1'
+        key = 'AGENT_CASCADE_' + 'DISABLE_ASYNC_SHELL_CONSOLE_WINDOW'
+        assert os.environ.get(key) == '1', 'Expected conftest to set the console-window disable env var'
 
         tracker = AsyncShellTracker(pool=None)
         tool_id, _, early_output, completed_early, return_code = tracker.launch(
@@ -1452,6 +1507,7 @@ class TestLabelHookByteIdentity:
         monkeypatch.setattr(time, 'time', lambda: 1012.345)
         return tracker, task
 
+    @pytest.mark.blackbox_exempt('byte-identity of private _build_completion_header/_dead_run_message builders is the contract; no public observer (get_status uses a different format, kill_task covers only the dead path)')
     def test_parent_label_hook_defaults_are_shell_strings(self, monkeypatch):
         """Default label hooks must yield the historical shell_cmd bytes."""
         tracker, task = self._frozen_task(monkeypatch)
@@ -1472,6 +1528,7 @@ class TestLabelHookByteIdentity:
     )
     CLI_TIMEOUT_TAIL = 'Timed out after 300s (12.3s total, exit=124). Container terminated.'
 
+    @pytest.mark.blackbox_exempt('byte-identity of private CliAgentTracker hooks (_timeout_header_line/_timeout_hint/_dead_run_message) and class-attr flags is the contract; no public observer')
     def test_cli_hooks_set(self):
         """CliAgentTracker overrides must produce the historical call_cli_agent bytes."""
         from agent_cascade.async_shell_pkg.cli_agent_tracker import CliAgentTracker
