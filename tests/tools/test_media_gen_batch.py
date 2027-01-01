@@ -10,21 +10,24 @@ Fixtures mirror ``tests/tools/test_media_gen.py`` (same patch points).
 """
 
 import json
+import re
 import subprocess
 from unittest.mock import MagicMock, patch
 
 import jsonschema
 import pytest
 
-from agent_cascade.tools.media_gen import MediaGen, _invalidate_media_gen_config
-from agent_cascade.tools.media_backends.base import MAX_SEED
+from agent_cascade.media_gen_config import invalidate_media_gen_config
+from agent_cascade.tools.media_gen import MediaGen
+from agent_cascade.tools.media_backends.base import MAX_SEED, MediaResult
+from agent_cascade.tools.media_backends.kobold_tts import KoboldTTSBackend
 
 
 @pytest.fixture(autouse=True)
 def _bust_config_cache():
-    _invalidate_media_gen_config()
+    invalidate_media_gen_config()
     yield
-    _invalidate_media_gen_config()
+    invalidate_media_gen_config()
 
 
 def _mg_cfg(**over):
@@ -108,9 +111,12 @@ def _patched_call_stack(tool, cfg, order, run_side_effect=None):
     a pool-backed tool whose save arms ``_state_label`` (the deferred-restore marker)
     and whose restore lands on ``restore_held_slot_state``.
     """
+    # Resolve the calling instance through the real pool boundary:
+    # _get_instance -> agent_pool.get_instance(agent_instance_name).
     tool.agent_pool = MagicMock()
     inst = _fake_instance()
     inst._state_label = None
+    tool.agent_pool.get_instance.return_value = inst
 
     def _save(i):
         order.append('save')
@@ -121,7 +127,6 @@ def _patched_call_stack(tool, cfg, order, run_side_effect=None):
         order.append('unload'); return True
 
     return (
-        patch.object(tool, '_get_instance', return_value=inst),
         patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg),
         patch('agent_cascade.tools.media_backends.sdcpp._resolve_sdcpp_config',
               return_value=_resolved_config()),
@@ -136,8 +141,25 @@ def _patched_call_stack(tool, cfg, order, run_side_effect=None):
     )
 
 
+def _labeled(result):
+    return [ci.text for ci in result if ci.text and ci.text.startswith('[')]
+
+
+def _seeds_of(result):
+    return [int(m.group(1)) for text in _labeled(result) for m in [re.search(r'seed=(\d+)', text)] if m]
+
+
+def _call_error(tool, params, needle):
+    result = tool.call(params)
+    assert len(result) == 1
+    assert result[0].text.startswith('ERROR:')
+    assert needle in result[0].text
+    return result
+
+
 def _run_batch(tool, cfg, order, params, **kwargs):
     """Run ``tool.call`` under the standard patch bundle; returns (result, order)."""
+    kwargs.setdefault('agent_instance_name', 'test-model')
     patches = _patched_call_stack(tool, cfg, order)
     for p in patches:
         p.start()
@@ -148,101 +170,136 @@ def _run_batch(tool, cfg, order, params, **kwargs):
             p.stop()
 
 
-# ── 1. _parse_batch: pure parsing + error matrix (no I/O) ─────────────────────
+# ── 1. batch parsing, observed through call() / dms_bound() ───────────────────
+# _parse_batch errors surface as a single ERROR: result from call() before any
+# instance/preflight/VRAM work; fan-out and seeds surface in batch labels.
 
 class TestParseBatchPure:
     def setup_method(self):
         self.tool = MediaGen()
 
-    def test_no_batch_params_returns_empty_list(self):
-        assert self.tool._parse_batch({'prompt': 'x', 'backend': 'sdcpp'}) == []
-        assert self.tool._parse_batch({'backend': 'sdcpp'}) == []
+    def test_no_batch_params_returns_empty_list(self, sdcpp_cfg):
+        # No prompts/variations -> single path: 2 items, no Batch: summary.
+        order = []
+        result = _run_batch(self.tool, sdcpp_cfg, order,
+                            {'prompt': 'x', 'backend': 'sdcpp'})
+        assert order == ['save', 'unload', 'run', 'restore']
+        assert len(result) == 2
+        assert result[0].image == '/tmp/media/out.png'
+        assert result[1].text and not result[1].text.startswith('Batch:')
 
     def test_prompt_and_prompts_together_rejected(self):
-        with pytest.raises(ValueError, match='not both'):
-            self.tool._parse_batch({'prompt': 'x', 'prompts': ['y'], 'backend': 'sdcpp'})
+        _call_error(self.tool, {'prompt': 'x', 'prompts': ['y'], 'backend': 'sdcpp'},
+                    'not both')
 
     def test_variations_below_one_rejected(self):
-        with pytest.raises(ValueError, match='integer >= 1'):
-            self.tool._parse_batch({'prompt': 'x', 'backend': 'sdcpp', 'variations': 0})
-        # bool is an int subclass — True must not sneak in as 1.
-        with pytest.raises(ValueError, match='integer >= 1'):
-            self.tool._parse_batch({'prompt': 'x', 'backend': 'sdcpp', 'variations': True})
+        # Rejected before generation (schema layer in call()).
+        _call_error(self.tool, {'prompt': 'x', 'backend': 'sdcpp', 'variations': 0},
+                    'ERROR:')
+        _call_error(self.tool, {'prompt': 'x', 'backend': 'sdcpp', 'variations': True},
+                    'ERROR:')
 
     def test_empty_prompts_rejected(self):
-        with pytest.raises(ValueError, match='must not be empty'):
-            self.tool._parse_batch({'prompts': [], 'backend': 'sdcpp'})
+        _call_error(self.tool, {'prompts': [], 'backend': 'sdcpp'}, 'must not be empty')
 
     def test_prompts_must_be_strings_non_empty(self):
-        with pytest.raises(ValueError, match='non-empty strings'):
-            self.tool._parse_batch({'prompts': ['a', '  '], 'backend': 'sdcpp'})
+        _call_error(self.tool, {'prompts': ['a', '  '], 'backend': 'sdcpp'},
+                    'non-empty strings')
 
     def test_text_backend_rejects_batch(self):
-        with pytest.raises(ValueError, match='produces text'):
-            self.tool._parse_batch({'backend': 'voice_to_text', 'variations': 2,
-                                    'reference_file': 'x.wav'})
+        _call_error(self.tool, {'backend': 'voice_to_text', 'variations': 2,
+                                'reference_file': 'x.wav'}, 'produces text')
 
     def test_product_over_cap_rejected_before_anything_else(self):
-        # default cap 8; 3 prompts × 3 variations = 9
-        with pytest.raises(ValueError, match='MEDIA_GEN_MAX_BATCH'):
-            self.tool._parse_batch({'prompts': ['a', 'b', 'c'], 'variations': 3,
-                                    'backend': 'sdcpp'})
+        _call_error(self.tool, {'prompts': ['a', 'b', 'c'], 'variations': 3,
+                                'backend': 'sdcpp'}, 'MEDIA_GEN_MAX_BATCH')
 
     def test_cap_zero_is_uncapped(self):
-        with patch('agent_cascade.tools.media_gen.settings.MEDIA_GEN_MAX_BATCH', 0):
-            items = self.tool._parse_batch({'prompt': 'x', 'variations': 20, 'backend': 'sdcpp'})
-        assert len(items) == 20
+        with patch('agent_cascade.tools.media_gen.settings.MEDIA_GEN_MAX_BATCH', 0), \
+                patch('agent_cascade.tools.media_gen._get_media_gen_config',
+                      return_value=_mg_cfg()):
+            assert self.tool.dms_bound({'prompt': 'x', 'variations': 20,
+                                        'backend': 'sdcpp'}, None) == 900 * 20
 
-    def test_fan_out_order_is_prompts_major_with_take_counters(self):
-        items = self.tool._parse_batch(
-            {'prompts': ['a', 'b'], 'variations': 2, 'backend': 'sdcpp',
-             'overrides': {'seed': 100}})
-        assert [it['prompt'] for it in items] == ['a', 'a', 'b', 'b']
-        assert [(it['take'], it['takes']) for it in items] == [(1, 2), (2, 2), (1, 2), (2, 2)]
-        assert [it['seed'] for it in items] == [100, 101, 102, 103]
+    def test_fan_out_order_is_prompts_major_with_take_counters(self, sdcpp_cfg):
+        order = []
+        result = _run_batch(self.tool, sdcpp_cfg, order,
+                            {'prompts': ['a', 'b'], 'variations': 2, 'backend': 'sdcpp',
+                             'overrides': {'seed': 100}})
+        assert order == ['save', 'unload', 'run', 'run', 'run', 'run', 'restore']
+        assert _seeds_of(result) == [100, 101, 102, 103]
+        assert [t.split('prompt="')[1].split('"')[0] for t in _labeled(result)] == \
+            ['a', 'a', 'b', 'b']
+        assert 'seeds=100-103' in result[0].text
 
-    def test_variations_only_fans_out_single_prompt(self):
-        items = self.tool._parse_batch({'prompt': 'x', 'variations': 3, 'backend': 'sdcpp'})
-        assert [it['prompt'] for it in items] == ['x', 'x', 'x']
-        seeds = [it['seed'] for it in items]
-        assert all(s is not None for s in seeds)
+    def test_variations_only_fans_out_single_prompt(self, sdcpp_cfg):
+        order = []
+        result = _run_batch(self.tool, sdcpp_cfg, order,
+                            {'prompt': 'x', 'variations': 3, 'backend': 'sdcpp'})
+        assert order == ['save', 'unload', 'run', 'run', 'run', 'restore']
+        seeds = _seeds_of(result)
+        assert len(seeds) == 3
         assert seeds[1] - seeds[0] == 1 and seeds[2] - seeds[1] == 1
 
     # ── 2. seed resolution ────────────────────────────────────────────────────
 
-    def test_base_seed_yields_contiguous_run(self):
-        items = self.tool._parse_batch(
-            {'prompt': 'x', 'backend': 'sdcpp', 'variations': 4, 'overrides': {'seed': 1000}})
-        assert [it['seed'] for it in items] == [1000, 1001, 1002, 1003]
+    def test_base_seed_yields_contiguous_run(self, sdcpp_cfg):
+        order = []
+        result = _run_batch(self.tool, sdcpp_cfg, order,
+                            {'prompt': 'x', 'backend': 'sdcpp', 'variations': 4,
+                             'overrides': {'seed': 1000}})
+        assert _seeds_of(result) == [1000, 1001, 1002, 1003]
 
-    def test_no_base_seed_one_random_draw_then_contiguous(self):
+    def test_no_base_seed_one_random_draw_then_contiguous(self, sdcpp_cfg):
+        order = []
         with patch('agent_cascade.tools.media_gen.random.randint', return_value=12345):
-            items = self.tool._parse_batch(
-                {'prompt': 'x', 'backend': 'sdcpp', 'variations': 3})
-        assert [it['seed'] for it in items] == [12345, 12346, 12347]
+            result = _run_batch(self.tool, sdcpp_cfg, order,
+                                {'prompt': 'x', 'backend': 'sdcpp', 'variations': 3})
+        assert _seeds_of(result) == [12345, 12346, 12347]
 
-    def test_seeds_wrap_at_max_seed(self):
-        items = self.tool._parse_batch(
-            {'prompt': 'x', 'backend': 'sdcpp', 'variations': 3,
-             'overrides': {'seed': MAX_SEED}})
-        assert [it['seed'] for it in items] == [MAX_SEED, 0, 1]
+    def test_seeds_wrap_at_max_seed(self, sdcpp_cfg):
+        order = []
+        result = _run_batch(self.tool, sdcpp_cfg, order,
+                            {'prompt': 'x', 'backend': 'sdcpp', 'variations': 3,
+                             'overrides': {'seed': MAX_SEED}})
+        assert _seeds_of(result) == [MAX_SEED, 0, 1]
 
-    def test_seedless_backend_gets_no_seeds_but_still_takes(self):
-        # kobold_tts manifest: overrides_keys=() → seed injection skipped (not an error).
-        items = self.tool._parse_batch(
-            {'prompt': 'hello', 'backend': 'kobold_tts', 'variations': 3})
-        assert len(items) == 3
-        assert all(it['seed'] is None for it in items)
-        assert [it['take'] for it in items] == [1, 2, 3]
+    def test_seedless_backend_gets_no_seeds_but_still_takes(self, sdcpp_cfg):
+        # kobold_tts manifest: overrides_keys=() -> seed injection skipped, takes kept.
+        order = []
 
-    def test_variations_omitted_seeds_stay_none(self):
-        items = self.tool._parse_batch({'prompts': ['a', 'b'], 'backend': 'sdcpp'})
-        assert all(it['seed'] is None for it in items)
+        def _preflight(self, req):
+            req.prepared = {'config_name': 'kokoro_default'}
+        patches = list(_patched_call_stack(self.tool, sdcpp_cfg, order))
+        patches.append(patch.object(KoboldTTSBackend, 'preflight', new=_preflight))
+        patches.append(patch.object(KoboldTTSBackend, 'run',
+                                    return_value=MediaResult(data=b'wav', ext='wav')))
+        for p in patches:
+            p.start()
+        try:
+            result = self.tool.call({'prompt': 'hello', 'backend': 'kobold_tts',
+                                     'variations': 3}, agent_instance_name='test-model')
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        labeled = _labeled(result)
+        assert len(labeled) == 3
+        assert all('seed=' not in t for t in labeled)
+        assert [t.split(' — ')[0].rsplit('take=', 1)[1] for t in labeled] == ['1/3', '2/3', '3/3']
+
+    def test_variations_omitted_seeds_stay_none(self, sdcpp_cfg):
+        order = []
+        result = _run_batch(self.tool, sdcpp_cfg, order,
+                            {'prompts': ['a', 'b'], 'backend': 'sdcpp'})
+        labeled = _labeled(result)
+        assert len(labeled) == 2
+        assert all('seed=' not in t for t in labeled)
+        assert [t.split(' — ')[0].rsplit('take=', 1)[1] for t in labeled] == ['1/1', '1/1']
 
     def test_non_int_seed_with_variations_rejected(self):
-        with pytest.raises(ValueError, match='must be an integer'):
-            self.tool._parse_batch({'prompt': 'x', 'backend': 'sdcpp',
-                                    'variations': 2, 'overrides': {'seed': 'abc'}})
+        _call_error(self.tool, {'prompt': 'x', 'backend': 'sdcpp',
+                                'variations': 2, 'overrides': {'seed': 'abc'}},
+                    'must be an integer')
 
 
 # ── 3. schema validation (tool parameters JSON-schema) ────────────────────────
@@ -338,7 +395,7 @@ class TestBatchOrchestration:
         for p in patches:
             p.start()
         try:
-            result = tool.call({'prompt': 'x', 'variations': 4, 'backend': 'sdcpp'})
+            result = tool.call({'prompt': 'x', 'variations': 4, 'backend': 'sdcpp'}, agent_instance_name='test-model')
         finally:
             for p in reversed(patches):
                 p.stop()
@@ -381,7 +438,7 @@ class TestBatchOrchestration:
         for p in patches:
             p.start()
         try:
-            result = tool.call({'prompts': ['a', 'b'], 'variations': 2, 'backend': 'sdcpp'})
+            result = tool.call({'prompts': ['a', 'b'], 'variations': 2, 'backend': 'sdcpp'}, agent_instance_name='test-model')
         finally:
             for p in reversed(patches):
                 p.stop()
@@ -399,7 +456,7 @@ class TestBatchOrchestration:
         for p in patches:
             p.start()
         try:
-            result = tool.call({'prompts': ['a', 'b', 'c'], 'variations': 3, 'backend': 'sdcpp'})
+            result = tool.call({'prompts': ['a', 'b', 'c'], 'variations': 3, 'backend': 'sdcpp'}, agent_instance_name='test-model')
         finally:
             for p in reversed(patches):
                 p.stop()
@@ -419,6 +476,7 @@ class TestBatchOrchestration:
 
 # helper for the partial-failure test: standard bundle but with a custom run stand-in
 def _run_batch_with_run(tool, cfg, order, run, params, **kwargs):
+    kwargs.setdefault('agent_instance_name', 'test-model')
     patches = _patched_call_stack(tool, cfg, order, run_side_effect=run)
     for p in patches:
         p.start()
