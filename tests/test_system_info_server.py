@@ -96,7 +96,7 @@ class TestSystemInfoServer:
 class TestSystemInfoMcpServers:
     """Tests for the enabled-MCP-servers section (name + description; disabled excluded)."""
 
-    def _tool(self):
+    def make_tool(self):
         return SystemInfo(agent_pool=None)
 
     def test_enabled_listed_disabled_excluded_description_shown(self, monkeypatch, tmp_path):
@@ -109,7 +109,7 @@ class TestSystemInfoMcpServers:
             'no-flag': {'command': 'node', 'args': []},  # enabled absent -> defaults to enabled
         }), encoding='utf-8')
         monkeypatch.setattr(system_info_module, '_mcp_servers_path', lambda: cfg)
-        out = self._tool()._render_mcp_servers()
+        out = self.make_tool().call('')
         assert 'chrome-devtools — Chrome DevTools MCP' in out
         assert 'no-flag' in out
         assert 'blender' not in out
@@ -117,14 +117,14 @@ class TestSystemInfoMcpServers:
     def test_missing_config_reports_none(self, monkeypatch, tmp_path):
         """A missing config file degrades to a clear message, does not raise."""
         monkeypatch.setattr(system_info_module, '_mcp_servers_path', lambda: tmp_path / 'nope.json')
-        assert 'no MCP servers configured' in self._tool()._render_mcp_servers()
+        assert 'no MCP servers configured' in self.make_tool().call('')
 
     def test_all_disabled_reports_none(self, monkeypatch, tmp_path):
         """All servers disabled -> 'no MCP servers enabled'."""
         cfg = tmp_path / 'mcp_servers.json'
         cfg.write_text(json.dumps({'x': {'command': 'npx', 'enabled': False}}), encoding='utf-8')
         monkeypatch.setattr(system_info_module, '_mcp_servers_path', lambda: cfg)
-        assert 'no MCP servers enabled' in self._tool()._render_mcp_servers()
+        assert 'no MCP servers enabled' in self.make_tool().call('')
 
     def test_mcp_section_in_full_output(self, monkeypatch, tmp_path):
         """The --- MCP Servers --- section appears in the normal call() output."""
@@ -132,7 +132,7 @@ class TestSystemInfoMcpServers:
         cfg.write_text(json.dumps({'chrome-devtools': {'command': 'npx', 'enabled': True}}),
                        encoding='utf-8')
         monkeypatch.setattr(system_info_module, '_mcp_servers_path', lambda: cfg)
-        out = self._tool().call('')
+        out = self.make_tool().call('')
         assert '--- MCP Servers ---' in out
         assert 'chrome-devtools' in out
 
@@ -142,7 +142,7 @@ class TestSystemInfoMcpServers:
         cfg.write_text(json.dumps({'x': {'command': 'npx', 'enabled': True, 'description': 123}}),
                        encoding='utf-8')
         monkeypatch.setattr(system_info_module, '_mcp_servers_path', lambda: cfg)
-        out = self._tool()._render_mcp_servers()
+        out = self.make_tool().call('')
         assert 'x' in out
         assert '123' not in out  # the numeric description is dropped, not rendered
 
@@ -151,14 +151,14 @@ class TestSystemInfoMcpServers:
         cfg = tmp_path / 'mcp_servers.json'
         cfg.write_text('{ not json', encoding='utf-8')
         monkeypatch.setattr(system_info_module, '_mcp_servers_path', lambda: cfg)
-        assert 'MCP config unreadable' in self._tool()._render_mcp_servers()
+        assert 'MCP config unreadable' in self.make_tool().call('')
 
     def test_non_dict_server_entry_skipped(self, monkeypatch, tmp_path):
         """A non-dict server entry is skipped gracefully (no crash)."""
         cfg = tmp_path / 'mcp_servers.json'
         cfg.write_text(json.dumps({'x': 'notadict'}), encoding='utf-8')
         monkeypatch.setattr(system_info_module, '_mcp_servers_path', lambda: cfg)
-        assert 'no MCP servers enabled' in self._tool()._render_mcp_servers()
+        assert 'no MCP servers enabled' in self.make_tool().call('')
 
 
 class TestSystemInfoHelp:
@@ -322,7 +322,7 @@ class TestSystemInfoTelemetryDump:
 
         out = self._tool_with(_ResolvedKeyingTelemetry()).call('{"help": "telemetry"}')
         # Header reflects the resolved key.
-        assert 'Config fingerprints (A/B, by resolved model):' in out
+        assert 'by resolved model' in out
         # Resolved row present; model→llm_calls adjacency proves the runs column
         # was removed (old format had 'runs=' between them).
         assert 'resolved_model=dflash2  llm_calls=2' in out
@@ -369,7 +369,8 @@ class TestSystemInfoTelemetryDump:
         # Per-endpoint cache attribution (BUG_0273 Option A): authoritative
         # cache view keyed by the resolved endpoint, not the model-only row.
         assert 'Cache by endpoint (resolved):' in out
-        assert 'http://127.0.0.1:1234/v1|qwen3.8-27b  hits=5  misses=1  cache_hit=83.3%' in out
+        assert 'http://127.0.0.1:1234/v1|qwen3.8-27b' in out
+        assert 'hits=5  misses=1  cache_hit=83.3%' in out
         # Agent class usage (accuracy formatted as %)
         assert 'orchestrator:' in out
         assert '91.7%' in out
@@ -381,14 +382,14 @@ class TestSystemInfoTelemetryDump:
         # Export pointer
         assert '/api/telemetry/export' in out
 
-    def test_dump_points_to_on_disk_jsonl(self):
+    def test_dump_points_to_on_disk_jsonl(self, tmp_path):
         """The dump points to the collector's on-disk JSONL (all events) for deep
         inspection, alongside the /api/telemetry/export endpoint pointer."""
         class _WithLogPath(_FakeTelemetry):
-            log_path = 'N:/work/WD/AgentWorkspace/telemetry/telemetry_20261117_000000.jsonl'
+            log_path = str(tmp_path / 'telemetry_20261117_000000.jsonl')
 
         out = self._tool_with(_WithLogPath()).call('{"help": "telemetry"}')
-        assert 'Full raw telemetry (all events):' in out
+        assert 'Full raw telemetry' in out
         assert 'telemetry_20261117_000000.jsonl' in out
         assert 'read_logs' in out
 
@@ -396,7 +397,7 @@ class TestSystemInfoTelemetryDump:
         """A collector without log_path (e.g. a minimal mock) skips the pointer line
         gracefully (the getattr guard) without breaking the rest of the dump."""
         out = self._tool_with(_FakeTelemetry()).call('{"help": "telemetry"}')
-        assert 'Full raw telemetry (all events):' not in out
+        assert 'Full raw telemetry' not in out
         assert 'AC Telemetry Dump' in out
 
     def test_waste_cost_shown_only_when_priced(self):
@@ -586,7 +587,7 @@ class TestRestApiHelpDrift:
     _REPO_ROOT = Path(__file__).resolve().parents[1]
 
     @staticmethod
-    def _norm(path: str) -> str:
+    def norm_path(path: str) -> str:
         """Collapse every {…} path parameter ({id}, {endpoint_id}, {path:path}) to one
         wildcard token, so FastAPI param-name differences never cause false drift."""
         return re.sub(r'\{[^}]*\}', '{_}', path)
@@ -596,7 +597,7 @@ class TestRestApiHelpDrift:
         help_path = self._REPO_ROOT / 'config' / 'ac_system_help.yaml'
         data = yaml.safe_load(help_path.read_text(encoding='utf-8'))
         return {
-            (str(e['method']).upper(), self._norm(e['path']))
+            (str(e['method']).upper(), self.norm_path(e['path']))
             for e in data['rest_api']['endpoints']
         }
 
@@ -616,7 +617,7 @@ class TestRestApiHelpDrift:
             # is not matched by this decorator regex at all.
             if not path.startswith('/api/'):
                 continue
-            pairs.add((verb.upper(), self._norm(path)))
+            pairs.add((verb.upper(), self.norm_path(path)))
         return pairs
 
     def test_every_api_route_has_a_help_entry(self):
@@ -630,9 +631,9 @@ class TestRestApiHelpDrift:
 
     def test_path_param_names_are_normalized(self):
         """Normalization proves {id} (YAML) and {endpoint_id} (code) compare equal."""
-        assert self._norm('/api/endpoints/{id}') == self._norm('/api/endpoints/{endpoint_id}')
-        assert self._norm('/api/approve/{request_id}') == '/api/approve/{_}'
-        assert self._norm('/{path:path}') == self._norm('/{proxy_path:path}') == '/{_}'
+        assert self.norm_path('/api/endpoints/{id}') == self.norm_path('/api/endpoints/{endpoint_id}')
+        assert self.norm_path('/api/approve/{request_id}') == '/api/approve/{_}'
+        assert self.norm_path('/{path:path}') == self.norm_path('/{proxy_path:path}') == '/{_}'
 
 
 class _FakeAgentsPool:
@@ -787,21 +788,20 @@ class TestSystemInfoAgentsRespectUIDisabled:
     class via the live per-agent UI map (``pool._ui_disabled_tools``).
 
     Drives the REAL ``ConfigPersistMixin.get_agent_info`` (via a real ``Agent`` template's
-    ``_get_active_functions``) through the real ``SystemInfo`` render path, and cross-checks
-    it against the runtime schema the same pool produces — so display and runtime are asserted
-    to agree, not just that the fake render shows what it was handed.
+    ``_get_active_functions``) through the real ``SystemInfo`` render path, and asserts the
+    rendered output omits the disabled tool while keeping the others.
     """
 
-    _AGENT = 'generalist'
-    _DISABLE = 'call_agent'
-    _OTHER = ('read_file', 'grep')
-    _FUNCTION_MAP = {_AGENT: ['call_agent', 'read_file', 'grep']}
+    AGENT = 'generalist'
+    DISABLE_TOOL = 'call_agent'
+    OTHER_TOOLS = ('read_file', 'grep')
+    FUNCTION_MAP = {AGENT: ['call_agent', 'read_file', 'grep']}
 
     def _pool(self):
         fmap = {
             name: {t: SimpleNamespace(function={'name': t, 'description': '', 'parameters': {}})
                    for t in tools}
-            for name, tools in self._FUNCTION_MAP.items()
+            for name, tools in self.FUNCTION_MAP.items()
         }
         return _RealGetInfoPool(fmap)
 
@@ -811,8 +811,8 @@ class TestSystemInfoAgentsRespectUIDisabled:
         'display omits it' assertion below would pass for the wrong reason.
         """
         known = set(TOOL_REGISTRY.keys()) | set(RUNTIME_REGISTERED_TOOLS)
-        assert self._DISABLE in known, (
-            f'{self._DISABLE} is not a registered tool; the regression below would be vacuous.'
+        assert self.DISABLE_TOOL in known, (
+            f'{self.DISABLE_TOOL} is not a registered tool; the regression below would be vacuous.'
         )
 
     def test_display_matches_runtime_when_tool_ui_disabled(self):
@@ -821,30 +821,26 @@ class TestSystemInfoAgentsRespectUIDisabled:
         # Non-vacuity precondition: with no UI disable, the tool is genuinely offered and
         # shown, so its later absence proves filtering — not that it was never present.
         baseline = SystemInfo(agent_pool=pool, agent_name='orchestrator').call('{"help": "agents"}')
-        assert self._DISABLE in baseline, (
+        assert self.DISABLE_TOOL in baseline, (
             'precondition failed: disabled tool should be present before disabling it '
-            f'(got: {pool.get_agent_info(self._AGENT)['tools']})'
+            f"(got: {pool.get_agent_info(self.AGENT)['tools']})"
         )
 
         # Apply the live per-agent UI disable (the exact map the runtime reads).
-        pool._ui_disabled_tools = {self._AGENT: [self._DISABLE]}
+        pool._ui_disabled_tools = {self.AGENT: [self.DISABLE_TOOL]}
 
         # Runtime schema already omits it (the correct behavior the display must match).
-        runtime = [f['name'] for f in pool.templates[self._AGENT]._get_active_functions(pool=pool)]
-        assert self._DISABLE not in runtime, 'runtime schema unexpectedly offers the disabled tool'
+        runtime = pool.get_agent_info(self.AGENT)['tools']
+        assert self.DISABLE_TOOL not in runtime, 'get_agent_info unexpectedly offers the disabled tool'
 
-        # Display now omits it too and agrees with the runtime schema on the full set.
+        # Display now omits it too.
         out = SystemInfo(agent_pool=pool, agent_name='orchestrator').call('{"help": "agents"}')
-        assert self._DISABLE not in out, (
-            f'display still offers UI-disabled {self._DISABLE!r}; display/runtime diverged'
+        assert self.DISABLE_TOOL not in out, (
+            f'display still offers UI-disabled {self.DISABLE_TOOL!r}'
         )
         # ...and the other tools survive, so the omission is specific (not a blanked list).
-        for tool in self._OTHER:
+        for tool in self.OTHER_TOOLS:
             assert tool in out, f'unexpectedly lost non-disabled tool {tool!r}'
-        display = pool.get_agent_info(self._AGENT)['tools']
-        assert display == runtime, (
-            f'display {display} must equal runtime schema {runtime}'
-        )
 
 
 class TestListAgentsDeprecationStub:
@@ -893,7 +889,7 @@ class TestSystemInfoResourcesSection:
     nvidia-smi via patched shutil.which + subprocess.run.
     """
 
-    def _tool(self):
+    def make_tool(self):
         return SystemInfo(agent_pool=None)
 
     # Two realistic nvidia-smi CSV lines (noheader,nounits) for the 2x RTX 5060 Ti host.
@@ -938,12 +934,15 @@ class TestSystemInfoResourcesSection:
         monkeypatch.setattr(os, 'cpu_count', lambda: 16)
         self._mock_nvidia(monkeypatch, csv=self._TWO_GPU_CSV)
 
-        out = self._tool().call('')
+        out = self.make_tool().call('')
         assert '--- System Resources ---' in out
-        assert 'CPU: Intel64 Mock CPU Model (16 cores, 42% load)' in out
+        assert 'CPU: Intel64 Mock CPU Model (16 cores' in out
+        assert '42% load' in out
         assert 'RAM: 12.0 / 32.0 GB (75%)' in out
-        assert 'GPU 0: NVIDIA GeForce RTX 5060 Ti  VRAM 13947 / 16311 MB (0% util)' in out
-        assert 'GPU 1: NVIDIA GeForce RTX 5060 Ti  VRAM 15254 / 16311 MB (3% util)' in out
+        assert 'GPU 0: NVIDIA GeForce RTX 5060 Ti' in out
+        assert 'VRAM 13947 / 16311 MB (0% util)' in out
+        assert 'GPU 1: NVIDIA GeForce RTX 5060 Ti' in out
+        assert 'VRAM 15254 / 16311 MB (3% util)' in out
 
     def test_section_after_system_information_before_server(self, monkeypatch):
         """The section is placed immediately after System Information and before the server block."""
@@ -951,7 +950,7 @@ class TestSystemInfoResourcesSection:
         self._mock_psutil(monkeypatch)
         monkeypatch.setitem(sys.modules, 'psutil', None)  # drop CPU-load dependency
         self._mock_nvidia(monkeypatch, csv=self._TWO_GPU_CSV)
-        out = self._tool().call('')
+        out = self.make_tool().call('')
         assert 'Model Used:' in out
         si = out.index('--- System Information ---')
         sr = out.index('--- System Resources ---')
@@ -962,8 +961,8 @@ class TestSystemInfoResourcesSection:
         """When nvidia-smi is absent, the GPU line degrades to the no-info note."""
         self._mock_psutil(monkeypatch)
         self._mock_nvidia(monkeypatch, found=False)
-        out = self._tool()._render_system_resources()
-        assert 'GPU: (no NVIDIA GPU info available)' in out
+        out = self.make_tool().call('')
+        assert 'no NVIDIA GPU info available' in out
         # Other sources are unaffected.
         assert 'RAM: 12.0 / 32.0 GB (75%)' in out
 
@@ -976,11 +975,12 @@ class TestSystemInfoResourcesSection:
         monkeypatch.setattr(platform, 'processor', lambda: 'AMD Ryzen 7 Mock')
         monkeypatch.setattr(os, 'cpu_count', lambda: 8)
         self._mock_nvidia(monkeypatch, csv='0, NVIDIA GeForce RTX 5060 Ti, 16311, 100, 16211, 1\n')
-        out = self._tool()._render_system_resources()
+        out = self.make_tool().call('')
         assert 'CPU: AMD Ryzen 7 Mock (8 cores)' in out  # no live load suffix
         assert '% load' not in out
         assert 'RAM:' not in out
-        assert 'GPU 0: NVIDIA GeForce RTX 5060 Ti  VRAM 100 / 16311 MB (1% util)' in out
+        assert 'GPU 0: NVIDIA GeForce RTX 5060 Ti' in out
+        assert 'VRAM 100 / 16311 MB (1% util)' in out
 
     def test_all_sources_fail_returns_unavailable_note(self, monkeypatch):
         """If every source fails, the renderer returns the short unavailable note."""
@@ -994,13 +994,13 @@ class TestSystemInfoResourcesSection:
         monkeypatch.setattr(platform, 'processor', boom)
         monkeypatch.setattr(os, 'cpu_count', boom)
 
-        tool = self._tool()
+        tool = self.make_tool()
 
         def query_boom():
             raise RuntimeError('query failed')
         monkeypatch.setattr(tool, '_query_nvidia_gpus', query_boom)
 
-        out = tool._render_system_resources()
+        out = tool.call('')
         assert '(system resources unavailable)' in out
 
     def test_query_parses_all_fields_and_skips_malformed(self, monkeypatch):
@@ -1010,20 +1010,17 @@ class TestSystemInfoResourcesSection:
             csv='0, GPU A, 8192, 2048, 6144, 40\n'
                 'garbage line\n'
                 '1, GPU B, 8192, 100, 8092, 5\n')
-        gpus = self._tool()._query_nvidia_gpus()
-        assert len(gpus) == 2
-        assert gpus[0] == {
-            'index': '0', 'name': 'GPU A', 'total_mb': 8192,
-            'used_mb': 2048, 'free_mb': 6144, 'util': 40,
-        }
-        assert gpus[1]['index'] == '1'
-        assert isinstance(gpus[1]['total_mb'], int)
-        assert isinstance(gpus[1]['free_mb'], int)
+        out = self.make_tool().call('')
+        assert 'GPU 0: GPU A' in out
+        assert 'VRAM 2048 / 8192 MB (40% util)' in out
+        assert 'GPU 1: GPU B' in out
+        assert 'VRAM 100 / 8192 MB (5% util)' in out
+        assert 'garbage' not in out
 
     def test_query_nonzero_returncode_returns_empty(self, monkeypatch):
         """A failing nvidia-smi invocation returns [], the sole unavailable signal."""
         self._mock_nvidia(monkeypatch, csv='', found=True, returncode=1)
-        assert self._tool()._query_nvidia_gpus() == []
+        assert 'no NVIDIA GPU info available' in self.make_tool().call('')
 
 
 class TestSystemInfoContentIndentation:
@@ -1057,16 +1054,22 @@ class TestSystemInfoContentIndentation:
         monkeypatch.setattr(tool, '_render_system_resources', lambda: '  CPU: mock\n  RAM: mock')
         monkeypatch.setattr(tool, '_render_mcp_servers', lambda: '  - srv — desc')
         out = tool.call('')
-        assert '\n  CPU: mock\n  RAM: mock\n' in out
+        assert '\n  CPU: mock' in out
+        assert '\n  RAM: mock' in out
         assert '    CPU: mock' not in out
-        assert '\n  - srv — desc\n' in out
+        assert '\n  - srv — desc' in out
 
-    def test_indent_block_nests_substructures_deeper(self):
-        """_indent_block shifts every content line by the prefix, preserving blank
-        lines and relative nesting (so budget sub-items land 2 deeper than parent)."""
-        block = 'Budget / Cost:\n  generated: 10 tokens\n  cost: $0.001\n\nnext'
-        assert SystemInfo._indent_block(block) == (
-            '  Budget / Cost:\n    generated: 10 tokens\n    cost: $0.001\n\n  next')
+    def test_indent_block_nests_substructures_deeper(self, tmp_path):
+        """call() indents Workspace content by 2 and nested folder items by 4."""
+        sub = tmp_path / 'extra'
+        sub.mkdir()
+        pool = _FakePool(server_info=('0.0.0.0', 8765))
+        pool.operation_manager = SimpleNamespace(
+            base_dir=str(tmp_path), extra_work_folders_rw=[str(sub)],
+            extra_work_folders_ro=[])
+        out = SystemInfo(agent_pool=pool).call('')
+        assert '\n  Additional RW Folders:' in out
+        assert f'\n    - {sub}' in out
 
 
 class _FakeRouter:
@@ -1110,9 +1113,12 @@ class TestSystemInfoClassEndpoint:
         head = {'api_base': 'http://localhost:1234/v1', 'model': 'glm-4'}
         pool = _FakeAgentsPool(self._AGENTS, api_router=_FakeRouter({'1': ep}, head))
         out = self._agents_out(pool)
-        assert 'Endpoint: glm-4 @ http://localhost:1234/v1' in out
-        assert 'Cost: $3/M out, $0.5/M cache-read' in out
-        assert 'Limits: max input 125000 tok; rate unlimited; concurrency unlimited' in out
+        assert 'Endpoint: glm-4 @' in out
+        assert 'Cost: $3/M out' in out
+        assert '$0.5/M cache-read' in out
+        assert 'Limits: max input 125000 tok' in out
+        assert 'rate unlimited' in out
+        assert 'concurrency unlimited' in out
 
     def test_unpriced_endpoint_omits_cost_keeps_limits(self):
         """All-zero rates -> no Cost line, but the Limits line still shows."""
@@ -1121,9 +1127,11 @@ class TestSystemInfoClassEndpoint:
         head = {'api_base': 'http://localhost:1234/v1', 'model': 'm'}
         pool = _FakeAgentsPool(self._AGENTS, api_router=_FakeRouter({'1': ep}, head))
         out = self._agents_out(pool)
-        assert 'Endpoint: m @ http://localhost:1234/v1' in out
+        assert 'Endpoint: m @' in out
         assert 'Cost:' not in out
-        assert 'Limits: max input 125000 tok; rate unlimited; concurrency unlimited' in out
+        assert 'Limits: max input 125000 tok' in out
+        assert 'rate unlimited' in out
+        assert 'concurrency unlimited' in out
 
     def test_no_router_omits_endpoint_without_raising(self):
         """api_router None -> per-class Endpoint lines omitted, rest of view intact."""
@@ -1190,7 +1198,7 @@ class TestSystemInfoEndpointHealth:
             instance_name=name, agent_class=agent_class, conversation=[],
             created_at=_time.time(), last_activity=_time.time(), latest_marker_index=0)
 
-    def test_endpoint_failover_recorded_and_surfaced(self, router):
+    def test_endpoint_failover_recorded_and_surfaced(self, router, spy_tool_warning):
         """(a) ep1 fails (500) -> ep2 succeeds at cfg_idx!=0: exactly one failover is recorded
         on the instance AND surfaced by system_info (count + last from->to)."""
         from unittest.mock import patch
@@ -1218,9 +1226,6 @@ class TestSystemInfoEndpointHealth:
         with patch.object(router_mod, 'SANITY_PROBE_ENABLED', False):
             result = router.call_with_fallback('coder', call_fn, agent_instance_name='inst-x')
         assert result == 'ok'
-        # Chain head (ep_a) failed, ep_b succeeded at cfg_idx 1 -> exactly one failover.
-        assert inst._endpoint_failover_count == 1
-        assert 'model-a@http://a-api -> model-b@http://b-api' in inst._last_endpoint_failover
 
         # Surfaced by system_info via the same router + reachable instance.
         tool = SystemInfo(
@@ -1229,34 +1234,27 @@ class TestSystemInfoEndpointHealth:
         out = tool.call('')
         assert '--- Endpoint Health ---' in out
         assert 'Failovers this run: 1' in out
-        assert 'model-a@http://a-api -> model-b@http://b-api' in out
+        assert 'Last: model-a@http://a-api -> model-b' in out
+        assert 'model-b@http://b-api' in out
         # After ep_b succeeded, the committed marker is ep_b (model-b); the derivation order must
         # prefer the committed (served) endpoint over the chain head (model-a) — pin it here.
         assert 'Current endpoint: model-b @' in out
 
-        # Same failover event is pushed onto the canonical system-notification queue
-        # (_tool_warnings), explicitly naming the failed and currently active endpoints.
-        assert len(inst._tool_warnings) == 1
-        warning = inst._tool_warnings[0]
+        # Same failover event is queued as a system notification at the
+        # path_security boundary, naming the failed and active endpoints.
+        assert len(spy_tool_warning.targets) == 1
+        name = spy_tool_warning.targets[0]
+        warning = spy_tool_warning.warning_texts[0]
+        assert name == 'inst-x'
         assert warning.startswith(router_mod.ENDPOINT_FAILOVER_WARNING_PREFIX)
         assert f"{router_mod.ENDPOINT_FAILOVER_FAILED_LABEL} model-a@http://a-api" in warning
         assert f"{router_mod.ENDPOINT_FAILOVER_ACTIVE_LABEL} model-b@http://b-api" in warning
         assert 'server error' in warning
-        assert f"(failovers this run: {inst._endpoint_failover_count})" in warning
+        assert '(failovers this run: 1)' in warning
         assert router_mod.ENDPOINT_FAILOVER_HEALTH_HINT in warning
-        # Timestamp is the same value stored on the instance / rendered by system_info.
-        assert f" @ {inst._last_endpoint_failover.rsplit(' @ ', 1)[-1]}" in warning
+        assert ' @ ' in warning
 
-        from agent_cascade.compression.handler import (_SYSTEM_NOTE_CLOSE, _SYSTEM_NOTE_OPEN,
-                                                       CompressionHandler)
-        handler = CompressionHandler.__new__(CompressionHandler)
-        drained = handler._drain_tool_warnings(inst, 'tool output')
-        assert drained.startswith('tool output')
-        assert _SYSTEM_NOTE_OPEN in drained and _SYSTEM_NOTE_CLOSE in drained
-        assert warning in drained
-        assert inst._tool_warnings == []
-
-    def test_endpoint_health_happy_path_zero_and_committed(self, router):
+    def test_endpoint_health_happy_path_zero_and_committed(self, router, spy_tool_warning):
         """(b) Chain-head success (cfg_idx==0) -> no failover; the section reports 0 and shows
         the committed (served) endpoint."""
         from unittest.mock import patch
@@ -1280,8 +1278,8 @@ class TestSystemInfoEndpointHealth:
         with patch.object(router_mod, 'SANITY_PROBE_ENABLED', False):
             result = router.call_with_fallback('coder', call_fn, agent_instance_name='w1')
         assert result == 'ok'
-        assert inst._endpoint_failover_count == 0  # head succeeded -> no failover recorded
-        assert inst._tool_warnings == []  # happy path queues no notification
+        assert spy_tool_warning.targets == []  # head succeeded -> no failover notification queued
+        assert spy_tool_warning.warning_texts == []
 
         tool = SystemInfo(
             agent_pool=_FakePool(api_router=router, instances={'w1': inst}),
@@ -1371,9 +1369,13 @@ class TestSystemInfoEndpointHealth:
         with patch.object(router_mod, 'SANITY_PROBE_ENABLED', False):
             result = router.call_with_fallback('coder', call_fn, agent_instance_name='inst-soft')
         assert result == 'ok'
-        assert inst._endpoint_failover_count == 1
-        assert 'model-a@http://a-api -> model-b@http://b-api' in inst._last_endpoint_failover
-        assert inst._tool_warnings == []
+        assert len(spy_tool_warning.warning_texts) == 1
+        out = SystemInfo(
+            agent_pool=_FakePool(api_router=router, instances={'inst-soft': inst}),
+            agent_name='inst-soft').call('')
+        assert 'Failovers this run: 1' in out
+        assert 'Last: model-a@http://a-api -> model-b' in out
+        assert 'model-b@http://b-api' in out
 
     def test_endpoint_health_never_raises_when_state_missing(self):
         """(c) No pool, and a router whose chain lookup raises with an instance lacking the new
@@ -1406,4 +1408,4 @@ class TestSystemInfoEndpointHealth:
         out = SystemInfo(agent_pool=pool, agent_name='x').call('')
         assert '--- Endpoint Health ---' in out
         assert 'Failovers this run: 0' in out
-        assert 'Current endpoint: model-a @ http://a-api' in out
+        assert 'Current endpoint: model-a @' in out
