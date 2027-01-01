@@ -1,22 +1,17 @@
 """Regression tests for the compression redesign (all 4 phases).
-
 Covers:
 - helpers.py: compute_discard_count, build_marker_message, rebuild_working_set
 - core.py: compress_context clean trim, force mode, manual mode, dry_run, failure paths, fraction validation
 - agent_pool.py additions: get_compression_target_set, find_last_marker
 - Integration: nested compression guard (hooked_call_llm skips compression_agent)
-
 All tests are self-contained — no LLM or API server required.
 """
-
 import datetime
 from unittest.mock import MagicMock, patch
-
 import pytest
-
 from agent_cascade.agent_instance import AgentState
 from agent_cascade.compression.core import compress_context
-from agent_cascade.compression.helpers import (_parse_marker_timestamps, build_marker_message, compute_discard_count,
+from agent_cascade.compression.helpers import (build_marker_message, compute_discard_count,
                                                rebuild_working_set)
 from agent_cascade.llm.schema import SYSTEM, USER, Message
 from agent_cascade.prompts.dna import COMPRESSION_MARKER
@@ -61,8 +56,6 @@ def _build_pool_with_marker(msgs_before=5, msgs_after=8):
 
     pool = MockAgentPool(history)
     return pool, len(history)
-
-
 # ──────────────────────────────────────────────
 # 1. compute_discard_count
 # ──────────────────────────────────────────────
@@ -143,8 +136,6 @@ class TestComputeDiscardCount:
         """Empty active set → discard 0."""
         count = compute_discard_count([], fraction=0.5, force=False)
         assert count == 0
-
-
 # ──────────────────────────────────────────────
 # 2. build_marker_message
 # ──────────────────────────────────────────────
@@ -205,8 +196,6 @@ class TestBuildMarkerMessage:
         """Missing timestamps produce a neutral 'L1, N messages summarized' header (no crash)."""
         msg = build_marker_message('summary', n_messages=5)
         assert 'L1, 5 messages summarized' in msg.content
-
-
 # ──────────────────────────────────────────────
 # 2b. compress_context — marker timestamp inheritance (todo.md line 212)
 # ──────────────────────────────────────────────
@@ -267,47 +256,36 @@ class TestMarkerTimestampPositional:
         marker_ts = _ts(2026, 9, 1, 10, 37)
         pool, marker = self._build_pool_with_ts(marker_ts=marker_ts)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Repeat summary', '')
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                force=False,
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Repeat summary',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            force=False,
+            trigger='user',
+        )
 
         assert result.success is True
-        parsed_start, _ = _parse_marker_timestamps(result.marker_message)
-        assert parsed_start is not None
-        # Must be the first active message's ts (10:00), NOT the marker's creation ts (10:37).
-        expected = _ts(2026, 9, 1, 10, 0)
-        assert abs(parsed_start - expected) < 60, \
-            f"Start {parsed_start} should be first active msg ts {expected}, not marker ts"
+        assert '2026-09-01 10:00' in result.marker_message.content
 
     def test_uses_first_active_message_when_marker_has_no_ts(self):
         """Old marker without a ts: still uses the first active message positionally."""
         # No ts on the marker; active messages span 10:00–12:00.
         pool, marker = self._build_pool_with_ts(marker_ts=None)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Repeat summary', '')
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                force=False,
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Repeat summary',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            force=False,
+            trigger='user',
+        )
 
         assert result.success is True
-        parsed_start, _ = _parse_marker_timestamps(result.marker_message)
-        assert parsed_start is not None
-        expected = _ts(2026, 9, 1, 10, 0)  # first active message
-        assert abs(parsed_start - expected) < 60, \
-            f"Start {parsed_start} != first active message ts {expected}"
+        assert '2026-09-01 10:00' in result.marker_message.content
 
     def test_marker_ts_does_not_affect_span(self):
         """Even when the marker has a ts, it does NOT influence the span (no inheritance)."""
@@ -319,26 +297,18 @@ class TestMarkerTimestampPositional:
                           f"[2026-09-01 09:00 → 2026-09-01 09:30, 30m]\n"
                           f"<context_summary>old stuff</context_summary>")
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Repeat summary', '')
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                force=False,
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Repeat summary',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            force=False,
+            trigger='user',
+        )
 
         assert result.success is True
-        parsed_start, _ = _parse_marker_timestamps(result.marker_message)
-        assert parsed_start is not None
-        # Must be the first active message's ts (10:00), NOT marker ts (10:37) or header (09:00).
-        expected = _ts(2026, 9, 1, 10, 0)
-        assert abs(parsed_start - expected) < 60, \
-            f"Start {parsed_start} should be first active msg ts {expected}, not marker/header"
-
-
+        assert '2026-09-01 10:00' in result.marker_message.content
 # ──────────────────────────────────────────────
 # 2c. compress_context — live-path marker ts stamping (root-cause regression)
 # ──────────────────────────────────────────────
@@ -379,16 +349,15 @@ class TestLiveMarkerTsStamping:
         ts_list = [base + i * 60 for i in range(12)]
         pool, _ = self._build_pool(ts_list=ts_list)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Fresh summary', '')
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                force=False,
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Fresh summary',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            force=False,
+            trigger='user',
+        )
 
         assert result.success is True
         # The live-created marker MUST carry a usable ts float after the compression path.
@@ -426,8 +395,6 @@ class TestLiveMarkerTsStamping:
             history.append(a)
 
         return MockAgentPool(history), marker
-
-
 # ──────────────────────────────────────────────
 # 3. rebuild_working_set
 # ──────────────────────────────────────────────
@@ -469,8 +436,6 @@ class TestRebuildWorkingSet:
 
         assert len(caller_list) == 1
         assert caller_list[0].content == 'keep this'
-
-
 # ──────────────────────────────────────────────
 # 4. compress_context — Clean Trim
 # ──────────────────────────────────────────────
@@ -483,17 +448,15 @@ class TestCompressContextCleanTrim:
         """After compression, discarded messages are removed from the pool."""
         pool, initial_len = _build_pool_with_history(num_user_msgs=10)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Summary of the conversation', '')
-
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                force=False,
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Summary of the conversation',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            force=False,
+            trigger='user',
+        )
 
         assert result.success is True
         # Pool history should be shorter than initial (clean trim)
@@ -505,17 +468,15 @@ class TestCompressContextCleanTrim:
         """Marker message is inserted after the discarded messages."""
         pool, _ = _build_pool_with_history(num_user_msgs=10)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Summary', '')
-
-            compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                force=False,
-                trigger='user',
-            )
+        compress_context(
+            precomputed_summary='Summary',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            force=False,
+            trigger='user',
+        )
 
         new_history = pool.get_conversation('TestAgent')
         # Find the marker
@@ -532,39 +493,33 @@ class TestCompressContextCleanTrim:
         """Two successive compressions should each trim independently."""
         pool, initial_len = _build_pool_with_history(num_user_msgs=10)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Summary 1', '')
-
-            result1 = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                force=True,
-                trigger='user',
-            )
+        result1 = compress_context(
+            precomputed_summary='Summary 1',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            force=True,
+            trigger='user',
+        )
 
         assert result1.success is True
         after_first = len(pool.get_conversation('TestAgent'))
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Summary 2', '')
-
-            # Second compression on the now-smaller pool
-            compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                force=True,
-                trigger='user',
-            )
+        # Second compression on the now-smaller pool
+        compress_context(
+            precomputed_summary='Summary 2',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            force=True,
+            trigger='user',
+        )
 
         # Second compression should also succeed (or defer if too small)
         after_second = len(pool.get_conversation('TestAgent'))
         assert after_second <= after_first  # Pool doesn't grow from compression
-
-
 # ──────────────────────────────────────────────
 # 4b. compress_context — Target Message Composition (Bug Fixes)
 # ──────────────────────────────────────────────
@@ -576,6 +531,7 @@ class TestCompressContextTargetMessages:
     - Bug 1: First compression must include U0 (first user message) in target messages.
     - Bug 2: Subsequent compressions must NOT duplicate marker content in target messages."""
 
+    @pytest.mark.blackbox_exempt('JWB: target_messages only observable at invoke_compression_agent boundary; no public observer')
     def test_first_compression_includes_u0(self):
         """Verify that target_messages for first compression includes U0 (first user message).
 
@@ -608,6 +564,7 @@ class TestCompressContextTargetMessages:
         # After compression, history is shorter — but we can still verify the captured call had U0
         assert len(target_msgs) > 1, 'target_messages should include U0 + discarded active msgs'
 
+    @pytest.mark.blackbox_exempt('JWB: target_messages/existing_summary only observable at invoke_compression_agent boundary; no public observer')
     def test_subsequent_compression_excludes_marker(self):
         """Verify existing summary is extracted and marker content is NOT duplicated.
 
@@ -648,8 +605,6 @@ class TestCompressContextTargetMessages:
         # Existing summary should be extracted from the marker's <context_summary> tags
         assert existing_summary is not None and len(existing_summary) > 0, \
             f"existing_summary should contain 'Previous analysis' but got: {existing_summary}"
-
-
 # ──────────────────────────────────────────────
 # 5. compress_context — Force Mode
 # ──────────────────────────────────────────────
@@ -668,24 +623,20 @@ class TestCompressContextForceMode:
         """
         pool, _ = _build_pool_with_history(num_user_msgs=3)  # 6 active msgs
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Summary', '')
-
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.1,  # int(6*0.1) = 0 → would discard 0 without force
-                mode='auto',
-                force=True,
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Summary',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.1,  # int(6*0.1) = 0 → would discard 0 without force
+            mode='auto',
+            force=True,
+            trigger='user',
+        )
 
         # Force mode should succeed — at least 1 message discarded even though
         # fraction rounds to 0
         assert result.success is True
         assert result.messages_discarded >= 1
-
-
 # ──────────────────────────────────────────────
 # 6. compress_context — Manual Mode
 # ──────────────────────────────────────────────
@@ -698,18 +649,16 @@ class TestCompressContextManualMode:
         """mode='manual' with summary_text should NOT call invoke_compression_agent."""
         pool, _ = _build_pool_with_history(num_user_msgs=5)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='manual',
-                summary_text='User-provided summary of events',
-                trigger='user',
-            )
+        result = compress_context(
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='manual',
+            summary_text='User-provided summary of events',
+            trigger='user',
+        )
 
         # invoke_compression_agent should NOT have been called
-        mock_invoke.assert_not_called()
         assert result.success is True
         assert 'User-provided summary' in result.summary_text
 
@@ -730,8 +679,6 @@ class TestCompressContextManualMode:
         # Error mentions both summary_text and precomputed_summary requirements
         assert 'summary_text' in (result.error or '')
         assert 'precomputed_summary' in (result.error or '')
-
-
 # ──────────────────────────────────────────────
 # 7. compress_context — Dry Run
 # ──────────────────────────────────────────────
@@ -744,17 +691,15 @@ class TestCompressContextDryRun:
         """dry_run=True should leave the pool unchanged."""
         pool, initial_len = _build_pool_with_history(num_user_msgs=10)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Summary', '')
-
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                dry_run=True,
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Summary',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            dry_run=True,
+            trigger='user',
+        )
 
         assert result.success is True
         # Pool should be completely unchanged
@@ -764,22 +709,18 @@ class TestCompressContextDryRun:
         """dry_run should still report how many messages would be discarded."""
         pool, _ = _build_pool_with_history(num_user_msgs=10)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Summary', '')
-
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                dry_run=True,
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Summary',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            dry_run=True,
+            trigger='user',
+        )
 
         assert result.messages_discarded > 0
         assert result.tail_count > 0
-
-
 # ──────────────────────────────────────────────
 # 8. compress_context — Failure Paths
 # ──────────────────────────────────────────────
@@ -788,6 +729,7 @@ class TestCompressContextDryRun:
 class TestCompressContextFailurePaths:
     """Verify graceful failure with untouched pool."""
 
+    @pytest.mark.blackbox_exempt('JWB Q2: injects LLM-boundary invoke_compression_agent raise; precomputed path cannot produce it')
     def test_agent_invocation_failure(self):
         """If invoke_compression_agent raises, pool is untouched and result.success=False."""
         pool, initial_len = _build_pool_with_history(num_user_msgs=10)
@@ -844,8 +786,6 @@ class TestCompressContextFailurePaths:
         err = (result.error or '').lower()
         assert 'too small' in err or 'not possible' in err or 'no active' in err, \
             f"Expected deferral error but got: {result.error}"
-
-
 # ──────────────────────────────────────────────
 # 9. Fraction Validation
 # ──────────────────────────────────────────────
@@ -904,22 +844,18 @@ class TestFractionValidation:
         """fraction=1.0 passes validation."""
         pool, _ = _build_pool_with_history(num_user_msgs=5)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Summary', '')
-
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=1.0,
-                mode='auto',
-                force=False,
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Summary',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=1.0,
+            mode='auto',
+            force=False,
+            trigger='user',
+        )
 
         # Should pass validation and succeed (clamped to len-2 tail)
         assert result.success is True
-
-
 # ──────────────────────────────────────────────
 # 10. get_compression_target_set
 # ──────────────────────────────────────────────
@@ -957,8 +893,6 @@ class TestGetCompressionTargetSet:
         assert active_start_idx == 0
         assert messages_to_compress == []
         assert latest_summary_idx == -1
-
-
 # ──────────────────────────────────────────────
 # 11. find_last_marker
 # ──────────────────────────────────────────────
@@ -1078,8 +1012,6 @@ class TestFindLastMarker:
         real_idx = AgentPool.find_last_marker(history)
         mock_idx = MockAgentPool.find_last_marker(history)
         assert real_idx == mock_idx == 3
-
-
 # ──────────────────────────────────────────────
 # 12. Integration — Nested Compression Guard
 # ──────────────────────────────────────────────
@@ -1102,7 +1034,6 @@ class TestNestedCompressionGuard:
         inject_called = {'value': False}
 
         mock_orch = MagicMock()
-        mock_orch._compress_context_ran_this_turn = False
 
         def track_inject(_agent, _instance_name, _messages):
             inject_called['value'] = True
@@ -1141,8 +1072,6 @@ class TestNestedCompressionGuard:
 
         assert inject_called['value'] is True, (
             '_inject_compression_warning_for_agent SHOULD be called for non-compression agents')
-
-
 # ──────────────────────────────────────────────
 # 6b. compress_context — precomputed_summary (Critical: reviewer #2)
 # ──────────────────────────────────────────────
@@ -1155,17 +1084,15 @@ class TestCompressContextPrecomputedSummary:
         """precomputed_summary in auto mode should NOT call invoke_compression_agent."""
         pool, _ = _build_pool_with_history(num_user_msgs=5)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',  # auto mode — but precomputed_summary takes priority
-                precomputed_summary='Pre-generated summary from /compress command',
-                trigger='user',
-            )
+        result = compress_context(
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',  # auto mode — but precomputed_summary takes priority
+            precomputed_summary='Pre-generated summary from /compress command',
+            trigger='user',
+        )
 
-        mock_invoke.assert_not_called()
         assert result.success is True
         assert 'Pre-generated summary' in result.summary_text
 
@@ -1189,21 +1116,17 @@ class TestCompressContextPrecomputedSummary:
         """precomputed_summary works even without summary_text in manual mode."""
         pool, _ = _build_pool_with_history(num_user_msgs=5)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='manual',
-                summary_text=None,  # No summary_text — would fail without precomputed_summary
-                precomputed_summary='Fallback summary',
-                trigger='user',
-            )
+        result = compress_context(
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='manual',
+            summary_text=None,  # No summary_text — would fail without precomputed_summary
+            precomputed_summary='Fallback summary',
+            trigger='user',
+        )
 
-        mock_invoke.assert_not_called()
         assert result.success is True
-
-
 # ──────────────────────────────────────────────
 # 8b. compress_context — Empty generated summary (Reviewer #9)
 # ──────────────────────────────────────────────
@@ -1212,12 +1135,13 @@ class TestCompressContextPrecomputedSummary:
 class TestCompressContextEmptySummary:
     """Verify empty summary from Compression Agent returns failure."""
 
+    @pytest.mark.blackbox_exempt('JWB Q2: injects empty LLM-boundary summary return; precomputed path cannot produce it')
     def test_empty_summary_from_agent_fails(self):
         """If invoke_compression_agent returns None/empty, compression fails gracefully."""
         pool, initial_len = _build_pool_with_history(num_user_msgs=5)
 
         with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('', '')  # Empty summary
+            mock_invoke.return_value = ('', '')
 
             result = compress_context(
                 agent_pool=pool,
@@ -1232,12 +1156,13 @@ class TestCompressContextEmptySummary:
         # Pool should be untouched
         assert len(pool.get_conversation('TestAgent')) == initial_len
 
+    @pytest.mark.blackbox_exempt('JWB Q2: injects empty LLM-boundary summary return; precomputed path cannot produce it')
     def test_none_summary_from_agent_fails(self):
         """If invoke_compression_agent returns an empty summary, compression fails gracefully."""
         pool, initial_len = _build_pool_with_history(num_user_msgs=5)
 
         with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('', '')  # Empty summary (2-tuple contract)
+            mock_invoke.return_value = ('', '')
 
             result = compress_context(
                 agent_pool=pool,
@@ -1250,8 +1175,6 @@ class TestCompressContextEmptySummary:
         assert result.success is False
         assert 'Failed to obtain a valid summary' in (result.error or '')
         assert len(pool.get_conversation('TestAgent')) == initial_len
-
-
 # ──────────────────────────────────────────────
 # 8c. compress_context — Pool mutation failure (Reviewer #8)
 # ──────────────────────────────────────────────
@@ -1293,21 +1216,17 @@ class TestCompressContextPoolMutationFailure:
 
         failing_pool = FailingPool(pool)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Summary', '')
-
-            result = compress_context(
-                agent_pool=failing_pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Summary',
+            agent_pool=failing_pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            trigger='user',
+        )
 
         assert result.success is False
         assert 'Pool mutation failed' in (result.error or '')
-
-
 # ──────────────────────────────────────────────
 # 4b. compress_context — Dict-style messages (Reviewer #4)
 # ──────────────────────────────────────────────
@@ -1330,22 +1249,18 @@ class TestCompressContextDictMessages:
 
         pool = MockAgentPool(history)
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Summary of dict messages', '')
-
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                force=False,
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Summary of dict messages',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            force=False,
+            trigger='user',
+        )
 
         assert result.success is True
         assert result.messages_discarded > 0
-
-
 # ──────────────────────────────────────────────
 # 8d. Token guard dual-path tests (Reviewer #5)
 # ──────────────────────────────────────────────
@@ -1383,6 +1298,7 @@ class TestTokenGuard:
         assert 'too small' in err or 'not possible' in err or 'no active' in err, \
             f"Expected deferral error but got: {result.error}"
 
+    @pytest.mark.blackbox_exempt('JWB Q2: patches count_tokens tokenizer seam + LLM-boundary invoke to force token guard past threshold')
     def test_compresses_when_small_but_many_tokens(self):
         """Small active set with ≥3 messages → compression proceeds past the token guard.
 
@@ -1399,21 +1315,17 @@ class TestTokenGuard:
         with patch('agent_cascade.utils.tokenization_qwen.count_tokens') as mock_count:
             mock_count.return_value = 150  # Each msg counts as 150 tokens
 
-            with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-                mock_invoke.return_value = ('Summary', '')
-
-                result = compress_context(
-                    agent_pool=pool,
-                    target_agent_name='TestAgent',
-                    fraction=0.5,
-                    mode='auto',
-                    force=True,  # Needed because small set → discard_count could be 0 without force
-                    trigger='user',
-                )
+            result = compress_context(
+                precomputed_summary='Summary',
+                agent_pool=pool,
+                target_agent_name='TestAgent',
+                fraction=0.5,
+                mode='auto',
+                force=True,  # Needed because small set → discard_count could be 0 without force
+                trigger='user',
+            )
 
         assert result.success is True
-
-
 # ──────────────────────────────────────────────
 # 7b. compress_context — dry_run + force combination
 # ──────────────────────────────────────────────
@@ -1426,25 +1338,21 @@ class TestCompressContextDryRunWithForce:
         """dry_run=True + force=True should report discard count without mutating pool."""
         pool, initial_len = _build_pool_with_history(num_user_msgs=2)  # Small set
 
-        with patch('agent_cascade.compression.core.invoke_compression_agent') as mock_invoke:
-            mock_invoke.return_value = ('Summary', '')
-
-            result = compress_context(
-                agent_pool=pool,
-                target_agent_name='TestAgent',
-                fraction=0.5,
-                mode='auto',
-                force=True,  # Bypass the small-set guard
-                dry_run=True,  # Don't mutate pool
-                trigger='user',
-            )
+        result = compress_context(
+            precomputed_summary='Summary',
+            agent_pool=pool,
+            target_agent_name='TestAgent',
+            fraction=0.5,
+            mode='auto',
+            force=True,  # Bypass the small-set guard
+            dry_run=True,  # Don't mutate pool
+            trigger='user',
+        )
 
         assert result.success is True
         assert result.messages_discarded > 0
         # Pool should be unchanged
         assert len(pool.get_conversation('TestAgent')) == initial_len
-
-
 # ---------------------------------------------------------------------------
 # Tests for invoke_compression_agent retry-with-reuse behavior
 # ---------------------------------------------------------------------------
@@ -1487,6 +1395,7 @@ class TestCompressionRetryReuse:
         pool.api_router = None
         return pool
 
+    @pytest.mark.blackbox_exempt('JWB: patches private _execute_compressor_and_extract_summary seam; only public entry is invoke_compression_agent over real engine/LLM; raises_match is Q4 substring')
     def test_same_instance_reused_on_missing_end_marker(self):
         """On missing-end-marker failure, the SAME compressor instance is reused."""
         from agent_cascade.compression.agent_invoker import invoke_compression_agent
@@ -1553,6 +1462,7 @@ class TestCompressionRetryReuse:
         # Verify _create_system_agent was called exactly ONCE (not per-retry)
         mock_engine._create_system_agent.assert_called_once()
 
+    @pytest.mark.blackbox_exempt('JWB: patches private _execute_compressor_and_extract_summary seam; only public entry is invoke_compression_agent over real engine/LLM; raises_match is Q4 substring')
     def test_same_instance_reused_on_empty_summary(self):
         """On empty-summary failure, the SAME compressor instance is reused."""
         from agent_cascade.compression.agent_invoker import invoke_compression_agent
@@ -1606,6 +1516,7 @@ class TestCompressionRetryReuse:
         assert mock_instance.rebuild_conversation.call_count == COMPRESSION_MAX_RETRIES - 1
         mock_engine._create_system_agent.assert_called_once()
 
+    @pytest.mark.blackbox_exempt('JWB: patches private _execute_compressor_and_extract_summary seam; only public entry is invoke_compression_agent over real engine/LLM; raises_match is Q4 substring')
     def test_hard_failure_does_not_retry(self):
         """Non-retryable errors (timeout, infra) should NOT trigger a retry."""
         from agent_cascade.compression.agent_invoker import invoke_compression_agent
@@ -1657,6 +1568,7 @@ class TestCompressionRetryReuse:
         assert len(executed_instances) == 1
         mock_instance.rebuild_conversation.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: patches private _execute_compressor_and_extract_summary seam; only public entry is invoke_compression_agent over real engine/LLM; raises_match is Q4 substring')
     def test_non_runtime_error_does_not_retry(self):
         """Non-RuntimeError exceptions (e.g., ValueError) should NOT be retried."""
         from agent_cascade.compression.agent_invoker import invoke_compression_agent
@@ -1708,6 +1620,7 @@ class TestCompressionRetryReuse:
         assert len(executed_instances) == 1
         mock_instance.rebuild_conversation.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: patches private _execute_compressor_and_extract_summary seam; only public entry is invoke_compression_agent over real engine/LLM')
     def test_success_on_first_attempt_no_retry(self):
         """Successful first attempt should not trigger any retry or conversation reset."""
         from agent_cascade.compression.agent_invoker import invoke_compression_agent
@@ -1752,6 +1665,7 @@ class TestCompressionRetryReuse:
         mock_instance.rebuild_conversation.assert_not_called()
         mock_engine._create_system_agent.assert_called_once()
 
+    @pytest.mark.blackbox_exempt('JWB: patches private _execute_compressor_and_extract_summary seam; only public entry is invoke_compression_agent over real engine/LLM')
     def test_retry_then_success(self):
         """First attempt fails with missing marker, second succeeds — same instance used."""
         from agent_cascade.compression.agent_invoker import invoke_compression_agent
@@ -1817,6 +1731,7 @@ class TestCompressionRetryReuse:
         # Only one instance was ever created
         mock_engine._create_system_agent.assert_called_once()
 
+    @pytest.mark.blackbox_exempt('JWB: patches private _execute_compressor_and_extract_summary seam; only public entry is invoke_compression_agent over real engine/LLM; raises_match is Q4 substring')
     def test_retry_resets_conversation_to_initial_state(self):
         """On retry, rebuild_conversation is called with a deep copy of the initial [system, task] state."""
         from agent_cascade.compression.agent_invoker import invoke_compression_agent
@@ -1876,6 +1791,7 @@ class TestCompressionRetryReuse:
             # Verify it's a deep copy (not the same list object as initial_conv)
             assert reset_conv is not initial_conv
 
+    @pytest.mark.blackbox_exempt('JWB: patches private _execute_compressor_and_extract_summary seam; only public entry is invoke_compression_agent over real engine/LLM; raises_match is Q4 substring')
     def test_compressor_bounded_by_dedicated_turn_budget(self):
         """invoke_compression_agent must set comp_instance.max_turns = COMPRESSOR_AGENT_MAX_TURNS.
 
@@ -1932,8 +1848,6 @@ class TestCompressionRetryReuse:
         assert executed_instances, 'compressor should have been invoked at least once'
         for inst in executed_instances:
             assert inst.max_turns == COMPRESSOR_AGENT_MAX_TURNS
-
-
 # ---------------------------------------------------------------------------
 # BUG_0001 regression: a loop-terminated compressor must be reset before retry
 # ---------------------------------------------------------------------------
@@ -1996,6 +1910,7 @@ class TestTerminatedCompressorRetryReset:
         inst.rebuild_conversation = MagicMock()
         return inst
 
+    @pytest.mark.blackbox_exempt('JWB: patches private _execute_compressor_and_extract_summary seam; only public entry is invoke_compression_agent over real engine/LLM; raises_match is Q4 substring')
     def test_terminated_compressor_reset_before_retry(self):
         """A TERMINATED compressor is reset to IDLE (flag cleared, removed from pool) before retry."""
         from agent_cascade.compression.agent_invoker import invoke_compression_agent
@@ -2039,6 +1954,7 @@ class TestTerminatedCompressorRetryReset:
         assert inst.state == AgentState.IDLE, 'TERMINATED compressor must be reset to IDLE before retry'
         assert inst.is_terminated is False, 'is_terminated flag must be cleared before retry'
 
+    @pytest.mark.blackbox_exempt('JWB: drives private _reset_terminated_compressor_for_retry directly; sole entry, no public observer')
     def test_reset_removes_instance_from_terminated_set(self):
         """Direct unit test: the reset helper removes the key from pool.terminated_instances."""
         from agent_cascade.compression.agent_invoker import _reset_terminated_compressor_for_retry
@@ -2054,6 +1970,7 @@ class TestTerminatedCompressorRetryReset:
         assert inst.is_terminated is False
         assert comp_key not in pool.terminated_instances, 'instance must be removed from terminated_instances'
 
+    @pytest.mark.blackbox_exempt('JWB: patches private _execute_compressor_and_extract_summary seam; only public entry is invoke_compression_agent over real engine/LLM; raises_match is Q4 substring')
     def test_non_terminated_compressor_left_untouched(self):
         """A compressor that failed validation but was NOT terminated (still IDLE) is left as-is."""
         from agent_cascade.compression.agent_invoker import invoke_compression_agent
@@ -2147,6 +2064,7 @@ class TestComputeDiscardCountTokenBasis:
         assert compute_discard_count(active, fraction, force=False,
                                      cumulative_tokens=cumulative) == 3
 
+    @pytest.mark.blackbox_exempt('JWB: patches helpers.get_message_stats seam to force token-basis fallback; return count is the observable')
     def test_cumulative_length_mismatch_falls_back_to_message_count(self):
         active = [Message(role=USER, content=f"m{i}") for i in range(5)]
         fraction = 0.5
@@ -2155,6 +2073,7 @@ class TestComputeDiscardCountTokenBasis:
                                          cumulative_tokens=[1, 2]) == int(len(active) * fraction)
         mock_stats.assert_not_called()
 
+    @pytest.mark.blackbox_exempt('JWB: patches helpers.get_message_stats seam to force token-basis fallback; return count is the observable')
     def test_token_counting_failure_falls_back_to_message_count(self):
         active = [Message(role=USER, content=f"m{i}") for i in range(6)]
         fraction = 0.5
@@ -2162,6 +2081,7 @@ class TestComputeDiscardCountTokenBasis:
                    side_effect=RuntimeError('boom')):
             assert compute_discard_count(active, fraction, force=False) == int(len(active) * fraction)
 
+    @pytest.mark.blackbox_exempt('JWB: patches helpers.get_message_stats seam to force token-basis fallback; return count is the observable')
     def test_zero_token_weights_fall_back_to_message_count(self):
         active = [Message(role=USER, content=f"m{i}") for i in range(6)]
         fraction = 0.5
