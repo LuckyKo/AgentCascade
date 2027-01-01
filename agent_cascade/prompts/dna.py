@@ -19,7 +19,7 @@ from agent_cascade.settings import EFFORT_LEVELS
 # It is deliberately EXCLUDED from PROMPT_HASH so that bumping the version alone
 # does not perturb the content hash; PROMPT_HASH tracks content, DNA_VERSION
 # tracks declared intent.
-DNA_VERSION: str = '1.24.2'
+DNA_VERSION: str = '1.24.3'
 
 # ── Static Prompt Fragments ──────────────────────────────────────────────────
 # Static (non-dynamic) prompt text that is assembled into the system prompt at
@@ -670,10 +670,17 @@ AUTO_SKILL_REFLECTION_PROMPT = (
     'You just finished a task. Before wrapping up, do the following.\n\n'
     '### 1. Rate the skills loaded this run\n'
     'Skills loaded this run:\n{loaded_skills}\n\n'
-    'For EACH non-meta skill above, call `propose_skill` with `name` and an `outcome` '
+    'For EACH skill above, call `propose_skill` with `name` and an `outcome` '
     '(`helped`, `redundant`, `stale`, or `harmful`) — or an explicit numeric `rating` (0-10, '
     '0.5 steps) — do NOT include skill_content.\n'
-    '`skill-self-augmentation` is the meta protocol skill itself: skip it — never rate it.\n'
+    'Rate `self-augmentation` too, on what it did this run, not on how its prose reads: '
+    '`helped` (8.0; 9.0 if it prevented a concrete mistake) when it surfaced a load-bearing '
+    'skill, caught a duplicate/shadowing mechanism, or routed a delegation/memory-hint correctly; '
+    '`redundant` (4.0) when it fired but changed nothing — no load, scan, or hint decision differed; '
+    '`stale` (3.0) when a trigger missed a case it should have caught (e.g. a technology named but '
+    'never scanned) or pointed at the wrong mechanism; `harmful` (1.0; 0-2) when it loaded wrong or '
+    'noise skills, forced a redundant scan/load, or steered the work wrong. On `harmful`/`stale`, '
+    'propose a content update in step 2 — do NOT retire `self-augmentation`.\n'
     'Use this anchored rubric honestly on what happened, not on how good the prose reads:\n'
     '- `helped` (8.0; use 9.0 if it prevented a concrete mistake): materially guided execution\n'
     '- `redundant` (4.0): loaded, but barely needed / already obvious / did not affect the work\n'
@@ -1241,7 +1248,7 @@ TOOL_METADATA = {
                     'string',
                 'enum': list(EFFORT_LEVELS),
                 'description':
-                    'Optional effort level for the sub-agent. Defaults to the caller\'s effort level and may only be the same or lower than the caller\'s; a higher or invalid value is clamped down to the caller\'s level.'
+                    'Optional effort level for the sub-agent. Defaults to the caller\'s effort level and may only be the same or lower than the caller\'s.'
             },
             'load_skill': {
                 'oneOf': [{

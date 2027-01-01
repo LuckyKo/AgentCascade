@@ -192,6 +192,10 @@ _KNOWN_DNA_PAIRS = {
     # section 5 now names pointless redundancies / confusing schema or feedback as
     # loggable friction; blank-line tidy. Hash changes (uppercase constant).
     ('1.24.2', '847de31c84e3615a'): 'skill-reflection section 5 wording: redundancies/schema/feedback friction',
+    # 1.24.3 (PATCH): AUTO_SKILL_REFLECTION_PROMPT wording only — rate
+    # `self-augmentation` on behaviour (not prose clarity), with a no-retire
+    # guard; drop the non-meta / clarity wording. Hash changes (uppercase constant).
+    ('1.24.3', '09e18000efb7c50f'): 'skill-reflection: rate self-augmentation on behaviour, no-retire guard',
 }
 
 

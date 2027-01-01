@@ -13,8 +13,9 @@ Coverage split (do not duplicate elsewhere):
   - `tests/test_skill_generation.py::TestReflectionPrompt` drives the deferral/loaded-list
     plumbing through `auto_skill_qualifies` with a stub body.
   - This file is the ONLY place that pins the four anchored outcomes (each with its
-    numeric anchor) on the RENDERED prompt, plus the BUG_0677 meta-skill skip line and
-    the skill-creator body deferral, via the public path.
+    numeric anchor) on the RENDERED prompt, plus the `self-augmentation`
+    behaviour-rating rule (rate on what it did, not prose clarity; never retire it)
+    and the skill-creator body deferral, via the public path.
 """
 
 import threading
@@ -71,9 +72,10 @@ def _render(loaded_skill_names):
 
 @pytest.fixture()
 def rendered_prompt():
-    # Includes the meta skill so the list is realistic; the skip-line test below
-    # discriminates on the skip instruction text, not on the name (which is fed in here).
-    return _render(['docker-best-practices', 'code-review', 'skill-self-augmentation'])
+    # Includes `self-augmentation` so the list is realistic; the behaviour-rating
+    # test below discriminates on the rating instruction text, not on the name
+    # (which is fed in here).
+    return _render(['docker-best-practices', 'code-review', 'self-augmentation'])
 
 
 @pytest.mark.parametrize('keyword,anchored', _ANCHORED_OUTCOMES)
@@ -83,15 +85,21 @@ def test_rendered_prompt_carries_anchored_outcome(rendered_prompt, keyword, anch
     assert anchored in rendered_prompt, f"anchor form {anchored!r} missing from rendered prompt"
 
 
-def test_meta_skill_skip_line_present(rendered_prompt):
-    """BUG_0677 item 3: step 1 carries an explicit skip instruction naming the meta skill.
+def test_self_augmentation_rated_on_behaviour(rendered_prompt):
+    """Step 1 rates `self-augmentation` on behaviour, with a no-retire guard.
 
-    Discriminates on the instruction prose (unique to the BUG_0677 line), NOT on the
-    skill name — the loaded-skill list already contains that name, so a name-only assert
-    would stay green if the skip line were deleted.
+    Discriminates on the instruction prose (unique to the behaviour-rating rule),
+    NOT on the skill name — the loaded-skill list already contains that name, so a
+    name-only assert would stay green if the rating rule were deleted. The old
+    meta-skill skip / clarity wording must stay absent.
     """
-    assert 'is the meta protocol skill itself' in rendered_prompt
-    assert 'never rate it' in rendered_prompt
+    assert 'Rate `self-augmentation` too' in rendered_prompt
+    assert 'not on how its prose reads' in rendered_prompt
+    assert 'do NOT retire `self-augmentation`' in rendered_prompt
+    assert 'never rate it' not in rendered_prompt
+    assert 'is the meta protocol skill itself' not in rendered_prompt
+    assert 'non-meta' not in rendered_prompt
+    assert 'judged on their clarity' not in rendered_prompt
 
 
 def test_skill_creator_body_deferred_not_inlined(rendered_prompt):
