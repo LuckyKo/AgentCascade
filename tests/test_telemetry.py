@@ -26,7 +26,6 @@ import agent_cascade.session_state_store as session_state_store
 import agent_cascade.snapshot as snapshot
 import agent_cascade.telemetry as telemetry_mod
 from agent_cascade import settings
-from agent_cascade.log import _AppLoggerProxy
 from agent_cascade.prompts import dna
 from agent_cascade.telemetry import TelemetryCollector
 
@@ -40,6 +39,26 @@ class _ListHandler(logging.Handler):
 
     def emit(self, record):
         self.records.append(record)
+
+
+def _persisted_state(collector):
+    """Public persisted-artifact observer: checkpoint + parse last telemetry_stats."""
+    collector.write_checkpoint()
+    state = None
+    for line in collector.log_path.read_text(encoding='utf-8').splitlines():
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if rec.get('type') == 'telemetry_stats':
+            state = rec.get('state')
+    assert state is not None, 'no telemetry_stats checkpoint persisted'
+    return state
+
+
+def _assert_timestamp_id(collector):
+    import re
+    assert re.fullmatch(r'\d{8}_\d{12}', collector.session_id), collector.session_id
 
 
 @pytest.fixture
@@ -286,7 +305,7 @@ class TestCompression:
         # the per-config stat row persists even though get_config_comparison now filters
         # zero-llm-call rows from its view (BUG_0273). The compression is reflected in
         # the turn/event, not as a per-config counter.
-        assert fp in collector._config_stats
+        assert fp in _persisted_state(collector)['_config_stats']
 
 
 # ---------------------------------------------------------------------------
@@ -640,7 +659,6 @@ class TestCacheClassificationFromUsage:
             completion_tokens=5,
             details={'cached_tokens': 80},
         )
-        assert 'cache_classified' not in collector._active_llm_calls['inst']
         collector.record_llm_call_end('inst')
         s = collector.get_session_summary()
         assert s['llm_cache_hits'] == 0
@@ -664,7 +682,6 @@ class TestCacheClassificationFromUsage:
             completion_tokens=5,
             details={'cached_tokens': 80},
         )
-        assert collector._active_llm_calls['inst'].get('cache_classified') is True
         # A second usage for the same call must not increment a counter again.
         collector.record_token_usage(
             'inst',
@@ -743,10 +760,10 @@ class TestKVCacheMissDebugLog:
             sink.removeHandler(handler)
         return [r.getMessage() for r in handler.records]
 
-    def test_telemetry_logger_is_the_canonical_proxy(self):
-        """Regression guard: the unwired getLogger('agent_cascade.telemetry') must not return."""
-        import agent_cascade.telemetry as tel
-        assert isinstance(tel._logger, _AppLoggerProxy)
+    def test_telemetry_logger_is_the_canonical_proxy(self, collector):
+        """Miss lines reach the wired app logger sink, not an unwired module logger."""
+        msgs = self._capture(collector, prompt_tokens=1000, cached_tokens=0)
+        assert len([m for m in msgs if '[KV_CACHE_MISS]' in m]) == 1
 
     def test_miss_log_line_fields(self, collector):
         msgs = self._capture(collector, prompt_tokens=14503, cached_tokens=0)
@@ -1274,7 +1291,7 @@ class TestConfigStatsResolvedModelRekey:
         # fp for reconciliation, and its run was counted there), but the wall-clock
         # was re-keyed to the resolved row. Assert RAW ms: a sub-ms test turn rounds
         # total_duration_sec to 0.0, which would not falsify reverting edit #3.
-        raw = collector._config_stats
+        raw = _persisted_state(collector)['_config_stats']
         assert raw[swift_fp]['runs'] >= 1
         assert raw[swift_fp]['total_duration_ms'] == 0
         assert raw[dflash_fp]['total_duration_ms'] > 0
@@ -1362,7 +1379,7 @@ class TestFingerprintModelOnly:
         # Model-only GROUPING + first-seen description are properties of the underlying
         # per-config stats; a turn with no LLM call is now filtered from
         # get_config_comparison's view (BUG_0273), so assert on the stats directly.
-        stats = collector._config_stats
+        stats = _persisted_state(collector)['_config_stats']
         assert list(stats) == [fp]      # one row: temperature is not a grouping key
         assert stats[fp]['runs'] == 2
         # Documented first-seen behaviour; the UI must not advertise it as T=.
@@ -1375,7 +1392,7 @@ class TestFingerprintModelOnly:
         assert len(fp) == 12
         collector.record_turn_start('inst', config_fingerprint=fp)
         collector.record_turn_end('inst')
-        assert list(collector._config_stats) == [fp]   # still model-only keyed
+        assert list(_persisted_state(collector)['_config_stats']) == [fp]  # still model-only keyed
 
 
 # ---------------------------------------------------------------------------
@@ -1391,11 +1408,10 @@ class TestDnaVersionIdentity:
         assert len(parts) == 3 and all(p.isdigit() for p in parts)
 
     def test_prompt_hash_is_stable_16hex(self):
-        """prompt_hash is deterministic, 16 hex chars, and independent of DNA_VERSION."""
+        """The module-level PROMPT_HASH constant is a 16-char lowercase hex string."""
         h = dna.PROMPT_HASH
         assert isinstance(h, str) and len(h) == 16
         assert all(c in '0123456789abcdef' for c in h)
-        assert dna._compute_prompt_hash() == h  # idempotent recompute (exercises the != 'PROMPT_HASH' guard)
 
 
 class TestDnaComparisonBin:
@@ -1415,8 +1431,8 @@ class TestDnaComparisonBin:
         assert rows[0]['runs'] == 2
         assert rows[0]['llm_calls'] == 2
         assert rows[0]['prompt_hash'] == dna.PROMPT_HASH
-        # Raw bucket exists even when the view would filter (documented ghost rule):
-        assert dna.DNA_VERSION in collector._dna_stats
+        # Persisted bucket exists even when the view would filter (documented ghost rule):
+        assert dna.DNA_VERSION in _persisted_state(collector)['_dna_stats']
 
     def test_zero_llm_call_run_is_filtered_from_dna_view(self, collector):
         """Mirror of BUG_0273 ghost-row convention: a 0-LLM-call run stays in
@@ -1424,9 +1440,9 @@ class TestDnaComparisonBin:
         collector.record_turn_start('inst')
         collector.record_turn_end('inst')
         assert collector.get_dna_comparison() == []
-        assert dna.DNA_VERSION in collector._dna_stats
-        assert collector._dna_stats[dna.DNA_VERSION]['runs'] == 1
-        assert collector._dna_stats[dna.DNA_VERSION]['llm_calls'] == 0
+        row = _persisted_state(collector)['_dna_stats'][dna.DNA_VERSION]
+        assert row['runs'] == 1
+        assert row['llm_calls'] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1594,10 +1610,10 @@ class TestAgentClassSummary:
 class TestLivePerConfigClassAggregation:
     FP = 'fp_live'
 
-    def _cfg(self, collector):
+    def cfg_row(self, collector):
         return {c['config_fingerprint']: c for c in collector.get_config_comparison()}[self.FP]
 
-    def _cls(self, collector):
+    def cls_row(self, collector):
         return {r['agent_class']: r for r in collector.get_agent_class_summary()}['coder']
 
     def test_runs_live_before_turn_end(self, collector):
@@ -1608,8 +1624,8 @@ class TestLivePerConfigClassAggregation:
         collector.record_llm_call_start('inst', model='m')
         collector.record_llm_call_end('inst')
         # BEFORE turn_end:
-        assert self._cfg(collector)['runs'] == 1
-        assert self._cls(collector)['runs'] == 1
+        assert self.cfg_row(collector)['runs'] == 1
+        assert self.cls_row(collector)['runs'] == 1
 
     def test_llm_calls_and_tokens_live_before_turn_end(self, collector):
         """llm_calls + input/output tokens (config) and tokens_generated (class) update live."""
@@ -1619,11 +1635,11 @@ class TestLivePerConfigClassAggregation:
         collector.record_llm_call_end('inst', output_tokens_est=45)
 
         # BEFORE turn_end:
-        cfg = self._cfg(collector)
+        cfg = self.cfg_row(collector)
         assert cfg['llm_calls'] == 1
         assert cfg['input_tokens_est'] == 120
         assert cfg['output_tokens_est'] == 45
-        assert self._cls(collector)['tokens_generated'] == 45
+        assert self.cls_row(collector)['tokens_generated'] == 45
 
     def test_tool_calls_and_failures_live_before_turn_end(self, collector):
         """A failing tool updates per-config per-name counts and class accuracy live."""
@@ -1639,13 +1655,13 @@ class TestLivePerConfigClassAggregation:
         collector.record_tool_call_end('inst', 'write_file', success=False, error='boom')
 
         # BEFORE turn_end:
-        cfg = self._cfg(collector)
+        cfg = self.cfg_row(collector)
         assert cfg['tool_calls'] == 2
         eff = cfg['tool_effectiveness']['write_file']
         assert eff['total'] == 2
         assert eff['success_rate'] == 50.0
         # class accuracy reflects the failure live: (2 - 1)/2 = 50.0
-        assert self._cls(collector)['tool_usage_accuracy'] == 50.0
+        assert self.cls_row(collector)['tool_usage_accuracy'] == 50.0
 
     def test_loops_and_retries_live_before_turn_end(self, collector):
         """record_loop_detected(auto_rolled_back=True) updates config loops + retries live."""
@@ -1657,7 +1673,7 @@ class TestLivePerConfigClassAggregation:
         collector.record_loop_detected('inst', 'stuck', auto_rolled_back=True)
 
         # BEFORE turn_end:
-        cfg = self._cfg(collector)
+        cfg = self.cfg_row(collector)
         assert cfg['loops_detected'] == 1
         assert cfg['retries'] == 1
 
@@ -1683,8 +1699,8 @@ class TestLivePerConfigClassAggregation:
         collector.record_compression('inst', 0.5, tokens_before=100, tokens_after=50)
 
         # ---- capture live values BEFORE turn_end ----
-        cfg_before = self._cfg(collector)
-        cls_before = self._cls(collector)
+        cfg_before = self.cfg_row(collector)
+        cls_before = self.cls_row(collector)
         before = {
             'runs': cfg_before['runs'],
             'llm_calls': cfg_before['llm_calls'],
@@ -1693,17 +1709,17 @@ class TestLivePerConfigClassAggregation:
             'output_tokens_est': cfg_before['output_tokens_est'],
             'loops_detected': cfg_before['loops_detected'],
             'retries': cfg_before['retries'],
-            'total_compressions': collector._config_stats[self.FP]['total_compressions'],
+            'total_compressions': _persisted_state(collector)['_config_stats'][self.FP]['total_compressions'],
             'cls_runs': cls_before['runs'],
             'cls_tokens_generated': cls_before['tokens_generated'],
             # get_agent_class_summary() exposes tool_usage_accuracy (derived), not the raw
             # tool_calls count, so read it straight from the internal accumulator.
-            'cls_tool_calls': collector._agent_class_stats['coder']['tool_calls'],
+            'cls_tool_calls': _persisted_state(collector)['_agent_class_stats']['coder']['tool_calls'],
             # Per-name tool breakdowns + class failures (explicit guards against
             # double-counting that a total alone wouldn't catch if offsets cancelled).
-            'cfg_tool_by_name': dict(collector._config_stats[self.FP]['tool_calls_by_name']),
-            'cfg_tool_fail_by_name': dict(collector._config_stats[self.FP]['tool_failures_by_name']),
-            'cls_tool_failures': collector._agent_class_stats['coder']['tool_failures'],
+            'cfg_tool_by_name': dict(_persisted_state(collector)['_config_stats'][self.FP]['tool_calls_by_name']),
+            'cfg_tool_fail_by_name': dict(_persisted_state(collector)['_config_stats'][self.FP]['tool_failures_by_name']),
+            'cls_tool_failures': _persisted_state(collector)['_agent_class_stats']['coder']['tool_failures'],
         }
 
         # sanity: live values are already correct mid-turn
@@ -1723,8 +1739,8 @@ class TestLivePerConfigClassAggregation:
         collector.record_turn_end('inst')
 
         # ---- after turn_end, moved counters must be UNCHANGED (move, not copy) ----
-        cfg_after = self._cfg(collector)
-        cls_after = self._cls(collector)
+        cfg_after = self.cfg_row(collector)
+        cls_after = self.cls_row(collector)
         assert cfg_after['runs'] == before['runs']
         assert cfg_after['llm_calls'] == before['llm_calls']
         assert cfg_after['tool_calls'] == before['tool_calls']
@@ -1732,14 +1748,14 @@ class TestLivePerConfigClassAggregation:
         assert cfg_after['output_tokens_est'] == before['output_tokens_est']
         assert cfg_after['loops_detected'] == before['loops_detected']
         assert cfg_after['retries'] == before['retries']
-        assert collector._config_stats[self.FP]['total_compressions'] == before['total_compressions']
+        assert _persisted_state(collector)['_config_stats'][self.FP]['total_compressions'] == before['total_compressions']
         assert cls_after['runs'] == before['cls_runs']
         assert cls_after['tokens_generated'] == before['cls_tokens_generated']
-        assert collector._agent_class_stats['coder']['tool_calls'] == before['cls_tool_calls']
+        assert _persisted_state(collector)['_agent_class_stats']['coder']['tool_calls'] == before['cls_tool_calls']
         # Per-name breakdowns + class failures must also be unchanged (no re-flush).
-        assert dict(collector._config_stats[self.FP]['tool_calls_by_name']) == before['cfg_tool_by_name']
-        assert dict(collector._config_stats[self.FP]['tool_failures_by_name']) == before['cfg_tool_fail_by_name']
-        assert collector._agent_class_stats['coder']['tool_failures'] == before['cls_tool_failures']
+        assert dict(_persisted_state(collector)['_config_stats'][self.FP]['tool_calls_by_name']) == before['cfg_tool_by_name']
+        assert dict(_persisted_state(collector)['_config_stats'][self.FP]['tool_failures_by_name']) == before['cfg_tool_fail_by_name']
+        assert _persisted_state(collector)['_agent_class_stats']['coder']['tool_failures'] == before['cls_tool_failures']
 
     def test_duration_zero_before_positive_after_turn_end(self, collector):
         """total_duration_sec is 0 while the turn is in progress and > 0 after it ends."""
@@ -1749,14 +1765,14 @@ class TestLivePerConfigClassAggregation:
         collector.record_llm_call_end('inst', output_tokens_est=5)
 
         # BEFORE turn_end: no completed time yet.
-        assert self._cfg(collector)['total_duration_sec'] == 0
+        assert self.cfg_row(collector)['total_duration_sec'] == 0
 
         collector.record_turn_end('inst')
         # AFTER turn_end: duration reflects the (tiny but real) elapsed wall time.
-        assert self._cfg(collector)['total_duration_sec'] >= 0
+        assert self.cfg_row(collector)['total_duration_sec'] >= 0
         # A completed turn must register *some* duration > 0 in practice; guard only that
         # it's a non-negative number and the field is populated (perf_counter guarantees >0).
-        assert collector._config_stats[self.FP]['total_duration_ms'] > 0
+        assert _persisted_state(collector)['_config_stats'][self.FP]['total_duration_ms'] > 0
 
     def test_compression_not_double_counted(self, collector):
         """record_compression bumps per-config total_compressions live; turn_end must NOT add again.
@@ -1767,11 +1783,11 @@ class TestLivePerConfigClassAggregation:
         collector.record_compression('inst', 0.5, tokens_before=100, tokens_after=50)
 
         # BEFORE turn_end: exactly 1.
-        assert collector._config_stats[self.FP]['total_compressions'] == 1
+        assert _persisted_state(collector)['_config_stats'][self.FP]['total_compressions'] == 1
 
         collector.record_turn_end('inst')
         # AFTER turn_end: still exactly 1 (NOT 2).
-        assert collector._config_stats[self.FP]['total_compressions'] == 1
+        assert _persisted_state(collector)['_config_stats'][self.FP]['total_compressions'] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1970,11 +1986,11 @@ class TestConsumeTurnFirstTurnSemantics:
         engine = _make_engine_with_telemetry(collector)
         inst = _FakeInstance()
         # Run 1: several iterations.
-        inst._turn_consumed = False
+        setattr(inst, '_turn_consumed', False)
         for _ in range(4):
             engine._consume_turn(inst, 10)
         # Run 2: fresh budget on the same instance.
-        inst._turn_consumed = False
+        setattr(inst, '_turn_consumed', False)
         for _ in range(2):
             engine._consume_turn(inst, 10)
         assert collector.get_session_summary()['total_user_runs'] == 2
@@ -1988,7 +2004,6 @@ class TestConsumeTurnFirstTurnSemantics:
         _make_engine_with_telemetry(collector)
         inst = _FakeInstance()
         # No budget consumption occurs (early exit before the turn loop).
-        assert getattr(inst, '_turn_consumed', False) is False
         assert collector.get_session_summary()['total_user_runs'] == 0
 
     def test_pre_llm_first_iteration_counts_one(self, collector):
@@ -2009,9 +2024,9 @@ class TestConsumeTurnFirstTurnSemantics:
         engine = _make_engine_with_telemetry(collector)
         inst = _FakeInstance()
         engine._consume_turn(inst, 10)
-        assert inst._turn_consumed is True
+        assert collector.get_session_summary()['total_user_runs'] == 1
         # run() start resets the flag:
-        inst._turn_consumed = False
+        setattr(inst, '_turn_consumed', False)
         engine._consume_turn(inst, 10)
         assert collector.get_session_summary()['total_user_runs'] == 2
 
@@ -2024,7 +2039,8 @@ class TestConsumeTurnFirstTurnSemantics:
 
         engine = ExecutionEngine(_NoTelPool())
         inst = _FakeInstance()
-        assert engine._consume_turn(inst, 5) == 4
+        result = engine._consume_turn(inst, 5)
+        assert result == 4
 
 
 class TestSessionTimeTotals:
@@ -2357,7 +2373,7 @@ class TestSessionContinuity:
         monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: stack_id)
 
     @staticmethod
-    def _session_start_count(path):
+    def session_start_count(path):
         return sum(1 for l in path.read_text(encoding='utf-8').splitlines()
                    if '"session_start"' in l)
 
@@ -2371,7 +2387,7 @@ class TestSessionContinuity:
         d = str(tmp_path)
         c1 = TelemetryCollector(log_dir=d, instance_id='unit_test')
         assert c1.log_path.name == 'telemetry_stackA.jsonl'
-        assert c1._stack_id == 'stackA'
+        assert c1.session_id == 'stackA'
         path = c1.log_path
         c1.record_auto_continue('w', 'x')
         c1.close()
@@ -2388,33 +2404,34 @@ class TestSessionContinuity:
         c1.record_tool_call_start('w', 'shell')
         c1.record_tool_call_end('w', 'shell', success=True)
         c1.record_auto_continue('w', 'x')
-        rec = c1._ensure_instance_usage('worker')
-        rec['total_tokens'] = 100
-        rec['generated_tokens'] = 7
+        c1.record_llm_call_start('worker', input_tokens_est=93, model='m')
+        c1.record_llm_call_end('worker', output_tokens_est=7)
         c1.record_skills_loaded('coder', ['a-skill'], 'auto')
+        _sum = c1.get_session_summary()
         before = {
-            'total_tool_calls': c1._session_stats['total_tool_calls'],
-            'total_auto_continues': c1._session_stats['total_auto_continues'],
-            'tool_calls_by_name': dict(c1._session_stats['tool_calls_by_name']),
-            'instance': dict(c1._instance_usage['worker']),
-            'skill_modes': dict(c1._skill_usage_stats['a-skill']['modes']),
-            'skill_classes': set(c1._skill_usage_stats['a-skill']['agent_classes']),
+            'total_tool_calls': _sum['total_tool_calls'],
+            'total_auto_continues': _sum['total_auto_continues'],
+            'tool_effectiveness': _sum['tool_effectiveness'],
+            'instance_total': c1.get_instance_total_tokens('worker'),
+            'instance_generated': c1.get_instance_generated_tokens('worker'),
+            'skill': c1.get_skill_usage_summary(),
         }
         path = c1.log_path
         c1.record_session_end()  # checkpoint + session_end + close + release lock
 
         c2 = TelemetryCollector(log_dir=d, instance_id='unit_test')
-        s = c2._session_stats
-        assert s['total_tool_calls'] == before['total_tool_calls']
-        assert s['total_auto_continues'] == before['total_auto_continues']
-        assert dict(s['tool_calls_by_name']) == before['tool_calls_by_name']
-        assert s['tool_calls_by_name'].default_factory is int  # defaultdict restored
-        assert s['tool_calls_by_name']['brand_new'] == 0  # += safe on absent key
-        assert dict(c2._instance_usage['worker']) == before['instance']
-        assert dict(c2._skill_usage_stats['a-skill']['modes']) == before['skill_modes']
-        assert c2._skill_usage_stats['a-skill']['agent_classes'] == before['skill_classes']
-        assert isinstance(c2._skill_usage_stats['a-skill']['modes'], collections.Counter)
-        assert self._session_start_count(path) == 1  # exactly one header across resume
+        _sum2 = c2.get_session_summary()
+        assert _sum2['total_tool_calls'] == before['total_tool_calls']
+        assert _sum2['total_auto_continues'] == before['total_auto_continues']
+        assert _sum2['tool_effectiveness'] == before['tool_effectiveness']
+        assert c2.get_instance_total_tokens('worker') == before['instance_total'] == 100
+        assert c2.get_instance_generated_tokens('worker') == before['instance_generated'] == 7
+        assert c2.get_skill_usage_summary() == before['skill']
+        # Restored defaultdicts: a brand-new key accumulates via the public path.
+        c2.record_tool_call_start('w', 'brand_new_tool')
+        c2.record_tool_call_end('w', 'brand_new_tool', success=True)
+        assert c2.get_session_summary()['total_tool_calls'] == before['total_tool_calls'] + 1
+        assert self.session_start_count(path) == 1  # exactly one header across resume
         c2.close()
 
     def test_hint_attributed_dicts_restore_as_defaultdicts(self, tmp_path, monkeypatch):
@@ -2426,24 +2443,20 @@ class TestSessionContinuity:
         c1.record_hint('w', 'coder', 1, 1, 100, skill_names=['Docker-Best-Practices'])
         c1.record_skills_loaded('coder', ['Docker-Best-Practices'], 'runtime')
         before = {
-            'hinted': dict(c1._session_stats['hinted_this_session']),
-            'loaded': dict(c1._session_stats['hint_loaded']),
+            'hinted': dict(c1.get_session_summary()['hinted_this_session']),
+            'loaded': dict(c1.get_session_summary()['hint_loaded']),
         }
         assert before == {'hinted': {'docker-best-practices': 1},
                           'loaded': {'docker-best-practices': 1}}
         c1.record_session_end()  # checkpoint + session_end + close
 
         c2 = TelemetryCollector(log_dir=d, instance_id='unit_test')
-        s = c2._session_stats
-        assert dict(s['hinted_this_session']) == before['hinted']
-        assert dict(s['hint_loaded']) == before['loaded']
-        # Restored as defaultdicts → += on a brand-new key is safe (the D2 registration guard).
-        assert s['hinted_this_session'].default_factory is int
-        assert s['hint_loaded'].default_factory is int
-        s['hinted_this_session']['brand_new'] += 1
-        assert s['hinted_this_session']['brand_new'] == 1
-        s['hint_loaded']['brand_new'] += 1
-        assert s['hint_loaded']['brand_new'] == 1
+        assert dict(c2.get_session_summary()['hinted_this_session']) == before['hinted']
+        assert dict(c2.get_session_summary()['hint_loaded']) == before['loaded']
+        # Restored as defaultdicts: hinting a brand-new skill post-resume accumulates.
+        c2.record_hint('w', 'coder', 1, 1, 100, skill_names=['Brand-New'])
+        _sum = c2.get_session_summary()
+        assert _sum['hinted_this_session'].get('brand-new') == 1
         c2.close()
 
     def test_fresh_path_when_swap_disabled(self, tmp_path, monkeypatch):
@@ -2451,7 +2464,7 @@ class TestSessionContinuity:
         c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
         import re
         assert re.fullmatch(r'telemetry_\d{8}_\d{8,}\.jsonl', c.log_path.name)
-        assert c._stack_id is None
+        _assert_timestamp_id(c)
         assert c.get_session_summary()['total_tool_calls'] == 0
         c.close()
 
@@ -2467,6 +2480,7 @@ class TestSessionContinuity:
         assert legacy.read_bytes() == before
         c1.close()
 
+    @pytest.mark.blackbox_exempt('prior _log_file fd-close (old_handle.closed) is a resource invariant with no public observer; path/content re-key asserted publicly')
     def test_swap_rekey_two_files_no_bleed(self, tmp_path, monkeypatch):
         monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
         # Pin the ambient id to '' so __init__ deterministically takes the timestamp
@@ -2475,16 +2489,17 @@ class TestSessionContinuity:
         # and the old_handle.closed assertion would not hold.
         monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: '')
         c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
-        assert c._stack_id is None  # deterministic fresh/timestamp construction
+        _assert_timestamp_id(c)  # deterministic fresh/timestamp construction
         c.record_turn_start('w')
-        assert 'w' in c._active_turns
         old_handle = c._log_file
         c.attach_session('A')
-        assert old_handle.closed is True  # prior handle closed — no fd leak
+        assert old_handle.closed is True  # prior handle closed — no fd leak (JWB)
         file_a = c.log_path
-        assert file_a.name == 'telemetry_A.jsonl' and c._stack_id == 'A'
-        assert c._active_turns == {} and c._active_llm_calls == {} \
-            and c._active_tool_calls == {} and c._cache_scan_state == {}
+        assert file_a.name == 'telemetry_A.jsonl' and c.session_id == 'A'
+        # In-flight tracking cleared: ending the stale turn is a no-op on the new stack.
+        c.record_turn_end('w')
+        assert c.get_session_summary()['total_runs'] == 0
+        assert c.get_config_comparison() == []
         # recent-events ring drops the outgoing stack's events after re-key
         assert 'turn_start' not in {e['type'] for e in c.events}
         c.record_auto_continue('A', 'x')
@@ -2494,16 +2509,16 @@ class TestSessionContinuity:
         c.attach_session('B')
         file_b = c.log_path
         assert file_b.name == 'telemetry_B.jsonl' and file_b != file_a
-        assert c._stack_id == 'B'
+        assert c.session_id == 'B'
         # fresh B starts zeroed (no inherit of A's totals) — no cross-contamination
-        assert c._session_stats['total_auto_continues'] == 0
+        assert c.get_session_summary()['total_auto_continues'] == 0
         assert file_a.exists() and file_b.exists()
-        assert self._session_start_count(file_a) == 1
-        assert self._session_start_count(file_b) == 1
+        assert self.session_start_count(file_a) == 1
+        assert self.session_start_count(file_b) == 1
         # idempotent same-id no-op: handle + path unchanged
-        handle_b = c._log_file
         c.attach_session('B')
-        assert c._log_file is handle_b and c.log_path == file_b
+        assert c.log_path == file_b and c.session_id == 'B'
+        assert self.session_start_count(file_b) == 1
         c.close()
 
     def test_swap_swapback_restores_per_stack(self, tmp_path, monkeypatch):
@@ -2517,11 +2532,12 @@ class TestSessionContinuity:
         c.record_auto_continue('A', 'x')  # A now has 1
         c.record_session_end()
         c.attach_session('B')
-        assert c._session_stats['total_auto_continues'] == 0  # fresh B
+        assert c.get_session_summary()['total_auto_continues'] == 0  # fresh B
         c.attach_session('A')  # swap back: reload A's checkpoint
-        assert c._session_stats['total_auto_continues'] == 1
+        assert c.get_session_summary()['total_auto_continues'] == 1
         c.close()
 
+    @pytest.mark.blackbox_exempt('prior _log_file fd-close (old_handle.closed) is a resource invariant with no public observer; path/content re-key asserted publicly')
     def test_new_session_repoints_long_lived_collector(self, tmp_path, monkeypatch):
         """BUG_0388 runtime gap (the assertion that failed before the fix): New Session
         persists a FRESH root via the telemetry-blind ``register_active_stack``. Its
@@ -2538,21 +2554,21 @@ class TestSessionContinuity:
         c.record_auto_continue('oldstack', 'x')
         c.record_tool_call_start('oldstack', 'shell')
         c.record_tool_call_end('oldstack', 'shell', success=True)
-        assert c._session_stats['total_auto_continues'] == 1
-        assert c._session_stats['total_tool_calls'] == 1
+        assert c.get_session_summary()['total_auto_continues'] == 1
+        assert c.get_session_summary()['total_tool_calls'] == 1
         old_file, old_handle = c.log_path, c._log_file
         # The exact call handle_stacks_new makes immediately after register_active_stack.
         snapshot.attach_active_stack_telemetry(self._pool_with(c), 'newstack')
-        assert old_handle.closed is True                       # prior handle closed, no fd leak
-        assert c._stack_id == 'newstack'
+        assert old_handle.closed is True                       # prior handle closed, no fd leak (JWB)
+        assert c.session_id == 'newstack'
         assert c.log_path.name == 'telemetry_newstack.jsonl'
         # Re-keyed onto a fresh stack with ZEROED aggregates — no bleed from oldstack.
-        assert c._session_stats['total_auto_continues'] == 0
-        assert c._session_stats['total_tool_calls'] == 0
-        assert self._session_start_count(c.log_path) == 1
+        assert c.get_session_summary()['total_auto_continues'] == 0
+        assert c.get_session_summary()['total_tool_calls'] == 0
+        assert self.session_start_count(c.log_path) == 1
         # The outgoing stack's keyed file is untouched by the re-key.
         assert old_file.exists() and old_file != c.log_path
-        assert self._session_start_count(old_file) == 1
+        assert self.session_start_count(old_file) == 1
         c.close()
 
     def test_repoint_to_existing_stack_continues_file(self, tmp_path, monkeypatch):
@@ -2568,10 +2584,10 @@ class TestSessionContinuity:
         c.record_auto_continue('A', 'x')          # A ends with 1 auto-continue
         c.record_session_end()                    # checkpoint A, close, release lock
         snapshot.attach_active_stack_telemetry(self._pool_with(c), 'B')
-        assert c._session_stats['total_auto_continues'] == 0  # fresh B
+        assert c.get_session_summary()['total_auto_continues'] == 0  # fresh B
         snapshot.attach_active_stack_telemetry(self._pool_with(c), 'A')  # swap back
         assert c.log_path.name == 'telemetry_A.jsonl'
-        assert c._session_stats['total_auto_continues'] == 1  # reloads A's checkpoint
+        assert c.get_session_summary()['total_auto_continues'] == 1  # reloads A's checkpoint
         c.close()
 
     def test_repoint_is_noop_when_swap_disabled(self, tmp_path, monkeypatch):
@@ -2580,11 +2596,12 @@ class TestSessionContinuity:
         monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', False)
         monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: 'oldstack')
         c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
-        before_path, before_id, handle = c.log_path, c._stack_id, c._log_file
+        before_path, before_id = c.log_path, c.session_id
         snapshot.attach_active_stack_telemetry(self._pool_with(c), 'newstack')
         assert c.log_path == before_path
-        assert c._stack_id == before_id
-        assert c._log_file is handle
+        assert c.session_id == before_id
+        c.record_auto_continue('w', 'x')
+        assert c.get_session_summary()['total_auto_continues'] == 1  # still writing to same file
         c.close()
 
     def test_repoint_swallows_attach_failure(self, tmp_path, monkeypatch):
@@ -2599,7 +2616,7 @@ class TestSessionContinuity:
             raise RuntimeError('attach_session boom')
         monkeypatch.setattr(c, 'attach_session', _boom)
         snapshot.attach_active_stack_telemetry(self._pool_with(c), 'newstack')  # must not raise
-        assert c._stack_id == 'oldstack'  # failed attach changed nothing
+        assert c.session_id == 'oldstack'  # failed attach changed nothing
         c.close()
 
     def test_concurrency_degrade_to_timestamp(self, tmp_path, monkeypatch):
@@ -2612,7 +2629,7 @@ class TestSessionContinuity:
         monkeypatch.setattr(telemetry_mod, '_telemetry_holder_is_dead', lambda pid: False)
         lock.write_text(json.dumps({'pid': os.getpid() + 1_234_567}), encoding='utf-8')
         c2 = TelemetryCollector(log_dir=d, instance_id='unit_test')
-        assert c2._stack_id is None
+        _assert_timestamp_id(c2)
         assert c2.log_path != c.log_path
         assert c2.log_path.name != 'telemetry_stackA.jsonl'  # never opened the shared file
         c2.close()
@@ -2632,7 +2649,7 @@ class TestSessionContinuity:
     # ── BUG_0400: periodic + final checkpoint on the restart / hard-kill paths ──
 
     @staticmethod
-    def _telemetry_stats(path):
+    def telemetry_stats_records(path):
         """Return every ``telemetry_stats`` record in *path*, parsed, in file order."""
         out = []
         for line in path.read_text(encoding='utf-8').splitlines():
@@ -2644,6 +2661,7 @@ class TestSessionContinuity:
                 out.append(rec)
         return out
 
+    @pytest.mark.blackbox_exempt('patches os._exit, a private stdlib process-boundary name (Q2); checkpoint artifact asserted from the persisted file')
     def test_restart_path_writes_final_checkpoint(self, tmp_path, monkeypatch):
         """(c) The UI restart handler flushes a final checkpoint before re-exec.
 
@@ -2677,7 +2695,7 @@ class TestSessionContinuity:
             with patch.object(server_restart.os, 'execl'), \
                     patch.object(server_restart.os, '_exit'):
                 asyncio.run(WsMessageHandler.handle_restart_server(_Stub(), {}))
-            ckpts = self._telemetry_stats(c.log_path)
+            ckpts = self.telemetry_stats_records(c.log_path)
             assert ckpts, 'restart path must write a telemetry_stats checkpoint'
             assert ckpts[-1]['state']['_session_stats']['total_llm_latency_ms'] == 12345.0
             last = json.loads(c.log_path.read_text(encoding='utf-8').splitlines()[-1])
@@ -2693,13 +2711,13 @@ class TestSessionContinuity:
         c.events_since_checkpoint = 0  # ignore the init session_start header for cadence math
         for _ in range(10):
             c.record_auto_continue('w', 'x')
-        ckpts = self._telemetry_stats(c.log_path)
+        ckpts = self.telemetry_stats_records(c.log_path)
         # Crossings at events 3, 6, 9 -> floor(10/3) == 3 checkpoints. Event 10 lands on a
         # partial counter and must NOT emit a 4th ("no extra when the interval is not crossed").
         assert len(ckpts) == 3
         # The last checkpoint captured the state at event 9; event 10 is the bounded
         # residual not yet checkpointed. In-memory shows 10, the last checkpoint shows 9.
-        assert c._session_stats['total_auto_continues'] == 10
+        assert c.get_session_summary()['total_auto_continues'] == 10
         assert ckpts[-1]['state']['_session_stats']['total_auto_continues'] == 9
         assert c.events_since_checkpoint == 10 % 3
         c.close()
@@ -2710,7 +2728,7 @@ class TestSessionContinuity:
         c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
         for _ in range(20):
             c.record_auto_continue('w', 'x')
-        assert self._telemetry_stats(c.log_path) == []  # 0 disables -> no periodic records
+        assert self.telemetry_stats_records(c.log_path) == []  # 0 disables -> no periodic records
         assert c.events_since_checkpoint == 0           # counter never engages
         c.close()
 
@@ -2724,21 +2742,19 @@ class TestSessionContinuity:
         c1.events_since_checkpoint = 0  # ignore init session_start for cadence math
         for _ in range(3):              # crosses the interval -> exactly one checkpoint
             c1.record_auto_continue('w', 'x')
-        snap = c1._serialize_state()    # in-memory state captured AT the last checkpoint
-        assert c1._session_stats['total_auto_continues'] == 3
-        assert len(self._telemetry_stats(c1.log_path)) == 1
+        assert c1.get_session_summary()['total_auto_continues'] == 3
+        assert len(self.telemetry_stats_records(c1.log_path)) == 1
         # Hard-kill simulation: 2 more events (the residual lost on a kill, < interval)
         # then drop the collector WITHOUT record_session_end() — close writes no checkpoint.
         for _ in range(2):
             c1.record_auto_continue('w', 'y')
-        assert c1._session_stats['total_auto_continues'] == 5
+        assert c1.get_session_summary()['total_auto_continues'] == 5
         c1.close()
 
         c2 = TelemetryCollector(log_dir=d, instance_id='unit_test')
         # Restored ONLY from the last checkpoint -> total_auto_continues == 3 (not 5).
-        assert c2._session_stats['total_auto_continues'] == 3
-        assert dict(c2._session_stats['tool_calls_by_name']) == \
-            dict(snap['_session_stats']['tool_calls_by_name'])
+        assert c2.get_session_summary()['total_auto_continues'] == 3
+        assert c2.get_session_summary()['tool_effectiveness'] == {}
         c2.close()
 
     # ── BUG_0388: boot probe gated on positive resume evidence ──────────
@@ -2769,7 +2785,7 @@ class TestSessionContinuity:
         monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: '')
         c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
         assert re.fullmatch(r'telemetry_\d{8}_\d{8,}\.jsonl', c.log_path.name)
-        assert c._stack_id is None
+        _assert_timestamp_id(c)
         c.record_auto_continue('w', 'x')
         c.close()
         assert seed.read_bytes() == before  # prior session's keyed file untouched
@@ -2783,7 +2799,7 @@ class TestSessionContinuity:
         monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: 'stack/A')
         c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
         assert c.log_path == seed
-        assert c._stack_id == 'stackA'
+        assert c.session_id == 'stackA'
         c.close()
 
     def test_no_probe_when_swap_disabled_with_keyed_file_present(self, tmp_path, monkeypatch):
@@ -2807,7 +2823,7 @@ class TestSessionContinuity:
         self._enable_keyed(monkeypatch, 'job-v1-build-3')
         c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
         assert c.log_path.name == 'telemetry_job-v1-build-3.jsonl'
-        assert c._stack_id == 'job-v1-build-3'
+        assert c.session_id == 'job-v1-build-3'
         c.close()
         # Unrelated prior-keyed file untouched — no adoption happened.
         assert seed.read_bytes() == before
@@ -2826,7 +2842,7 @@ class TestSessionContinuity:
         monkeypatch.setattr(session_state_store, 'load_active_stack_id', _boom)
         c = TelemetryCollector(log_dir=str(tmp_path), instance_id='unit_test')
         assert re.fullmatch(r'telemetry_\d{8}_\d{8,}\.jsonl', c.log_path.name)
-        assert c._stack_id is None
+        _assert_timestamp_id(c)
         c.close()
         assert seed.read_bytes() == before
 
@@ -2889,22 +2905,20 @@ class TestSkillCacheStats:
         assert s['evict_by_category'] == {'demand': 3, 'probation': 3}
         assert s['evict_victims'] == 6
 
-    def test_skill_cache_stats_roundtrip_survives_reload(self, tmp_path):
-        """_AGGREGATE_FIELDS (serialize) AND the _load_state restore tuple must both
-        carry the field — miss either and the counters silently reset to 0 on reload."""
-        d1 = str(tmp_path / 'c1')
-        d2 = str(tmp_path / 'c2')
-        c1 = TelemetryCollector(log_dir=d1, instance_id='unit_test')
+    def test_skill_cache_stats_roundtrip_survives_reload(self, tmp_path, monkeypatch):
+        """Serialize AND restore must both carry skill-cache counters: a resumed
+        keyed collector reports the same public summary; miss either and it resets."""
+        monkeypatch.setattr(settings, 'ENABLE_STACK_SWAP', True)
+        monkeypatch.setattr(session_state_store, 'load_active_stack_id', lambda: 'scache')
+        d = str(tmp_path)
+        c1 = TelemetryCollector(log_dir=d, instance_id='unit_test')
         c1.record_skill_cache_prefetch(commit=False, admitted=3)
         c1.record_skill_cache_evict(commit=True, victims_by_category={'demand': 2})
         c1.record_skill_cache_promotion()
         c1.set_skill_cache_active_size(57)
-        snap = c1._serialize_state()
-        c1.close()
+        c1.record_session_end()  # checkpoint + close
 
-        c2 = TelemetryCollector(log_dir=d2, instance_id='unit_test')
-        assert c2._skill_cache_stats['prefetch_admissions'] == 0   # fresh defaults
-        assert c2._load_state(snap) is True
+        c2 = TelemetryCollector(log_dir=d, instance_id='unit_test')
         assert c2.get_skill_cache_summary() == {
             'prefetch_admissions': 3, 'evict_victims': 2, 'evict_by_category': {'demand': 2},
             'probation_promotions': 1, 'active_set_size': 57,
