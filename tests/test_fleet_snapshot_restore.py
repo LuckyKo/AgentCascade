@@ -67,7 +67,8 @@ FLEET = {ROOT, WORKER, PARKED, PLAIN}
 _CAPTURED_SCHEMA = {
     'identity': {'instance_name', 'agent_class', 'parent_instance',
                  'nest_depth', 'display_name', 'birth_stamp'},
-    'clocks': {'created_at', 'last_activity', 'system_started_at', 'kv_birth_ts'},
+    'clocks': {'created_at', 'last_activity', 'system_started_at', 'kv_birth_ts',
+               'prompt_cache_key'},
     'state': {'state', 'is_terminated', 'terminated_reason', 'restricted_shell',
               'effort_level_override', 'auto_effort_score'},
     'compression': {'compression_summary', 'force_compress_count',
@@ -106,7 +107,7 @@ _INSTANTIATE_READ_KEYS = {
     'identity.instance_name', 'identity.agent_class', 'identity.parent_instance',
     'identity.nest_depth', 'identity.display_name',
     'clocks.created_at', 'clocks.last_activity', 'clocks.system_started_at',
-    'clocks.kv_birth_ts',
+    'clocks.kv_birth_ts', 'clocks.prompt_cache_key',
     'state.state', 'state.is_terminated', 'state.terminated_reason',
     'state.restricted_shell', 'state.effort_level_override', 'state.auto_effort_score',
     'compression.compression_summary', 'compression.force_compress_count',

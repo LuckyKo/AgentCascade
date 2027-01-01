@@ -1865,6 +1865,24 @@ class LLMCallMixin:
         else:
             merged.pop('log_api_post', None)
 
+        # Per-instance prompt-cache routing key (BUG_0788): inject the instance's stable
+        # key for OAI-compatible backends only (local backends forward **generate_cfg into
+        # their own generate API and would reject it). Explicit non-empty values from the
+        # template / instance override / endpoint layers win; an explicit key nested in
+        # endpoint extra_body also suppresses the top-level injection.
+        if getattr(llm, 'support_prompt_cache_key', False):
+            explicit = merged.get('prompt_cache_key')
+            has_explicit = isinstance(explicit, str) and bool(explicit.strip())
+            extra_body = merged.get('extra_body')
+            if isinstance(extra_body, dict):
+                nested = extra_body.get('prompt_cache_key')
+                if isinstance(nested, str) and nested.strip():
+                    has_explicit = True
+            if not has_explicit:
+                key = getattr(instance, 'prompt_cache_key', '')
+                if isinstance(key, str) and key.strip():
+                    merged['prompt_cache_key'] = key
+
         return merged
 
     @staticmethod

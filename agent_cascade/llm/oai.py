@@ -107,6 +107,8 @@ def flush_client_cache() -> None:
 
 # Standard OpenAI-compatible inference parameters
 ALLOWED_LLM_PARAMS = {
+    # Per-instance prompt-cache routing key (BUG_0788); injected by _build_merged_cfg.
+    'prompt_cache_key',
     'temperature',
     'top_p',
     'top_k',
@@ -413,6 +415,11 @@ class TextChatAtOAI(BaseFnCallModel):
     @property
     def support_log_api_post(self) -> bool:
         # This backend implements the raw-POST dump (see chat()/raw_chat()).
+        return True
+
+    @property
+    def support_prompt_cache_key(self) -> bool:
+        # OpenAI-compatible request field; passed through ALLOWED_LLM_PARAMS to the SDK.
         return True
 
     def __init__(self, cfg: Optional[Dict] = None):

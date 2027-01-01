@@ -1,7 +1,7 @@
 # Agent Cascade — System Architecture
 
 **Architecture:** Unified Single-Instance Model
-**Last Updated:** 2026-12-29
+**Last Updated:** 2027-01-01
 
 > This document is the **high-level map** of Agent Cascade's architecture: what the major components are, how they fit together, and which package/file owns each concern. For exact signatures, line numbers, default constants, and env-backed knobs, check the source directly (primarily `agent_cascade/settings.py`, `agent_cascade/settings_registry.py`, and the modules listed in [§8 Repository Map](#8-repository-map)). For test/CI policy, see `docs/ci_testing.md`.
 
@@ -139,7 +139,7 @@ OLD (Dual Paths)                        NEW (Unified)
 
 The fundamental unit of computation in the system (`agent_cascade/agent_instance.py`). Represents any running or idle agent regardless of role:
 
-- **Identity & lineage:** `instance_name` (unique, e.g. root `"Maine"` or children like `"Coder1"`), `agent_class` (template name), `parent_instance`.
+- **Identity & lineage:** `instance_name` (unique, e.g. root `"Maine"` or children like `"Coder1"`), `agent_class` (template name), `parent_instance`, `trace_id` (delegation-tree trace), `kv_birth_ts` (per-session KV save-key birth timestamp), `prompt_cache_key` (per-instance UUID4 hex routing key minted in `__post_init__`; carried verbatim across snapshot/session restore and never re-minted on reuse, while `force_fresh` / active replacement mint a new key).
 - **State:** `conversation` (full cumulative `List[Message]` — single source of truth), lifecycle `state` (`IDLE`, `RUNNING`, `SLEEPING`, `COMPLETING`, `TERMINATED`), activity timestamps, `max_turns`.
 - **Compression state:** cumulative summary and latest marker index.
 - **Per-instance transient state:** notification queues (`_tool_warnings`, `_cache_notifications`, `_pending_notifications`), discovered MCP tools, memory-hint dedup/cooldown sets, loop-detection counters, effort override.
@@ -257,6 +257,8 @@ ExecutionEngine.run() (Phases 1–5)
                     ▼
 API Server broadcasts state / stream_update ──► WebUI renders live
 ```
+
+**LLM request config merge:** `engine/llm_call.py::_build_merged_cfg` layers template, per-instance override, endpoint config, and live router settings, then injects the instance's `prompt_cache_key` for OAI-compatible backends only (`BaseChatModel.support_prompt_cache_key`, true on `TextChatAtOAI` / Azure / Qwen OAI adapters). An explicit non-empty key from the template, override, endpoint, or endpoint `extra_body` takes precedence; local non-OAI backends never receive the field. `llm/oai.py::ALLOWED_LLM_PARAMS` lets it through both `_chat_stream` and `_chat_no_stream` to the SDK `chat.completions.create` call.
 
 ### 4.2 Inter-Agent Communication
 

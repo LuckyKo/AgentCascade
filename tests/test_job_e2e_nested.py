@@ -730,6 +730,7 @@ PARENT_ANSWER3 = 'PARENT ANSWER: leaf said the echo said hi'
 # "recomputed on restore" class as the wall-clocks, not immutable persisted state.
 _ANC_KV_FIELDS = (
     ('kv_birth_ts', 'kv_birth_ts'),
+    ('prompt_cache_key', 'prompt_cache_key'),
     ('nest_depth', '_nest_depth'),
     ('agent_class', 'agent_class'),
     ('parent_instance', 'parent_instance'),

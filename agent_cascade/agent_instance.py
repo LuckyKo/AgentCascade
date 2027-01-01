@@ -12,6 +12,7 @@ import json  # Serializes non-string values in cache previews
 from agent_cascade.log import _AppLoggerProxy
 import threading
 import time
+import uuid
 from collections import deque  # Rolling buffer for cache pool
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -371,6 +372,13 @@ class AgentInstance:
     # load(key) finds the earlier save(key). Empty until __post_init__ mints it (mint only
     # for a fresh instance); the carry paths assign it after construction.
     kv_birth_ts: str = ''
+    # Per-instance prompt-cache routing key (UUID4 hex, minted once in __post_init__). Pushed
+    # on OAI-compatible LLM requests as ``prompt_cache_key`` so a backend can keep this
+    # instance's prompt cache warm/sticky. Stable for the instance's life: carried VERBATIM
+    # across snapshot/session restore (snapshot clocks + session-file envelope), never
+    # re-minted on reuse; a genuinely new / force_fresh / replacing instance gets a new key.
+    # Empty until __post_init__ mints it; restore paths overwrite with the carried value.
+    prompt_cache_key: str = ''
     _child_instances: List[str] = field(
         default_factory=list
     )  # Direct children spawned by this agent (for per-instance tree tracking / recursive dismissal visibility)
@@ -720,6 +728,11 @@ class AgentInstance:
         # assign kv_birth_ts AFTER construction, so an empty value here means a fresh birth.
         if not self.kv_birth_ts:
             self.kv_birth_ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        # Mint the prompt-cache key once for a genuinely NEW instance. Restore paths that
+        # carry a prior key assign it AFTER construction (overwriting this mint), so an
+        # empty value here means a fresh identity.
+        if not self.prompt_cache_key:
+            self.prompt_cache_key = uuid.uuid4().hex
 
     # ── Centralized Message Mutation API (Phase 3) ───────────────────────
     # These methods encapsulate ALL conversation-LIST mutations, keeping cached

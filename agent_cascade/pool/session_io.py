@@ -920,6 +920,15 @@ class SessionIOMixin:
                 new_inst.kv_birth_ts = _carried
         except Exception as e:  # KV-identity plumbing must never abort a load
             logger.debug(f'[KV_LABEL] carry kv_birth_ts from snapshot failed for {instance_name}: {e}')
+        # Carry the per-instance prompt-cache key from the same envelope (BUG_0788) so a
+        # restored session keeps its backend cache identity; absent -> fresh __post_init__ mint.
+        try:
+            from agent_cascade.snapshot import find_prompt_cache_key_for_log
+            _carried_pck = find_prompt_cache_key_for_log(self, (metadata or {}).get('current_log_path'))
+            if _carried_pck:
+                new_inst.prompt_cache_key = _carried_pck
+        except Exception as e:  # identity plumbing must never abort a load
+            logger.debug(f'[PCK] carry prompt_cache_key from snapshot failed for {instance_name}: {e}')
         # A session-restored instance must carry _pool_ref,
         # or release_slot_permit's router recovery (_get_router_from_holder) returns None and
         # the single _last_released_endpoint write is skipped — leaving the global marker stale

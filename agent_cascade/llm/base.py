@@ -138,6 +138,17 @@ class BaseChatModel(ABC):
         """
         return False
 
+    @property
+    def support_prompt_cache_key(self) -> bool:
+        """Whether this backend accepts the ``prompt_cache_key`` request field.
+
+        Only OAI-compatible SDK backends receive the per-instance key; local backends
+        forward ``**generate_cfg`` into their own generate APIs and would reject the
+        unknown kwarg. Implemented by :class:`agent_cascade.llm.oai.TextChatAtOAI`
+        (inherited by Azure and the Qwen VL/Omni OAI adapters).
+        """
+        return False
+
     def __init__(self, cfg: Optional[Dict] = None):
         cfg = cfg or {}
         self.cfg = cfg

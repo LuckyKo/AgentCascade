@@ -857,6 +857,9 @@ def _capture_instance(
         # TS) — verbatim, NOT projected. Restored verbatim in _instantiate_instance so a
         # rehydrated instance keeps the SAME KV save key and the arm guard arms, not refuses.
         'kv_birth_ts': _safe_get(instance, 'kv_birth_ts'),
+        # Per-instance prompt-cache routing key — verbatim, NOT projected. Restored in
+        # _instantiate_instance so a rehydrated instance keeps the same backend cache key.
+        'prompt_cache_key': _safe_get(instance, 'prompt_cache_key'),
     }
     # BUG_0483 (§10): the pre-park stamp (_park_state_before, written by the park
     # primitives AND the run-loop swap gate) is now swap-gated because it feeds live
@@ -1439,6 +1442,44 @@ def _envelope_log_snapshots(raw, target: str, *, session_id: Optional[str] = Non
             yield snap
 
 
+def _find_clock_carrier_for_log(pool, log_path, clock_key: str) -> Optional[str]:
+    """Return ``clocks[clock_key]`` from the MOST RECENT embedded ``stack_state`` whose
+    instance log reference matches ``log_path``; ``None`` if no envelope carries it.
+
+    Raw dict reads only (no integrity validation): a corrupt or unrelated state block is
+    skipped, never fatal. The match key is the log FILENAME basename plus the stable
+    ``session_id`` (when a manifest references the log) — both immutable join keys,
+    robust to relative-vs-absolute path spelling. Read-only.
+    """
+    if not log_path:
+        return None
+    target = os.path.normcase(os.path.basename(str(log_path)))
+    if not target:
+        return None
+    session_id = _session_id_for_log_path(log_path)
+    best_value: Optional[str] = None
+    best_created = -1.0
+    try:
+        for _path, sf in _iter_root_session_files(pool):
+            raw = sf.stack_state
+            if not isinstance(raw, dict) or not raw:
+                continue
+            for snap in _envelope_log_snapshots(raw, target, session_id=session_id):
+                value = (snap.get('clocks') or {}).get(clock_key)
+                if not value:
+                    continue
+                try:
+                    m = float(raw.get('created_at') or 0.0)
+                except (TypeError, ValueError):
+                    m = 0.0
+                if m >= best_created:
+                    best_created, best_value = m, value
+    except Exception as exc:  # identity plumbing must never abort a load
+        logger.debug('[IDENTITY] %s scan failed: %s', clock_key, exc)
+        return None
+    return best_value
+
+
 def find_birth_ts_for_log(pool, log_path) -> Optional[str]:
     """Return the ``kv_birth_ts`` recorded by the MOST RECENT embedded ``stack_state`` whose
     instance log reference matches ``log_path``; ``None`` if no stack state references it
@@ -1450,39 +1491,16 @@ def find_birth_ts_for_log(pool, log_path) -> Optional[str]:
     means a ``load_session_from_log`` keeps the prior session's save key instead of
     re-minting, which would orphan the prior ``<name>_<oldTS>`` KV file and force a cold
     start.
-
-    Raw dict reads only (no integrity validation): we need a string, so a corrupt or
-    unrelated state block is skipped, never fatal. The match key is the log FILENAME
-    basename plus the stable ``session_id`` (when a manifest references the log) — both
-    immutable join keys, robust to relative-vs-absolute path spelling. Read-only.
     """
-    if not log_path:
-        return None
-    target = os.path.normcase(os.path.basename(str(log_path)))
-    if not target:
-        return None
-    session_id = _session_id_for_log_path(log_path)
-    best_ts: Optional[str] = None
-    best_created = -1.0
-    try:
-        for _path, sf in _iter_root_session_files(pool):
-            raw = sf.stack_state
-            if not isinstance(raw, dict) or not raw:
-                continue
-            for snap in _envelope_log_snapshots(raw, target, session_id=session_id):
-                ts = (snap.get('clocks') or {}).get('kv_birth_ts')
-                if not ts:
-                    continue
-                try:
-                    m = float(raw.get('created_at') or 0.0)
-                except (TypeError, ValueError):
-                    m = 0.0
-                if m >= best_created:
-                    best_created, best_ts = m, ts
-    except Exception as exc:  # KV-identity plumbing must never abort a load
-        logger.debug('[KV_LABEL] birth-ts scan failed: %s', exc)
-        return None
-    return best_ts
+    return _find_clock_carrier_for_log(pool, log_path, 'kv_birth_ts')
+
+
+def find_prompt_cache_key_for_log(pool, log_path) -> Optional[str]:
+    """Return the per-instance ``prompt_cache_key`` carried by the most recent matching
+    embedded ``stack_state``; ``None`` when no envelope references the log (the caller
+    keeps the fresh key minted by ``__post_init__``). Same bare-log-import carrier contract
+    as :func:`find_birth_ts_for_log`."""
+    return _find_clock_carrier_for_log(pool, log_path, 'prompt_cache_key')
 
 
 @compress_phase('swap_enter')
@@ -1644,6 +1662,11 @@ def _instantiate_instance(
     _carried_birth = snap.clocks.get('kv_birth_ts')
     if _carried_birth:
         inst.kv_birth_ts = _carried_birth
+    # Per-instance prompt-cache key (BUG_0788) carried VERBATIM the same way; legacy
+    # snapshots without it keep the fresh mint from __post_init__.
+    _carried_pck = snap.clocks.get('prompt_cache_key')
+    if _carried_pck:
+        inst.prompt_cache_key = _carried_pck
     inst.state = AgentState[snap.state['state']]            # provisional; refined in 5b
     # Freeze-the-stack carriers: mirror the DURABLE captured resume point onto the live
     # instance so the normalization passes (which run AFTER the envelope is gone, e.g.
