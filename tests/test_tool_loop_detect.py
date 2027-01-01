@@ -573,6 +573,7 @@ class TestRobustness:
             msgs += _poll_pair(justification=f"Check {i}")
         assert detect_tool_loop(msgs) is not None
 
+    @pytest.mark.blackbox_exempt('JWB: _extract_pairs is the unit under test (FIFO pairing); detect_tool_loop alone cannot discriminate pair count')
     def test_parallel_tool_calls_pair_fifo(self):
         # Parallel tool calls appear as consecutive ASSISTANT FC messages followed
         # by their FUNCTION outputs in execution order. FIFO pairing must keep
@@ -646,6 +647,7 @@ class TestOutputNormalization:
         assert detect_tool_loop(msgs) is None, \
             'genuine output difference must break the run (no over-normalization)'
 
+    @pytest.mark.blackbox_exempt('JWB: _fail_class/_normalize_output are units under test; no public accessor isolates failure-class extraction')
     def test_fail_class_survives_normalization(self):
         # Failure-class extraction on wrapped outputs: exit code, no-output and FAILED
         # banner each survive normalization.
@@ -682,6 +684,7 @@ class TestOutputNormalization:
         assert 'FAILED tests/test_x.py::test_y' in norm2, \
             'FAILED banner must survive normalization alongside the exit-code line'
 
+    @pytest.mark.blackbox_exempt('JWB: _normalize_output is the unit under test; no public accessor isolates stripping')
     def test_approver_reason_line_stripped_by_normalization(self):
         # BUG_0039: the approver-supplied "Auto-Approval Reason (...)" line is regenerated on
         # every approval (like Security Justification), so it must be stripped by the same
@@ -700,6 +703,7 @@ class TestOutputNormalization:
         # Genuine content must survive.
         assert 'real output line' in norm
 
+    @pytest.mark.blackbox_exempt('JWB: _normalize_output is the unit under test; no public accessor isolates stripping')
     def test_approver_reason_like_line_without_exact_label_survives(self):
         # Negative case: a line merely resembling the label (different prefix) is genuine
         # output and must NOT be stripped by the exact-label alternation.
@@ -710,6 +714,7 @@ class TestOutputNormalization:
         assert 'Auto-Approval Reason: some other wording' in norm, \
             'non-exact label must survive normalization (no over-normalization)'
 
+    @pytest.mark.blackbox_exempt('JWB: _fail_class is the unit under test for TIMEOUT classification of tool message wordings')
     def test_fail_class_timeout_wall_clock_and_silence(self):
         # BUG_0027 contract: code_interpreter's honest kind-aware timeout messages must
         # both classify as TIMEOUT for loop detection. These strings are produced by
@@ -738,6 +743,7 @@ class TestOutputNormalization:
             'few seconds, or raise M6_CODE_INTERPRETER_IOPUB_IDLE_TIMEOUT.'
         ) == 'TIMEOUT'
 
+    @pytest.mark.blackbox_exempt('JWB: _normalize_output is the unit under test; no public accessor isolates normalization equality')
     def test_spillover_lines_normalize_identical(self):
         # Spillover/truncation lines with different paths/char counts → identical after
         # normalization (the path varies per run).
@@ -753,6 +759,7 @@ class TestOutputNormalization:
             '(9876 chars total). Full output saved to: logs/spillover/other_agent_tool_cmd_20260825_010101_999999.txt]')
         assert _normalize_output(t1) == _normalize_output(t2)
 
+    @pytest.mark.blackbox_exempt('JWB: _normalize_output is the unit under test; no public accessor isolates stripping')
     def test_elapsed_and_timestamp_stripped_everywhere(self):
         # Elapsed markers and ISO timestamps stripped from anywhere; genuine text survives.
         from agent_cascade.tool_loop_detect import _normalize_output
@@ -763,6 +770,7 @@ class TestOutputNormalization:
         assert 'build took' in _normalize_output(a)
         assert 'and failed at' in _normalize_output(a)
 
+    @pytest.mark.blackbox_exempt('JWB: _normalize_output is the unit under test; no public accessor isolates difference survival')
     def test_genuine_content_differences_survive(self):
         # Conservatism: only KNOWN wrapper formats are removed — different error text,
         # stdout and exit codes all survive normalization.
@@ -856,6 +864,7 @@ class TestPreLlmChecksIntegration:
         # Synthetic sample-1-style conversation (7 terminal-error poll pairs).
         return failing_poll_pairs(7, user='launch the run')
 
+    @pytest.mark.blackbox_exempt('JWB: _fuzzy_warn_armed/_fuzzy_escalation_armed have no public accessor on AgentInstance; warning/rollback mocks already cover observables')
     def test_warning_injected_on_fuzzy_hit_toggle_off(self):
         # Toggle OFF (default) → ONE advisory USER message, no rollback, no turn consumed.
         pool = self._make_fake_pool(tool_loop_fuzzy_rollback_enabled=False)
@@ -929,6 +938,7 @@ class TestPreLlmChecksIntegration:
         assert content == FUZZY_LOOP_FEEDBACK_MESSAGES[1], \
             'injected warning must be the exact pool entry selected by random.choice'
 
+    @pytest.mark.blackbox_exempt('JWB: throttle state _fuzzy_warn_armed/_fuzzy_warn_last_turn has no public accessor; _append_and_log call count is the boundary observer')
     def test_throttle_second_trigger_same_run_suppressed(self):
         # Second trigger in the same run (1 turn later) → suppressed, no second message.
         pool = self._make_fake_pool(tool_loop_fuzzy_rollback_enabled=False)
@@ -955,6 +965,7 @@ class TestPreLlmChecksIntegration:
         assert sup_kwargs['warned'] is False
         assert sup_kwargs['loop_type'] == 'fuzzy_warning'
 
+    @pytest.mark.blackbox_exempt('JWB: _fuzzy_warn_armed re-arm has no public accessor; next-call warning emission is the observer, state assert pins the reset')
     def test_rearm_after_pattern_breaks(self):
         # Pattern stops matching → re-arm; a later fresh run warns again.
         pool = self._make_fake_pool(tool_loop_fuzzy_rollback_enabled=False)
@@ -981,6 +992,7 @@ class TestPreLlmChecksIntegration:
         assert result is False
         assert engine._append_and_log.call_count == 2, 're-armed run must warn again'
 
+    @pytest.mark.blackbox_exempt('JWB: _fuzzy_escalation_armed/_loop_rollback_count have no public accessor; rollback mock + turns are the observers')
     def test_escalation_rollback_when_toggle_on(self):
         # Toggle ON: warn@T, suppress@T+1, FULL rollback@T+2 (fuzzy pop_count).
         pool = self._make_fake_pool(tool_loop_fuzzy_rollback_enabled=True)
@@ -1025,6 +1037,7 @@ class TestPreLlmChecksIntegration:
         assert inst._fuzzy_warn_armed is True
         assert inst._fuzzy_escalation_armed is False
 
+    @pytest.mark.blackbox_exempt('JWB: _fuzzy_escalation_armed cancellation has no public accessor; next-call rollback absence is the observer')
     def test_escalation_countdown_cancelled_when_pattern_breaks(self):
         # Toggle ON but pattern stops matching at T+1 → countdown cancelled, no rollback.
         pool = self._make_fake_pool(tool_loop_fuzzy_rollback_enabled=True)
@@ -1051,6 +1064,7 @@ class TestPreLlmChecksIntegration:
         engine._inline_rollback_and_hint.assert_not_called(), \
             'cancelled countdown must not roll back later'
 
+    @pytest.mark.blackbox_exempt('JWB: _fuzzy_warn_armed/_fuzzy_warn_last_turn have no public accessor; warning re-issue counts are the observers')
     def test_warn_break_resume_within_cooldown_toggle_off(self):
         # REGRESSION (pre-commit review T2-1, toggle OFF): warn@T → break@T+1 → resume@T+2
         # must WARN again — never silently suppressed by the stale last-warning timestamp
@@ -1081,6 +1095,7 @@ class TestPreLlmChecksIntegration:
         engine._inline_rollback_and_hint.assert_not_called(), \
             'toggle OFF: no rollback path may fire'
 
+    @pytest.mark.blackbox_exempt('JWB: _fuzzy_warn_armed/_fuzzy_escalation_armed have no public accessor; warning/rollback mock counts are the observers')
     def test_warn_break_resume_within_cooldown_toggle_on(self):
         # REGRESSION (pre-commit review T2-1, toggle ON): warn@T → break@T+1 → resume@T+2
         # must produce EITHER a fresh warning OR an escalation rollback — never silent
@@ -1124,6 +1139,7 @@ class TestPreLlmChecksIntegration:
             'resumed loop must escalate to rollback within the documented window'
         assert inst._loop_rollback_count == 1
 
+    @pytest.mark.blackbox_exempt('JWB: hand-seeded fuzzy state (_fuzzy_*, _suppress_loop_detection_next_turn, _loop_rollback_count) has no public accessor or seeding path; reset asserts are the sole discriminator')
     def test_post_compression_cooldown_resets_fuzzy_state(self):
         # Post-compression cooldown resets ALL fuzzy state fields (incl. pending escalation).
         pool = self._make_fake_pool(tool_loop_fuzzy_rollback_enabled=True)
@@ -1200,6 +1216,7 @@ class TestPreLlmChecksIntegration:
         assert kwargs['auto_rolled_back'] is False
         assert kwargs['warned'] is True
 
+    @pytest.mark.blackbox_exempt('JWB: patches llm_call._detect_exact_loop/_detect_tool_loop seams (SUT-internal dispatch order); public result cannot prove fuzzy tier did not run')
     def test_exact_tier_takes_priority(self):
         # Both tiers enabled and BOTH detectors armed: an exact (Tier 1) hit rolls back and
         # the fuzzy (Tier 2) tier never runs. The mock for ``_detect_tool_loop`` is
@@ -1246,6 +1263,7 @@ class TestPreLlmChecksIntegration:
         assert inst._fuzzy_warn_armed is True
         assert inst._fuzzy_escalation_armed is False
 
+    @pytest.mark.blackbox_exempt('JWB: _fuzzy_escalation_armed has no public accessor; call_args_list on telemetry boundary mock is the observer')
     def test_auto_rollback_off_blocks_fuzzy_escalation(self):
         # tool_loop_fuzzy_rollback_enabled=True but auto_rollback_on_loop=False:
         # Tier 2 must stay warning-only (no escalation countdown, no rollback).
@@ -1277,6 +1295,7 @@ class TestPreLlmChecksIntegration:
                    for call in tel.record_loop_detected.call_args_list), \
             'auto_rollback_on_loop=False: no fuzzy_rollback telemetry'
 
+    @pytest.mark.blackbox_exempt('JWB: hand-seeded _fuzzy_escalation_armed/_fuzzy_warn_last_turn have no public accessor or seeding path')
     def test_auto_rollback_off_blocks_prearmed_escalation(self):
         # Defensive gate: a stale/restored armed countdown must not bypass the
         # global auto_rollback_on_loop off-switch.
@@ -1297,6 +1316,7 @@ class TestPreLlmChecksIntegration:
         pool.terminate_instance.assert_not_called()
         assert inst._loop_rollback_count == 0
 
+    @pytest.mark.blackbox_exempt('JWB: _loop_rollback_count/_terminated_reason have no public accessor; terminate_instance mock is the observer')
     def test_max_auto_rollbacks_enforced_for_fuzzy_escalation(self):
         # max_auto_rollbacks=0: first fuzzy ESCALATION rollback (1 > 0) → then terminate.
         pool = self._make_fake_pool(max_auto_rollbacks=0, tool_loop_fuzzy_rollback_enabled=True)
@@ -1326,6 +1346,7 @@ class TestPreLlmChecksIntegration:
         assert 'max_auto_rollbacks=0' in inst._terminated_reason
 
 
+@pytest.mark.blackbox_exempt('JWB: hand-seeded fuzzy state has no public accessor; reset asserts are the sole discriminator')
 def test_reset_conversation_clears_fuzzy_loop_state():
     """Session boundary (reset_conversation) must clear the Tier-2 fuzzy state."""
     from agent_cascade.agent_instance import AgentInstance
@@ -1346,6 +1367,7 @@ def test_reset_conversation_clears_fuzzy_loop_state():
     assert inst._fuzzy_warn_last_turn == expected_never
 
 
+@pytest.mark.blackbox_exempt('JWB: hand-seeded fuzzy state has no public accessor; reset asserts are the sole discriminator')
 def test_run_preflight_resets_fuzzy_state_per_run():
     """Every run restarts _current_turn at 1, so _run_preflight must reset the
     fuzzy state machine (stale last-turn stamps would suppress warnings)."""
