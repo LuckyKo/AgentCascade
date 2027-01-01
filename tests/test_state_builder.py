@@ -627,7 +627,7 @@ def test_pool_settings_snapshot_includes_effort_caps():
     assert snap['effort_nested_caps'] == dict(settings.EFFORT_NESTED_CAPS)
     # Pin the concrete defaults so a silent cap change is caught.
     assert snap['effort_turn_caps'] == {'low': 30, 'medium': 50, 'high': 100, 'ultra': None}
-    assert snap['effort_nested_caps'] == {'low': 1, 'medium': 3, 'high': 7, 'ultra': None}
+    assert snap['effort_nested_caps'] == {'low': 0, 'medium': 3, 'high': 7, 'ultra': None}
     # Survives the JSON round-trip the broadcast endpoint performs.
     for key in ('effort_turn_caps', 'effort_nested_caps'):
         assert json.loads(json.dumps(snap[key])) == snap[key], f'{key} not JSON-safe'

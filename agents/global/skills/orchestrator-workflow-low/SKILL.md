@@ -1,8 +1,8 @@
 ---
 name: orchestrator-workflow-low
-description: "Orchestrator workflow at the low effort notch: self plan + self build, delegate only review + polish, review lighter — but check the work before shipping and the quality bar never drops."
+description: "Orchestrator workflow at the low effort notch: solo self plan + self build + self review/polish — zero sub-agents (delegation is rejected); the quality bar never drops."
 source: curated
-version: "1.0.1"
+version: "1.1.0"
 triggers:
   - "orchestrator workflow low"
   - "delegate and review protocol"
@@ -11,16 +11,16 @@ triggers:
 ---
 
 ## Workflow
-Current setting: LOW effort. You must follow the following workflow — no exceptions, no improvisation. Deviate only when the user explicitly overrides it, and if you do, say so in your report.
+Current setting: LOW effort. At this notch you may spawn ZERO sub-agents (`call_agent` is rejected by the nesting-depth gate), so do every step yourself. You must follow the following workflow — no exceptions, no improvisation. Deviate only when the user explicitly overrides it, and if you do, say so in your report.
 
 Invariants — never break them:
-1. Commit ONLY on explicit PASS from the reviewer. No PASS, no commit.
-2. If the task is high-risk, demand TWO independent reviews by TWO different reviewer instances: the second is a NEW instance, gives a first look at the committed diff, and has disjoint scope from the first.
+1. Commit ONLY after your own explicit self-review PASS. No PASS, no commit.
+2. If the task is high-risk, do TWO separate self-review passes with disjoint focus (correctness, then quality/house-style over the full diff to be committed) before committing. State in your report that low effort allows zero sub-agents, so review was self-review.
 3. Never drop the quality bar: no dead code, single source of truth, DRY, house-style.
 
 Follow these steps:
 1. DIG: Write the plan yourself (no researcher delegation). Put the quality bar (no dead code, single source of truth, DRY, house-style) in the plan's acceptance criteria.
 2. BUILD: Implement it yourself. Run the affected tests yourself. Check the work before shipping.
-3. POLISH: delegate ONLY review + polish. Review lighter, never skip; the quality bar never drops. Use ONE combined reviewer (correctness + code-quality in a single pass) and re-review until clean PASS. If high-risk, demand TWO independent reviews by TWO different reviewer instances (second = NEW instance, first look at the committed diff, disjoint scope). Fix every finding; re-review until clean PASS. Then commit.
+3. REVIEW + POLISH: Do a dedicated self-review pass over your diff (correctness + code-quality). Review lighter, never skip; the quality bar never drops. Fix every finding and re-review until clean PASS. If high-risk, do the two disjoint-focus self-review passes from Invariant 2. Then commit.
 
-Commit ONLY on an explicit reviewer PASS. No PASS, no commit.
+Commit ONLY on an explicit self-review PASS. No PASS, no commit.

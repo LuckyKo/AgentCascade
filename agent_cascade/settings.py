@@ -70,9 +70,10 @@ EFFORT_TURN_CAPS: Dict[str, Optional[int]] = {
 }
 
 # Per-notch nested sub-agent depth ceiling (depth of the child; 1 = direct child of the
-# root). None (ultra) = defer to pool.settings.max_nesting_depth (the server hard ceiling).
+# root). 0 (low) = zero sub-agents (delegation rejected); None (ultra) = defer to
+# pool.settings.max_nesting_depth (the server hard ceiling).
 EFFORT_NESTED_CAPS: Dict[str, Optional[int]] = {
-    'low': 1, 'medium': 3, 'high': 7, 'ultra': None,
+    'low': 0, 'medium': 3, 'high': 7, 'ultra': None,
 }
 
 

@@ -222,8 +222,8 @@ def test_auto_skill_suppression_gate():
 # ── Nested-depth gate ─────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize('level,server_cap,child_depth,exceeded', [
-    ('low', 10, 1, False),   # notch 1 -> child depth 1 allowed
-    ('low', 10, 2, True),    # notch 1 -> child depth 2 rejected
+    ('low', 10, 1, True),    # notch 0 -> zero sub-agents (child depth 1 rejected)
+    ('low', 10, 2, True),    # notch 0 -> child depth 2 rejected
     ('ultra', 10, 10, False),  # notch None -> defer to server cap
     ('ultra', 10, 11, True),
     ('high', 2, 3, True),    # min(server=2, notch=3)=2 -> depth 3 rejected

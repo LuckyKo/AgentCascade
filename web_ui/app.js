@@ -519,9 +519,9 @@ function syncPoolSettings(ps) {
 
 // ── Effort sidebar: visible per-notch description ────────────────────────────────
 // Built-in fallbacks used only when the server snapshot predates these keys. The
-// nested caps match the real EFFORT_NESTED_CAPS in settings.py (low1/med3/high7).
+// nested caps match the real EFFORT_NESTED_CAPS in settings.py (low0/med3/high7).
 const EFFORT_DEFAULT_TURN_CAPS = { low: 30, medium: 50, high: 100, ultra: null };
-const EFFORT_DEFAULT_NESTED_CAPS = { low: 1, medium: 3, high: 7, ultra: null };
+const EFFORT_DEFAULT_NESTED_CAPS = { low: 0, medium: 3, high: 7, ultra: null };
 const EFFORT_LABELS = { low: 'Low', medium: 'Med', high: 'High', ultra: 'Ultra' };
 
 /** Reflect the auto-effort mode in the Effort select. Auto ON shows the synthetic

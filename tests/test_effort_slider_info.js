@@ -112,8 +112,12 @@ test('renderEffortInfo falls back to built-in defaults when the keys are absent'
   dom.$('#effort-slider').value = 'high';
   vm.runInContext('renderEffortInfo(snapshot)', ctx);
 
-  // Fallback nested caps are the real settings.py values (low1/med3/high7); single selected notch.
+  // Fallback nested caps are the real settings.py values (low0/med3/high7); single selected notch.
   assert.equal(dom.elements['#effort-slider-info'].textContent, 'High: 100 turns · 7 sub · budgeting on');
+  // Low's fallback must render zero sub-agents (low cap 0), not treat 0 as absent.
+  dom.$('#effort-slider').value = 'low';
+  vm.runInContext('renderEffortInfo(snapshot)', ctx);
+  assert.equal(dom.elements['#effort-slider-info'].textContent, 'Low: 30 turns · 0 sub · budgeting on');
 });
 
 test('renderEffortInfo is a no-op when the info element is absent (no crash)', () => {

@@ -344,7 +344,7 @@ Two complementary systems catch stuck agents early:
 ### 5.3 Parallel Execution & Effort Control
 
 - Sub-agents run concurrently via `ThreadPoolExecutor`, gated by `EndpointScheduler` per-endpoint slots.
-- **Effort notch (`low` / `medium` / `high` / `ultra`):** Caps turns, nested sub-agent depth, and the budgeting gate via a single resolver (`effective_effort_level`).
+- **Effort notch (`low` / `medium` / `high` / `ultra`):** Caps turns, nested sub-agent depth, and the budgeting gate via a single resolver (`effective_effort_level`). Nested depth caps are `low=0` (zero sub-agents — delegation rejected), `medium=3`, `high=7`, `ultra=None` (defers to `max_nesting_depth`).
 - **Per-dispatch effort select (`call_agent(effort_level=...)`):** The schema exposes only the effort notch (raw `max_turns`/`token_budget` are hidden). A child may select the same or lower notch than the caller's effective effort; higher or invalid values clamp down to the caller's notch. Omitted inherits the caller's effective effort. Legacy in-flight numeric args still resolve through the old caller-clamped path for back-compat.
 - **Auto-effort (opt-in, `effort_estimator.py`):** Classifies fresh `call_agent` tasks (classifier-first with deterministic heuristic fallback) to set a per-instance override clamped by the manual dial and the caller's effective notch as ceilings. An explicit `call_agent` `effort_level` wins over the estimator for that dispatch. Classifier failure falls back to a configurable safe notch (never silently down-shifting to trivial).
 

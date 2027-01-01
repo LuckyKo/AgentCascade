@@ -1613,7 +1613,7 @@ def test_cmd_afk_bogus_arg_replies_usage():
 def _effort_caps():
     """Caps mirroring settings.EFFORT_* defaults, for the non-sentinel /effort tests."""
     return ({'low': 30, 'medium': 50, 'high': 100, 'ultra': None},
-            {'low': 1, 'medium': 3, 'high': 7, 'ultra': None})
+            {'low': 0, 'medium': 3, 'high': 7, 'ultra': None})
 
 
 def test_cmd_effort_valid_notch_replies_caps():
