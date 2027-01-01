@@ -1545,3 +1545,71 @@ class TestLabelHookByteIdentity:
         assert t._timeout_header_line(300, 12.345) == self.CLI_TIMEOUT_TAIL
         # Whole-string dead-message override (no substring rewrite, BUG_0305 E5).
         assert t._dead_run_message('agentX', 99999) == self.CLI_DEAD
+
+
+class TestAsyncShellFeedbackTrim:
+    """Async command echoes trim at 80 chars; termination notes are present."""
+
+    def _launched(self, shell_cmd_tool, command):
+        import json
+        tracker = AsyncShellTracker(pool=None)
+        tracker.launch = MagicMock(return_value=(1, 12345, None, False, None))
+        mock_pool = MagicMock()
+        mock_pool._async_shell_tracker = tracker
+        mock_pool.llm_cfg = {}
+        mock_pool.operation_manager.request_user_approval.return_value = (True, '')
+        shell_cmd_tool.agent_pool = mock_pool
+        shell_cmd_tool.agent_name = 'test_agent'
+        return shell_cmd_tool.call(json.dumps(
+            {'command': command, 'execution_mode': 'async', 'justification': 'test'}))
+
+    @pytest.mark.parametrize('length,expected', [
+        (80, 'a' * 80),
+        (81, 'a' * 80 + '…'),
+        (200, 'a' * 80 + '…'),
+    ])
+    def test_launched_message_trims_at_80(self, shell_cmd_tool, length, expected):
+        result = self._launched(shell_cmd_tool, 'a' * length)
+        assert f'Command: `{expected}`' in result
+        assert 'Tool ID: 1 | PID: 12345' in result
+
+    def test_launched_message_short_command_untrimmed(self, shell_cmd_tool):
+        result = self._launched(shell_cmd_tool, 'echo hello')
+        assert 'Command: `echo hello`' in result
+
+    def test_launched_message_termination_note(self, shell_cmd_tool):
+        result = self._launched(shell_cmd_tool, 'echo hello')
+        assert ('Before your final message, terminate any still-running async shells you are done with '
+                '(`__kill` with tool_id=1) — otherwise you will sleep until the process completes or its '
+                'timeout passes.') in result
+
+    @pytest.mark.parametrize('length,expected', [
+        (80, 'a' * 80),
+        (81, 'a' * 80 + '…'),
+        (200, 'a' * 80 + '…'),
+    ])
+    def test_get_status_trims_at_80(self, mock_tracker, length, expected):
+        task = _make_running_task(tool_id=1, pid=12345, command='a' * length)
+        _setup_task(mock_tracker, task)
+        result = mock_tracker.get_status('test_agent', 1)
+        assert f'Command: `{expected}`' in result
+        assert 'Tool ID: 1' in result
+        assert 'PID: 12345' in result
+
+    def test_get_status_short_command_untrimmed(self, mock_tracker):
+        task = _make_running_task(tool_id=1, pid=12345, command='echo hello')
+        _setup_task(mock_tracker, task)
+        assert 'Command: `echo hello`' in mock_tracker.get_status('test_agent', 1)
+
+    def test_tool_metadata_description_termination_note(self):
+        from agent_cascade.prompts.dna import TOOL_METADATA
+        desc = TOOL_METADATA['shell_cmd']['description']
+        assert ('Before a final output message, terminate any still-running async shells you are done '
+                'with with `__kill` — an active async shell keeps the agent SLEEPING until it completes '
+                'or its timeout (default 3600 s) passes.') in desc
+
+    def test_format_help_termination_line(self):
+        from agent_cascade.operation_manager.shell import ShellMixin
+        assert ('Before a final output message, terminate async shells you are done with with `__kill` '
+                '— an active async shell keeps the agent SLEEPING until it completes or its timeout passes.'
+                ) in ShellMixin._format_help().splitlines()

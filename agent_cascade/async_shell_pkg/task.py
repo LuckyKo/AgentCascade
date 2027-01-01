@@ -11,6 +11,17 @@ from typing import Dict, List, Optional, Tuple
 
 from agent_cascade.settings import ASYNC_SHELL_DEFAULT_TIMEOUT
 
+
+def trim_command_echo(command, max_chars=80):
+    """Trim an agent-facing async command echo to ``max_chars`` plus ``…``.
+
+    Commands at or below the limit are returned unchanged.
+    """
+    if len(command) <= max_chars:
+        return command
+    return command[:max_chars] + '…'
+
+
 def _elapsed_for_task(task: Optional['AsyncShellTask']) -> float:
     """Return seconds elapsed since task creation, read under the task lock.
 

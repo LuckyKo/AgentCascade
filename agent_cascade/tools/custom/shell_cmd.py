@@ -5,6 +5,7 @@ import time
 from typing import Optional, Union
 
 from agent_cascade.async_shell import _detect_file_redirect, _elapsed_for_task
+from agent_cascade.async_shell_pkg.task import trim_command_echo
 from agent_cascade.operation_manager.shell import (MAX_SHELL_TIMEOUT, ON_WINDOWS,
                                                   RESTRICTED_OUTSIDE_MSG, ShellMixin)
 from agent_cascade.prompts.dna import TOOL_METADATA
@@ -1177,7 +1178,7 @@ class ShellCmd(BaseTool):
             f"{strip_note}"
             f"{redirect_note}"
             f"Command running in background.\n"
-            f"Command: `{command[:200]}`\n"
+            f"Command: `{trim_command_echo(command)}`\n"
             f"Heartbeat interval: {heartbeat_interval}s\n"
             f"Timeout: {effective_timeout}s\n"
             f"{console_line}"
@@ -1187,7 +1188,8 @@ class ShellCmd(BaseTool):
             f"  - __ctrl_c → send interrupt signal\n"
             f"  - __wait → wait until next heartbeat (similar to simply stoping as you will be woken up by the heartbeat response)\n"
             f"  - __heartbeat=N → update heartbeat interval (N seconds)\n"
-            f"  - any other text → send as stdin input to the running command")
+            f"  - any other text → send as stdin input to the running command\n"
+            f"Before your final message, terminate any still-running async shells you are done with (`__kill` with tool_id={tool_id}) — otherwise you will sleep until the process completes or its timeout passes.")
 
         # Append early output if available (Case 2, truncate if large)
         truncated = self._truncate_early_output(early_output, llm_cfg, agent_name, 'launched msg')

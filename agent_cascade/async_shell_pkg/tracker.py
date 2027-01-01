@@ -26,7 +26,7 @@ from agent_cascade.async_shell_pkg import job_registry
 from agent_cascade.async_shell_pkg.constants import (DRAIN_THREAD_FLUSH_DELAY, LAUNCH_POLL_INTERVAL,
                                                      PROCESS_KILL_SETTLE_DELAY, SPAWN_PUBLISH_TIMEOUT,
                                                      SPAWN_THREAD_JOIN_TIMEOUT, VIEWER_EXIT_WAIT_TIMEOUT)
-from agent_cascade.async_shell_pkg.task import AsyncShellTask, _elapsed_for_task
+from agent_cascade.async_shell_pkg.task import AsyncShellTask, _elapsed_for_task, trim_command_echo
 from agent_cascade.async_shell_pkg.windows import ON_WINDOWS, _send_windows_ctrl_c
 from agent_cascade.log import logger
 from agent_cascade.settings import (ASYNC_SHELL_DEFAULT_TIMEOUT, EARLY_OUTPUT_CHECK_TIMEOUT, HEARTBEAT_CHECK_INTERVAL,
@@ -2559,7 +2559,7 @@ class AsyncShellTracker:
         if self._SHOW_HEARTBEAT_LINE:
             msg += f"Heartbeat interval: {heartbeat}s\n"
         if self._SHOW_COMMAND_LINE:
-            msg += f"Command: `{task.command[:200]}`\n"
+            msg += f"Command: `{trim_command_echo(task.command)}`\n"
 
         # Append consumed output if any
         if consumed_lines:

@@ -980,6 +980,7 @@ class ShellMixin:
             'Async shell control commands:',
             f"  {_join(ShellMixin._CONTROL_COMMANDS)}, __heartbeat=N",
             '  (these require a tool_id from a previously launched async shell)',
+            'Before a final output message, terminate async shells you are done with with `__kill` — an active async shell keeps the agent SLEEPING until it completes or its timeout passes.',
             '',
             "NOT allowed: subshells $(...)/`...`, background '&' (POSIX), redirections that overwrite an existing file",
             "  or target a non-writable/unresolvable path ($VAR, globs, ~, quoted or glued '>' as in \"a>b\"),",
