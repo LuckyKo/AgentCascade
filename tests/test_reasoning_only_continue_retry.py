@@ -23,7 +23,6 @@ import pytest
 
 from agent_cascade.agent_instance import AgentInstance
 from agent_cascade.engine.core import ExecutionEngine
-from agent_cascade.engine.helpers import _is_incomplete_state
 from agent_cascade.llm.schema import ASSISTANT, USER, Message
 from agent_cascade.settings import MAX_AUTO_CONTINUE_ATTEMPTS, REASONING_ONLY_CONTINUE_ATTEMPTS
 
@@ -102,11 +101,11 @@ class _FakePool:
         self.stopped = False
         self._run_generation = 0
         self.telemetry = None
-        self._rollback_calls: List[int] = []
+        self.rollback_calls: List[int] = []
 
     # ── pool API used by the engine methods under test ────────────────────
     def _rollback_instance(self, inst_name, pop_count):
-        self._rollback_calls.append(pop_count)
+        self.rollback_calls.append(pop_count)
 
     def _mark_activity(self, inst_name):
         pass
@@ -192,42 +191,65 @@ def _run(engine: _Engine, instance: AgentInstance, turn_output: List[Message], i
     )
 
 
-# ── Unit regression: _is_incomplete_state ───────────────────────────────────
+# ── Incomplete-state classification, observed through _run ─────────────────
 
 
 class TestIsIncompleteStateRegression:
-    """The detection helper must keep classifying the right shapes."""
+    """Classification is observable only via the continue behaviour it drives:
+    reasoning-only -> soft continue (no rollback), other incomplete -> full
+    retry (rollback), complete -> no continue. empty-output vs broken-json are
+    behaviourally identical here, so both assert the full-retry outcome."""
+
+    NUDGE_ENABLED = False
+
+    def _run_once(self, turn_output):
+        engine = _Engine(_FakePool(nudge_enabled=False))
+        instance = _make_instance()
+        return engine, _run(engine, instance, turn_output)
 
     def test_reasoning_only(self):
-        assert _is_incomplete_state([_reasoning_only_msg()]) == 'reasoning-only'
+        engine, result = self._run_once([_reasoning_only_msg()])
+        assert result is True
+        assert engine.pool.rollback_calls == []
 
     def test_empty_output(self):
-        assert _is_incomplete_state([_empty_output_msg()]) == 'empty-output'
+        engine, result = self._run_once([_empty_output_msg()])
+        assert result is True
+        assert engine.pool.rollback_calls == [1]
 
     def test_broken_json_message_object(self):
         """Live LLM output uses a pydantic FunctionCall; truncated args must be flagged."""
-        assert _is_incomplete_state([_broken_json_msg()]) == 'broken-json'
+        engine, result = self._run_once([_broken_json_msg()])
+        assert result is True
+        assert engine.pool.rollback_calls == [1]
 
     def test_broken_json_dict_fixture(self):
         """Restored/hand-built dict histories must keep the same detection."""
-        assert _is_incomplete_state([_broken_json_dict()]) == 'broken-json'
+        engine, result = self._run_once([_broken_json_dict()])
+        assert result is True
+        assert engine.pool.rollback_calls == [1]
 
     def test_valid_arguments_with_braces_in_string_not_flagged(self):
         """Structural characters inside JSON strings must not look like truncation."""
         msg = Message(role=ASSISTANT,
                       content='',
                       function_call={'name': 'shell_cmd', 'arguments': '{"command": "echo \\"{\\""}'})
-        assert _is_incomplete_state([msg]) is None
+        engine, result = self._run_once([msg])
+        assert result is False
+        assert engine.pool.rollback_calls == []
 
     def test_non_object_arguments_are_flagged(self):
         msg = Message(role=ASSISTANT,
                       content='',
                       function_call={'name': 'shell_cmd', 'arguments': '[]'})
-        assert _is_incomplete_state([msg]) == 'broken-json'
+        engine, result = self._run_once([msg])
+        assert result is True
+        assert engine.pool.rollback_calls == [1]
 
     def test_complete_content_is_none(self):
-        msg = Message(role=ASSISTANT, content='here is the answer')
-        assert _is_incomplete_state([msg]) is None
+        engine, result = self._run_once([Message(role=ASSISTANT, content='here is the answer')])
+        assert result is False
+        assert engine.pool.rollback_calls == []
 
 
 # ── Default pure-resend path (nudge OFF) ────────────────────────────────────
@@ -266,10 +288,8 @@ class TestPureResendDefault:
         result = _run(engine, instance, [_reasoning_only_msg()])
 
         assert result is True  # re-call the LLM
-        assert engine.pool._rollback_calls == []  # NO rollback
+        assert engine.pool.rollback_calls == []  # NO rollback
         assert instance.conversation == []  # NO message appended to conversation
-        assert instance._reasoning_only_soft_attempts == 1
-        assert instance._reasoning_only_pending_nudges == 0
 
     def test_second_reasoning_only_is_pure_resend(self):
         engine = self._engine()
@@ -278,10 +298,11 @@ class TestPureResendDefault:
         result = _run(engine, instance, [_reasoning_only_msg()])
 
         assert result is True
-        assert engine.pool._rollback_calls == []  # still no rollback on the 2nd soft continue
+        assert engine.pool.rollback_calls == []  # still no rollback on the 2nd soft continue
         assert instance.conversation == []  # still nothing appended
-        assert instance._reasoning_only_soft_attempts == 2
-        assert instance._reasoning_only_pending_nudges == 0
+        # Soft budget (N=2) is now exhausted: the next turn must be a full retry.
+        assert _run(engine, instance, [_reasoning_only_msg()]) is True
+        assert engine.pool.rollback_calls == [1]
 
     def test_soft_to_full_transition_pops_only_turn_output(self):
         """Turn #3 (N=2) → full retry pops exactly len(turn_output); soft counter stays at N."""
@@ -292,9 +313,11 @@ class TestPureResendDefault:
         result = _run(engine, instance, [_reasoning_only_msg()])  # full retry
 
         assert result is True
-        assert engine.pool._rollback_calls == [1]  # pop_count == len(turn_output) ONLY
-        assert instance._reasoning_only_soft_attempts == 2  # N3: stays at N
-        assert instance._reasoning_only_pending_nudges == 0
+        # pop_count == len(turn_output) ONLY (pending nudges are 0 with nudge OFF).
+        assert engine.pool.rollback_calls == [1]
+        # N3: soft path stays closed — the next turn is another full retry, not a soft one.
+        assert _run(engine, instance, [_reasoning_only_msg()]) is True
+        assert engine.pool.rollback_calls == [1, 1]
 
 
 # ── N3 — soft path stays closed after full retry ────────────────────────────
@@ -318,13 +341,12 @@ class TestSoftPathStaysClosedAfterFullRetry:
         assert results == [True, True, True, True, False]
         # Soft path was used exactly N times; the remaining were full retries before the cap.
         n_full = MAX_AUTO_CONTINUE_ATTEMPTS - REASONING_ONLY_CONTINUE_ATTEMPTS - 1
-        assert len(engine.pool._rollback_calls) == n_full
+        assert len(engine.pool.rollback_calls) == n_full
         # Every full retry popped exactly len(turn_output) (N1: no over-pop, pending_nudges=0).
-        assert engine.pool._rollback_calls == [1] * n_full
-        # After the cap-hit reset, all counters are zero.
-        assert instance._auto_continue_count == 0
-        assert instance._reasoning_only_soft_attempts == 0
-        assert instance._reasoning_only_pending_nudges == 0
+        assert engine.pool.rollback_calls == [1] * n_full
+        # After the cap-hit reset a fresh episode opens: soft continues (no rollback) resume.
+        assert [_run(engine, instance, [_reasoning_only_msg()]) for _ in range(REASONING_ONLY_CONTINUE_ATTEMPTS)] == [True] * REASONING_ONLY_CONTINUE_ATTEMPTS
+        assert engine.pool.rollback_calls == [1] * n_full
 
     def test_total_attempts_never_exceeds_cap(self):
         """A single episode may not exceed the cap: attempts 1..(cap-1) True, attempt #cap → False.
@@ -339,7 +361,7 @@ class TestSoftPathStaysClosedAfterFullRetry:
         assert results.count(True) == MAX_AUTO_CONTINUE_ATTEMPTS - 1
         assert results[-1] is False
         # N soft continues + (cap-1-N) full retries = cap-1 total attempts before give-up.
-        assert len(engine.pool._rollback_calls) == MAX_AUTO_CONTINUE_ATTEMPTS - REASONING_ONLY_CONTINUE_ATTEMPTS - 1
+        assert len(engine.pool.rollback_calls) == MAX_AUTO_CONTINUE_ATTEMPTS - REASONING_ONLY_CONTINUE_ATTEMPTS - 1
         # The next reasoning-only turn opens a fresh episode (counters were reset by the cap-hit).
         assert _run(engine, instance, [_reasoning_only_msg()]) is True
 
@@ -360,7 +382,7 @@ class TestNoOverPop:
         # Two consecutive full retries: each must pop exactly len(turn_output)=1.
         _run(engine, instance, [_reasoning_only_msg()])
         _run(engine, instance, [_reasoning_only_msg()])
-        assert engine.pool._rollback_calls == [1, 1]
+        assert engine.pool.rollback_calls == [1, 1]
 
 
 # ── Normal completion resets counters ───────────────────────────────────────
@@ -368,22 +390,25 @@ class TestNoOverPop:
 
 class TestNormalCompletionResets:
 
+    NUDGE_ENABLED = False
+
     def test_clean_turn_resets_both_counters(self):
         engine = _Engine(_FakePool(nudge_enabled=False))
         instance = _make_instance()
-        # Seed the counters as if a soft continue had just happened.
-        instance._reasoning_only_soft_attempts = 2
-        instance._reasoning_only_pending_nudges = 0
-        instance._auto_continue_count = 1
+        # Drive a soft episode (soft budget exhausted, auto-continue count at N).
+        for _ in range(REASONING_ONLY_CONTINUE_ATTEMPTS):
+            assert _run(engine, instance, [_reasoning_only_msg()]) is True
+        assert engine.pool.rollback_calls == []
 
-        clean_msg = Message(role=ASSISTANT, content='done')
-        result = _run(engine, instance, [clean_msg])
+        result = _run(engine, instance, [Message(role=ASSISTANT, content='done')])
 
         assert result is False  # no continue injected for a complete turn
-        assert engine.pool._rollback_calls == []
-        assert instance._auto_continue_count == 0
-        assert instance._reasoning_only_soft_attempts == 0
-        assert instance._reasoning_only_pending_nudges == 0
+        assert engine.pool.rollback_calls == []
+        # Both counters were reset: a fresh episode runs the full cap sequence
+        # (N soft + full retries), not a truncated one from the pre-clean state.
+        results = [_run(engine, instance, [_reasoning_only_msg()]) for _ in range(MAX_AUTO_CONTINUE_ATTEMPTS)]
+        assert results == [True] * (MAX_AUTO_CONTINUE_ATTEMPTS - 1) + [False]
+        assert engine.pool.rollback_calls == [1] * (MAX_AUTO_CONTINUE_ATTEMPTS - REASONING_ONLY_CONTINUE_ATTEMPTS - 1)
 
 
 # ── auto_continue=False regression guard ────────────────────────────────────
@@ -394,14 +419,15 @@ class TestAutoContinueDisabled:
     def test_reasoning_only_left_untouched(self):
         engine = _Engine(_FakePool(auto_continue=False))
         instance = _make_instance()
-        result = _run(engine, instance, [_reasoning_only_msg()])
-
-        assert result is False  # left completely untouched
-        assert engine.pool._rollback_calls == []
+        for _ in range(MAX_AUTO_CONTINUE_ATTEMPTS):
+            assert _run(engine, instance, [_reasoning_only_msg()]) is False
+        assert engine.pool.rollback_calls == []
         assert instance.conversation == []
-        assert instance._auto_continue_count == 0
-        assert instance._reasoning_only_soft_attempts == 0
-        assert instance._reasoning_only_pending_nudges == 0
+        # Counters stayed zero while disabled: enabling resumes a full episode.
+        engine.pool.auto_continue = True
+        engine.pool.settings.auto_continue = True
+        results = [_run(engine, instance, [_reasoning_only_msg()]) for _ in range(MAX_AUTO_CONTINUE_ATTEMPTS)]
+        assert results == [True] * (MAX_AUTO_CONTINUE_ATTEMPTS - 1) + [False]
 
 
 # ── Other malformed cases unchanged (N2) ────────────────────────────────────
@@ -415,9 +441,10 @@ class TestOtherMalformedCasesUnchanged:
         result = _run(engine, instance, [_empty_output_msg()])
 
         assert result is True
-        assert engine.pool._rollback_calls == [1]  # immediate full retry, no soft continue
-        assert instance._reasoning_only_soft_attempts == 0  # reasoning-only counters untouched (N2)
-        assert instance._reasoning_only_pending_nudges == 0
+        assert engine.pool.rollback_calls == [1]  # immediate full retry, no soft continue
+        # N2: reasoning-only budget untouched — two soft continues still follow.
+        assert [_run(engine, instance, [_reasoning_only_msg()]) for _ in range(REASONING_ONLY_CONTINUE_ATTEMPTS)] == [True] * REASONING_ONLY_CONTINUE_ATTEMPTS
+        assert engine.pool.rollback_calls == [1]
 
     def test_broken_json_is_immediate_full_retry(self):
         engine = _Engine(_FakePool(nudge_enabled=False))
@@ -425,9 +452,10 @@ class TestOtherMalformedCasesUnchanged:
         result = _run(engine, instance, [_broken_json_msg()])
 
         assert result is True
-        assert engine.pool._rollback_calls == [1]
-        assert instance._reasoning_only_soft_attempts == 0
-        assert instance._reasoning_only_pending_nudges == 0
+        assert engine.pool.rollback_calls == [1]
+        # N2: reasoning-only budget untouched — two soft continues still follow.
+        assert [_run(engine, instance, [_reasoning_only_msg()]) for _ in range(REASONING_ONLY_CONTINUE_ATTEMPTS)] == [True] * REASONING_ONLY_CONTINUE_ATTEMPTS
+        assert engine.pool.rollback_calls == [1]
 
     def test_truncation_is_immediate_full_retry(self):
         engine = _Engine(_FakePool(nudge_enabled=False))
@@ -436,9 +464,10 @@ class TestOtherMalformedCasesUnchanged:
         result = _run(engine, instance, [Message(role=ASSISTANT, content='partial')], is_truncated=True)
 
         assert result is True
-        assert engine.pool._rollback_calls == [1]
-        assert instance._reasoning_only_soft_attempts == 0
-        assert instance._reasoning_only_pending_nudges == 0
+        assert engine.pool.rollback_calls == [1]
+        # N2: reasoning-only budget untouched — two soft continues still follow.
+        assert [_run(engine, instance, [_reasoning_only_msg()]) for _ in range(REASONING_ONLY_CONTINUE_ATTEMPTS)] == [True] * REASONING_ONLY_CONTINUE_ATTEMPTS
+        assert engine.pool.rollback_calls == [1]
 
 
 # ── Nudge-ON path (deferred feature behind the flag) ────────────────────────
@@ -473,9 +502,7 @@ class TestNudgeOnPath:
         result = _run(engine, instance, [_reasoning_only_msg()])
 
         assert result is True
-        assert engine.pool._rollback_calls == []  # no rollback on a soft continue
-        assert instance._reasoning_only_soft_attempts == 1
-        assert instance._reasoning_only_pending_nudges == 1
+        assert engine.pool.rollback_calls == []  # no rollback on a soft continue
         # A USER nudge was appended to conversation (via _append_and_log).
         assert len(instance.conversation) == 1
         assert instance.conversation[0].role == USER
@@ -487,11 +514,13 @@ class TestNudgeOnPath:
         result = _run(engine, instance, [_reasoning_only_msg()])  # attempt 2
 
         assert result is True
-        assert instance._reasoning_only_soft_attempts == 2
-        assert instance._reasoning_only_pending_nudges == 2
         assert len(instance.conversation) == 2
         # The two nudges must differ (escalating text).
         assert instance.conversation[0].content != instance.conversation[1].content
+        # Soft budget (N=3) not yet exhausted: a third soft continue appends a third nudge.
+        assert _run(engine, instance, [_reasoning_only_msg()]) is True
+        assert engine.pool.rollback_calls == []
+        assert len(instance.conversation) == 3
 
     def test_first_full_retry_pops_turn_output_plus_all_nudges(self):
         """F1/N1: the FIRST full retry pops turn_output + all N nudges, then zeros pending_nudges only.
@@ -508,11 +537,14 @@ class TestNudgeOnPath:
 
         assert result is True
         # pop_count == len(turn_output) + pending_nudges = 1 + 3 = 4 (turn_output + all N nudges)
-        assert engine.pool._rollback_calls == [4]
-        # The nudge counter is zeroed so subsequent retries don't re-pop them (N1).
-        assert instance._reasoning_only_pending_nudges == 0
-        # Soft budget stays closed at N — this full retry did NOT reopen the soft path (N3).
-        assert instance._reasoning_only_soft_attempts == 3
+        assert engine.pool.rollback_calls == [4]
+        # N1: next retry pops only turn output (pending zeroed); it is the cap-th
+        # attempt, so it gives up and resets the episode.
+        assert _run(engine, instance, [_reasoning_only_msg()]) is False
+        assert engine.pool.rollback_calls == [4]  # cap-hit: no rollback
+        # Fresh episode: soft continues resume with no rollback.
+        assert _run(engine, instance, [_reasoning_only_msg()]) is True
+        assert engine.pool.rollback_calls == [4]
 
     def test_no_over_pop_after_nudge_cleanup(self):
         """N1 with nudge ON: once the full retry pops all N nudges, pending_nudges is 0 → no over-pop.
@@ -529,9 +561,11 @@ class TestNudgeOnPath:
         # 3 soft (True), the single full retry (True, pops 1+3=4), attempt 5 hits cap → False.
         assert results == [True, True, True, True, False]
         # The one full retry popped turn_output + all N nudges — and nothing more (no over-pop).
-        assert engine.pool._rollback_calls == [4]
-        # The nudge counter is zeroed after the rollback, so a later retry could never re-pop them.
-        assert instance._reasoning_only_pending_nudges == 0
+        assert engine.pool.rollback_calls == [4]
+        # After the cap-hit reset a fresh soft episode opens (no rollback).
+        assert _run(engine, instance, [_reasoning_only_msg()]) is True
+        assert engine.pool.rollback_calls == [4]
+        assert len(instance.conversation) == 4
 
     def test_default_n_cap_hit_leaves_pending_nudge(self):
         """Documented edge: with default N=2 < cap, the cap fires on attempt #5 (a full retry), so a
@@ -550,27 +584,43 @@ class TestNudgeOnPath:
         assert results == [True, True, True, True, False]
         # Full retry #1 pops len(turn_output)+pending_nudges = 1+2 = 3, then zeros pending_nudges (N1).
         # Full retry #2 therefore pops exactly len(turn_output) = 1 — no over-pop. This is N1 with nudge ON.
-        assert engine.pool._rollback_calls == [3, 1]
-        # Cap-hit reset zeroes the counters.
-        assert instance._auto_continue_count == 0
-        assert instance._reasoning_only_soft_attempts == 0
-        assert instance._reasoning_only_pending_nudges == 0
+        assert engine.pool.rollback_calls == [3, 1]
+        # Cap-hit reset zeroes the counters: a fresh soft episode opens.
+        assert _run(engine, instance, [_reasoning_only_msg()]) is True
+        assert engine.pool.rollback_calls == [3, 1]
+        assert len(instance.conversation) == 3
 
 
 # ── Deterministic nudge text (F4) ───────────────────────────────────────────
 
 
 class TestReasoningOnlyContinueText:
+    """Nudge text is observed as the USER message appended on the nudge-ON path."""
+
+    NUDGE_ENABLED = True
+
+    @pytest.fixture(autouse=True)
+    def _raise_soft_budget(self, monkeypatch):
+        import agent_cascade.engine.response_pipeline as pipeline_mod
+        monkeypatch.setattr(pipeline_mod, 'REASONING_ONLY_CONTINUE_ATTEMPTS', 3)
+        yield
+
+    def nudges(self, count):
+        engine = _Engine(_FakePool(nudge_enabled=True))
+        instance = _make_instance()
+        for _ in range(count):
+            assert _run(engine, instance, [_reasoning_only_msg()]) is True
+        return [msg.content for msg in instance.conversation]
 
     def test_attempt_one_text(self):
-        text = ExecutionEngine._reasoning_only_continue_text(1)
-        assert 'continue' in text.lower()
-        assert 'STOP thinking' not in text
+        first = self.nudges(1)[0]
+        assert 'continue' in first.lower()
+        assert 'STOP thinking' not in first
 
     def test_attempt_two_escalates(self):
-        text = ExecutionEngine._reasoning_only_continue_text(2)
-        assert 'STOP thinking' in text
+        assert 'STOP thinking' in self.nudges(2)[1]
 
     def test_deterministic(self):
-        assert ExecutionEngine._reasoning_only_continue_text(1) == ExecutionEngine._reasoning_only_continue_text(1)
-        assert ExecutionEngine._reasoning_only_continue_text(3) == ExecutionEngine._reasoning_only_continue_text(2)
+        assert self.nudges(1)[0] == self.nudges(1)[0]
+        nudges = self.nudges(3)
+        assert nudges[2] == nudges[1]
