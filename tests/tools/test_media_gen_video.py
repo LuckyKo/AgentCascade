@@ -1,15 +1,11 @@
 """Tests for the ComfyUI VIDEO path (media_gen increment 2, build step 5).
 
-Covers the video-specific logic WITHOUT a live GPU run:
-  * preflight reuses the IMAGE injection (the WAN i2v workflow has CLIPTextEncode
-    nodes + direct-int width/height on WanImageToVideo, so ``_inject_params``
-    works unchanged) and records the disk-save output contract (output_dir from
-    CONFIG, save-node filename_prefix).
-  * reference_file → LoadImage first-frame wiring (i2v).
-  * output extraction: the newest matching file under ``output_dir/<subfolder>``
-    matching the save-node prefix, extension detected at runtime.
-  * full submit→poll→extract path with a mocked httpx transport + tmp files.
-  * VRAM slotting (preflight before VRAM; restore on error).
+Driven through the public entries only: ``ComfyUIBackend.preflight`` / ``.run``
+and ``MediaGen.call``. The ComfyUI server is an HTTP boundary (``httpx`` with a
+``MockTransport``); workflow loading / prompt injection run for real against a
+tmp workflow file. Disk extraction, cancel, dead-server fail-fast, /view fetch,
+preflight output contract, and VRAM slotting are all observed as public outputs
+(returned bytes/ext, ``req.prepared``, raised errors, boundary call order).
 
 The LIVE WAN integration run is gated on AGENT_CASCADE_RUN_LOCAL_TESTS=1 and is
 otherwise SKIPPED — a real generation is a separate verification, not part of the
@@ -18,7 +14,6 @@ mocked unit suite.
 
 import json
 import os
-import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -26,27 +21,21 @@ import pytest
 
 import httpx
 
-from agent_cascade.tools.media_gen import (
-    MediaGen,
-    _invalidate_media_gen_config,
-)
+from agent_cascade.media_gen_config import invalidate_media_gen_config
+from agent_cascade.tools.media_gen import MediaGen
 from agent_cascade.tools.media_backends import resolve_backend
 from agent_cascade.tools.media_backends.base import MediaRequest, MediaGenCancelled
-from agent_cascade.tools.media_backends.comfyui import ComfyUIBackend
 from agent_cascade.tools.media_backends.comfyui import (
+    ComfyUIBackend,
     MAX_CONSECUTIVE_ERRORS,
-    _find_newest_output,
-    _find_save_node_prefix,
-    _split_prefix,
-    _comfyui_generate_to_file,
 )
 
 
 @pytest.fixture(autouse=True)
 def _bust_config_cache():
-    _invalidate_media_gen_config()
+    invalidate_media_gen_config()
     yield
-    _invalidate_media_gen_config()
+    invalidate_media_gen_config()
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -86,6 +75,7 @@ def _fake_instance():
         'api_base': 'http://localhost:1234',
         'model': 'test-model',
     }
+    inst._state_label = None
     return inst
 
 
@@ -105,170 +95,202 @@ _WAN_WF = {
 }
 
 
-# ── extraction logic (pure, tmp files) ───────────────────────────────────────
+_REAL_HTTPX_CLIENT = httpx.Client
+
+
+def _client_factory(handler):
+    """HTTP boundary: every httpx.Client built by the backend uses `handler`.
+
+    Uses the captured real class: patching ``comfyui.httpx.Client`` patches the
+    shared ``httpx`` module, so calling ``httpx.Client`` inside the factory
+    would recurse into the patch.
+    """
+    return lambda *args, **kwargs: _REAL_HTTPX_CLIENT(
+        transport=httpx.MockTransport(handler))
+
+
+def _server_req(workflow=None, output_dir=r'C:\does\not\exist', url='http://127.0.0.1:8188',
+                timeout=10, pool=None, instance_name=None):
+    """A request already through preflight: the disk-save output contract."""
+    req = MediaRequest(backend_id='comfyui')
+    req.prepared = {
+        'fetch': 'server_file', 'url': url,
+        'workflow': _WAN_WF if workflow is None else workflow,
+        'output_dir': output_dir, 'timeout': timeout,
+    }
+    req.agent_pool = pool
+    req.agent_instance_name = instance_name
+    return req
+
+
+def _run_with_http(req, handler, sleep=True):
+    patches = [patch('agent_cascade.tools.media_backends.comfyui.httpx.Client',
+                     _client_factory(handler))]
+    if sleep:
+        patches.append(patch('agent_cascade.tools.media_backends.comfyui.time.sleep'))
+    for p in patches:
+        p.start()
+    try:
+        return ComfyUIBackend().run(req)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+
+
+def _completed_empty(request):
+    if request.url.path == '/prompt':
+        return httpx.Response(200, json={'prompt_id': 'pid-1'})
+    if request.url.path.startswith('/history/'):
+        return httpx.Response(200, json={
+            'pid-1': {'status': {'completed': True}, 'outputs': {}}})
+    return httpx.Response(404)
+
+
+def _write_workflow(tmp_path, workflow, name='video.json'):
+    path = tmp_path / name
+    path.write_text(json.dumps(workflow), encoding='utf-8')
+    return path
+
+
+def _preflight_req(tmp_path, workflow, **cfg_over):
+    """Preflight a real tmp workflow file; returns (req, workflow_path)."""
+    path = _write_workflow(tmp_path, workflow)
+    cfg = _video_cfg()
+    cfg['comfyui'] = {**cfg['comfyui'], 'workflow_dir': str(tmp_path),
+                      'default_workflow': str(path)}
+    cfg['comfyui'].update(cfg_over)
+    req = _req(config_name=str(path), backend_id='comfyui', media_type='video',
+               config=cfg)
+    return req, path
+
+
+# ── extraction logic, observed through preflight / run() ─────────────────────
 
 class TestVideoExtraction:
-    def test_split_prefix(self):
-        assert _split_prefix('video/Wan2.2_i2v') == ('video', 'Wan2.2_i2v')
-        assert _split_prefix('audio/YuE2') == ('audio', 'YuE2')
-        assert _split_prefix('plain') == ('', 'plain')
+    def test_save_node_prefix_via_preflight(self, tmp_path):
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_WAN_WF)))
+        with patch('agent_cascade.tools.media_backends.comfyui_server.ensure_ready'):
+            ComfyUIBackend().preflight(req)
+        assert req.prepared['filename_prefix'] == 'video/Wan2.2_i2v'
 
-    def test_find_save_node_prefix(self):
-        assert _find_save_node_prefix(_WAN_WF) == 'video/Wan2.2_i2v'
+    def test_save_node_prefix_vhs_via_preflight(self, tmp_path):
+        wf = json.loads(json.dumps(_WAN_WF))
+        wf['108'] = {'inputs': {'filename_prefix': 'luckyw/Video/2026-12-14/x',
+                                'format': 'video/h265-mp4'},
+                     'class_type': 'VHS_VideoCombine'}
+        req, _ = _preflight_req(tmp_path, wf)
+        with patch('agent_cascade.tools.media_backends.comfyui_server.ensure_ready'):
+            ComfyUIBackend().preflight(req)
+        assert req.prepared['filename_prefix'] == 'luckyw/Video/2026-12-14/x'
 
-    def test_find_save_node_prefix_vhs(self):
-        # VideoHelperSuite graphs carry the prefix on VHS_VideoCombine.
-        wf = {'145': {'inputs': {'filename_prefix': 'luckyw/Video/2026-12-14/x',
-                                 'format': 'video/h265-mp4'},
-                      'class_type': 'VHS_VideoCombine'}}
-        assert _find_save_node_prefix(wf) == 'luckyw/Video/2026-12-14/x'
+    def test_disk_fallback_subfolder_prefix(self, tmp_path):
+        out = tmp_path / 'video'
+        out.mkdir()
+        (out / 'Wan2.2_i2v_0001_.mp4').write_bytes(b'disk-video')
+        res = _run_with_http(_server_req(output_dir=str(tmp_path)), _completed_empty)
+        assert res.data == b'disk-video'
+        assert res.ext == 'mp4'
 
-    def test_find_newest_output_picks_new_file(self, tmp_path):
+    def test_disk_fallback_bare_prefix(self, tmp_path):
+        wf = {'108': {'inputs': {'filename_prefix': 'plain'},
+                      'class_type': 'SaveVideo'}}
+        (tmp_path / 'plain_0001_.mp4').write_bytes(b'bare-video')
+        res = _run_with_http(_server_req(workflow=wf, output_dir=str(tmp_path)),
+                             _completed_empty)
+        assert res.data == b'bare-video'
+        assert res.ext == 'mp4'
+
+    def test_disk_fallback_picks_newest_by_mtime(self, tmp_path):
         out = tmp_path / 'video'
         out.mkdir()
         old = out / 'Wan2.2_i2v_0001_.mp4'
         old.write_bytes(b'old')
         new = out / 'Wan2.2_i2v_0002_.mp4'
         new.write_bytes(b'new-video-bytes')
-        # 'old' existed before the run; 'new' is the fresh output.
-        found = _find_newest_output(str(tmp_path), 'video/Wan2.2_i2v',
-                                   submit_time=0.0, preexisting={old.name})
-        assert found is not None
-        data, ext = found
-        assert data == b'new-video-bytes'
-        assert ext == 'mp4'  # detected at runtime, never assumed
+        os.utime(old, (1000, 1000))
+        os.utime(new, (2000, 2000))
+        res = _run_with_http(_server_req(output_dir=str(tmp_path)), _completed_empty)
+        assert res.data == b'new-video-bytes'
+        assert res.ext == 'mp4'
 
-    def test_find_newest_output_runtime_ext(self, tmp_path):
-        # A different extension is detected, not hardcoded.
+    def test_disk_fallback_runtime_ext(self, tmp_path):
         out = tmp_path / 'video'
         out.mkdir()
-        f = out / 'Wan2.2_i2v_0001_.webm'
-        f.write_bytes(b'webm-bytes')
-        found = _find_newest_output(str(tmp_path), 'video/Wan2.2_i2v',
-                                   submit_time=0.0, preexisting=set())
-        assert found == (b'webm-bytes', 'webm')
+        (out / 'Wan2.2_i2v_0001_.webm').write_bytes(b'webm-bytes')
+        res = _run_with_http(_server_req(output_dir=str(tmp_path)), _completed_empty)
+        assert res.data == b'webm-bytes'
+        assert res.ext == 'webm'
 
-    def test_find_newest_output_none_when_dir_missing(self, tmp_path):
-        assert _find_newest_output(str(tmp_path / 'nope'), 'video/X',
-                                  submit_time=0.0, preexisting=set()) is None
+    def test_disk_fallback_none_when_dir_missing(self, tmp_path):
+        with pytest.raises(RuntimeError) as e:
+            _run_with_http(_server_req(output_dir=str(tmp_path / 'nope')),
+                           _completed_empty)
+        assert 'no output file was found' in str(e.value)
 
-    def test_find_newest_output_none_when_no_match(self, tmp_path):
+    def test_disk_fallback_none_when_no_match(self, tmp_path):
         out = tmp_path / 'video'
         out.mkdir()
         (out / 'other.mp4').write_bytes(b'x')
-        assert _find_newest_output(str(tmp_path), 'video/Wan2.2_i2v',
-                                  submit_time=0.0, preexisting=set()) is None
-
-
-# ── full submit→poll→extract with mocked httpx ───────────────────────────────
-
-class TestVideoGenerateToFile:
-    def test_generate_to_file_reads_written_file(self, tmp_path):
-        out = tmp_path / 'video'
-        out.mkdir()
-        produced = out / 'Wan2.2_i2v_0001_.mp4'
-        produced.write_bytes(b'generated-video')
-
-        def handler(request: httpx.Request):
-            if request.url.path == '/prompt':
-                return httpx.Response(200, json={'prompt_id': 'pid-1'})
-            if request.url.path.startswith('/history/'):
-                return httpx.Response(200, json={
-                    'pid-1': {'status': {'completed': True}, 'outputs': {}}})
-            return httpx.Response(404)
-
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        data, ext, meta = _comfyui_generate_to_file(
-            'http://127.0.0.1:8188', _WAN_WF, str(tmp_path), timeout=10,
-            client=client,
-        )
-        assert data == b'generated-video'
-        assert ext == 'mp4'
-
-    def test_generate_to_file_no_output_raises(self, tmp_path):
-        # Completed but no file written → clear error.
-        def handler(request: httpx.Request):
-            if request.url.path == '/prompt':
-                return httpx.Response(200, json={'prompt_id': 'pid-1'})
-            if request.url.path.startswith('/history/'):
-                return httpx.Response(200, json={
-                    'pid-1': {'status': {'completed': True}, 'outputs': {}}})
-            return httpx.Response(404)
-
-        client = httpx.Client(transport=httpx.MockTransport(handler))
         with pytest.raises(RuntimeError) as e:
-            _comfyui_generate_to_file(
-                'http://127.0.0.1:8188', _WAN_WF, str(tmp_path / 'empty'),
-                timeout=10, client=client)
+            _run_with_http(_server_req(output_dir=str(tmp_path)), _completed_empty)
         assert 'no output file was found' in str(e.value)
 
-    def test_generate_to_file_no_save_node_raises(self):
+
+# ── full submit→poll→extract with mocked httpx, through run() ────────────────
+
+class TestVideoGenerateToFile:
+    def test_run_reads_written_file(self, tmp_path):
+        out = tmp_path / 'video'
+        out.mkdir()
+        (out / 'Wan2.2_i2v_0001_.mp4').write_bytes(b'generated-video')
+        res = _run_with_http(_server_req(output_dir=str(tmp_path)), _completed_empty)
+        assert res.data == b'generated-video'
+        assert res.ext == 'mp4'
+
+    def test_run_no_output_raises(self, tmp_path):
+        with pytest.raises(RuntimeError) as e:
+            _run_with_http(_server_req(output_dir=str(tmp_path / 'empty')),
+                           _completed_empty)
+        assert 'no output file was found' in str(e.value)
+
+    def test_run_no_save_node_raises(self):
         wf = {'1': {'inputs': {}, 'class_type': 'KSampler'}}
         with pytest.raises(RuntimeError) as e:
-            _comfyui_generate_to_file('http://x', wf, '/tmp', timeout=10,
-                                      client=httpx.Client())
+            _run_with_http(_server_req(workflow=wf), _completed_empty)
         assert 'No video/audio save node' in str(e.value)
 
 
-# ── BUG_0625: cooperative cancel + dead-server fail-fast in the poll loop ─────
+# ── cooperative cancel + dead-server fail-fast in the poll loop ──────────────
 
 class TestVideoCancelAndDeadServerFastFail:
-    """The poll loop now (a) honours a cancel_check hook (the calling instance's
-    tool-terminate signal) and (b) fails fast after MAX_CONSECUTIVE_ERRORS
-    consecutive unreachable /history polls instead of silently spinning to the
-    hard timeout. time.sleep is patched everywhere so nothing actually waits."""
+    def test_run_cancelled_after_submit(self):
+        paths = []
 
-    def test_generate_to_file_cancel_check_breaks_loop(self):
-        # cancel_check() returning True aborts on the FIRST iteration and raises
-        # MediaGenCancelled (not the 900s TimeoutError the old code would hit).
         def handler(request: httpx.Request):
-            # Only the submit POST is ever reached — the loop raises before the
-            # first /history poll.
+            paths.append(request.url.path)
             return httpx.Response(200, json={'prompt_id': 'pid-1'})
 
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        calls = {'n': 0}
+        pool = SimpleNamespace(has_terminate_tools_requested=lambda name: True)
+        with pytest.raises(MediaGenCancelled):
+            _run_with_http(_server_req(pool=pool, instance_name='instX'), handler)
+        assert paths == []  # pre-submit gate: cancelled before any HTTP
 
-        def cancel():
-            calls['n'] += 1
-            return True
-
-        with patch('agent_cascade.tools.media_backends.comfyui.time.sleep'):
-            with pytest.raises(MediaGenCancelled):
-                _comfyui_generate_to_file(
-                    'http://x', _WAN_WF, r'C:\does\not\exist', timeout=900,
-                    client=client, cancel_check=cancel,
-                )
-        assert calls['n'] == 1  # cancelled on iteration 1, not after ~450 polls
-
-    def test_generate_to_file_dead_server_fails_fast(self):
-        # The submit succeeds, then EVERY /history poll is a connection failure.
-        # After exactly MAX_CONSECUTIVE_ERRORS of them the loop raises a RuntimeError
-        # naming the server-gone condition — it does NOT keep polling to the timeout.
+    def test_run_dead_server_fails_fast(self):
         attempts = {'n': 0}
 
         def dead(request: httpx.Request):
             if request.url.path == '/prompt':
                 return httpx.Response(200, json={'prompt_id': 'pid-1'})
             attempts['n'] += 1
-            raise httpx.ConnectError('connection refused')  # RequestError subclass
+            raise httpx.ConnectError('connection refused')
 
-        client = httpx.Client(transport=httpx.MockTransport(dead))
-        with patch('agent_cascade.tools.media_backends.comfyui.time.sleep'):
-            with pytest.raises(RuntimeError) as e:
-                _comfyui_generate_to_file(
-                    'http://x', _WAN_WF, r'C:\does\not\exist', timeout=900, client=client)
+        with pytest.raises(RuntimeError) as e:
+            _run_with_http(_server_req(), dead)
         assert 'became unreachable mid-render' in str(e.value)
         assert 'server likely died' in str(e.value)
-        # Exactly the threshold — proves a fail-fast, not a full 900s timeout walk.
         assert attempts['n'] == MAX_CONSECUTIVE_ERRORS
 
-    def test_generate_to_file_transient_error_resets_counter(self):
-        # Transient /history failures must NOT accumulate across a reachable poll.
-        # Pattern: (N-1) connection failures, then ONE reachable-but-still-running
-        # 200 (resets the counter), then ONE more failure, then completion. Without
-        # the reset the trailing failure would be the 15th consecutive one and trip
-        # the fail-fast RuntimeError; with the reset the render succeeds.
+    def test_run_transient_error_resets_counter(self):
         history_calls = {'n': 0}
 
         def handler(request: httpx.Request):
@@ -279,12 +301,12 @@ class TestVideoCancelAndDeadServerFastFail:
             if request.url.path.startswith('/history/'):
                 history_calls['n'] += 1
                 n = history_calls['n']
-                if n <= MAX_CONSECUTIVE_ERRORS - 1:          # 14 transient failures
+                if n <= MAX_CONSECUTIVE_ERRORS - 1:
                     raise httpx.ConnectError('blip')
-                if n == MAX_CONSECUTIVE_ERRORS:              # reachable → RESET the counter
+                if n == MAX_CONSECUTIVE_ERRORS:
                     return httpx.Response(200, json={
                         'pid-1': {'status': {'completed': False}, 'outputs': {}}})
-                if n == MAX_CONSECUTIVE_ERRORS + 1:          # one more failure after reset
+                if n == MAX_CONSECUTIVE_ERRORS + 1:
                     raise httpx.ConnectError('blip2')
                 return httpx.Response(200, json={
                     'pid-1': {'status': {'completed': True},
@@ -293,256 +315,168 @@ class TestVideoCancelAndDeadServerFastFail:
                                   'subfolder': 'video', 'type': 'temp'}]}}}})
             return httpx.Response(404)
 
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        with patch('agent_cascade.tools.media_backends.comfyui.time.sleep'):
-            data, ext, meta = _comfyui_generate_to_file(
-                'http://127.0.0.1:8188', _WAN_WF, r'C:\does\not\exist',
-                timeout=900, client=client,
-            )
-        assert data == b'video-bytes'
-        assert ext == 'mp4'
+        res = _run_with_http(_server_req(), handler)
+        assert res.data == b'video-bytes'
+        assert res.ext == 'mp4'
 
 
 class TestComfyUIBackendCancelHook:
-    """run() builds a peek-based cancel_check from the request's pool and threads
-    it into the video/music poll. The getattr + `is True` guard keeps a MagicMock
-    pool inert (auto-fabricated method is never `is True`) while a real pool that
-    signals terminate DOES produce a cancel_check that returns True."""
-
-    def _req(self):
-        req = MediaRequest(backend_id='comfyui')
-        req.prepared = {'fetch': 'server_file', 'url': 'http://x',
-                        'workflow': {}, 'output_dir': r'C:\does\not\exist', 'timeout': 10}
-        req.agent_instance_name = 'instX'
-        return req
+    def _view_handler(self, seen):
+        def handler(request: httpx.Request):
+            seen.append(request.url.path)
+            if request.url.path == '/prompt':
+                return httpx.Response(200, json={'prompt_id': 'pid-1'})
+            if request.url.path.startswith('/history/'):
+                return httpx.Response(200, json={
+                    'pid-1': {'status': {'completed': True},
+                              'outputs': {'108': {'images': [{
+                                  'filename': 'Wan2.2_i2v_0001_.mp4',
+                                  'subfolder': 'video', 'type': 'temp'}]}}}})
+            if request.url.path == '/view':
+                return httpx.Response(200, content=b'video-bytes')
+            return httpx.Response(404)
+        return handler
 
     def test_run_with_mock_pool_does_not_self_cancel(self):
-        # A MagicMock pool's has_terminate_tools_requested(name) returns a truthy
-        # Mock — but `is True` is False, so cancel_check() is False and the render
-        # runs normally (no spurious MediaGenCancelled). This is the load-bearing
-        # inertness guard against the magicmock-pool-setting-truthy-default trap.
-        req = self._req()
-        req.agent_pool = MagicMock()
-        with patch('agent_cascade.tools.media_backends.comfyui._comfyui_generate_to_file',
-                   return_value=(b'x', 'mp4', {})) as m, \
-             patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
-             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
-            res = ComfyUIBackend().run(req)
-        assert res.ext == 'mp4'  # completed normally, did not raise
-        passed = m.call_args.kwargs.get('cancel_check')
-        assert passed is not None and passed() is False
+        seen = []
+        req = _server_req(pool=MagicMock(), instance_name='instX')
+        res = _run_with_http(req, self._view_handler(seen))
+        assert res.data == b'video-bytes'
+        assert res.ext == 'mp4'
 
-    def test_run_with_terminated_pool_cancels(self):
-        # A pool that reports terminate (returns a literal True) yields a
-        # cancel_check whose () is True — proves the guard is not over-tightened.
-        req = self._req()
-        req.agent_pool = SimpleNamespace(
-            has_terminate_tools_requested=lambda name: True)
-        with patch('agent_cascade.tools.media_backends.comfyui._comfyui_generate_to_file',
-                   return_value=(b'x', 'mp4', {})) as m, \
-             patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
-             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
-            ComfyUIBackend().run(req)
-        passed = m.call_args.kwargs.get('cancel_check')
-        assert passed is not None and passed() is True
+    def test_run_with_terminated_pool_cancels_before_submit(self):
+        seen = []
+        pool = SimpleNamespace(has_terminate_tools_requested=lambda name: True)
+        with pytest.raises(MediaGenCancelled):
+            _run_with_http(_server_req(pool=pool, instance_name='instX'),
+                           self._view_handler(seen))
+        assert seen == []
 
-    def test_run_with_stopped_pool_cancels(self):
-        # Fix 1 (pool.stopped latch): a pool that reports no terminate signal but is
-        # stopped (and carries no instance name) must still yield cancel_check () True.
-        req = self._req()
-        req.agent_instance_name = None
-        req.agent_pool = SimpleNamespace(stopped=True)
-        with patch('agent_cascade.tools.media_backends.comfyui._comfyui_generate_to_file',
-                   return_value=(b'x', 'mp4', {})) as m, \
-             patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
-             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
-            ComfyUIBackend().run(req)
-        passed = m.call_args.kwargs.get('cancel_check')
-        assert passed is not None and passed() is True
+    def test_run_with_stopped_pool_cancels_before_submit(self):
+        seen = []
+        with pytest.raises(MediaGenCancelled):
+            _run_with_http(_server_req(pool=SimpleNamespace(stopped=True)),
+                           self._view_handler(seen))
+        assert seen == []
 
     def test_run_stopped_pool_raises_cancelled_end_to_end(self):
-        # Fix 1 + Fix 2 wired end-to-end through the REAL _comfyui_generate_to_file:
-        # a stopped pool cancels at the pre-submit gate (before any client/job), so the
-        # render raises MediaGenCancelled instead of spinning to the hard timeout.
-        req = MediaRequest(backend_id='comfyui')
-        req.prepared = {'fetch': 'server_file', 'url': 'http://x',
-                        'workflow': {'108': {'class_type': 'SaveVideo',
-                                             'inputs': {'filename_prefix': 'x'}}},
-                        'output_dir': r'C:\does\not\exist', 'timeout': 10}
-        req.agent_instance_name = None
-        req.agent_pool = SimpleNamespace(stopped=True)
-        with patch('agent_cascade.tools.media_backends.comfyui_server.activity_start'), \
-             patch('agent_cascade.tools.media_backends.comfyui_server.activity_end'):
-            with pytest.raises(MediaGenCancelled):
-                ComfyUIBackend().run(req)
+        req = _server_req(workflow={'108': {'class_type': 'SaveVideo',
+                                            'inputs': {'filename_prefix': 'x'}}},
+                          pool=SimpleNamespace(stopped=True))
+        with pytest.raises(MediaGenCancelled):
+            ComfyUIBackend().run(req)  # pre-submit gate: no client, no HTTP
 
 
 class TestPreSubmitCancel:
-    """Fix 2: _comfyui_generate_to_file must bail on cancel_check() BEFORE the /prompt
-    submit, so a batch terminate/stopped does not orphan GPU jobs for the N-1 items
-    that never polled."""
-
-    def test_pre_submit_cancel_raises_before_submit(self):
-        attempts = {'n': 0}
+    def test_run_pre_submit_cancel_raises_before_submit(self):
+        seen = []
 
         def handler(request: httpx.Request):
-            attempts['n'] += 1
+            seen.append(request.url.path)
             return httpx.Response(200, json={'prompt_id': 'p'})
 
-        client = httpx.Client(transport=httpx.MockTransport(handler))
+        pool = SimpleNamespace(has_terminate_tools_requested=lambda name: True)
         with pytest.raises(MediaGenCancelled):
-            _comfyui_generate_to_file(
-                'http://127.0.0.1:8188',
-                {'108': {'class_type': 'SaveVideo', 'inputs': {'filename_prefix': 'x'}}},
-                r'C:\does\not\exist', timeout=10, client=client,
-                cancel_check=lambda: True)
-        client.close()
-        assert attempts['n'] == 0   # zero HTTP: cancelled at the pre-submit gate
+            _run_with_http(_server_req(workflow={'108': {'class_type': 'SaveVideo',
+                                                         'inputs': {'filename_prefix': 'x'}}},
+                                       pool=pool, instance_name='instX'), handler)
+        assert seen == []
 
 
 # ── /view fetch from history outputs (the fix; no disk pre-creation) ─────────
 
 class TestVideoViewFetch:
-    """Regression guard: video is fetched via /view from the history entry.
-
-    These FAIL on the pre-fix code (which only disk-scans ``output_dir``): no file
-    is pre-created on disk, so the old code would raise 'no output file was found'.
-    """
+    def _handler(self, key, content):
+        def handler(request: httpx.Request):
+            if request.url.path == '/prompt':
+                return httpx.Response(200, json={'prompt_id': 'pid-1'})
+            if request.url.path.startswith('/history/'):
+                return httpx.Response(200, json={
+                    'pid-1': {'status': {'completed': True},
+                              'outputs': {'108': {key: [{
+                                  'filename': 'Wan2.2_i2v_0001_.mp4',
+                                  'subfolder': 'video', 'type': 'temp'}]}}}})
+            if request.url.path == '/view':
+                return httpx.Response(200, content=content)
+            return httpx.Response(404)
+        return handler
 
     def test_view_fetch_from_history_images(self):
         captured = []
 
         def handler(request: httpx.Request):
             captured.append(request)
-            if request.url.path == '/prompt':
-                return httpx.Response(200, json={'prompt_id': 'pid-1'})
-            if request.url.path.startswith('/history/'):
-                return httpx.Response(200, json={
-                    'pid-1': {'status': {'completed': True},
-                              'outputs': {'108': {'images': [
-                                  {'filename': 'Wan2.2_i2v_0001_.mp4',
-                                   'subfolder': 'video', 'type': 'temp'}]}}}})
-            if request.url.path == '/view':
-                return httpx.Response(200, content=b'video-bytes')
-            return httpx.Response(404)
+            return self._handler('images', b'video-bytes')(request)
 
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        # output_dir points at a non-existent dir: the /view path must be taken,
-        # the disk fallback must NOT be reached.
-        data, ext, meta = _comfyui_generate_to_file(
-            'http://127.0.0.1:8188', _WAN_WF, r'C:\does\not\exist',
-            timeout=10, client=client,
-        )
-        assert data == b'video-bytes'
-        assert ext == 'mp4'  # derived from the history filename, not assumed
+        res = _run_with_http(_server_req(), handler)
+        assert res.data == b'video-bytes'
+        assert res.ext == 'mp4'
         views = [r for r in captured if r.url.path == '/view']
         assert len(views) == 1
         assert views[0].url.params['filename'] == 'Wan2.2_i2v_0001_.mp4'
         assert views[0].url.params['subfolder'] == 'video'
-        # 'temp' (not the 'output' default) proves the type is read from history.
         assert views[0].url.params['type'] == 'temp'
 
     def test_view_fetch_from_history_gifs(self):
-        # SaveVideo may emit ``gifs`` instead of ``images``; both must be accepted.
         captured = []
 
         def handler(request: httpx.Request):
             captured.append(request)
-            if request.url.path == '/prompt':
-                return httpx.Response(200, json={'prompt_id': 'pid-1'})
-            if request.url.path.startswith('/history/'):
-                return httpx.Response(200, json={
-                    'pid-1': {'status': {'completed': True},
-                              'outputs': {'108': {'gifs': [
-                                  {'filename': 'Wan2.2_i2v_0001_.mp4',
-                                   'subfolder': 'video', 'type': 'output'}]}}}})
-            if request.url.path == '/view':
-                return httpx.Response(200, content=b'gif-bytes')
-            return httpx.Response(404)
+            return self._handler('gifs', b'gif-bytes')(request)
 
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        data, ext, meta = _comfyui_generate_to_file(
-            'http://127.0.0.1:8188', _WAN_WF, r'C:\does\not\exist',
-            timeout=10, client=client,
-        )
-        assert data == b'gif-bytes'
-        assert ext == 'mp4'
+        res = _run_with_http(_server_req(), handler)
+        assert res.data == b'gif-bytes'
+        assert res.ext == 'mp4'
         views = [r for r in captured if r.url.path == '/view']
         assert len(views) == 1
         assert views[0].url.params['filename'] == 'Wan2.2_i2v_0001_.mp4'
 
     def test_view_fallback_disk_when_history_empty(self, tmp_path):
-        # History carries no coordinates → the disk fallback still returns the file.
         out = tmp_path / 'video'
         out.mkdir()
         (out / 'Wan2.2_i2v_0001_.mp4').write_bytes(b'disk-video')
-
-        def handler(request: httpx.Request):
-            if request.url.path == '/prompt':
-                return httpx.Response(200, json={'prompt_id': 'pid-1'})
-            if request.url.path.startswith('/history/'):
-                return httpx.Response(200, json={
-                    'pid-1': {'status': {'completed': True}, 'outputs': {}}})
-            return httpx.Response(404)
-
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        data, ext, meta = _comfyui_generate_to_file(
-            'http://127.0.0.1:8188', _WAN_WF, str(tmp_path), timeout=10,
-            client=client,
-        )
-        assert data == b'disk-video'
-        assert ext == 'mp4'
+        res = _run_with_http(_server_req(output_dir=str(tmp_path)), _completed_empty)
+        assert res.data == b'disk-video'
+        assert res.ext == 'mp4'
 
 
 # ── preflight: video injection + output contract ─────────────────────────────
 
 class TestVideoPreflight:
-    def test_preflight_records_output_contract(self):
-        req = _req(config_name=r'C:\workflows\video_wan2_2_14B_i2v.json',
-                   backend_id='comfyui', media_type='video')
-        with patch('agent_cascade.tools.media_backends.comfyui._load_workflow',
-                   return_value=json.loads(json.dumps(_WAN_WF))), \
-             patch('agent_cascade.tools.media_backends.comfyui._inject_params',
-                   return_value=(_WAN_WF, [])), \
-             patch('agent_cascade.tools.media_backends.comfyui._inject_sampler_params',
-                   return_value=({}, [])):
+    def test_preflight_records_output_contract(self, tmp_path):
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_WAN_WF)))
+        with patch('agent_cascade.tools.media_backends.comfyui_server.ensure_ready'):
             ComfyUIBackend().preflight(req)
         assert req.prepared['fetch'] == 'server_file'
         assert req.prepared['output_dir'] == r'C:\comfyui_out'
         assert req.prepared['filename_prefix'] == 'video/Wan2.2_i2v'
+        # Real injection: the positive prompt node now carries the request prompt.
+        assert req.prepared['workflow']['129_93']['inputs']['text'] == req.prompt
 
-    def test_preflight_requires_output_dir(self):
-        req = _req(config_name=r'C:\workflows\video_wan2_2_14B_i2v.json',
-                   backend_id='comfyui', media_type='video')
-        req.config = {**_video_cfg(), 'comfyui': {**_video_cfg()['comfyui'],
-                                                  'output_dir': ''}}
-        with patch('agent_cascade.tools.media_backends.comfyui._load_workflow',
-                   return_value=json.loads(json.dumps(_WAN_WF))), \
-             patch('agent_cascade.tools.media_backends.comfyui._inject_params',
-                   return_value=(_WAN_WF, [])), \
-             patch('agent_cascade.tools.media_backends.comfyui._inject_sampler_params',
-                   return_value=({}, [])):
+    def test_preflight_requires_output_dir(self, tmp_path):
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_WAN_WF)),
+                                output_dir='')
+        with patch('agent_cascade.tools.media_backends.comfyui_server.ensure_ready'):
             with pytest.raises(RuntimeError) as e:
                 ComfyUIBackend().preflight(req)
         assert 'No comfyui.output_dir configured' in str(e.value)
 
-    def test_reference_file_wires_loadimage(self):
-        req = _req(config_name=r'C:\workflows\video_wan2_2_14B_i2v.json',
-                   backend_id='comfyui', media_type='video', reference_file=r'C:\inside\first.png')
-        req.agent_pool = MagicMock()
-        resolved = MagicMock()
-        resolved.is_file.return_value = True
-        wf = json.loads(json.dumps(_WAN_WF))
+    def test_reference_file_wires_loadimage(self, tmp_path):
+        first = tmp_path / 'first.png'
+        first.write_bytes(b'png')
+
+        def handler(request: httpx.Request):
+            if request.url.path == '/upload/image':
+                return httpx.Response(200, json={'name': 'uploaded_first_frame'})
+            return httpx.Response(404)
+
+        req, _ = _preflight_req(tmp_path, json.loads(json.dumps(_WAN_WF)))
+        req.reference_file = str(first)
         with patch('agent_cascade.tools.media_backends.comfyui.resolve_tool_path',
-                   return_value=resolved), \
-             patch('agent_cascade.tools.media_backends.comfyui._load_workflow',
-                   return_value=wf), \
-             patch('agent_cascade.tools.media_backends.comfyui._inject_params',
-                   return_value=(wf, [])), \
-             patch('agent_cascade.tools.media_backends.comfyui._inject_sampler_params',
-                   return_value=({}, [])), \
-             patch('agent_cascade.tools.media_backends.comfyui._upload_image',
-                   return_value='uploaded_first_frame'):
+                   return_value=first), \
+             patch('agent_cascade.tools.media_backends.comfyui.httpx.Client',
+                   _client_factory(handler)), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.ensure_ready'):
             ComfyUIBackend().preflight(req)
         assert req.prepared['workflow']['97']['inputs']['image'] == 'uploaded_first_frame'
 
@@ -552,41 +486,53 @@ class TestVideoPreflight:
 class TestVideoVRAM:
     def test_order_save_unload_run_restore(self, tmp_path):
         tool = MediaGen()
+        tool.agent_pool = MagicMock()
+        inst = _fake_instance()
+        tool.agent_pool.get_instance.return_value = inst
         order = []
         out = tmp_path / 'video'
         out.mkdir()
         (out / 'Wan2.2_i2v_0001_.mp4').write_bytes(b'vid')
+        workflow_path = _write_workflow(tmp_path, json.loads(json.dumps(_WAN_WF)))
+        cfg = _video_cfg()
+        cfg['comfyui'] = {**cfg['comfyui'], 'workflow_dir': str(tmp_path),
+                          'default_workflow': str(workflow_path),
+                          'output_dir': str(tmp_path)}
 
-        def _save(inst):
-            order.append('save'); return True
+        def handler(request: httpx.Request):
+            if request.url.path == '/prompt':
+                order.append('run')
+                return httpx.Response(200, json={'prompt_id': 'pid-1'})
+            if request.url.path.startswith('/history/'):
+                return httpx.Response(200, json={
+                    'pid-1': {'status': {'completed': True}, 'outputs': {}}})
+            return httpx.Response(404)
+
+        def _save(i):
+            order.append('save')
+            i._state_label = 'test-model'
+            return True
 
         def _unload(base):
-            order.append('unload'); return True
+            order.append('unload')
+            return True
 
-        def _restore(inst, held_endpoint_cfg=None):
-            order.append('restore'); return True
-
-        def _gen(url, workflow, output_dir, timeout, client=None, cancel_check=None):
-            order.append('run')
-            return b'vid', 'mp4', {}
-
-        with patch.object(tool, '_get_instance', return_value=_fake_instance()), \
-              patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=_video_cfg()), \
-              patch('agent_cascade.tools.media_backends.comfyui._load_workflow',
-                    return_value=json.loads(json.dumps(_WAN_WF))), \
-              patch('agent_cascade.tools.media_backends.comfyui._inject_params',
-                    return_value=(_WAN_WF, [])), \
-              patch('agent_cascade.tools.media_backends.comfyui._inject_sampler_params',
-                    return_value=({}, [])), \
-              patch('agent_cascade.tools.media_backends.comfyui._comfyui_generate_to_file',
-                    side_effect=_gen), \
-              patch('agent_cascade.tools.media_gen.save_media_to_media', return_value='/tmp/media/v.mp4'), \
-              patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
-              patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
-              patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
-              patch('agent_cascade.state_ops.restore_instance_state', side_effect=_restore):
-            result = tool.call({'prompt': 'orbit the face', 'backend': 'comfyui',
-                                'config': r'C:\workflows\video_wan2_2_14B_i2v.json'})
+        with patch('agent_cascade.tools.media_gen._get_media_gen_config', return_value=cfg), \
+             patch('agent_cascade.tools.media_backends.comfyui.httpx.Client',
+                   _client_factory(handler)), \
+             patch('agent_cascade.tools.media_backends.comfyui.time.sleep'), \
+             patch('agent_cascade.tools.media_backends.comfyui_server.ensure_ready'), \
+             patch('agent_cascade.tools.media_gen.save_media_to_media',
+                   return_value='/tmp/media/v.mp4'), \
+             patch('agent_cascade.state_ops.is_autoloader_endpoint', return_value=True), \
+             patch('agent_cascade.state_ops.save_instance_state', side_effect=_save), \
+             patch('agent_cascade.state_ops.unload_all_models', side_effect=_unload), \
+             patch('agent_cascade.state_ops.restore_held_slot_state',
+                   side_effect=lambda *a, **k: order.append('restore')):
+            result = tool.call(
+                {'prompt': 'orbit the face', 'backend': 'comfyui',
+                 'config': str(workflow_path)},
+                agent_instance_name='test-model')
 
         assert order == ['save', 'unload', 'run', 'restore']
         assert result[0].video == '/tmp/media/v.mp4'
@@ -599,7 +545,6 @@ class TestVideoVRAM:
                     reason='Live WAN i2v run requires a real ComfyUI GPU server')
 def test_live_wan_integration():
     """Opt-in real run. Skipped unless AGENT_CASCADE_RUN_LOCAL_TESTS=1."""
-    cfg = _video_cfg()
     req = _req(config_name=r'C:\workflows\video_wan2_2_14B_i2v.json',
                backend_id='comfyui')
     backend = resolve_backend(req)
