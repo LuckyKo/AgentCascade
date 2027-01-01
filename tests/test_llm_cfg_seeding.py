@@ -51,13 +51,8 @@ def _dict_items(dict_node: ast.Dict) -> dict:
 
 
 def _value(value_node: ast.AST) -> object:
-    """Evaluate a value node that is a literal or a known settings name ref."""
-    ns = {
-        'SKILL_ALWAYS_PROTECTED_DEFAULT': _settings.SKILL_ALWAYS_PROTECTED_DEFAULT,
-        'format_skill_always_protected': _settings.format_skill_always_protected,
-        'DEFAULT_WILD_READ_TRUNCATION_CHARS': _settings.DEFAULT_WILD_READ_TRUNCATION_CHARS,
-        'SKILL_SCORE_SETTINGS': _settings.SKILL_SCORE_SETTINGS,
-    }
+    """Evaluate a value node that is a literal or a settings-module name ref."""
+    ns = {k: v for k, v in vars(_settings).items() if not k.startswith('_')}
     return eval(compile(ast.Expression(value_node), '<value>', 'eval'), {'__builtins__': {}}, ns)
 
 

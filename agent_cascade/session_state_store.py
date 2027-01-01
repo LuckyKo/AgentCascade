@@ -20,10 +20,8 @@ from typing import Optional
 from agent_cascade import settings
 from agent_cascade.agent_identity import strip_birth_stamp
 from agent_cascade.log import logger
+from agent_cascade.settings import DEFAULT_SESSION_NAME  # noqa: F401  (re-export; SSoT in settings.py)
 from agent_cascade.utils.atomic_json import atomic_write_json
-
-#: Default session name when no persisted state exists.
-DEFAULT_SESSION_NAME = 'Maine'
 
 
 def _read_existing(path: Path) -> dict:

@@ -12,14 +12,27 @@ from collections import deque as Deque
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from agent_cascade.agent_instance import PoolSettings
 from agent_cascade.constants import MAX_IMAGES_FOR_LLM_DEFAULT
 from agent_cascade.settings import (CI_MIN_EXECUTION_TIMEOUT, CI_MIN_STALE_CONTAINER_TTL, CI_MIN_WATCHDOG_TIMEOUT,
                                     CLI_AGENT_MIN_CHILDREN, CLI_AGENT_MIN_TIMEOUT,
+                                    DEFAULT_CLI_AGENT_ENABLED, DEFAULT_CLI_AGENT_IMAGES,
+                                    DEFAULT_CLI_AGENT_MODELS, DEFAULT_CODE_CHAR_LIMIT,
+                                    DEFAULT_GREP_CHAR_LIMIT, DEFAULT_GREP_SPILLOVER,
+                                    DEFAULT_LIST_DIR_CHAR_LIMIT, DEFAULT_MEMORY_HINT_COOLDOWN_SECONDS,
+                                    DEFAULT_MEMORY_HINT_ENABLED, DEFAULT_MEMORY_HINT_MAX_ENTRIES,
+                                    DEFAULT_MEMORY_HINT_QUERY_CHARS, DEFAULT_MEMORY_HINT_SKILL_AUTOLOAD_ENABLED,
+                                    DEFAULT_MEMORY_HINT_SKILL_AUTOLOAD_THRESHOLD, DEFAULT_MEMORY_HINT_SKILL_QUERY_CHARS,
+                                    DEFAULT_MEMORY_HINT_SKILL_RELEVANCE_BAND, DEFAULT_MEMORY_HINT_SKILL_RELEVANCE_GATE,
+                                    DEFAULT_MEMORY_HINT_SKILL_SUGGESTIONS, DEFAULT_MEMORY_HINT_SKILL_THRESHOLD,
+                                    DEFAULT_MEMORY_HINT_THRESHOLD, DEFAULT_READ_FILE_MAX_CHARS,
+                                    DEFAULT_SHELL_CHAR_LIMIT, DEFAULT_SKILL_AUTO_INVALIDATE_ENABLED,
+                                    DEFAULT_TOOL_RESULT_MAX_CHARS, DEFAULT_WILD_READ_TRUNCATION_CHARS,
+                                    SKILL_ACTIVE_MAX_CAP, SKILL_ACTIVE_MIN_CAP, SKILL_ACTIVE_TARGET_K,
+                                    SKILL_CACHE_ACTIVE_ENABLED, SKILL_CACHE_COMMIT_ENABLED,
                                     SKILL_ALWAYS_PROTECTED_DEFAULT, SKILL_SCORE_SETTINGS, clamp_skill_setting,
                                     CANDIDATE_GATE_SETTINGS, clamp_candidate_setting,
                                     normalize_candidate_expiry_policy,
-                                    format_skill_always_protected)
+                                    format_skill_always_protected, PoolSettings)
 from agent_cascade.settings_registry import (  # noqa: F401  (documented re-exports — see note below)
     EXPORT_IMPORT_ALLOWLIST, EXTRA_PERSIST_KEYS, LLM_CFG_KEYS, LLM_CFG_PERSIST_KEYS, POOL_SETTINGS_KEYS,
 )
@@ -307,7 +320,7 @@ def _handle_loop_cooldown_feeds(ui_cfg: dict, agent_pool: Optional[Any], agents:
 def _handle_default_load_skill_mode(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update default load_skill mode (AUTO or NONE)."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = str(ui_cfg.get('default_load_skill_mode', 'AUTO')).upper()
+        val = str(ui_cfg.get('default_load_skill_mode', PoolSettings.default_load_skill_mode)).upper()
         if val in ('AUTO', 'NONE'):
             agent_pool.settings.default_load_skill_mode = val
             if val == 'NONE':
@@ -332,7 +345,7 @@ def _handle_telegram_bridge_enabled(ui_cfg: dict, agent_pool: Optional[Any], age
     """
     if agent_pool is None or not hasattr(agent_pool, 'settings'):
         return
-    enabled = bool(ui_cfg.get('telegram_bridge_enabled', False))
+    enabled = bool(ui_cfg.get('telegram_bridge_enabled', PoolSettings.telegram_bridge_enabled))
     agent_pool.settings.telegram_bridge_enabled = enabled
     supervisor = getattr(agent_pool, 'telegram_supervisor', None)
     if supervisor is not None:
@@ -378,7 +391,7 @@ def _handle_skill_selector_mode(ui_cfg: dict, agent_pool: Optional[Any], agents:
 def _handle_auto_skill_min_turns(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update the minimum turns an agent must effectuate before a natural finish triggers auto-skill reflection."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg.get('auto_skill_min_turns', 20))
+        val = int(ui_cfg.get('auto_skill_min_turns', PoolSettings.auto_skill_min_turns))
         agent_pool.settings.auto_skill_min_turns = max(1, min(500, val))
 
 
@@ -386,7 +399,7 @@ def _handle_auto_skill_min_turns(ui_cfg: dict, agent_pool: Optional[Any], agents
 def _handle_auto_skill_extra_turns(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update the fresh turn budget granted for auto-skill reflection at trigger time."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg.get('auto_skill_extra_turns', 25))
+        val = int(ui_cfg.get('auto_skill_extra_turns', PoolSettings.auto_skill_extra_turns))
         agent_pool.settings.auto_skill_extra_turns = max(1, min(200, val))
 
 
@@ -394,7 +407,7 @@ def _handle_auto_skill_extra_turns(ui_cfg: dict, agent_pool: Optional[Any], agen
 def _handle_loop_min_chars(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update minimum characters before activating heavy loop detection."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg.get('loop_min_chars', 4000))
+        val = int(ui_cfg.get('loop_min_chars', PoolSettings.loop_min_chars))
         agent_pool.settings.loop_min_chars = max(500, min(20000, val))
 
 
@@ -402,7 +415,7 @@ def _handle_loop_min_chars(ui_cfg: dict, agent_pool: Optional[Any], agents: list
 def _handle_loop_max_chars(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update maximum character limit for inner loop detection."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg.get('loop_max_chars', 40960))
+        val = int(ui_cfg.get('loop_max_chars', PoolSettings.loop_max_chars))
         agent_pool.settings.loop_max_chars = max(1000, min(100000, val))
 
 
@@ -410,7 +423,7 @@ def _handle_loop_max_chars(ui_cfg: dict, agent_pool: Optional[Any], agents: list
 def _handle_loop_char_run_limit(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update character run limit (consecutive identical chars). Range [10, 500]."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg.get('loop_char_run_limit', 129))
+        val = int(ui_cfg.get('loop_char_run_limit', PoolSettings.loop_char_run_limit))
         agent_pool.settings.loop_char_run_limit = max(10, min(500, val))
 
 
@@ -421,7 +434,7 @@ def _handle_loop_char_run_limit(ui_cfg: dict, agent_pool: Optional[Any], agents:
 def _handle_retry_max_attempts(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update total outer retry attempts. Range [1, 6]."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg.get('retry_max_attempts', 3))
+        val = int(ui_cfg.get('retry_max_attempts', PoolSettings.retry_max_attempts))
         if val < 1 or val > 6:
             raise ValueError(f"retry_max_attempts must be in [1, 6], got {val}")
         agent_pool.settings.retry_max_attempts = val
@@ -440,7 +453,7 @@ def _handle_slot_queue_timeout_seconds(ui_cfg: dict, agent_pool: Optional[Any], 
     range check assigns nothing before raising — pool.settings keeps its previous value.
     """
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg.get('slot_queue_timeout_seconds', 300))
+        val = int(ui_cfg.get('slot_queue_timeout_seconds', PoolSettings.slot_queue_timeout_seconds))
         if val < 30 or val > 7200:
             raise ValueError(f"slot_queue_timeout_seconds must be in [30, 7200], got {val}")
         agent_pool.settings.slot_queue_timeout_seconds = val
@@ -450,7 +463,7 @@ def _handle_slot_queue_timeout_seconds(ui_cfg: dict, agent_pool: Optional[Any], 
 def _handle_endpoint_max_retries(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update per-endpoint retries before failover. Range [0, 2]."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg.get('endpoint_max_retries', 1))
+        val = int(ui_cfg.get('endpoint_max_retries', PoolSettings.endpoint_max_retries))
         if val < 0 or val > 2:
             raise ValueError(f"endpoint_max_retries must be in [0, 2], got {val}")
         agent_pool.settings.endpoint_max_retries = val
@@ -460,7 +473,7 @@ def _handle_endpoint_max_retries(ui_cfg: dict, agent_pool: Optional[Any], agents
 def _handle_retry_base_delay(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update initial backoff delay in seconds. Must be ≥ 0.1."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = float(ui_cfg.get('retry_base_delay', 1.0))
+        val = float(ui_cfg.get('retry_base_delay', PoolSettings.retry_base_delay))
         if val < 0.1:
             raise ValueError(f"retry_base_delay must be ≥ 0.1, got {val}")
         agent_pool.settings.retry_base_delay = val
@@ -470,7 +483,7 @@ def _handle_retry_base_delay(ui_cfg: dict, agent_pool: Optional[Any], agents: li
 def _handle_retry_max_delay(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update maximum backoff cap in seconds. Must be ≥ 1.0."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = float(ui_cfg.get('retry_max_delay', 8.0))
+        val = float(ui_cfg.get('retry_max_delay', PoolSettings.retry_max_delay))
         if val < 1.0:
             raise ValueError(f"retry_max_delay must be ≥ 1.0, got {val}")
         agent_pool.settings.retry_max_delay = val
@@ -499,7 +512,7 @@ def _handle_cli_agent_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: l
     correct; a partial dict would silently drop other harnesses.
     """
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        v = ui_cfg.get('cli_agent_enabled', {})
+        v = ui_cfg.get('cli_agent_enabled', DEFAULT_CLI_AGENT_ENABLED)
         if isinstance(v, dict):
             agent_pool.settings.cli_agent_enabled = {k: bool(x) for k, x in v.items() if isinstance(x, bool)}
 
@@ -508,7 +521,7 @@ def _handle_cli_agent_enabled(ui_cfg: dict, agent_pool: Optional[Any], agents: l
 def _handle_cli_agent_images(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Set the per-harness image map. Full-map replace; non-str dropped."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        v = ui_cfg.get('cli_agent_images', {})
+        v = ui_cfg.get('cli_agent_images', DEFAULT_CLI_AGENT_IMAGES)
         if isinstance(v, dict):
             agent_pool.settings.cli_agent_images = {k: str(x) for k, x in v.items() if isinstance(x, str)}
 
@@ -517,7 +530,7 @@ def _handle_cli_agent_images(ui_cfg: dict, agent_pool: Optional[Any], agents: li
 def _handle_cli_agent_models(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Set the per-harness default-model map. Full-map replace; non-str dropped."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        v = ui_cfg.get('cli_agent_models', {})
+        v = ui_cfg.get('cli_agent_models', DEFAULT_CLI_AGENT_MODELS)
         if isinstance(v, dict):
             agent_pool.settings.cli_agent_models = {k: str(x) for k, x in v.items() if isinstance(x, str)}
 
@@ -526,15 +539,16 @@ def _handle_cli_agent_models(ui_cfg: dict, agent_pool: Optional[Any], agents: li
 def _handle_cli_agent_agy_auth_volume(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Set the Docker volume backing agy's OAuth credential store. '' / '0' = no volume mounted."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        v = ui_cfg.get('cli_agent_agy_auth_volume', '')
-        agent_pool.settings.cli_agent_agy_auth_volume = str(v).strip() if v is not None else ''
+        v = ui_cfg.get('cli_agent_agy_auth_volume', PoolSettings.cli_agent_agy_auth_volume)
+        agent_pool.settings.cli_agent_agy_auth_volume = (str(v).strip() if v is not None
+                                                         else PoolSettings.cli_agent_agy_auth_volume)
 
 
 @register_config_handler('cli_agent_rate_limit_seconds')
 def _handle_cli_agent_rate_limit_seconds(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Set the minimum spacing between call_cli_agent run starts, per harness (0 = off)."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        v = ui_cfg.get('cli_agent_rate_limit_seconds', 0)
+        v = ui_cfg.get('cli_agent_rate_limit_seconds', PoolSettings.cli_agent_rate_limit_seconds)
         try:
             seconds = float(v)
         except (TypeError, ValueError):
@@ -568,7 +582,7 @@ def _handle_ci_stale_container_ttl(ui_cfg: dict, agent_pool: Optional[Any], agen
 def _handle_stream_max_silence_seconds(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update streaming max silence timeout (seconds between chunks before considering stream stalled)."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = float(ui_cfg.get('stream_max_silence_seconds', 120.0))
+        val = float(ui_cfg.get('stream_max_silence_seconds', PoolSettings.stream_max_silence_seconds))
         agent_pool.settings.stream_max_silence_seconds = max(5.0, val)
 
 
@@ -576,7 +590,7 @@ def _handle_stream_max_silence_seconds(ui_cfg: dict, agent_pool: Optional[Any], 
 def _handle_stream_max_total_seconds(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update streaming max total duration timeout (seconds for entire streaming response)."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = float(ui_cfg.get('stream_max_total_seconds', 900.0))
+        val = float(ui_cfg.get('stream_max_total_seconds', PoolSettings.stream_max_total_seconds))
         agent_pool.settings.stream_max_total_seconds = max(60.0, val)
 
 
@@ -584,7 +598,7 @@ def _handle_stream_max_total_seconds(ui_cfg: dict, agent_pool: Optional[Any], ag
 def _handle_dismiss_thread_join_timeout(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update dismiss thread join timeout (seconds to wait for agent thread to stop)."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = float(ui_cfg.get('dismiss_thread_join_timeout', 2.0))
+        val = float(ui_cfg.get('dismiss_thread_join_timeout', PoolSettings.dismiss_thread_join_timeout))
         agent_pool.settings.dismiss_thread_join_timeout = max(0.5, min(val, 10.0))
 
 
@@ -592,7 +606,7 @@ def _handle_dismiss_thread_join_timeout(ui_cfg: dict, agent_pool: Optional[Any],
 def _handle_max_turns(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Update default max turns for new agent instances."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg.get('max_turns', 50))
+        val = int(ui_cfg.get('max_turns', PoolSettings.max_turns))
         agent_pool.settings.max_turns = max(1, val)
 
 
@@ -600,7 +614,7 @@ def _handle_max_turns(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> 
 def _handle_token_budget(ui_cfg: dict, agent_pool: Optional[Any], agents: list) -> None:
     """Set the pool-default token budget (generated tokens). 0 = disabled (default OFF)."""
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg.get('token_budget', 0))
+        val = int(ui_cfg.get('token_budget', PoolSettings.token_budget))
         agent_pool.settings.token_budget = max(0, val)
 
 
@@ -611,7 +625,7 @@ def _handle_max_auto_rollbacks(ui_cfg: dict, agent_pool: Optional[Any], agents: 
     -1 means unlimited (∞); all other negatives clamp to 0; positives clamp to [0, 10].
     """
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = int(ui_cfg.get('max_auto_rollbacks', 3))
+        val = int(ui_cfg.get('max_auto_rollbacks', PoolSettings.max_auto_rollbacks))
         if val == -1:
             agent_pool.settings.max_auto_rollbacks = -1
         else:
@@ -627,7 +641,7 @@ def _handle_tool_result_max_chars(ui_cfg: dict, agent_pool: Optional[Any], agent
     preventing a misconfiguration where target > trigger.
     """
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        val = int(ui_cfg.get('tool_result_max_chars', 10000))
+        val = int(ui_cfg.get('tool_result_max_chars', DEFAULT_TOOL_RESULT_MAX_CHARS))
         new_threshold = max(1000, val)
         agent_pool.llm_cfg['tool_result_max_chars'] = new_threshold
         # Clamp target to not exceed new threshold
@@ -643,10 +657,9 @@ def _handle_wild_read_truncation_chars(ui_cfg: dict, agent_pool: Optional[Any], 
     Clamped to [500, tool_result_max_chars] — must never exceed the trip threshold.
     """
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
-        val = int(ui_cfg.get('wild_read_truncation_chars', 4000))
+        val = int(ui_cfg.get('wild_read_truncation_chars', DEFAULT_WILD_READ_TRUNCATION_CHARS))
         # Upper bound tracks DEFAULT_TOOL_RESULT_MAX_CHARS (25k global net) so an absent-key
         # clamp path keeps the same trip threshold the rest of the code uses.
-        from agent_cascade.settings import DEFAULT_TOOL_RESULT_MAX_CHARS
         upper = agent_pool.llm_cfg.get('tool_result_max_chars', DEFAULT_TOOL_RESULT_MAX_CHARS)
         agent_pool.llm_cfg['wild_read_truncation_chars'] = min(max(500, val), upper)
 
@@ -663,9 +676,9 @@ def _handle_memory_hint_threshold(ui_cfg: dict, agent_pool: Optional[Any], agent
     """
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = float(ui_cfg.get('memory_hint_threshold', 0.0))
+            val = float(ui_cfg.get('memory_hint_threshold', DEFAULT_MEMORY_HINT_THRESHOLD))
         except (TypeError, ValueError):
-            val = 0.0
+            val = DEFAULT_MEMORY_HINT_THRESHOLD
         agent_pool.llm_cfg['memory_hint_threshold'] = min(max(0.0, val), 1.0)
 
 
@@ -674,9 +687,9 @@ def _handle_memory_hint_max_entries(ui_cfg: dict, agent_pool: Optional[Any], age
     """Max number of top-scoring entries listed in a hint. Clamped to [1, 4]."""
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = int(ui_cfg.get('memory_hint_max_entries', 3))
+            val = int(ui_cfg.get('memory_hint_max_entries', DEFAULT_MEMORY_HINT_MAX_ENTRIES))
         except (TypeError, ValueError):
-            val = 3
+            val = DEFAULT_MEMORY_HINT_MAX_ENTRIES
         agent_pool.llm_cfg['memory_hint_max_entries'] = min(max(1, val), 4)
 
 
@@ -685,9 +698,9 @@ def _handle_memory_hint_query_chars(ui_cfg: dict, agent_pool: Optional[Any], age
     """Chars of turn text used as the memory hint query key. Clamped to [100, 4000]."""
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = int(ui_cfg.get('memory_hint_query_chars', 2000))
+            val = int(ui_cfg.get('memory_hint_query_chars', DEFAULT_MEMORY_HINT_QUERY_CHARS))
         except (TypeError, ValueError):
-            val = 2000
+            val = DEFAULT_MEMORY_HINT_QUERY_CHARS
         agent_pool.llm_cfg['memory_hint_query_chars'] = min(max(100, val), 4000)
 
 
@@ -698,9 +711,9 @@ def _handle_memory_hint_skill_query_chars(ui_cfg: dict, agent_pool: Optional[Any
     undiluted while the memory query runs longer."""
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = int(ui_cfg.get('memory_hint_skill_query_chars', 1000))
+            val = int(ui_cfg.get('memory_hint_skill_query_chars', DEFAULT_MEMORY_HINT_SKILL_QUERY_CHARS))
         except (TypeError, ValueError):
-            val = 1000
+            val = DEFAULT_MEMORY_HINT_SKILL_QUERY_CHARS
         agent_pool.llm_cfg['memory_hint_skill_query_chars'] = min(max(100, val), 4000)
 
 
@@ -709,9 +722,9 @@ def _handle_memory_hint_cooldown_seconds(ui_cfg: dict, agent_pool: Optional[Any]
     """Seconds before the same memory may be re-hinted. Clamped to [0, 86400]."""
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = float(ui_cfg.get('memory_hint_cooldown_seconds', 600))
+            val = float(ui_cfg.get('memory_hint_cooldown_seconds', DEFAULT_MEMORY_HINT_COOLDOWN_SECONDS))
         except (TypeError, ValueError):
-            val = 600.0
+            val = float(DEFAULT_MEMORY_HINT_COOLDOWN_SECONDS)
         agent_pool.llm_cfg['memory_hint_cooldown_seconds'] = min(max(0.0, val), 86400.0)
 
 
@@ -725,9 +738,9 @@ def _handle_memory_hint_skill_threshold(ui_cfg: dict, agent_pool: Optional[Any],
     """
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = float(ui_cfg.get('memory_hint_skill_threshold', 0.0))
+            val = float(ui_cfg.get('memory_hint_skill_threshold', DEFAULT_MEMORY_HINT_SKILL_THRESHOLD))
         except (TypeError, ValueError):
-            val = 0.0
+            val = DEFAULT_MEMORY_HINT_SKILL_THRESHOLD
         agent_pool.llm_cfg['memory_hint_skill_threshold'] = min(max(0.0, val), 1.0)
 
 
@@ -740,7 +753,7 @@ def _handle_memory_hint_skill_autoload_enabled(ui_cfg: dict, agent_pool: Optiona
     """
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         agent_pool.llm_cfg['memory_hint_skill_autoload_enabled'] = bool(
-            ui_cfg.get('memory_hint_skill_autoload_enabled', True))
+            ui_cfg.get('memory_hint_skill_autoload_enabled', DEFAULT_MEMORY_HINT_SKILL_AUTOLOAD_ENABLED))
 
 
 @register_config_handler('memory_hint_skill_autoload_threshold')
@@ -752,9 +765,9 @@ def _handle_memory_hint_skill_autoload_threshold(ui_cfg: dict, agent_pool: Optio
     """
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = int(ui_cfg.get('memory_hint_skill_autoload_threshold', 3))
+            val = int(ui_cfg.get('memory_hint_skill_autoload_threshold', DEFAULT_MEMORY_HINT_SKILL_AUTOLOAD_THRESHOLD))
         except (TypeError, ValueError):
-            val = 3
+            val = DEFAULT_MEMORY_HINT_SKILL_AUTOLOAD_THRESHOLD
         agent_pool.llm_cfg['memory_hint_skill_autoload_threshold'] = max(1, val)
 
 
@@ -765,7 +778,7 @@ def _handle_memory_hint_skill_relevance_gate(ui_cfg: dict, agent_pool: Optional[
     pool.llm_cfg like the rest of the memory-hint family; read live via _settings()."""
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         agent_pool.llm_cfg['memory_hint_skill_relevance_gate'] = bool(
-            ui_cfg.get('memory_hint_skill_relevance_gate', False))
+            ui_cfg.get('memory_hint_skill_relevance_gate', DEFAULT_MEMORY_HINT_SKILL_RELEVANCE_GATE))
 
 
 @register_config_handler('memory_hint_skill_relevance_band')
@@ -774,9 +787,9 @@ def _handle_memory_hint_skill_relevance_band(ui_cfg: dict, agent_pool: Optional[
     (BUG_0469). Clamped to [0,1]; default 0.5 (untuned — tune via SKILL_CONVERSION_METRIC)."""
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = float(ui_cfg.get('memory_hint_skill_relevance_band', 0.5))
+            val = float(ui_cfg.get('memory_hint_skill_relevance_band', DEFAULT_MEMORY_HINT_SKILL_RELEVANCE_BAND))
         except (TypeError, ValueError):
-            val = 0.5
+            val = DEFAULT_MEMORY_HINT_SKILL_RELEVANCE_BAND
         agent_pool.llm_cfg['memory_hint_skill_relevance_band'] = max(0.0, min(1.0, val))
 
 
@@ -805,9 +818,9 @@ def _handle_skill_active_target_k(ui_cfg: dict, agent_pool: Optional[Any], agent
     re-enable is bounded by the servable corpus. Clamped to [0.1, 5.0]."""
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = float(ui_cfg.get('skill_active_target_k', 1.0))
+            val = float(ui_cfg.get('skill_active_target_k', SKILL_ACTIVE_TARGET_K))
         except (TypeError, ValueError):
-            val = 1.0
+            val = SKILL_ACTIVE_TARGET_K
         agent_pool.llm_cfg['skill_active_target_k'] = min(max(0.1, val), 5.0)
 
 
@@ -816,9 +829,9 @@ def _handle_skill_active_min_cap(ui_cfg: dict, agent_pool: Optional[Any], agents
     """Floor on the active-skill target. Clamped to [1, 200]."""
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = int(ui_cfg.get('skill_active_min_cap', 20))
+            val = int(ui_cfg.get('skill_active_min_cap', SKILL_ACTIVE_MIN_CAP))
         except (TypeError, ValueError):
-            val = 20
+            val = SKILL_ACTIVE_MIN_CAP
         agent_pool.llm_cfg['skill_active_min_cap'] = min(max(1, val), 200)
 
 
@@ -827,10 +840,10 @@ def _handle_skill_active_max_cap(ui_cfg: dict, agent_pool: Optional[Any], agents
     """Ceiling on the active-skill target. Clamped to [min_cap, 1000]; enforced >= min_cap."""
     if agent_pool is not None and hasattr(agent_pool, 'llm_cfg'):
         try:
-            val = int(ui_cfg.get('skill_active_max_cap', 200))
+            val = int(ui_cfg.get('skill_active_max_cap', SKILL_ACTIVE_MAX_CAP))
         except (TypeError, ValueError):
-            val = 200
-        min_cap = int(agent_pool.llm_cfg.get('skill_active_min_cap', 20) or 1)
+            val = SKILL_ACTIVE_MAX_CAP
+        min_cap = int(agent_pool.llm_cfg.get('skill_active_min_cap', SKILL_ACTIVE_MIN_CAP) or 1)
         agent_pool.llm_cfg['skill_active_max_cap'] = min(max(min_cap, val), 1000)
 
 
@@ -927,22 +940,22 @@ def _make_llm_cfg_bool_handler(key: str, default: bool) -> Callable:
 
 
 for _key, _default in (
-        ('grep_char_limit', -1),
-        ('shell_char_limit', -1),
-        ('code_char_limit', -1),
-        ('list_dir_char_limit', -1),
-        ('read_file_max_chars', 4000)):
+        ('grep_char_limit', DEFAULT_GREP_CHAR_LIMIT),
+        ('shell_char_limit', DEFAULT_SHELL_CHAR_LIMIT),
+        ('code_char_limit', DEFAULT_CODE_CHAR_LIMIT),
+        ('list_dir_char_limit', DEFAULT_LIST_DIR_CHAR_LIMIT),
+        ('read_file_max_chars', DEFAULT_READ_FILE_MAX_CHARS)):
     register_config_handler(_key)(_make_llm_cfg_int_handler(_key, _default))
 
 for _key, _default in (
-        ('memory_hint_enabled', False),
+        ('memory_hint_enabled', DEFAULT_MEMORY_HINT_ENABLED),
         # Sub-toggle of memory_hint_enabled (skill suggestions within memory hints).
-        ('memory_hint_skill_suggestions', True),
-        ('skill_auto_invalidate_enabled', True),
+        ('memory_hint_skill_suggestions', DEFAULT_MEMORY_HINT_SKILL_SUGGESTIONS),
+        ('skill_auto_invalidate_enabled', DEFAULT_SKILL_AUTO_INVALIDATE_ENABLED),
         # UI Skill Cache master toggle writes both keys together.
-        ('skill_cache_active_enabled', True),
-        ('skill_cache_commit_enabled', True),
-        ('grep_spillover', True)):
+        ('skill_cache_active_enabled', SKILL_CACHE_ACTIVE_ENABLED),
+        ('skill_cache_commit_enabled', SKILL_CACHE_COMMIT_ENABLED),
+        ('grep_spillover', DEFAULT_GREP_SPILLOVER)):
     register_config_handler(_key)(_make_llm_cfg_bool_handler(_key, _default))
 
 
@@ -973,27 +986,27 @@ def _make_settings_bool_handler(key: str, default: bool) -> Callable:
 # family above. The per-key __name__ is preserved so the handler surface is unchanged;
 # only CONFIG_HANDLERS[key] dict entries are produced, same as the hand-written handlers.
 for _key, _default in (
-        ('auto_skill_enabled', True),
+        ('auto_skill_enabled', PoolSettings.auto_skill_enabled),
         # Pure settings gate — the Agent-Messages JSONL audit-trail writer reads the
         # flag on every call via getattr(..., 'user_message_log_enabled', True), so it
         # takes effect immediately for subsequent messages. Default ON.
-        ('user_message_log_enabled', True),
-        ('loop_char_run_enabled', True),
-        ('cli_agent_paths_ro', False),
-        ('soft_turn_limit', False),
+        ('user_message_log_enabled', PoolSettings.user_message_log_enabled),
+        ('loop_char_run_enabled', PoolSettings.loop_char_run_enabled),
+        ('cli_agent_paths_ro', PoolSettings.cli_agent_paths_ro),
+        ('soft_turn_limit', PoolSettings.soft_turn_limit),
         # Writes the persisted per-pool setting only; engine/turn_setup.py mirrors it
         # into the runtime settings.UNTRUSTED_TOOL_OUTPUT_WRAPPER global at each turn,
         # so the change takes effect on the next turn without a restart (OWASP LLM01).
-        ('untrusted_tool_output_wrapper', False),
-        ('auto_rollback_on_loop', True),
-        ('loop_exact_rollback_enabled', True),
-        ('loop_fuzzy_warning_enabled', True),
+        ('untrusted_tool_output_wrapper', PoolSettings.untrusted_tool_output_wrapper),
+        ('auto_rollback_on_loop', PoolSettings.auto_rollback_on_loop),
+        ('loop_exact_rollback_enabled', PoolSettings.loop_exact_rollback_enabled),
+        ('loop_fuzzy_warning_enabled', PoolSettings.loop_fuzzy_warning_enabled),
         # DEPRECATED (2026-08): legacy KILL SWITCH for the fuzzy tier only — can
         # disable Tier 2 but never enable it on its own.
-        ('tool_loop_detection_enabled', True),
+        ('tool_loop_detection_enabled', PoolSettings.tool_loop_detection_enabled),
         # Tier 2 escalation toggle: full rollback when a fuzzy loop persists
         # FUZZY_ESCALATION_TURNS after the warning (default False).
-        ('tool_loop_fuzzy_rollback_enabled', False)):
+        ('tool_loop_fuzzy_rollback_enabled', PoolSettings.tool_loop_fuzzy_rollback_enabled)):
     register_config_handler(_key)(_make_settings_bool_handler(_key, _default))
 
 # test_cli_agent_auto_setup imports and calls _handle_cli_agent_paths_ro by name, but
@@ -1022,11 +1035,11 @@ def _handle_image_caption_mode(ui_cfg: dict, agent_pool: Optional[Any], agents: 
     """Update the image caption mode (auto/always/off). Invalid values normalize to 'auto'."""
     if agent_pool is None or not hasattr(agent_pool, 'settings'):
         return
-    raw = ui_cfg.get('image_caption_mode', 'auto')
+    raw = ui_cfg.get('image_caption_mode', PoolSettings.image_caption_mode)
     if raw in ('auto', 'always', 'off'):
         agent_pool.settings.image_caption_mode = raw
     else:
-        agent_pool.settings.image_caption_mode = 'auto'
+        agent_pool.settings.image_caption_mode = PoolSettings.image_caption_mode
 
 
 @register_config_handler('disabled_tools')
@@ -1314,7 +1327,7 @@ def _handle_skill_bandit_weight(ui_cfg: dict, agent_pool: Optional[Any], agents:
     SKILL_BANDIT_CONTROLLER knob stays OFF ⇒ admit-all / demote-only).
     """
     if agent_pool is not None and hasattr(agent_pool, 'settings'):
-        val = max(0.0, min(1.0, float(ui_cfg.get('skill_bandit_weight', 0.0))))
+        val = max(0.0, min(1.0, float(ui_cfg.get('skill_bandit_weight', PoolSettings.skill_bandit_weight))))
         agent_pool.settings.skill_bandit_weight = val
         apply_skill_bandit_weight(val)
 

@@ -35,7 +35,12 @@ def _msg_fingerprint(msg: Any) -> Optional[tuple]:
 
 
 from agent_cascade.settings import (STREAM_DELTA_ENABLED, STREAM_DELTA_TAIL_COMMITTED,
-                                    EFFORT_TURN_CAPS, EFFORT_NESTED_CAPS)
+                                    EFFORT_TURN_CAPS, EFFORT_NESTED_CAPS,
+                                    DEFAULT_AFK_ENABLED, DEFAULT_AFK_MESSAGE, AFK_MODE_DEFAULT,
+                                    DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+                                    DEFAULT_ENABLE_APPROVAL_TIMEOUT,
+                                    DEFAULT_ENABLE_ASYNC_SHELL_CONSOLE_WINDOW,
+                                    DEFAULT_ENABLE_ASYNC_SHELL_DURABLE_REGISTRY)
 
 # Delta-streaming flags live in agent_cascade.settings (default ON, overridable via
 # AGENT_CASCADE_STREAM_DELTA). TAIL_COMMITTED is kept as the internal name used below.
@@ -356,17 +361,21 @@ def _add_pool_runtime_settings(pool: Any, pool_settings: dict) -> None:
     # Approval timeout settings from operation_manager if available
     if hasattr(pool, 'operation_manager') and pool.operation_manager:
         om = pool.operation_manager
-        pool_settings['approval_timeout_seconds'] = getattr(om, 'approval_timeout_seconds', 300)
-        pool_settings['enable_approval_timeout'] = getattr(om, 'enable_timeout', True)
+        pool_settings['approval_timeout_seconds'] = getattr(
+            om, 'approval_timeout_seconds', DEFAULT_APPROVAL_TIMEOUT_SECONDS)
+        pool_settings['enable_approval_timeout'] = getattr(
+            om, 'enable_timeout', DEFAULT_ENABLE_APPROVAL_TIMEOUT)
         # AFK flag (server-backed, shared by WebUI + Telegram bridge)
-        pool_settings['afk_enabled'] = bool(getattr(om, 'afk_enabled', False))
-        pool_settings['afk_message'] = getattr(om, 'afk_message', '') or ''
+        pool_settings['afk_enabled'] = bool(getattr(om, 'afk_enabled', DEFAULT_AFK_ENABLED))
+        pool_settings['afk_message'] = getattr(om, 'afk_message', DEFAULT_AFK_MESSAGE) or ''
         from agent_cascade.settings import normalize_afk_mode
-        pool_settings['afk_mode'] = normalize_afk_mode(getattr(om, 'afk_mode', 'basic'))
+        pool_settings['afk_mode'] = normalize_afk_mode(getattr(om, 'afk_mode', AFK_MODE_DEFAULT))
 
     # Async shell console window toggle from pool if available
-    pool_settings['enable_async_shell_console_window'] = getattr(pool, '_enable_async_shell_console_window', False)
-    pool_settings['enable_async_shell_durable_registry'] = getattr(pool, '_enable_async_shell_durable_registry', False)
+    pool_settings['enable_async_shell_console_window'] = getattr(
+        pool, '_enable_async_shell_console_window', DEFAULT_ENABLE_ASYNC_SHELL_CONSOLE_WINDOW)
+    pool_settings['enable_async_shell_durable_registry'] = getattr(
+        pool, '_enable_async_shell_durable_registry', DEFAULT_ENABLE_ASYNC_SHELL_DURABLE_REGISTRY)
 
     # Auto-Ask Security toggle + compression fraction live on the runtime-state singleton,
     # NOT on PoolSettings — the registry-driven loop in build_pool_settings_snapshot can
@@ -394,8 +403,8 @@ def _add_pool_runtime_settings(pool: Any, pool_settings: dict) -> None:
     # and never broadcast.
     from agent_cascade.settings_registry import LLM_CFG_KEYS, SENSITIVE_KEYS
     _default_cfg = getattr(getattr(pool, 'api_router', None), 'default_llm_cfg', None) or {}
-    pool_settings['api_base'] = _default_cfg.get('api_base', '') or ''
-    pool_settings['model'] = _default_cfg.get('model', '') or ''
+    pool_settings['api_base'] = _default_cfg.get('api_base', settings.DEFAULT_LLM_CONFIG_API_BASE) or ''
+    pool_settings['model'] = _default_cfg.get('model', settings.DEFAULT_LLM_CONFIG_MODEL) or ''
     for _key in LLM_CFG_KEYS - SENSITIVE_KEYS:
         if _key in ('api_base', 'model'):
             continue

@@ -18,7 +18,9 @@ import time
 
 from agent_cascade.settings import (AFK_MODE_DEFAULT, COMPRESSION_DEFAULT_FRACTION_SEED,
                                     COMPRESSION_MAX_FRACTION, COMPRESSION_MIN_FRACTION,
-                                    normalize_afk_mode)
+                                    DEFAULT_AFK_ENABLED, DEFAULT_AFK_MESSAGE,
+                                    DEFAULT_APPROVAL_TIMEOUT_SECONDS, DEFAULT_AUTO_SECURITY,
+                                    DEFAULT_ENABLE_APPROVAL_TIMEOUT, normalize_afk_mode)
 
 
 class ResettableRLock:
@@ -197,16 +199,16 @@ class RuntimeState:
 
     def __init__(self):
         # ── UI-settable settings ────────────────────────────────────────────
-        self.auto_security: bool = True
+        self.auto_security: bool = DEFAULT_AUTO_SECURITY
         # Seeded from the env-var default in settings.py; runtime mutations happen
         # exclusively through set_compression_fraction() (Step 3 re-points readers here).
         self.compression_fraction: float = COMPRESSION_DEFAULT_FRACTION_SEED
-        self.afk_enabled: bool = False
-        self.afk_message: str = ''
+        self.afk_enabled: bool = DEFAULT_AFK_ENABLED
+        self.afk_message: str = DEFAULT_AFK_MESSAGE
         # 'basic' | 'admin' (settings.py AFK_MODE_DEFAULT seeds the env-var default).
         self.afk_mode: str = AFK_MODE_DEFAULT
-        self.enable_timeout: bool = True
-        self.approval_timeout_seconds: int = 300
+        self.enable_timeout: bool = DEFAULT_ENABLE_APPROVAL_TIMEOUT
+        self.approval_timeout_seconds: int = DEFAULT_APPROVAL_TIMEOUT_SECONDS
         # Monotonic settings revision (Phase 1). Bumped by EVERY settings persist path
         # (pool bucket, default_llm_cfg, session name) so GET /api/settings clients can
         # detect any settings change with a single counter.

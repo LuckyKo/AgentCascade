@@ -138,13 +138,16 @@ class TestSystemInfoMcpServers:
 
     def test_non_string_description_does_not_crash(self, monkeypatch, tmp_path):
         """A non-string description (e.g. a number) is coerced to '' — no crash."""
+        # Sentinel value that cannot collide with live VRAM/RAM figures in
+        # the full system-info output (a bare '123' matched "VRAM 12358").
         cfg = tmp_path / 'mcp_servers.json'
-        cfg.write_text(json.dumps({'x': {'command': 'npx', 'enabled': True, 'description': 123}}),
+        cfg.write_text(json.dumps({'x': {'command': 'npx', 'enabled': True,
+                                         'description': 987654321}}),
                        encoding='utf-8')
         monkeypatch.setattr(system_info_module, '_mcp_servers_path', lambda: cfg)
         out = self.make_tool().call('')
-        assert 'x' in out
-        assert '123' not in out  # the numeric description is dropped, not rendered
+        assert '  - x' in out  # rendered bare, no "— <desc>" suffix
+        assert '987654321' not in out  # the numeric description is dropped, not rendered
 
     def test_corrupt_config_reports_unreadable(self, monkeypatch, tmp_path):
         """A corrupt/truncated config file degrades to a clear message, does not raise."""

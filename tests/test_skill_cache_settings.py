@@ -16,10 +16,44 @@ Related: [[skill-cache-enable-default-on]]; mirrors TestAlwaysProtectedWiring in
 test_skill_scoring_settings.py.
 """
 
+import ast
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import agent_cascade.settings as _settings
+
+ROOT = Path(__file__).resolve().parent.parent
+
 _KEYS = ('skill_cache_active_enabled', 'skill_cache_commit_enabled')
+
+
+def _find_dict(source: str, var_name: str) -> ast.Dict:
+    """Return the first dict literal assigned to ``var_name`` in the source."""
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == var_name:
+                    if isinstance(node.value, ast.Dict):
+                        return node.value
+    raise AssertionError(f"no dict literal assigned to {var_name!r}")
+
+
+def _dict_items(dict_node: ast.Dict) -> dict:
+    """Map each string key to its value node (skipping ``**`` spreads)."""
+    items = {}
+    for key, value in zip(dict_node.keys, dict_node.values):
+        if key is None:  # ** spread
+            continue
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            items[key.value] = value
+    return items
+
+
+def _value(value_node: ast.AST) -> object:
+    """Evaluate a value node that is a literal or a settings-module name ref."""
+    ns = {k: v for k, v in vars(_settings).items() if not k.startswith('_')}
+    return eval(compile(ast.Expression(value_node), '<value>', 'eval'), {'__builtins__': {}}, ns)
 
 
 class TestDefaults:
@@ -84,9 +118,12 @@ class TestWiring:
             assert f"'{key}'" in src, f"{key} missing from config_persist save/restore"
 
     def test_initial_llm_cfg_seed(self):
-        src = Path('agent_cascade/api_server.py').read_text(encoding='utf-8')
+        src = (ROOT / 'agent_cascade' / 'api_server.py').read_text(encoding='utf-8')
+        items = _dict_items(_find_dict(src, 'initial_llm_cfg'))
         for key in _KEYS:
-            assert f"'{key}': True" in src, f"{key} missing/unseeded-True in api_server initial_llm_cfg"
+            assert key in items, f"{key} missing from api_server initial_llm_cfg"
+            assert _value(items[key]) is True, \
+                f"{key}: seeded {_value(items[key])!r} != True in api_server initial_llm_cfg"
 
     def test_registry_spec_llm_cfg_sourced_and_true(self):
         from agent_cascade.settings_registry import SETTINGS_REGISTRY

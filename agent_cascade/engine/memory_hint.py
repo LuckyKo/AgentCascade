@@ -44,7 +44,7 @@ class MemoryHintMixin:
             if manager is None:
                 return
             cfg = getattr(self.pool, 'llm_cfg', None) or {}
-            if not cfg.get('memory_hint_enabled', False):
+            if not cfg.get('memory_hint_enabled', settings.DEFAULT_MEMORY_HINT_ENABLED):
                 return
 
             # Skip sleeping instances (state can change; re-checked at delivery too).
@@ -62,13 +62,14 @@ class MemoryHintMixin:
             # its justification reservation is computed against its own budget,
             # not front-truncated out of the longer memory query).
             try:
-                memory_cap = int(cfg.get('memory_hint_query_chars', 2000))
+                memory_cap = int(cfg.get('memory_hint_query_chars', settings.DEFAULT_MEMORY_HINT_QUERY_CHARS))
             except (TypeError, ValueError):
-                memory_cap = 2000
+                memory_cap = settings.DEFAULT_MEMORY_HINT_QUERY_CHARS
             try:
-                skill_cap = int(cfg.get('memory_hint_skill_query_chars', 1000))
+                skill_cap = int(cfg.get('memory_hint_skill_query_chars',
+                                         settings.DEFAULT_MEMORY_HINT_SKILL_QUERY_CHARS))
             except (TypeError, ValueError):
-                skill_cap = 1000
+                skill_cap = settings.DEFAULT_MEMORY_HINT_SKILL_QUERY_CHARS
             query = self._extract_memory_hint_query(turn_output, memory_cap)
             if not query:
                 return  # no text, reasoning, or justifications → nothing to match.

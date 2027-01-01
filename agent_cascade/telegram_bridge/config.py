@@ -20,10 +20,14 @@ notice and keeps polling until AC finishes or the ceiling is reached.
 """
 
 import os
-from dataclasses import dataclass, field
 from typing import List
 
 from agent_cascade.settings import (
+    BridgeConfig,
+    TG_AC_BASE_URL_DEFAULT,
+    TG_ALLOWED_USERS_RAW_DEFAULT,
+    TG_BOT_TOKEN_DEFAULT,
+    TG_BRIDGE_ENABLED_DEFAULT,
     TG_MEDIA_ALLOWED_ROOTS,
     TG_MEDIA_DETECT_BARE_PATHS,
     TG_MEDIA_MAX_OTHER_BYTES,
@@ -31,6 +35,7 @@ from agent_cascade.settings import (
     TG_MEDIA_SEND_VIDEO,
     TG_OUTBOUND_MEDIA,
     TG_POLL_INTERVAL_SEC,
+    TG_TARGET_AGENT_DEFAULT,
     TG_TASK_TIMEOUT_SEC,
     TG_TASK_WAIT_CEILING_SEC,
 )
@@ -46,7 +51,7 @@ def _load_bot_token() -> str:
     except Exception:
         # config package unavailable (e.g. running outside the repo) -> fall through to env
         pass
-    return os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
+    return os.environ.get('TELEGRAM_BOT_TOKEN', TG_BOT_TOKEN_DEFAULT).strip()
 
 
 def _load_allowed_users_raw() -> str:
@@ -66,10 +71,10 @@ def _load_allowed_users_raw() -> str:
             return ','.join(str(v).strip() for v in val if str(v).strip())
     except Exception:
         pass
-    return os.environ.get('ALLOWED_USERS', '').strip()
+    return os.environ.get('ALLOWED_USERS', TG_ALLOWED_USERS_RAW_DEFAULT).strip()
 
 
-def _parse_bool(raw: str, default: bool = False) -> bool:
+def _parse_bool(raw: str, default: bool = TG_BRIDGE_ENABLED_DEFAULT) -> bool:
     if raw is None or raw == '':
         return default
     return raw.strip().lower() in ('1', 'true', 'yes', 'on')
@@ -90,46 +95,14 @@ def _parse_allowed_users(raw: str) -> List[int]:
     return ids
 
 
-@dataclass
-class BridgeConfig:
-    """Runtime configuration for the bridge process."""
-
-    enabled: bool = False
-    bot_token: str = ''
-    allowed_users: List[int] = field(default_factory=list)
-    ac_base_url: str = 'http://127.0.0.1:12345'
-    target_agent: str = ''
-    poll_interval_sec: float = TG_POLL_INTERVAL_SEC
-    task_timeout_sec: int = TG_TASK_TIMEOUT_SEC
-    task_wait_ceiling_sec: float = TG_TASK_WAIT_CEILING_SEC
-    # Outbound media (todo.md:102). bot.py reads the settings constants at call time;
-    # these mirror them so the standalone bridge process resolves the same knobs from
-    # its own env (plan §11) and so a running config can be inspected/diffed as one
-    # object. WARNING: there is no runtime reader today, and dataclass defaults are
-    # frozen at import — load_config() is the only env-accurate path. Do NOT wire these
-    # into bot.py (it must keep reading settings so a runtime override takes effect).
-    outbound_media: bool = TG_OUTBOUND_MEDIA
-    media_detect_bare_paths: bool = TG_MEDIA_DETECT_BARE_PATHS
-    media_max_photo_bytes: int = TG_MEDIA_MAX_PHOTO_BYTES
-    media_max_other_bytes: int = TG_MEDIA_MAX_OTHER_BYTES
-    media_allowed_roots: str = TG_MEDIA_ALLOWED_ROOTS
-    media_send_video: bool = TG_MEDIA_SEND_VIDEO
-
-    def is_allowed(self, user_id) -> bool:
-        try:
-            return int(user_id) in self.allowed_users
-        except (TypeError, ValueError):
-            return False
-
-
 def load_config() -> BridgeConfig:
     """Build a BridgeConfig from secrets.json + environment variables."""
     return BridgeConfig(
-        enabled=_parse_bool(os.environ.get('TG_BRIDGE_ENABLED'), default=False),
+        enabled=_parse_bool(os.environ.get('TG_BRIDGE_ENABLED'), default=TG_BRIDGE_ENABLED_DEFAULT),
         bot_token=_load_bot_token(),
         allowed_users=_parse_allowed_users(_load_allowed_users_raw()),
-        ac_base_url=os.environ.get('AC_BASE_URL', 'http://127.0.0.1:12345').rstrip('/'),
-        target_agent=os.environ.get('TG_TARGET_AGENT', ''),
+        ac_base_url=os.environ.get('AC_BASE_URL', TG_AC_BASE_URL_DEFAULT).rstrip('/'),
+        target_agent=os.environ.get('TG_TARGET_AGENT', TG_TARGET_AGENT_DEFAULT),
         # Existing user-facing env vars (unprefixed) still win; the settings constants
         # are only the fallback defaults. An empty/absent env value falls back to the
         # typed constant via `or`.

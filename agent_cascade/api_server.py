@@ -54,8 +54,31 @@ from agent_cascade.agent_identity import strip_birth_stamp
 from agent_cascade.llm.schema import CONTENT, ROLE, SYSTEM, Message
 from agent_cascade.prompts.dna import COMPRESSION_MARKER  # noqa: F401 (re-export)
 from agent_cascade.session_state_store import DEFAULT_SESSION_NAME
-from agent_cascade.settings import (DEFAULT_WILD_READ_TRUNCATION_CHARS, DEFAULT_WORKSPACE,
-                                    SKILL_ALWAYS_PROTECTED_DEFAULT, SKILL_SCORE_SETTINGS,
+from agent_cascade.settings import (AGENT_IDLE_CHECK_INTERVAL, AGENT_IDLE_TIMEOUT,
+                                    DEFAULT_AFK_ENABLED, DEFAULT_AFK_MESSAGE,
+                                    DEFAULT_AUTO_SECURITY, DEFAULT_CODE_CHAR_LIMIT,
+                                    DEFAULT_GREP_CHAR_LIMIT, DEFAULT_GREP_SPILLOVER,
+                                    DEFAULT_LIST_DIR_CHAR_LIMIT, DEFAULT_LLM_API_BASE,
+                                    DEFAULT_LLM_API_KEY, DEFAULT_LLM_MODEL, DEFAULT_LLM_TIMEOUT,
+                                    DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MEMORY_HINT_COOLDOWN_SECONDS,
+                                    DEFAULT_MEMORY_HINT_ENABLED, DEFAULT_MEMORY_HINT_MAX_ENTRIES,
+                                    DEFAULT_MEMORY_HINT_QUERY_CHARS,
+                                    DEFAULT_MEMORY_HINT_SKILL_AUTOLOAD_ENABLED,
+                                    DEFAULT_MEMORY_HINT_SKILL_AUTOLOAD_THRESHOLD,
+                                    DEFAULT_MEMORY_HINT_SKILL_QUERY_CHARS,
+                                    DEFAULT_MEMORY_HINT_SKILL_RELEVANCE_BAND,
+                                    DEFAULT_MEMORY_HINT_SKILL_RELEVANCE_GATE,
+                                    DEFAULT_MEMORY_HINT_SKILL_SUGGESTIONS,
+                                    DEFAULT_MEMORY_HINT_SKILL_THRESHOLD,
+                                    DEFAULT_MEMORY_HINT_THRESHOLD, DEFAULT_READ_FILE_MAX_CHARS,
+                                    DEFAULT_SHELL_CHAR_LIMIT, DEFAULT_SKILL_AUTO_INVALIDATE_ENABLED,
+                                    DEFAULT_STOP_SEQUENCES, DEFAULT_TOOL_RESULT_MAX_CHARS,
+                                    DEFAULT_WILD_READ_TRUNCATION_CHARS, DEFAULT_WORKSPACE,
+                                    AFK_MODE_DEFAULT, PoolSettings,
+                                    SKILL_ACTIVE_MAX_CAP, SKILL_ACTIVE_MIN_CAP,
+                                    SKILL_ACTIVE_TARGET_K, SKILL_ALWAYS_PROTECTED_DEFAULT,
+                                    SKILL_CACHE_ACTIVE_ENABLED, SKILL_CACHE_COMMIT_ENABLED,
+                                    SKILL_SCORE_SETTINGS, SYSTEM_AGENT_IDLE_TIMEOUT,
                                     CANDIDATE_GATE_SETTINGS, CANDIDATE_EXPIRY_POLICY,
                                     normalize_candidate_expiry_policy,
                                     clamp_skill_setting, format_skill_always_protected,
@@ -429,7 +452,7 @@ AFK_DEFAULT_MESSAGE = ('User is AFK, continue working on given task or polish/ve
 
 def afk_idle_nudge_text(om: OperationManager) -> str:
     """The AFK nudge text, falling back to AFK_DEFAULT_MESSAGE (the original web-UI string)."""
-    return (getattr(om, 'afk_message', '') or '').strip() or AFK_DEFAULT_MESSAGE
+    return (getattr(om, 'afk_message', DEFAULT_AFK_MESSAGE) or '').strip() or AFK_DEFAULT_MESSAGE
 
 
 # AFK nudge modes: 'basic' (current behavior) and 'admin' (a read-only Admin agent reviews
@@ -440,7 +463,7 @@ AFK_MODE_ADMIN: str = 'admin'
 
 def afk_nudge_mode(om) -> str:
     """The AFK nudge mode ('basic' | 'admin'), defaulting to basic. Pure, no side effects."""
-    return normalize_afk_mode(getattr(om, 'afk_mode', AFK_MODE_BASIC))
+    return normalize_afk_mode(getattr(om, 'afk_mode', AFK_MODE_DEFAULT))
 
 
 def afk_should_nudge(pool, om: OperationManager, *, instance_name: str, instance=None,
@@ -454,7 +477,7 @@ def afk_should_nudge(pool, om: OperationManager, *, instance_name: str, instance
     ``pool.get_instance(instance_name)``); None means the instance is gone and we must
     not resurrect it.
     """
-    if om is None or not getattr(om, 'afk_enabled', False):
+    if om is None or not getattr(om, 'afk_enabled', DEFAULT_AFK_ENABLED):
         return False
     if generating or getattr(pool, 'stopped', False):
         return False
@@ -883,17 +906,17 @@ def _resolve_threshold_params(cfg: dict, qp) -> tuple:
     """
     # Base values from the server-side config (same defaults as pool/core.py L238-240).
     try:
-        k = float(cfg.get('skill_active_target_k', 1.0))
+        k = float(cfg.get('skill_active_target_k', SKILL_ACTIVE_TARGET_K))
     except (TypeError, ValueError):
-        k = 1.0
+        k = SKILL_ACTIVE_TARGET_K
     try:
-        min_cap = int(cfg.get('skill_active_min_cap', 20))
+        min_cap = int(cfg.get('skill_active_min_cap', SKILL_ACTIVE_MIN_CAP))
     except (TypeError, ValueError):
-        min_cap = 20
+        min_cap = SKILL_ACTIVE_MIN_CAP
     try:
-        max_cap = int(cfg.get('skill_active_max_cap', 200))
+        max_cap = int(cfg.get('skill_active_max_cap', SKILL_ACTIVE_MAX_CAP))
     except (TypeError, ValueError):
-        max_cap = 200
+        max_cap = SKILL_ACTIVE_MAX_CAP
 
     # Optional unsaved overrides from the input boxes — parse only if present.
     if 'k' in qp:
@@ -2453,7 +2476,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         # Start-on-boot: if the Telegram bridge toggle was persisted ON, start the
         # in-process daemon thread now (uvicorn is serving, so the client can reach AC).
         tg_sup = getattr(agent_pool, 'telegram_supervisor', None) if agent_pool else None
-        _bridge_on = tg_sup and getattr(getattr(agent_pool, 'settings', None), 'telegram_bridge_enabled', False)
+        _bridge_on = tg_sup and getattr(getattr(agent_pool, 'settings', None), 'telegram_bridge_enabled', PoolSettings.telegram_bridge_enabled)
         if _bridge_on:
             try:
                 tg_sup.start()
@@ -2916,7 +2939,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
         # Inject current auto-security mode into the state so frontend can sync on connect.
         # The value is stored on app.current_auto_security and toggled via WS handler.
         if result is not None:
-            result['auto-security'] = getattr(app, 'current_auto_security', True)
+            result['auto-security'] = getattr(app, 'current_auto_security', DEFAULT_AUTO_SECURITY)
             # Carry the shared settings + endpoints revisions on every state frame so a
             # (re)connecting client can detect a settings_conflict / stale revision and
             # re-hydrate. `pool_settings` is already set by build_state_from_pool — do NOT
@@ -2963,7 +2986,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             state.update({
                 'approvals': approvals,
                 'generating': gen,
-                'auto-security': getattr(app, 'current_auto_security', True),
+                'auto-security': getattr(app, 'current_auto_security', DEFAULT_AUTO_SECURITY),
                 'agent_index': session.get('agent_index', 0),
                 'has_queued_messages': has_queued,
                 'queued_messages': agent_pool.get_queue_messages(instance_name) or [],
@@ -4086,7 +4109,7 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
             search_all, update_index,
         )
 
-        if not getattr(getattr(agent_pool, 'settings', None), 'enable_log_index', False):
+        if not getattr(getattr(agent_pool, 'settings', None), 'enable_log_index', PoolSettings.enable_log_index):
             return JSONResponse(status_code=409, content={'error': INDEX_DISABLED_MSG})
 
         if not is_fts5_available():
@@ -4105,8 +4128,8 @@ def create_app(agents, agent_pool, config=None, auto_security=True):
                 include_knowledge=(source != 'log'),
                 # Retention (BUG_0470): mirror the read_logs tool path; default if
                 # the attribute is absent so a stub pool in tests uses defaults.
-                prune_dead_files=getattr(settings, 'log_index_prune_dead_files', True),
-                max_db_mb=getattr(settings, 'log_index_max_db_mb', 0),
+                prune_dead_files=getattr(settings, 'log_index_prune_dead_files', PoolSettings.log_index_prune_dead_files),
+                max_db_mb=getattr(settings, 'log_index_max_db_mb', PoolSettings.log_index_max_db_mb),
             )
             idx_result = update_index(log_dir, **update_kwargs)
             # Opt-in (BUG_0679): drain the unindexed remainder for this query only,
@@ -4590,51 +4613,51 @@ if __name__ == '__main__':
 
     # Initialize the global agent_pool
     initial_llm_cfg = {
-        'model': os.getenv('AGENT_CASCADE_MODEL', 'gpt-4o'),
-        'api_base': os.getenv('AGENT_CASCADE_API_BASE', 'https://api.openai.com/v1'),
-        'api_key': os.getenv('AGENT_CASCADE_API_KEY', 'EMPTY'),
+        'model': os.getenv('AGENT_CASCADE_MODEL', DEFAULT_LLM_MODEL),
+        'api_base': os.getenv('AGENT_CASCADE_API_BASE', DEFAULT_LLM_API_BASE),
+        'api_key': os.getenv('AGENT_CASCADE_API_KEY', DEFAULT_LLM_API_KEY),
         # LLM generation params (persisted to config/api_endpoints.json::default_llm_cfg).
-        'max_output_tokens': 4096,
-        'stop_sequences': '',  # LLM stop-sequences param (NOT the UI Stop button).
-        'timeout': 120.0,
+        'max_output_tokens': DEFAULT_MAX_OUTPUT_TOKENS,
+        'stop_sequences': DEFAULT_STOP_SEQUENCES,  # LLM stop-sequences param (NOT the UI Stop button).
+        'timeout': DEFAULT_LLM_TIMEOUT,
         # Tool output char limits (defaults from user config).
         # tool_result_max_chars must match DEFAULT_TOOL_RESULT_MAX_CHARS (global net: 25k trigger).
-        'tool_result_max_chars': 25000,
+        'tool_result_max_chars': DEFAULT_TOOL_RESULT_MAX_CHARS,
         'wild_read_truncation_chars': DEFAULT_WILD_READ_TRUNCATION_CHARS,
-        'grep_char_limit': 12000,
-        'grep_spillover': True,
-        'shell_char_limit': 8000,
-        'code_char_limit': 8000,
-        'list_dir_char_limit': 8000,
-        'read_file_max_chars': 4000,
+        'grep_char_limit': DEFAULT_GREP_CHAR_LIMIT,
+        'grep_spillover': DEFAULT_GREP_SPILLOVER,
+        'shell_char_limit': DEFAULT_SHELL_CHAR_LIMIT,
+        'code_char_limit': DEFAULT_CODE_CHAR_LIMIT,
+        'list_dir_char_limit': DEFAULT_LIST_DIR_CHAR_LIMIT,
+        'read_file_max_chars': DEFAULT_READ_FILE_MAX_CHARS,
         # Memory-hint feature — OFF by default.
         # memory_hint_threshold is an optional override floor for the adaptive gate;
         # 0 = pure adaptive behavior (the primary gate is self-calibrating).
-        'memory_hint_enabled': False,
-        'memory_hint_threshold': 0.0,
-        'memory_hint_max_entries': 3,
-        'memory_hint_query_chars': 2000,
-        'memory_hint_skill_query_chars': 1000,
-        'memory_hint_cooldown_seconds': 600,
+        'memory_hint_enabled': DEFAULT_MEMORY_HINT_ENABLED,
+        'memory_hint_threshold': DEFAULT_MEMORY_HINT_THRESHOLD,
+        'memory_hint_max_entries': DEFAULT_MEMORY_HINT_MAX_ENTRIES,
+        'memory_hint_query_chars': DEFAULT_MEMORY_HINT_QUERY_CHARS,
+        'memory_hint_skill_query_chars': DEFAULT_MEMORY_HINT_SKILL_QUERY_CHARS,
+        'memory_hint_cooldown_seconds': DEFAULT_MEMORY_HINT_COOLDOWN_SECONDS,
         # Skill suggestions within memory hints (sub-toggle under memory_hint_enabled).
-        'memory_hint_skill_suggestions': True,
+        'memory_hint_skill_suggestions': DEFAULT_MEMORY_HINT_SKILL_SUGGESTIONS,
         # Raise-only override floor for the skill sub-pipeline. 0 = pure adaptive.
-        'memory_hint_skill_threshold': 0.0,
+        'memory_hint_skill_threshold': DEFAULT_MEMORY_HINT_SKILL_THRESHOLD,
         # Auto-load a repeatedly-hinted skill: master toggle, plus the
         # per-session hint count at which a not-yet-loaded hinted skill auto-loads.
-        'memory_hint_skill_autoload_enabled': True,
-        'memory_hint_skill_autoload_threshold': 3,
+        'memory_hint_skill_autoload_enabled': DEFAULT_MEMORY_HINT_SKILL_AUTOLOAD_ENABLED,
+        'memory_hint_skill_autoload_threshold': DEFAULT_MEMORY_HINT_SKILL_AUTOLOAD_THRESHOLD,
         # BUG_0469: OFF-by-default relevance/recency auto-load gate + [0,1] relevance band.
-        'memory_hint_skill_relevance_gate': False,
-        'memory_hint_skill_relevance_band': 0.5,
+        'memory_hint_skill_relevance_gate': DEFAULT_MEMORY_HINT_SKILL_RELEVANCE_GATE,
+        'memory_hint_skill_relevance_band': DEFAULT_MEMORY_HINT_SKILL_RELEVANCE_BAND,
         # Skill invalidation (adaptive count-cap) — the startup rebalance pass runs by default.
-        'skill_auto_invalidate_enabled': True,
-        'skill_active_target_k': 1.0,
-        'skill_active_min_cap': 20,
-        'skill_active_max_cap': 200,
+        'skill_auto_invalidate_enabled': DEFAULT_SKILL_AUTO_INVALIDATE_ENABLED,
+        'skill_active_target_k': SKILL_ACTIVE_TARGET_K,
+        'skill_active_min_cap': SKILL_ACTIVE_MIN_CAP,
+        'skill_active_max_cap': SKILL_ACTIVE_MAX_CAP,
         # Task-aware skill cache — ON by default (full mode: active machinery + commit).
-        'skill_cache_active_enabled': True,
-        'skill_cache_commit_enabled': True,
+        'skill_cache_active_enabled': SKILL_CACHE_ACTIVE_ENABLED,
+        'skill_cache_commit_enabled': SKILL_CACHE_COMMIT_ENABLED,
         # Skill-scoring constants read from llm_cfg, with identical defaults in pool/core.py and
         # manager.py; the config handlers and frontend inputs read the same keys — seeding here
         # keeps the keys visible to any consumer. Defaults come from the single source-of-truth table.
@@ -4649,9 +4672,9 @@ if __name__ == '__main__':
     }
 
     # Resolve idle timeout settings: CLI > env var > default (matches settings.py AGENT_IDLE_TIMEOUT)
-    idle_timeout = args.idle_timeout if args.idle_timeout is not None else float(os.getenv('AGENT_CASCADE_IDLE_TIMEOUT', 1600.0))
-    system_idle_timeout = args.system_agent_idle_timeout if args.system_agent_idle_timeout is not None else float(os.getenv('AGENT_CASCADE_SYSTEM_AGENT_IDLE_TIMEOUT', 300.0))
-    idle_check_interval = args.idle_check_interval if args.idle_check_interval is not None else float(os.getenv('AGENT_CASCADE_IDLE_CHECK_INTERVAL', 60.0))
+    idle_timeout = args.idle_timeout if args.idle_timeout is not None else float(os.getenv('AGENT_CASCADE_IDLE_TIMEOUT', AGENT_IDLE_TIMEOUT))
+    system_idle_timeout = args.system_agent_idle_timeout if args.system_agent_idle_timeout is not None else float(os.getenv('AGENT_CASCADE_SYSTEM_AGENT_IDLE_TIMEOUT', SYSTEM_AGENT_IDLE_TIMEOUT))
+    idle_check_interval = args.idle_check_interval if args.idle_check_interval is not None else float(os.getenv('AGENT_CASCADE_IDLE_CHECK_INTERVAL', AGENT_IDLE_CHECK_INTERVAL))
 
     # Create OperationManager for blocking user approvals on mutating operations
     from agent_cascade.operation_manager import OperationManager
@@ -4683,7 +4706,7 @@ if __name__ == '__main__':
     # Live-apply the persisted skill-hint bandit weight into memory_hint.manager's
     # module namespace (same import-time-copy concern as compression_review_max_retries above).
     from agent_cascade.config_handlers import apply_skill_bandit_weight
-    apply_skill_bandit_weight(getattr(agent_pool.settings, 'skill_bandit_weight', 0.0))
+    apply_skill_bandit_weight(getattr(agent_pool.settings, 'skill_bandit_weight', PoolSettings.skill_bandit_weight))
 
     # Apply CLI/env overrides via config handlers (before any WebSocket connections exist).
     # Uses handlers directly for validation and consistency with runtime updates.

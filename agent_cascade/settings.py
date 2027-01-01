@@ -14,7 +14,7 @@
 
 import ast
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Literal, Optional, Tuple
 
@@ -2187,8 +2187,9 @@ CANDIDATE_MAX_PENDING_DAYS: float = float(os.getenv(
 # many days is resolved by expiry policy instead of hanging forever; 0 disables the deadline.
 # Policy for UNRATED (0-rating) candidates on expiry: 'promote' | 'discard'.
 # Candidates with >=1 rating that trail the incumbent (avg_cand < avg_prod) are always discarded on expiry.
+DEFAULT_CANDIDATE_EXPIRY_POLICY: str = 'promote'
 CANDIDATE_EXPIRY_POLICY: str = os.getenv(
-    'AGENT_CASCADE_CANDIDATE_EXPIRY_POLICY', 'promote').strip().lower()
+    'AGENT_CASCADE_CANDIDATE_EXPIRY_POLICY', DEFAULT_CANDIDATE_EXPIRY_POLICY).strip().lower()
 
 # BUG_0711 (Option A′): when ON, the quality classification (`_classify_active`) and the
 # candidate-promotion gate count DISTINCT RATERS (the lineage-rooted rater keys stamped at
@@ -2251,7 +2252,7 @@ def normalize_candidate_expiry_policy(value) -> str:
     config files and API bodies."""
     if isinstance(value, str) and value.strip().lower() in CANDIDATE_EXPIRY_POLICIES:
         return value.strip().lower()
-    return 'promote'
+    return DEFAULT_CANDIDATE_EXPIRY_POLICY
 AUTO_SKILL_MAX_SIZE_KB: int = 16  # Maximum SKILL.md file size in KB (16384 bytes = 2^14, a clean power-of-two boundary)
 MIN_SKILL_BODY_LENGTH: int = 100  # Minimum body char count for skill validation
 MIN_DESCRIPTION_LENGTH: int = 20  # Minimum description length for skill validation
@@ -2260,3 +2261,461 @@ MIN_DESCRIPTION_LENGTH: int = 20  # Minimum description length for skill validat
 SKILL_REF_SCAN_MODE: str = os.getenv('AGENT_CASCADE_SKILL_REF_SCAN_MODE', 'hybrid')  # hybrid | cue | typo | off
 SKILL_REF_SUGGEST_CUTOFF: float = 0.6  # difflib similarity floor for "did you mean" suggestions
 SKILL_REF_MAX_REPORT: int = 5  # Cap on unresolved references listed per response (+N more)
+
+
+# ?? Non-PoolSettings configurable defaults (single source of truth) ??????????
+# Runtime-state / pool_settings.json extra keys.
+DEFAULT_AUTO_SECURITY: bool = True
+DEFAULT_AFK_ENABLED: bool = False
+DEFAULT_AFK_MESSAGE: str = ''
+DEFAULT_ENABLE_APPROVAL_TIMEOUT: bool = True
+DEFAULT_APPROVAL_TIMEOUT_SECONDS: int = 300
+DEFAULT_ENABLE_ASYNC_SHELL_CONSOLE_WINDOW: bool = False
+DEFAULT_ENABLE_ASYNC_SHELL_DURABLE_REGISTRY: bool = False
+# Persisted UI/registry seed for the stack-swap toggle (the env-driven feature flag
+# ENABLE_STACK_SWAP above defaults ON; the persisted setting's neutral seed is OFF).
+DEFAULT_ENABLE_STACK_SWAP: bool = False
+DEFAULT_STACK_RESTORE_ON_BOOT: bool = True
+
+# llm_cfg-sourced keys (initial_llm_cfg + registry seeds).
+DEFAULT_GREP_CHAR_LIMIT: int = 12000
+DEFAULT_GREP_SPILLOVER: bool = True
+DEFAULT_SHELL_CHAR_LIMIT: int = 8000
+DEFAULT_CODE_CHAR_LIMIT: int = 8000
+DEFAULT_LIST_DIR_CHAR_LIMIT: int = 8000
+
+# Memory-hint llm_cfg defaults.
+DEFAULT_MEMORY_HINT_ENABLED: bool = False
+DEFAULT_MEMORY_HINT_THRESHOLD: float = 0.0
+DEFAULT_MEMORY_HINT_MAX_ENTRIES: int = 3
+DEFAULT_MEMORY_HINT_QUERY_CHARS: int = 2000
+DEFAULT_MEMORY_HINT_SKILL_QUERY_CHARS: int = 1000
+DEFAULT_MEMORY_HINT_COOLDOWN_SECONDS: int = 600
+DEFAULT_MEMORY_HINT_SKILL_SUGGESTIONS: bool = True
+DEFAULT_MEMORY_HINT_SKILL_THRESHOLD: float = 0.0
+DEFAULT_MEMORY_HINT_SKILL_AUTOLOAD_ENABLED: bool = True
+DEFAULT_MEMORY_HINT_SKILL_AUTOLOAD_THRESHOLD: int = 3
+DEFAULT_MEMORY_HINT_SKILL_RELEVANCE_GATE: bool = False
+DEFAULT_MEMORY_HINT_SKILL_RELEVANCE_BAND: float = 0.5
+
+# Skill llm_cfg defaults (non-score-table).
+DEFAULT_SKILL_AUTO_INVALIDATE_ENABLED: bool = True
+
+# default_llm_cfg bootstrap defaults (api_server initial seed; env-overridable at boot).
+DEFAULT_LLM_MODEL: str = 'gpt-4o'
+DEFAULT_LLM_API_BASE: str = 'https://api.openai.com/v1'
+DEFAULT_LLM_API_KEY: str = 'EMPTY'
+# Neutral default_llm_cfg validation seeds (empty config).
+DEFAULT_LLM_CONFIG_MODEL: str = ''
+DEFAULT_LLM_CONFIG_API_BASE: str = ''
+DEFAULT_LLM_CONFIG_API_KEY: str = ''
+DEFAULT_TEMPERATURE: float = 0.7
+DEFAULT_TOP_P: float = 1.0
+DEFAULT_TOP_K: int = 40
+DEFAULT_MIN_P: float = 0.0
+DEFAULT_REPEAT_PENALTY: float = 1.1
+DEFAULT_PRESENCE_PENALTY: float = 0.0
+DEFAULT_FREQUENCY_PENALTY: float = 0.0
+DEFAULT_LLM_MAX_TOKENS: int = 8192
+DEFAULT_MAX_OUTPUT_TOKENS: int = 4096
+DEFAULT_STOP_SEQUENCES: str = ''
+DEFAULT_LLM_TIMEOUT: float = 120.0
+DEFAULT_MODEL_TYPE: str = 'chat'
+DEFAULT_LOG_API_POST: bool = False
+DEFAULT_VISION_ENABLED: bool = True
+
+# Session identity and collection/extra pool_settings.json key seeds.
+DEFAULT_SESSION_NAME: str = 'Maine'
+DEFAULT_COMPRESSION_FRACTION_PCT: float = round(COMPRESSION_DEFAULT_FRACTION_SEED * 100, 1)
+DEFAULT_WORK_ACCESS_FOLDERS_RO: List[str] = []
+DEFAULT_WORK_ACCESS_FOLDERS_RW: List[str] = []
+DEFAULT_UNSET_ENDPOINT_ID: str = ''
+DEFAULT_DISABLED_TOOLS: Dict[str, List[str]] = {}
+DEFAULT_MEDIA_GEN: Dict[str, object] = {}
+DEFAULT_AUTO_LOAD_SKILLS_SEED: Dict[str, List[str]] = {}
+DEFAULT_DELEGATOR_WORKFLOW: Dict[str, bool] = {}
+DEFAULT_CLI_AGENT_ENABLED: Dict[str, bool] = {}
+DEFAULT_CLI_AGENT_IMAGES: Dict[str, str] = {}
+DEFAULT_CLI_AGENT_MODELS: Dict[str, str] = {}
+DEFAULT_MCP_SERVERS: Dict[str, dict] = {}
+
+# Telegram bridge (standalone process) defaults.
+TG_BRIDGE_ENABLED_DEFAULT: bool = False
+TG_BOT_TOKEN_DEFAULT: str = ''
+TG_ALLOWED_USERS_RAW_DEFAULT: str = ''
+TG_AC_BASE_URL_DEFAULT: str = 'http://127.0.0.1:12345'
+TG_TARGET_AGENT_DEFAULT: str = ''
+
+
+@dataclass
+class BridgeConfig:
+    """Runtime configuration for the Telegram bridge process."""
+
+    enabled: bool = TG_BRIDGE_ENABLED_DEFAULT
+    bot_token: str = TG_BOT_TOKEN_DEFAULT
+    allowed_users: List[int] = field(default_factory=list)
+    ac_base_url: str = TG_AC_BASE_URL_DEFAULT
+    target_agent: str = TG_TARGET_AGENT_DEFAULT
+    poll_interval_sec: float = TG_POLL_INTERVAL_SEC
+    task_timeout_sec: int = TG_TASK_TIMEOUT_SEC
+    task_wait_ceiling_sec: float = TG_TASK_WAIT_CEILING_SEC
+    # Outbound media (todo.md:102). bot.py reads the settings constants at call time;
+    # these mirror them so the standalone bridge process resolves the same knobs from
+    # its own env (plan ?11) and so a running config can be inspected/diffed as one
+    # object. WARNING: there is no runtime reader today, and dataclass defaults are
+    # frozen at import ? load_config() is the only env-accurate path. Do NOT wire these
+    # into bot.py (it must keep reading settings so a runtime override takes effect).
+    outbound_media: bool = TG_OUTBOUND_MEDIA
+    media_detect_bare_paths: bool = TG_MEDIA_DETECT_BARE_PATHS
+    media_max_photo_bytes: int = TG_MEDIA_MAX_PHOTO_BYTES
+    media_max_other_bytes: int = TG_MEDIA_MAX_OTHER_BYTES
+    media_allowed_roots: str = TG_MEDIA_ALLOWED_ROOTS
+    media_send_video: bool = TG_MEDIA_SEND_VIDEO
+
+    def is_allowed(self, user_id) -> bool:
+        try:
+            return int(user_id) in self.allowed_users
+        except (TypeError, ValueError):
+            return False
+
+
+# ?? PoolSettings: configurable thresholds and timeouts for the agent pool ????
+@dataclass
+class PoolSettings:
+    """Configurable thresholds and timeouts for the agent pool."""
+
+    idle_timeout_seconds: float = AGENT_IDLE_TIMEOUT  # Auto-dismiss regular agents after this much inactivity
+    system_agent_idle_timeout_seconds: float = SYSTEM_AGENT_IDLE_TIMEOUT  # Auto-dismiss Compressor/Security after this much inactivity
+    # Idle-dismiss window for warm-reuse system agents (Security guard/advisor, warm Compressor/
+    # reviewer) — their own long window so the cached prompt/KV prefix stays hot across a practical
+    # gap, then an idle one is reaped instead of living forever. Units: seconds. Default from
+    # WARM_AGENT_IDLE_TIMEOUT (3600s), deliberately longer than the two timeouts above. 0 = off.
+    warm_agent_idle_timeout_seconds: float = WARM_AGENT_IDLE_TIMEOUT
+    idle_check_interval: float = AGENT_IDLE_CHECK_INTERVAL  # Check every N seconds
+    # Holder-side dead-man's-switch window. 0 disables the watchdog.
+    holder_dms_window_s: float = HOLDER_DMS_WINDOW_S
+    # Fallback DMS bound for a sync tool that declares no finite dms_bound(). The
+    # dispatch boundary carries this as the marker bound so an unbounded marker never shields forever.
+    holder_dms_max_bound_s: float = HOLDER_DMS_MAX_BOUND_S
+    compression_force_threshold: float = COMPRESSION_FORCE_THRESHOLD  # Force compress at X% usage
+    compression_warning_threshold: float = COMPRESSION_WARNING_THRESHOLD  # Warn at X% usage
+    # User-configurable save band for COMPRESSION_KV_PRECHECKPOINT (pre-checkpoint warm KV). When
+    # the pre-checkpoint toggle is ON, AC pre-saves L1ckp_<instance> once usage_pct exceeds THIS
+    # percentage (independent of the warning/force thresholds). Default 90.0 == warning threshold.
+    compression_kv_precheckpoint_threshold: float = COMPRESSION_KV_PRECHECKPOINT_THRESHOLD
+    compression_proactive_threshold: float = DEFAULT_COMPRESSION_PROACTIVE_THRESHOLD  # Proactive compress at X% (post-tool, async drain)
+    compression_min_usage_pct: float = COMPRESSION_MIN_USAGE_PCT  # Refuse agent-triggered compression below X% usage
+    compression_context_reserve_tokens: int = DEFAULT_COMPRESSION_CONTEXT_RESERVE_TOKENS  # Tokens reserved for LLM overhead
+    compression_timeout: float = COMPRESSION_TIMEOUT  # Max seconds for compression to complete
+    compression_force_cooldown: float = DEFAULT_COMPRESSION_COOLDOWN_SECONDS  # Minimum seconds between forced compressions (prevent thrashing)
+    compression_max_attempts: int = DEFAULT_COMPRESSION_MAX_ATTEMPTS  # Safety net max forced compressions (overridable via env var)
+    compression_review_max_retries: int = COMPRESSION_REVIEW_MAX_RETRIES  # L2 consolidation review rounds on a LOSS verdict (0 = gate off)
+    compression_consolidation_threshold: int = COMPRESSION_CONSOLIDATION_THRESHOLD  # L1 markers at which L2 consolidation fires (count branch)
+    compression_count_trigger_enabled: bool = COMPRESSION_COUNT_TRIGGER_ENABLED  # Marker-count L2 trigger on/off (ON default; OFF = size-trigger-only)
+    compression_marker_pile_min_tokens: int = COMPRESSION_MARKER_PILE_MIN_TOKENS  # Floor (tokens) for the marker-pile token budget used by the size trigger
+    compression_size_trigger_enabled: bool = COMPRESSION_SIZE_TRIGGER_ENABLED  # Opt-in marker-pile token-budget L2 trigger (OFF = count-only)
+    compression_warning_band_dedup: bool = COMPRESSION_WARNING_BAND_DEDUP  # Context-warning band dedup (OFF default = re-fire every turn; ON = once per band)
+    compression_warning_band_size: int = COMPRESSION_WARNING_BAND_SIZE  # Escalation-band width (pct points) for the warning dedup (min 1; only when band dedup is ON)
+    security_check_timeout: float = COMPRESSION_SECURITY_CHECK_TIMEOUT  # Max seconds for security advisor
+    max_auto_rollbacks: int = AGENT_MAX_AUTO_ROLLBACKS  # Max loop recovery retries
+    max_nesting_depth: int = AGENT_MAX_NESTING_DEPTH  # Max depth of nested agent calls (prevent infinite chains)
+    max_workers: int = AGENT_MAX_WORKERS  # ThreadPoolExecutor workers for parallel agent execution
+    auto_continue: bool = True  # Auto-continue on message truncation (respects user toggle)
+    # Completion classifier at natural end (Recovery & Continuity toggle). When True, a
+    # text-only/tool-call-free turn is judged by the shared decision model; 'incomplete'
+    # feeds the existing generic auto-continue retry path. Fail-open: no verdict = no change.
+    # Default OFF: this is the single source of truth for the toggle's default.
+    completion_classifier_enabled: bool = False
+
+    # SLEEPING state settings (for async tools)
+    # DEPRECATED: sleeping_timeout is no longer used; agents stay SLEEPING until woken by messages or completed.
+    sleeping_timeout: float = AGENT_SLEEPING_TIMEOUT  # Max seconds to wait for background tools before timeout
+    sleeping_wakeup_interval: float = AGENT_SLEEPING_WAKEUP_INTERVAL  # Wakeup log interval while SLEEPING
+
+    # Agent execution settings
+    max_turns: int = DEFAULT_MAX_TURNS  # Default turn limit per agent execution
+    # Soft turn limit: allow the run to continue past max_turns (with periodic wrap-up
+    # warnings) up to settings.SOFT_TURN_LIMIT_ABSOLUTE_MAX. Default OFF = hard stop.
+    soft_turn_limit: bool = SOFT_TURN_LIMIT
+    # Trust-boundary wrapper (OWASP LLM01): when True, tool output from the
+    # _UNTRUSTED_TOOLS allowlist is wrapped in <untrusted> delimiters and a standing
+    # trust-boundary line is injected into conv[0]. Default OFF. The env var
+    # AGENT_CASCADE_UNTRUSTED_TOOL_OUTPUT overrides this (env wins if set) for
+    # deployments that don't use the WebUI. Runtime read/writer: engine/turn_setup.py.
+    untrusted_tool_output_wrapper: bool = False
+    # Cost/token-budget Slice 2: pool-default token budget (generated tokens), a
+    # SECOND budget alongside the turn limit. 0 = disabled (default OFF) so the
+    # turns path stays byte-identical. Per-instance token_budget (call_agent) takes
+    # precedence; this is the fallback for instances that carry no per-instance value.
+    token_budget: int = DEFAULT_TOKEN_BUDGET
+    auto_rollback_on_loop: bool = True  # Auto-rollback on detected loops (loop recovery toggle)
+
+    # Two-tier loop detection (2026-08 redesign).
+    # DEPRECATED (kill switch only): legacy flag that can still DISABLE the fuzzy
+    # (Tier 2) tier but cannot enable it on its own. Tier-2 enablement is
+    # settings.loop_fuzzy_warning_enabled AND tool_loop_detection_enabled,
+    # evaluated in _pre_llm_checks. Removed in a later cleanup release.
+    tool_loop_detection_enabled: bool = TOOL_LOOP_DETECTION_ENABLED  # Legacy kill switch for the fuzzy tier
+    tool_loop_sim_threshold: float = TOOL_LOOP_SIM_THRESHOLD  # Tier 2 (fuzzy) similarity floor for near-duplicate cores (default from TOOL_LOOP_SIM_THRESHOLD, 0.95)
+    # Loop-recovery toggles (persisted; consumed via getattr in engine/llm_call.py).
+    loop_exact_rollback_enabled: bool = LOOP_EXACT_ROLLBACK_ENABLED  # Roll back on an exact (Tier 1) loop
+    loop_fuzzy_warning_enabled: bool = LOOP_FUZZY_WARNING_ENABLED  # Warn on a fuzzy (Tier 2) loop
+    tool_loop_fuzzy_rollback_enabled: bool = TOOL_LOOP_FUZZY_ROLLBACK_ENABLED  # Roll back on a fuzzy tool loop
+
+    # Inner-loop detection toggle (enabled by default for loop prevention)
+    inner_loop_detect_enabled: bool = True  # Enable in-message loop detection during streaming
+    loop_min_chars: int = 4000  # Min chars before activating heavy checks
+    loop_max_chars: int = 60960  # Hard char limit — force-trigger detection if exceeded (~12K tokens)
+
+    # Per-mode toggles for inner-loop detector (individual detection modes)
+    loop_char_run_enabled: bool = True  # Character run detection
+    loop_char_run_limit: int = 129  # Character run limit (consecutive identical chars)
+
+    # Max chars guard toggle — controls the hard character limit detection guard.
+    loop_max_chars_enabled: bool = True  # Enable max chars hard limit guard
+
+    # Two-phase semantic loop detection toggles (replaces scoring-based modes)
+    loop_two_phase_enabled: bool = True  # Enable two-phase semantic loop detection
+    loop_suspicion_threshold: int = 7  # N-gram occurrence count to trigger suspicion [5-15]
+    loop_confirm_required: int = 5  # Exact matches required for confirmation [2-6]
+    loop_cooldown_feeds: int = 50  # Feeds to suppress after failed confirmation [10-200]
+
+    # Retry policy settings (Phase 6 — exposed via UI/Config with validation)
+    retry_max_attempts: int = 3  # Total outer retry attempts [1, 6]
+    endpoint_max_retries: int = 1  # Per-endpoint retries before failover [0, 2]
+    retry_base_delay: float = 1.0  # Initial backoff delay in seconds [≥0.1]
+    retry_max_delay: float = 8.0  # Maximum backoff cap in seconds [≥1.0]
+
+    # Slot pool queueing (dead-man's switch)
+    # This is the ACTIVITY WINDOW, not a throughput cap: it is reset every time the slot
+    # holder shows a sign of life (new turn or LLM output), so a healthy long-running
+    # holder never kills its waiters. It only fires on genuine silence, and carries the
+    # holder's name + quiet duration so the failure is diagnosable. The hard ceiling
+    # (6 × this value) is DERIVED at acquire time in pool/slots.py::_queue_limits — never
+    # a second knob. Read live at acquire time; not cached at import.
+    slot_queue_timeout_seconds: int = 300  # Activity window in seconds [30, 7200]
+
+    # Code interpreter settings (Feature: CI session sharing)
+    ci_execution_timeout: int = CI_EXECUTION_TIMEOUT  # Per-call code execution timeout (seconds)
+    ci_watchdog_timeout: int = CI_WATCHDOG_TIMEOUT  # Kernel inactivity watchdog timeout (seconds)
+    ci_stale_container_ttl: int = CI_STALE_CONTAINER_TTL  # Stale container cleanup TTL (seconds)
+
+    # External CLI coding-agent (call_cli_agent) settings
+    cli_agent_timeout: int = CLI_AGENT_TIMEOUT  # Hard wall-clock cap per one-shot external-CLI run (seconds)
+    max_cli_agent_children: int = MAX_CLI_AGENT_CHILDREN  # Concurrent one-shot external-CLI containers cap
+    cli_agent_enabled: dict = field(default_factory=dict)  # {harness: bool}; empty == every harness OFF
+    cli_agent_images: dict = field(default_factory=dict)  # {harness: image:tag}; empty -> runner fallback chain
+    cli_agent_models: dict = field(default_factory=dict)  # {harness: model}; empty -> CLI's own default model
+    cli_agent_paths_ro: bool = CLI_AGENT_PATHS_RO_DEFAULT  # Mount inherited extra-paths read-only (0/False = off)
+    cli_agent_agy_auth_volume: str = CLI_AGENT_AGY_AUTH_VOLUME  # Docker volume holding agy's OAuth store ('' / '0' = off)
+    cli_agent_rate_limit_seconds: float = CLI_AGENT_RATE_LIMIT_SECONDS  # Min spacing between run starts per harness (0 = off)
+
+    # Tail sync check
+    tail_sync_check_enabled: bool = True  # Enable lightweight tail-length checks after writes
+
+    # Cache pool settings (Feature: USE_CACHED_ENTRY_N)
+    cache_pool_enabled: bool = CACHE_POOL_ENABLED  # Toggle on/off (default: disabled)
+    cache_pool_size: int = CACHE_POOL_SIZE  # Rolling buffer entries per instance
+    cache_threshold_chars: int = CACHE_THRESHOLD_CHARS  # Min chars for output & granular arg caching
+
+    # Skills system settings
+    default_load_skill_mode: str = DEFAULT_LOAD_SKILL_MODE  # "AUTO" (default) or "NONE" — controls whether skills auto-load on call_agent
+    auto_skill_enabled: bool = False  # Controls whether auto-skill generation/proposal is allowed
+
+    # Telegram bridge (Phase 3): when True, AC runs the bridge in-process as a daemon
+    # thread via agent_pool.telegram_supervisor. Default OFF; persisted to pool_settings.json.
+    telegram_bridge_enabled: bool = False
+
+    # User-message log (t154): append every message pushed to the UI's Agent Messages tab
+    # to an instance-isolated JSONL file (agent_cascade/user_message_log.py). Default ON.
+    user_message_log_enabled: bool = True
+    auto_skill_min_turns: int = AUTO_SKILL_MIN_TURNS  # Min turns effectuated before a natural finish triggers auto-skill reflection (strictly-greater gate)
+    auto_skill_extra_turns: int = AUTO_SKILL_EXTRA_TURNS  # Fresh turn budget granted at in-loop trigger time for reflection
+    # Skill-hint Thompson-Sampling bandit: master toggle + blend weight [0,1]. 0.0 = OFF
+    # (default, byte-identical precision path); >0 enables the rank-only bandit re-rank LIVE via
+    # config_handlers.apply_skill_bandit_weight (patches memory_hint.manager.SKILL_BANDIT_WEIGHT).
+    skill_bandit_weight: float = SKILL_BANDIT_WEIGHT
+    # AUTO Skill Helper sub-mode (only applies when default_load_skill_mode == "AUTO"):
+    #   "basic"    — keyword-only matching via resolve_load_skill() (existing behavior)
+    #   "advanced" — invokes the Skill Advisor (Security agent) for semantic matching + validation
+    #   "none"     — disables system-injected auto-matched skills (no Basic match, no Advanced
+    #                advisor); Self-Augmentation and caller-explicit load_skill lists still apply
+    auto_skill_mode: str = DEFAULT_AUTO_SKILL_MODE  # "basic" (default), "advanced", or "none"
+    # Skill selector mode — strategy backing SkillManager.match_skills auto-matching:
+    #   "keyword" (default) — existing keyword matcher only (today's behavior)
+    #   "api"             — decision-model endpoint picks the best skill, degrading to keyword on failure
+    skill_selector_mode: str = SKILL_SELECTOR_MODE_KEYWORD  # "keyword" (default) or "api"
+
+    # Agent budgeting settings
+    enable_agent_budgeting: bool = False  # Enable max_turns propagation/budgeting for agent calls
+
+    # Effort preset: coarse dial bounding per-call turns, nested depth, and the
+    # budgeting gate (low/med/high force budgeting off at read time; ultra honors the
+    # toggle above). 'ultra' imposes no notch cap. See settings.EFFORT_* tables.
+    effort_level: str = EFFORT_LEVEL_DEFAULT
+
+    # Auto effort mode: when enabled, a fresh call_agent child's effort notch is estimated
+    # per dispatch (see effort_estimator) instead of inheriting effort_level. Default OFF —
+    # with it off effort_level_override is never set and behavior is byte-identical. The
+    # manual effort_level above is a CEILING on the auto notch when the ceiling flag is on.
+    auto_effort_enabled: bool = AUTO_EFFORT_ENABLED
+    # 'classifier' (bounded decision-model call, heuristic fallback) or 'heuristic' (zero-cost).
+    auto_effort_estimator: str = AUTO_EFFORT_ESTIMATOR
+
+    # Tiered model routing (FrugalGPT-style cascade, BUG_0503). Master toggle default OFF →
+    # llm_router.decide() always returns 'strong' and behavior is byte-identical to today.
+    # Weak tier only engages when this is True AND (weak_model or weak_endpoint_id) is set.
+    tiered_routing_enabled: bool = False
+    # Model NAME for the cheap tier (same-endpoint swap via merged_cfg['model']); non-empty
+    # weak_model is the model-level on-switch with tiered_routing_enabled. Ignored for a tier
+    # that has an endpoint_id (that endpoint carries its own model).
+    weak_model: str = ''
+    # Model NAME for the strong tier (same-endpoint swap). Empty → no override, the serving
+    # endpoint's configured model is used unchanged.
+    strong_model: str = ''
+    # Endpoint UUID for the cheap tier (different-endpoint routing, e.g. local llama.cpp weak
+    # / cloud strong). Prepended to the fallback chain by call_with_fallback; takes precedence
+    # over weak_model for that tier. None → weak_model path (same endpoint).
+    weak_endpoint_id: Optional[str] = None
+    # Endpoint UUID for the strong tier (see weak_endpoint_id). None → strong_model path.
+    strong_endpoint_id: Optional[str] = None
+    # Turn-difficulty score (0..1) cut-off: weak iff score < this. Conservative default 0.55
+    # routes only clearly-easy turns weak; live-tunable via update_settings.
+    tier_threshold: float = 0.55
+    # Per-agent-class difficulty weight table, comma-separated 'Class:weight' (weight 0..1),
+    # e.g. 'Compressor:0.2,Coder:0.65,Security:0.8'. Unknown class defaults to 0.5.
+    tier_class_weights: str = ''
+
+    # Master dispatch-mode switch: when False, every call_agent takes the SYNC path
+    # regardless of slot-collision analysis (tool_dispatcher.py:397).
+    allow_parallel_agents: bool = True
+
+    # MCP tool-unload toggle (web UI "Unload Unused MCP After Compression"). When True, on every L1
+    # summarize the compression module marks still-loaded MCP tools for unload and unloads only
+    # those still marked at the next summarize (a dispatch unmarks; tools named in the summary
+    # are exempt while named; compression/core.py: _maybe_unload_unused_mcp_tools). Default is
+    # seeded from the AGENT_CASCADE_UNLOAD_UNUSED_TOOLS_POST_COMPRESSION env var (False when
+    # unset), so documented env opt-in still works in pool-backed runs; a UI change overrides it
+    # live and persists. The consumer reads pool.settings live so this applies without a restart.
+    unload_unused_tools_post_compression: bool = UNLOAD_UNUSED_TOOLS_POST_COMPRESSION
+
+    # BUG_0631 self-compression toggle (web UI "Self-Compression (same-agent, prefix-cache)").
+    # When True AND the compression call carries a live engine (in-loop forced/fallback paths), L1
+    # may summarize the discard window on the SAME instance (prefix-cache hit) instead of spawning a
+    # separate Compressor (compression/self_compressor.py). Default is seeded from the
+    # AGENT_CASCADE_SELF_COMPRESSION_ENABLED env var (False when unset) so documented env opt-in
+    # works in pool-backed runs; a UI change overrides it live and persists. The consumer reads
+    # pool.settings live (compression/core.py: _self_compression_enabled) so it applies without a
+    # restart. When False — or when engine is None — the feature is fully inert and the existing
+    # invoke_compression_agent path runs byte-for-byte.
+    self_compression_enabled: bool = SELF_COMPRESSION_ENABLED
+
+    # BUG_0631 companion — warm-prefix KV checkpoint (off by default). When True, AC saves a
+    # dedicated ``L1ckp_<instance>`` checkpoint at the compression warning threshold and restores
+    # it before the same-agent self-compression turn so the prefix cache hits the warm prefix.
+    # Default seeded from AGENT_CASCADE_COMPRESSION_KV_PRECHECKPOINT (False when unset); a UI
+    # change overrides it live and persists. Consumers read pool.settings live
+    # (engine/compression_exec.py: _get_pool_setting). When False, no save/restore at all.
+    # The L1ckp_ label does NOT match _cleanup_old_states' <instance>_ pattern and AC does no
+    # cleanup here — the autoloader's eviction reaps old checkpoints; the file is kept for reuse.
+    compression_kv_precheckpoint: bool = COMPRESSION_KV_PRECHECKPOINT
+
+    # AUTOMATIC system-agent checkpoint toggle ONLY — NOT a global KV master switch.
+    # Gates the engine's automatic slot-yield/sleep checkpoint saves & restores
+    # (core.py kv_save_effectively_enabled). The manual Web UI / Telegram Save/Load
+    # buttons do NOT read this: they gate on per-endpoint capability
+    # (is_state_save_capable, state_ops.py) and work with this toggle off.
+    # When False, automatic checkpoint save/restore is skipped (autoloader only).
+    # Default-off: the engine's pressure planner handles state retention (demote-to-host);
+    # users opt in explicitly via the Web UI / Telegram setting, and shell_cmd 'safe'
+    # forces it on for its window via the _safe_mode_kv override.
+    state_kv_save_enabled: bool = False
+
+    # KV state-save gates: minimum seconds between successful saves per instance
+    # (0 disables) and minimum context tokens worth persisting (0 disables;
+    # unknown context — _last_actual_token_count <= 0 — always saves).
+    state_save_cooldown_s: float = STATE_SAVE_COOLDOWN_S
+    state_save_min_context_tokens: int = STATE_SAVE_MIN_CONTEXT_TOKENS
+
+    # shell_cmd AUTO low-RAM guard floors (see state_ops.ram_vram_pressure + shell_cmd hook):
+    # below the RAM floor AUTO forces safe mode; VRAM is advisory-only. Explicit 'sync'/'safe' win.
+    safe_mode_auto_ram_floor_mb: int = SAFE_MODE_AUTO_RAM_FLOOR_MB   # HARD — force safe mode
+    safe_mode_auto_vram_floor_mb: int = SAFE_MODE_AUTO_VRAM_FLOOR_MB  # ADVISORY — warn only
+
+    # shell_cmd auto-async threshold (seconds): when execution_mode is omitted/'auto' and a
+    # command's timeout exceeds this value, shell_cmd backgrounds it to async. 0 disables
+    # auto-async entirely — long jobs then run blocking sync unless the caller explicitly
+    # passes execution_mode='async'. Explicit execution_mode (sync/async/safe) always wins.
+    # Read live by tools/custom/shell_cmd.py::_resolve_auto_async_threshold (BUG_0723).
+    auto_async_timeout_threshold: int = AUTO_ASYNC_TIMEOUT_THRESHOLD
+
+    # Streaming timeout settings (layered defense against stuck streams)
+    stream_max_silence_seconds: float = STREAM_MAX_SILENCE_SECONDS  # Max seconds between chunks before considering stream stalled
+    stream_max_total_seconds: float = STREAM_MAX_TOTAL_SECONDS  # Max total duration of a streaming response
+
+    # Dismiss thread join timeout (seconds to wait for agent thread to stop cooperatively)
+    dismiss_thread_join_timeout: float = DISMISS_THREAD_JOIN_TIMEOUT
+
+    # Image caption mode — controls when images are auto-captioned before an LLM call.
+    #   "auto"   (default) — skip captioning when the instance's active endpoint is already
+    #                        vision-capable; otherwise full-caption all uncaptioned images
+    #                        before running a text-only endpoint.
+    #   "always" — always caption every new (uncaptioned) image, regardless of endpoint.
+    #   "off"    — never caption; images stay uncaptioned (text-only endpoints strip them).
+    # Invalid/unknown values are normalized to "auto" at read time.
+    image_caption_mode: str = 'auto'
+
+    # SQLite FTS5 log + knowledge index (log_index/). When False (default) no index
+    # is built or queried — zero overhead. When True, read_logs' search mode and
+    # /api/logs/search build the index incrementally on first use and query it.
+    # Disabled by default; set enable_log_index to true in pool_settings.json to
+    # opt in.
+    enable_log_index: bool = False
+
+    # Dead-file prune for log_index.db (BUG_0470): when True (default), drop index
+    # rows whose source .jsonl / knowledge file no longer exists on disk and reset
+    # their incremental cursor so a reappearing file re-scans from scratch. On-disk
+    # logs stay fully searchable (near-zero fidelity loss).
+    log_index_prune_dead_files: bool = True
+
+    # DB size cap for log_index.db in MB (BUG_0470). 0 (default) = disabled. When
+    # > 0, evict oldest-by-timestamp log_entries (bounded per pass) and fold the
+    # WAL so freed rows and the -wal side-car are reclaimed. This bounds growth
+    # but is not a hard cap — the main DB's free pages only return to the OS via
+    # an offline VACUUM (separate follow-up). Opt-in only.
+    log_index_max_db_mb: int = 0
+
+    # When True, edit_file's tool-XML tag guard (_FORBIDDEN_FRAGMENTS) is bypassed,
+    # allowing edits whose content legitimately mentions tool-call tag fragments
+    # (e.g. documentation about the guard itself, bug reports quoting tag text).
+    # Disabled by default; set allow_tool_xml_in_edits to true in pool_settings.json
+    # to opt in.
+    allow_tool_xml_in_edits: bool = False
+
+    def to_dict(self) -> dict:
+        """Serialize settings to a JSON-safe dictionary.
+
+        Excludes sleeping_timeout (deprecated since 2026-08, agents stay SLEEPING until woken).
+        """
+        from dataclasses import asdict
+        result = asdict(self)
+        # sleeping_timeout is a handler-only key (settings_registry._HANDLER_ONLY_KEYS):
+        # kept in the dataclass so handler coverage stays bidirectional, but excluded
+        # from persisted output here.
+        result.pop('sleeping_timeout', None)
+        return result
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'PoolSettings':
+        """Deserialize settings from a dictionary.
+
+        Gracefully handles missing keys (uses defaults) and unknown keys (ignores).
+        Uses dataclass __init__ with filtered kwargs for type safety.
+        """
+        try:
+            # Filter to only known fields, let dataclass defaults fill gaps
+            instance = cls()
+            kwargs = {k: v for k, v in data.items() if hasattr(instance, k)}
+            return cls(**kwargs)
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"Invalid pool_settings.json: {e}") from e
