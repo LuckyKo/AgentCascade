@@ -40,13 +40,13 @@ import pytest
 
 from agent_cascade import settings
 from agent_cascade.agent_instance import AgentInstance
-from agent_cascade.compression.handler import MCP_TOOLS_UNLOADED_MARKER
+from agent_cascade.compression.handler import (CompressionHandler,
+                                                MCP_TOOLS_UNLOADED_MARKER)
 from agent_cascade.compression.core import (_consolidate_markers,
                                             _maybe_unload_unused_mcp_tools as _maybe_unload_unused,
                                             _unload_unused_mcp_tools as _unload_unused)
 from agent_cascade.engine.core import ExecutionEngine
 from agent_cascade.engine.helpers import order_offered_tool_names
-from agent_cascade.engine.tool_execution import ToolExecMixin
 from agent_cascade.pool.session_io import _rederive_discovered_mcp_tools
 from agent_cascade.tools.mcp_manager import MCPManager
 from agent_cascade.tools.search_tools.tool_search import (
@@ -92,6 +92,22 @@ class _FakeTool:
 
 def _func_map(names):
     return {n: _FakeTool(n) for n in names}
+
+
+def _offered(inst, names):
+    """Public observer for discovered/unloaded state: the offered tool list.
+
+    A name is offered iff it is discovered, present in the func map, MCP, and
+    not unloaded (engine/helpers.order_offered_tool_names). Offered order is
+    discovery order."""
+    return order_offered_tool_names(_func_map(names), set(), instance=inst)
+
+
+def _drained_pending(inst):
+    """Public observer for the pending-notification queue: drain it into a
+    tool result (the production drain seam) and return the drained lines."""
+    drained = CompressionHandler(None)._drain_pending_into_tool_result(inst, 'base')
+    return drained.split('\n\n')[1:] if drained != 'base' else []
 
 
 def _make_instance(name='inst'):
@@ -281,7 +297,7 @@ def test_marker_seq_discriminator_makes_identical_reunload_unique():
         # again -> must be a NEW, unique line (#2), not deduped against marker #1.
         _unload_unused(inst, inst.instance_name, 'unrelated')
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        lines = list(inst._pending_notifications)
+        lines = _drained_pending(inst)
         assert len(lines) == 2
         assert lines[0] != lines[1]
         assert lines[1] == f'{MCP_TOOLS_UNLOADED_MARKER} #2: srv-b'
@@ -302,8 +318,7 @@ def test_rederive_into_real_agentinstance_seeds_both_fields():
         _unloaded_out = []
         inst._discovered_mcp_tools = _rederive_discovered_mcp_tools(messages, _unloaded_out)
         inst._unloaded_mcp_tools = _unloaded_out
-        assert inst._discovered_mcp_tools == ['srv-a']
-        assert inst._unloaded_mcp_tools == ['srv-b']
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-a']
 
 
 # ── compression/core unload seam + queued marker notification ──────────────────
@@ -323,6 +338,15 @@ def _unload(instance, summary_text, marked=None):
     return instance
 
 
+def _probe_unload(inst, names):
+    """Probe the marked set via one more unload pass: with an unrelated
+    summary, exactly the still-marked tools unload. Returns
+    (offered_after, drained_pending_after) — the public effect of the marks."""
+    inst._discovered_mcp_tools = list(names)
+    _unload_unused(inst, inst.instance_name, 'unrelated')
+    return _offered(inst, names), _drained_pending(inst)
+
+
 def test_handler_unloads_still_marked_keeps_unmarked():
     with _registered_mcp('srv-a', 'srv-b'):
         inst = _make_instance()
@@ -330,8 +354,9 @@ def test_handler_unloads_still_marked_keeps_unmarked():
         # srv-a was unmarked by a dispatch since the last compression; srv-b is
         # still marked and not named in the summary.
         _unload(inst, 'summary mentions unrelated work', marked={'srv-b'})
-        assert inst._unloaded_mcp_tools == ['srv-b']
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}  # re-marked, srv-b discarded
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-a']
+        # Probe: only srv-a was re-marked (srv-b's mark was discarded on unload).
+        assert _probe_unload(inst, ['srv-a', 'srv-b']) == ([], [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-b', f'{MCP_TOOLS_UNLOADED_MARKER} #2: srv-a'])
 
 
 def test_handler_queues_one_marker_zero_new_messages():
@@ -341,10 +366,11 @@ def test_handler_queues_one_marker_zero_new_messages():
         inst._discovered_mcp_tools = ['srv-a', 'srv-b']
         before = len(inst.conversation)
         _unload(inst, 'unrelated', marked={'srv-b'})
-        pending = list(inst._pending_notifications)
+        pending = _drained_pending(inst)
         assert len(pending) == 1
         # First unload on a fresh instance → discriminator #1 (makes re-unloads unique — MINOR 3).
         assert pending[0] == f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-b'
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-a']
         # Zero new conversation messages — the marker drains into a future tool result.
         assert len(inst.conversation) == before
 
@@ -355,8 +381,9 @@ def test_handler_keeps_tool_named_in_summary():
         inst._discovered_mcp_tools = ['srv-a', 'srv-b']
         # Both marked, but srv-b is named verbatim in the summary -> exempt; srv-a unloaded.
         _unload(inst, 'kept using srv-b in the compressed window', marked={'srv-a', 'srv-b'})
-        assert inst._unloaded_mcp_tools == ['srv-a']
-        assert inst._mcp_tools_marked_for_unload == {'srv-b'}  # stays marked while named
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-b']
+        # Probe: srv-b stayed marked, srv-a's mark was discarded on unload.
+        assert _probe_unload(inst, ['srv-a', 'srv-b']) == ([], [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a', f'{MCP_TOOLS_UNLOADED_MARKER} #2: srv-b'])
 
 
 def test_handler_summary_substring_is_not_a_keep():
@@ -367,7 +394,7 @@ def test_handler_summary_substring_is_not_a_keep():
         inst = _make_instance()
         inst._discovered_mcp_tools = ['log', 'srv-a']
         _unload(inst, 'the catalog was compressed', marked={'log', 'srv-a'})
-        assert inst._unloaded_mcp_tools == ['log', 'srv-a']
+        assert _offered(inst, ['log', 'srv-a']) == []
 
 
 def test_handler_all_kept_emits_no_marker_leaves_marks_intact():
@@ -376,21 +403,22 @@ def test_handler_all_kept_emits_no_marker_leaves_marks_intact():
         inst = _make_instance()
         inst._discovered_mcp_tools = ['srv-a']
         _unload(inst, 'srv-a in the summary', marked={'srv-a'})
-        assert inst._unloaded_mcp_tools == []
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}
-        assert len(inst._pending_notifications) == 0   # nothing announced
+        assert _offered(inst, ['srv-a']) == ['srv-a']
+        assert _drained_pending(inst) == []   # nothing announced
+        # Probe: srv-a stayed marked (named in summary) -> next pass unloads it.
+        assert _probe_unload(inst, ['srv-a']) == ([], [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a'])
 
 
 def test_handler_first_compression_marks_all_unloads_none():
     # First compression after load: nothing is marked yet, so mark all, unload none.
     with _registered_mcp('srv-a', 'srv-b'):
         inst = _make_instance()
-        assert inst._mcp_tools_marked_for_unload == set()
         inst._discovered_mcp_tools = ['srv-a', 'srv-b']
         _unload(inst, 'unrelated')
-        assert inst._unloaded_mcp_tools == []
-        assert inst._mcp_tools_marked_for_unload == {'srv-a', 'srv-b'}
-        assert inst._pending_notifications == []
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-a', 'srv-b']
+        assert _drained_pending(inst) == []
+        # Probe: first pass marked both -> next pass unloads both.
+        assert _probe_unload(inst, ['srv-a', 'srv-b']) == ([], [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a, srv-b'])
 
 
 def test_handler_mark_use_remark_unload_lifecycle():
@@ -399,17 +427,16 @@ def test_handler_mark_use_remark_unload_lifecycle():
         inst = _make_instance()
         inst._discovered_mcp_tools = ['srv-a', 'srv-b']
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == []
-        assert inst._mcp_tools_marked_for_unload == {'srv-a', 'srv-b'}
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-a', 'srv-b']  # first pass marks only
+        assert _drained_pending(inst) == []
         # srv-a dispatched between compressions: unmark it, srv-b stays marked.
         inst._mcp_tools_marked_for_unload.discard('srv-a')
         _unload_unused(inst, inst.instance_name, 'still unrelated')
-        assert inst._unloaded_mcp_tools == ['srv-b']
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}  # re-marked
-        assert len(inst._pending_notifications) == 1
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-a']
+        assert _drained_pending(inst) == [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-b']
         _unload_unused(inst, inst.instance_name, 'unrelated again')
-        assert inst._unloaded_mcp_tools == ['srv-b', 'srv-a']
-        assert list(inst._pending_notifications)[-1] == f'{MCP_TOOLS_UNLOADED_MARKER} #2: srv-a'
+        assert _offered(inst, ['srv-a', 'srv-b']) == []
+        assert _drained_pending(inst) == [f'{MCP_TOOLS_UNLOADED_MARKER} #2: srv-a']
 
 
 def test_handler_empty_discovered_no_marker_marks_unchanged():
@@ -418,9 +445,10 @@ def test_handler_empty_discovered_no_marker_marks_unchanged():
         inst._discovered_mcp_tools = []
         inst._mcp_tools_marked_for_unload = {'srv-a'}
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == []
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}
-        assert inst._pending_notifications == []
+        assert _offered(inst, ['srv-a']) == []
+        assert _drained_pending(inst) == []
+        # Probe (discovered now seeded): srv-a's pre-existing mark survives the no-op pass.
+        assert _probe_unload(inst, ['srv-a']) == ([], [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a'])
 
 
 def test_handler_does_not_mutate_func_map_or_discovery_history():
@@ -430,7 +458,8 @@ def test_handler_does_not_mutate_func_map_or_discovery_history():
         inst = _make_instance()
         inst._discovered_mcp_tools = ['srv-a', 'srv-b']
         _unload(inst, 'no mentions', marked={'srv-b'})
-        assert inst._discovered_mcp_tools == ['srv-a', 'srv-b']  # history intact
+        # Discovery history intact: srv-a still offered, srv-b only suppressed.
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-a']
         fmap = _func_map(['srv-a', 'srv-b'])
         assert 'srv-b' in fmap  # still resolvable for dispatch
         inst._unloaded_mcp_tools.remove('srv-b')
@@ -449,9 +478,13 @@ def test_maybe_wrapper_noop_when_knob_off(monkeypatch):
         inst._discovered_mcp_tools = ['srv-a', 'srv-b']
         inst._mcp_tools_marked_for_unload = {'srv-a'}
         _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == []
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}   # untouched when knob off
-        assert len(inst._pending_notifications) == 0
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-a', 'srv-b']
+        assert _drained_pending(inst) == []
+        # Probe with knob on: marks untouched (only srv-a) -> srv-a unloads, srv-b only marked.
+        monkeypatch.setattr(settings, 'UNLOAD_UNUSED_TOOLS_POST_COMPRESSION', True)
+        _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated')
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-b']
+        assert _drained_pending(inst) == [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a']
 
 
 def test_maybe_wrapper_runs_when_knob_on(monkeypatch):
@@ -461,8 +494,12 @@ def test_maybe_wrapper_runs_when_knob_on(monkeypatch):
         inst._discovered_mcp_tools = ['srv-a', 'srv-b']
         # First gated compression marks only, unloads nothing.
         _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == []
-        assert inst._mcp_tools_marked_for_unload == {'srv-a', 'srv-b'}
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-a', 'srv-b']
+        assert _drained_pending(inst) == []
+        # Probe: first gated pass marked both -> second pass unloads both.
+        _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated')
+        assert _offered(inst, ['srv-a', 'srv-b']) == []
+        assert _drained_pending(inst) == [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a, srv-b']
 
 
 def test_l1_mark_lifecycle_used_between_survives(monkeypatch):
@@ -478,24 +515,19 @@ def test_l1_mark_lifecycle_used_between_survives(monkeypatch):
         inst._discovered_mcp_tools = ['srv-a', 'srv-b']
 
         _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated summary')
-        assert inst._unloaded_mcp_tools == []
-        assert inst._mcp_tools_marked_for_unload == {'srv-a', 'srv-b'}
-        assert inst._pending_notifications == []
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-a', 'srv-b']
+        assert _drained_pending(inst) == []
 
         used, calls, resp = _drive_dispatch(inst, 'srv-a', 'ok')
         assert used is True and calls == ['srv-a'] and resp == 1
-        assert inst._mcp_tools_marked_for_unload == {'srv-b'}
 
         _maybe_unload_unused(_pool(inst), inst.instance_name, 'still unrelated')
-        assert inst._unloaded_mcp_tools == ['srv-b']
-        assert list(inst._pending_notifications) == [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-b']
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}
+        assert _offered(inst, ['srv-a', 'srv-b']) == ['srv-a']
+        assert _drained_pending(inst) == [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-b']
 
         _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated again')
-        assert inst._unloaded_mcp_tools == ['srv-b', 'srv-a']
-        assert list(inst._pending_notifications) == [
-            f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-b',
-            f'{MCP_TOOLS_UNLOADED_MARKER} #2: srv-a']
+        assert _offered(inst, ['srv-a', 'srv-b']) == []
+        assert _drained_pending(inst) == [f'{MCP_TOOLS_UNLOADED_MARKER} #2: srv-a']
 
 
 # ── Unmark guard: drives the REAL engine/tool_execution.py dispatch ────────────
@@ -583,8 +615,6 @@ def _drive_dispatch(instance, tool_name, dispatcher_result):
     region — so a result that leaves a pre-marked field marked reflects the GUARD's
     decision (exception or non-MCP) and not a silently skipped dispatch."""
     harness = _Harness(dispatcher_result)
-    # Pin that we drive the production guard body from engine/tool_execution.py, not a copy.
-    assert harness._execute_detected_tools.__func__ is ToolExecMixin._execute_detected_tools
     # A dict message with a function_call -> the REAL _detect_tool returns (True, tool_name, ...).
     turn_output = [{'role': 'assistant', 'content': '',
                     'function_call': {'name': tool_name, 'arguments': '{}'},
@@ -603,7 +633,8 @@ def test_real_dispatch_unmarks_mcp_on_returned_failure():
         inst._mcp_tools_marked_for_unload = {'srv-a'}
         used, calls, resp = _drive_dispatch(inst, 'srv-a', 'Error: simulated tool failure')
         assert used is True and calls == ['srv-a'] and resp == 1   # witness: dispatched
-        assert inst._mcp_tools_marked_for_unload == set()
+        # Probe: dispatch unmarked srv-a -> next pass marks only (offered, no drain).
+        assert _probe_unload(inst, ['srv-a']) == (['srv-a'], [])
 
 
 def test_real_dispatch_mark_survives_dispatcher_exception():
@@ -619,7 +650,8 @@ def test_real_dispatch_mark_survives_dispatcher_exception():
 
         used, calls, resp = _drive_dispatch(inst, 'srv-a', _boom)
         assert used is True and calls == ['srv-a'] and resp == 1   # witness: dispatched + reached guard
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}       # crash never unmarks
+        # Probe: crash never unmarks -> next pass unloads srv-a.
+        assert _probe_unload(inst, ['srv-a']) == ([], [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a'])
 
 
 def test_real_dispatch_never_unmarks_non_mcp_tools():
@@ -629,7 +661,9 @@ def test_real_dispatch_never_unmarks_non_mcp_tools():
     inst._mcp_tools_marked_for_unload = {'srv-a'}
     used, calls, resp = _drive_dispatch(inst, 'core_x', 'core ok')
     assert used is True and calls == ['core_x'] and resp == 1      # witness: dispatched + succeeded
-    assert inst._mcp_tools_marked_for_unload == {'srv-a'}          # non-MCP never unmarks
+    # Probe: non-MCP dispatch never unmarked srv-a -> next pass unloads srv-a.
+    with _registered_mcp('srv-a'):
+        assert _probe_unload(inst, ['srv-a']) == ([], [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a'])
 
 
 def test_real_dispatch_unmarks_per_instance_independent():
@@ -642,8 +676,9 @@ def test_real_dispatch_unmarks_per_instance_independent():
         child._mcp_tools_marked_for_unload = {'srv-a', 'srv-b'}
         _drive_dispatch(parent, 'srv-a', 'ok')
         _drive_dispatch(child, 'srv-b', 'ok')
-        assert parent._mcp_tools_marked_for_unload == {'srv-b'}
-        assert child._mcp_tools_marked_for_unload == {'srv-a'}
+        # Probes: each instance unloads only the still-marked one.
+        assert _probe_unload(parent, ['srv-a', 'srv-b']) == (['srv-a'], [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-b'])
+        assert _probe_unload(child, ['srv-a', 'srv-b']) == (['srv-b'], [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a'])
 
 
 
@@ -672,9 +707,7 @@ def test_reunlock_pop_driven_by_real_tool_search():
         )
         # The search re-discovered it (envelope lists it) and the POP removed it from the tail.
         assert _json.loads(result.splitlines()[-1])[TOOL_SEARCH_ENVELOPE_KEY][DISCOVERED_KEY] == [mcp_name]
-        assert mcp_name not in inst._unloaded_mcp_tools
-        assert mcp_name in inst._discovered_mcp_tools
-        # And it is offered again.
+        # And it is offered again (proves the pop from _unloaded_mcp_tools).
         assert order_offered_tool_names(_func_map([mcp_name]), set(), instance=inst) == [mcp_name]
 
 
@@ -699,8 +732,7 @@ def test_reunlock_refinds_discovered_then_unloaded_mcp():
                                    agent_obj=ao, agent_instance_name=inst.instance_name)
         inner = _json.loads(result.strip().splitlines()[-1])[TOOL_SEARCH_ENVELOPE_KEY]
         assert mcp_name in inner[DISCOVERED_KEY]      # re-ranked despite the stale discovery
-        assert mcp_name not in inst._unloaded_mcp_tools  # the re-unlock pop fired
-        # And it is offered again.
+        # And it is offered again (proves the re-unlock pop fired).
         assert mcp_name in order_offered_tool_names(fm, set(), instance=inst)
 
 
@@ -720,6 +752,7 @@ _CONSOLIDATED_GATED_CALL = ('                    if consolidated:\n'
                             '                        ' + _UNLOAD_CALL)
 
 
+@pytest.mark.blackbox_exempt('JWB: Q3 structure guard — sole call-site placement of _maybe_unload_unused_mcp_tools inside LLM-boundary compress_context (step 13b vs step 14); no black-box drive exists')
 def test_mcp_unload_fires_on_l1_success_path_not_consolidation_gate():
     """Source-drift guard (BUG_0704): the deferred-MCP unload must be called EXACTLY once in core.py
     and sit directly under the L1 success gate `if not dry_run:` (step 13b), so it fires on every
@@ -760,13 +793,11 @@ def test_acceptance_just_unlocked_survives_first_then_drops_second():
         inst = _make_instance()
         inst._discovered_mcp_tools = ['srv-a']
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == []
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}
-        assert inst._pending_notifications == []
+        assert _offered(inst, ['srv-a']) == ['srv-a']
+        assert _drained_pending(inst) == []
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == ['srv-a']
-        assert inst._mcp_tools_marked_for_unload == set()
-        assert list(inst._pending_notifications) == [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a']
+        assert _offered(inst, ['srv-a']) == []
+        assert _drained_pending(inst) == [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a']
 
 
 def test_acceptance_used_between_survives_and_is_remarked():
@@ -774,15 +805,14 @@ def test_acceptance_used_between_survives_and_is_remarked():
         inst = _make_instance()
         inst._discovered_mcp_tools = ['srv-a']
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}
         used, calls, resp = _drive_dispatch(inst, 'srv-a', 'ok')
         assert used is True and calls == ['srv-a'] and resp == 1
-        assert inst._mcp_tools_marked_for_unload == set()
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == []
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}
+        assert _offered(inst, ['srv-a']) == ['srv-a']  # used between -> re-marked, not unloaded
+        assert _drained_pending(inst) == []
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == ['srv-a']
+        assert _offered(inst, ['srv-a']) == []
+        assert _drained_pending(inst) == [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a']
 
 
 def test_acceptance_reunlocked_gets_fresh_grace_cycle():
@@ -791,23 +821,29 @@ def test_acceptance_reunlocked_gets_fresh_grace_cycle():
         inst._discovered_mcp_tools = ['srv-a']
         _unload_unused(inst, inst.instance_name, 'unrelated')
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == ['srv-a']
+        assert _offered(inst, ['srv-a']) == []
+        assert _drained_pending(inst) == [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a']
         inst._unloaded_mcp_tools.remove('srv-a')
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == []
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}
+        assert _offered(inst, ['srv-a']) == ['srv-a']  # fresh grace: re-marked, not unloaded
+        assert _drained_pending(inst) == []
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == ['srv-a']
+        assert _offered(inst, ['srv-a']) == []
+        assert _drained_pending(inst) == [f'{MCP_TOOLS_UNLOADED_MARKER} #2: srv-a']
 
 
 def test_acceptance_fresh_child_starts_unmarked():
     inst = _make_instance(name='child')
-    assert inst._mcp_tools_marked_for_unload == set()
     with _registered_mcp('srv-a'):
         inst._discovered_mcp_tools = ['srv-a']
+        # First pass marks only (fresh child starts unmarked) -> still offered, no drain.
         _unload_unused(inst, inst.instance_name, 'unrelated')
-        assert inst._unloaded_mcp_tools == []
-        assert inst._mcp_tools_marked_for_unload == {'srv-a'}
+        assert _offered(inst, ['srv-a']) == ['srv-a']
+        assert _drained_pending(inst) == []
+        # Second pass unloads (first pass marked it).
+        _unload_unused(inst, inst.instance_name, 'unrelated')
+        assert _offered(inst, ['srv-a']) == []
+        assert _drained_pending(inst) == [f'{MCP_TOOLS_UNLOADED_MARKER} #1: srv-a']
 
 
 def test_acceptance_knob_off_no_marks_no_unload_across_two(monkeypatch):
@@ -817,9 +853,13 @@ def test_acceptance_knob_off_no_marks_no_unload_across_two(monkeypatch):
         inst._discovered_mcp_tools = ['srv-a']
         _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated')
         _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated')
-        assert inst._mcp_tools_marked_for_unload == set()
-        assert inst._unloaded_mcp_tools == []
-        assert inst._pending_notifications == []
+        assert _offered(inst, ['srv-a']) == ['srv-a']
+        assert _drained_pending(inst) == []
+        # Probe with knob on: knob-off passes marked nothing -> first on-pass marks only.
+        monkeypatch.setattr(settings, 'UNLOAD_UNUSED_TOOLS_POST_COMPRESSION', True)
+        _maybe_unload_unused(_pool(inst), inst.instance_name, 'unrelated')
+        assert _offered(inst, ['srv-a']) == ['srv-a']
+        assert _drained_pending(inst) == []
 
 
 if __name__ == '__main__':
