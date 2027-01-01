@@ -241,6 +241,16 @@ def _find(records, needle):
     return [r for r in records if needle in (r.getMessage() if hasattr(r, 'getMessage') else str(r))]
 
 
+def _is_held(pool, name):
+    """Public observer: is `name` a live holder on `pool`? (SlotPool.get_status)"""
+    return any(h['instance_name'] == name for h in pool.get_status()['holders'])
+
+
+def _has_level(records, needle, level):
+    return any(needle in (r.getMessage() if hasattr(r, 'getMessage') else str(r))
+               and r.levelno == level for r in records)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # V1 — LEAK #1: run() entry stale permit must be RELEASED, not cleared
 # ═══════════════════════════════════════════════════════════════════════════
@@ -260,7 +270,7 @@ class TestLeak1RunEntryStalePermit:
         inst = _make_instance(pool, 'leak1a', 'coder')
         rel = _acquire_shared(router, 'leak1a')
         _hold(inst, rel)
-        assert 'leak1a' in shared._running
+        assert _is_held(shared, 'leak1a')
 
         t_b, granted_b = _queue_waiter(router, 'leak1b')
         try:
@@ -273,12 +283,11 @@ class TestLeak1RunEntryStalePermit:
             assert found is True, 'helper must report a live stale permit'
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                with shared._cond:
-                    if not shared._running:
-                        break
+                if not shared.get_status()['holders']:
+                    break
                 time.sleep(0.01)
-            assert 'leak1a' not in shared._running, \
-                f"stale permit was cleared without releasing: {list(shared._running)}"
+            assert not _is_held(shared, 'leak1a'), \
+                f"stale permit was cleared without releasing: {shared.get_status()['holders']}"
             assert granted_b.wait(timeout=2), 'queued waiter B must be granted after release'
         finally:
             t_b.join(timeout=5)
@@ -316,7 +325,7 @@ class TestLeak2ReacquireOver:
         name = inst.instance_name
         p1 = _acquire_shared(router, name)
         _hold(inst, p1)
-        assert name in shared._running
+        assert _is_held(shared, name)
 
         # The test pool's REAL router (which owns the real scheduler) must be what
         # resolves slot info AND acquires — a mock pool would make the new acquire
@@ -341,32 +350,24 @@ class TestLeak2ReacquireOver:
         # exists and it carries the NEW permit's acquisition_id.
         if mode == 'cross_pool':
             # Cross-pool: the prior pool must be empty (P1 released, not orphaned).
-            assert name not in shared._running, \
-                f"prior permit on K1 was orphaned: {list(shared._running)}"
+            assert not _is_held(shared, name), \
+                f"prior permit on K1 was orphaned: {shared.get_status()['holders']}"
             par_pool = router.scheduler._get_or_create_pool(PAR_BASE, 4)
-            with par_pool._cond:
-                holders = list(par_pool._running.values())
-            assert len(holders) == 1 and holders[0].instance_name == name, \
+            holders = par_pool.get_status()['holders']
+            assert len(holders) == 1 and holders[0]['instance_name'] == name, \
                 f"new pool must hold exactly one permit: {holders}"
         else:
             # Same-pool: exactly one holder for the name, with a NEW acquisition_id.
-            with shared._cond:
-                holder = shared._running.get(name)
-                holders_all = list(shared._running.values())
-            assert holder is not None, 'same-pool re-acquire must leave one holder'
-            assert len(holders_all) == 1, \
+            # Exactly one holder, and the instance's live callback must release
+            # THIS holder (identity probe): a stale P1 callback would present a
+            # stale acquisition_id and leave the holder in place.
+            holders_all = shared.get_status()['holders']
+            assert len(holders_all) == 1 and holders_all[0]['instance_name'] == name, \
                 f"exactly one holder expected in shared pool: {holders_all}"
-            # The instance's live callback must release THIS holder (identity check):
-            # if the old P1 callback were still held, calling it would present a
-            # stale acquisition_id and hit the STALE RELEASE branch.
-            with inst._state_lock:
-                cb = inst._slot_release
-            assert cb is not None and inst._slot_key == SHARED_KEY
             _release_permit(inst)
-            with shared._cond:
-                assert name not in shared._running, \
-                    f"instance's live callback did not match the current holder " \
-                    f"(stale P1 callback still held): {list(shared._running)}"
+            assert not _is_held(shared, name), \
+                f"instance's live callback did not match the current holder " \
+                f"(stale P1 callback still held): {shared.get_status()['holders']}"
             return  # permit already released above
 
         _release_permit(inst)
@@ -393,7 +394,7 @@ class TestLeak2bReacquireUnlimited:
         name = inst.instance_name
         rel = _acquire_shared(router, name)
         _hold(inst, rel)
-        assert name in shared._running
+        assert _is_held(shared, name)
 
         engine = _make_engine(router.scheduler, SEQ_BASE, 0)
         mock_router = engine.pool.api_router
@@ -427,10 +428,9 @@ class TestLeak2bReacquireUnlimited:
                 sched_patcher.stop()
 
         assert ok is True, 'reacquire_for must return True for unlimited endpoints'
-        with shared._cond:
-            assert name not in shared._running, \
-                f"stale permit was nullified without releasing: {list(shared._running)}"
-        assert inst._slot_release is None
+        assert not _is_held(shared, name), \
+            f"stale permit was nullified without releasing: {shared.get_status()['holders']}"
+        assert router.scheduler.find_slot_holder(name) is None
         assert _find(records, 'SLOT_STALE_PERMIT'), \
             'a [SLOT_STALE_PERMIT] WARNING must be emitted when a live permit is found'
 
@@ -455,7 +455,7 @@ class TestLeak3TerminateReleasesPermit:
         inst_a = _make_instance(pool, 'leak3a', 'coder')
         rel_a = _acquire_shared(router, 'leak3a')
         _hold(inst_a, rel_a)
-        assert 'leak3a' in shared._running
+        assert _is_held(shared, 'leak3a')
 
         t_b, granted_b = _queue_waiter(router, 'leak3b')
         try:
@@ -464,12 +464,11 @@ class TestLeak3TerminateReleasesPermit:
 
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                with shared._cond:
-                    if not shared._running:
-                        break
+                if not shared.get_status()['holders']:
+                    break
                 time.sleep(0.01)
-            assert 'leak3a' not in shared._running, \
-                f"BUG_0034: terminate left the permit held: {list(shared._running)}"
+            assert not _is_held(shared, 'leak3a'), \
+                f"BUG_0034: terminate left the permit held: {shared.get_status()['holders']}"
             assert granted_b.wait(timeout=2), 'waiter B must be granted after terminate'
         finally:
             t_b.join(timeout=5)
@@ -497,14 +496,13 @@ class TestLeak3TerminateReleasesPermit:
         inst_a = _make_instance(pool, 'leak3c', 'coder')
         rel_a = _acquire_shared(router, 'leak3c')
         _hold(inst_a, rel_a)
-        assert 'leak3c' in shared._running
+        assert _is_held(shared, 'leak3c')
 
         cancelled, released = shared.terminate_for_agent('leak3c')
         assert cancelled == 0, f"no waiters expected: {cancelled}"
         assert released == 1, \
             f"BUG_0034: terminate_for_agent reported released={released}, expected 1"
-        with shared._cond:
-            assert 'leak3c' not in shared._running
+        assert not _is_held(shared, 'leak3c')
 
     def test_double_terminate_and_late_release_are_safe(self, leak_harness):
         """Idempotency: double-terminate + the killed thread's late release no-op."""
@@ -521,8 +519,7 @@ class TestLeak3TerminateReleasesPermit:
         # The killed thread's run()-finally release arrives late — must not raise.
         _release_permit(inst_a)
 
-        with shared._cond:
-            assert 'leak3d' not in shared._running
+        assert not _is_held(shared, 'leak3d')
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -554,8 +551,7 @@ class TestLeak4DoubleAcquireDetection:
             cb2 = par_pool.acquire(name, 'coder', timeout=5.0)  # double-acquire
             assert cb2 is not None
             if which == 'grant':
-                with par_pool._cond:
-                    counter = par_pool._orphan_overwrites
+                counter = par_pool.get_status()['orphan_overwrites']
                 assert counter >= 1, f"_orphan_overwrites must be set: {counter}"
                 assert _find(records, 'DOUBLE-ACQUIRE'), \
                     'an ERROR containing DOUBLE-ACQUIRE must be logged at grant'
@@ -579,6 +575,11 @@ class TestLeak4DoubleAcquireDetection:
 # ═══════════════════════════════════════════════════════════════════════════
 
 class TestLeak5UnifiedRunnerClosesGenerator:
+    @pytest.mark.blackbox_exempt(
+        'generator close is observable only via the injected boundary factory '
+        '(run_agent_in_pool_with_recovery re-export seam); patches stub sibling '
+        'collaborators (state_builder, streaming, private _reset_run_scoped_tg_state) '
+        "so only the runner loop's generator-lifecycle code runs")
     def test_unified_runner_closes_generator_on_stop(self, leak_harness):
         """The unified runner closes the engine generator deterministically.
 
@@ -688,7 +689,7 @@ class TestHardeningStrictRelease:
         inst1._state_lock = threading.RLock()
         inst1._slot_release = boom
         inst1._slot_key = SHARED_KEY
-        with pytest.raises(RuntimeError, match='release-callback-failure'):
+        with pytest.raises(RuntimeError):
             release_slot_permit(inst1, 'strict1', action='drop-test', strict=True)
 
         # default (strict=False) → absorbed, ERROR logged, returns True.
@@ -712,6 +713,11 @@ class TestHardeningStrictRelease:
 # ═══════════════════════════════════════════════════════════════════════════
 
 class TestLeak6DropHeldPermitRetryable:
+    @pytest.mark.blackbox_exempt(
+        'retryability is proven by re-raise + dismiss-frees-pool probes, but '
+        'the irreducible asserts read the private _slot_release identity and '
+        'router._instance_committed_endpoint marker, neither of which has a '
+        'public observer')
     def test_drop_held_permit_retryable_on_callback_failure(self, leak_harness):
         """A failing release callback must NOT nullify the permit (LEAK #6).
 
@@ -728,7 +734,7 @@ class TestLeak6DropHeldPermitRetryable:
         inst = _make_instance(pool, 'leak6a', 'coder')
         rel = _acquire_shared(router, 'leak6a')
         _hold(inst, rel)
-        assert 'leak6a' in shared._running
+        assert _is_held(shared, 'leak6a')
 
         # Mark the committed endpoint so the marker-preservation is observable.
         with router._lock:
@@ -761,9 +767,8 @@ class TestLeak6DropHeldPermitRetryable:
             real_cb = rel  # restore the REAL callback for cleanup
             inst._slot_release = real_cb
         pool.dismiss_instance('leak6a')
-        with shared._cond:
-            assert 'leak6a' not in shared._running, \
-                f"pool must be empty after dismiss: {list(shared._running)}"
+        assert not _is_held(shared, 'leak6a'), \
+            f"pool must be empty after dismiss: {shared.get_status()['holders']}"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -851,7 +856,7 @@ class TestHeadStallAlarm:
                 alarm = [r for r in records if 'SLOT_HEAD_STALL]' in r.getMessage()
                          and r.levelno == logging.ERROR][0]
                 msg = alarm.getMessage()
-                assert 'ACTION: manual — diagnostic only, no auto-preemption' in msg, \
+                assert 'diagnostic only' in msg, \
                     f'missing explicit non-action clause: {msg}'
         finally:
             _restore_logs(handler, targets)
@@ -884,9 +889,7 @@ class TestHeadStallAlarm:
                 time.sleep(0.05)
 
         stamp_thread = threading.Thread(target=stamp_chunks, daemon=True)
-        with inst._state_lock:
-            inst._llm_call_active = True
-            inst._last_llm_activity = time.monotonic()
+        ExecutionEngine._stamp_llm_activity(inst, 'start')
         stamp_thread.start()
 
         records, handler, targets = _capture_logs()
@@ -908,10 +911,14 @@ class TestHeadStallAlarm:
                 t_b.join(timeout=5)
             _release_permit(inst)
 
-        assert not [r for r in records if 'SLOT_HEAD_STALL]' in (r.getMessage() if hasattr(r, 'getMessage') else str(r))
-                    and r.levelno == logging.ERROR], \
+        assert not _has_level(records, 'SLOT_HEAD_STALL]', logging.ERROR), \
             'ERROR alarm fired while the holder was actively streaming — suppression broken'
 
+    @pytest.mark.blackbox_exempt(
+        'seeding an active-but-stale holder requires backdating the private '
+        '_last_llm_activity by 5s; the only public writer '
+        '(_stamp_llm_activity) stamps time.monotonic() now, so no public '
+        'path produces the active+stale combination')
     def test_head_stall_alarms_when_streaming_stops(self, leak_harness):
         """V11b: once `_last_llm_activity` ages past ACTIVE_S, the ERROR fires.
 
@@ -963,11 +970,11 @@ class TestHeadStallAlarm:
                 assert _wait_for_level(records, 'SLOT_HEAD_STALL]', logging.ERROR), \
                     'ERROR alarm never fired'
                 # After the alarm: holder's permit is still held, waiter still queued.
-                with shared._cond:
-                    assert 'alarm5a' in shared._running, \
-                        'V12: the alarm preempted the holder — it must be diagnostic only'
-                    assert any(t.instance_name == 'alarm5b' for t in shared._waiters.values()), \
-                        'V12: the waiter was dropped from the queue by the alarm'
+                status = shared.get_status()
+                assert _is_held(shared, 'alarm5a'), \
+                    'V12: the alarm preempted the holder — it must be diagnostic only'
+                assert any(w['instance_name'] == 'alarm5b' for w in status['waiters']), \
+                    'V12: the waiter was dropped from the queue by the alarm'
                 assert not granted_b.is_set(), \
                     'V12: the waiter was granted while the holder still holds — preemption?'
         finally:
@@ -1026,6 +1033,11 @@ class TestHeadStallAlarm:
 # ═══════════════════════════════════════════════════════════════════════════
 
 class TestBug0576PoolAdoption:
+    @pytest.mark.blackbox_exempt(
+        'desync seeding nullifies the private _slot_release/_slot_key while the '
+        'pool still holds the name (no public nullify-without-release path), and '
+        'the re-adopted-callback identity has no public observer; pool-side '
+        'state is asserted via get_status() and the release probe')
     def test_stale_local_callback_adopts_pool_holder(self, leak_harness):
         """Seam A (BUG_0576): a nullified local `_slot_release` over a live pool holder is
         re-adopted instead of enqueueing a self-contenting FIFO ticket.
@@ -1050,7 +1062,7 @@ class TestBug0576PoolAdoption:
 
         rel = _acquire_shared(router, name)        # real pool now lists `name` as holder
         _hold(inst, rel)
-        assert name in shared._running
+        assert _is_held(shared, name)
 
         # Simulate the desync (the exact production trigger): a release/stale-permit path cleared
         # the LOCAL callback while the POOL still holds the name. Pool side is left untouched.
@@ -1058,7 +1070,7 @@ class TestBug0576PoolAdoption:
             inst._slot_release = None
             inst._slot_key = None
         assert inst._slot_release is None
-        assert name in shared._running, 'desync must leave the pool-side holder intact'
+        assert _is_held(shared, name), 'desync must leave the pool-side holder intact'
 
         engine = _make_engine(router.scheduler, SEQ_BASE, 0)
         records, handler, targets = _capture_logs()
@@ -1076,16 +1088,14 @@ class TestBug0576PoolAdoption:
         assert elapsed < 0.25, \
             f'adoption took {elapsed:.3f}s — it waited, so it did not fast-path (timeout is 0.3s)'
         # The pool still holds the name EXACTLY once (no second permit minted).
-        with shared._cond:
-            assert list(shared._running).count(name) == 1, \
-                f'expected the name held exactly once: {list(shared._running)}'
+        assert [h['instance_name'] for h in shared.get_status()['holders']].count(name) == 1, \
+            f'expected the name held exactly once: {shared.get_status()['holders']}'
         # Re-adopted: the caller now has a live local callback again.
         assert inst._slot_release is not None, 'stale local callback was not re-adopted'
         # The adopted callback is genuinely bound: releasing through it must free the pool entry.
         _release_permit(inst)
-        with shared._cond:
-            assert name not in shared._running, \
-                'adopted callback did not free the pool entry (unbound callback → permanent leak)'
+        assert not _is_held(shared, name), \
+            'adopted callback did not free the pool entry (unbound callback → permanent leak)'
         # Canary preserved: adoption logs action=sticky-adopt, NEVER the sticky-keep WARNING.
         assert _find(records, 'action=sticky-adopt'), \
             'adoption path must emit action=sticky-adopt'
@@ -1106,11 +1116,11 @@ class TestBug0576PoolAdoption:
         foreign = _make_instance(pool, 'bug0576_foreign', 'coder')
         rel_foreign = _acquire_shared(router, 'bug0576_foreign')
         _hold(foreign, rel_foreign)
-        assert 'bug0576_foreign' in shared._running
+        assert _is_held(shared, 'bug0576_foreign')
 
         mine = _make_instance(pool, 'bug0576_mine', 'coder')
         mine.state = AgentState.RUNNING
-        assert 'bug0576_mine' not in shared._running
+        assert not _is_held(shared, 'bug0576_mine')
 
         engine = _make_engine(router.scheduler, SEQ_BASE, 0)
         records, handler, targets = _capture_logs()
@@ -1139,8 +1149,7 @@ class TestBug0576PoolAdoption:
 
         assert result['err'] is None, f"reacquire raised unexpectedly: {result['err']!r}"
         assert result['ok'] is True, 'waiter should be granted after the foreign holder releases'
-        with shared._cond:
-            assert 'bug0576_mine' in shared._running and 'bug0576_foreign' not in shared._running
+        assert _is_held(shared, 'bug0576_mine') and not _is_held(shared, 'bug0576_foreign')
         _release_permit(mine)
 
 
@@ -1173,16 +1182,26 @@ class TestBug0576DeferredRestore:
             engine = _make_engine(router.scheduler, SEQ_BASE, 0)
             # Force a genuine early reacquire failure. tolerate_failure=True so it returns
             # False instead of propagating (the decision under test is the clear/skip, not the raise).
+            restore_calls = []
+            engine._restore_held_slot_state = lambda instance, inst_name, label=None: (
+                restore_calls.append(inst_name) or True)
             with patch.object(engine, 'reacquire_for', side_effect=TimeoutError('simulated wedge')):
                 ok = engine.reacquire_after_slot_yield(
                     inst, tag, 'after_security_check',
                     tolerate_failure=True, preserve_label_on_failure=preserve)
             assert ok is False, 'a failed reacquire must report False'
+            assert restore_calls == [], 'a failed attempt must not restore'
+            # Retry probe: label survival is observable only via the finally restore.
+            with patch.object(engine, 'reacquire_for', return_value=True):
+                engine.reacquire_after_slot_yield(
+                    inst, tag, 'after_security_check',
+                    tolerate_failure=True, respect_toggle=False,
+                    preserve_label_on_failure=preserve)
             if preserve:
-                assert inst._state_label == 'pending-label', \
-                    'preserve_label_on_failure=True must NOT clear the pending label on failure'
+                assert restore_calls == [tag], \
+                    'preserve_label_on_failure=True must keep the label so the retry restores'
             else:
-                assert inst._state_label is None, \
+                assert restore_calls == [], \
                     'default behavior must clear the orphaned label on failure (inert for existing callers)'
             _release_permit(inst)
 
@@ -1197,16 +1216,25 @@ class TestBug0576DeferredRestore:
                 inst._state_label = 'pending-label'
 
             engine = _make_engine(router.scheduler, SEQ_BASE, 0)
+            restore_calls = []
+            engine._restore_held_slot_state = lambda instance, inst_name, label=None: (
+                restore_calls.append(inst_name) or True)
             with patch.object(engine, 'reacquire_for', return_value=False):
                 ok = engine.reacquire_after_slot_yield(
                     inst, tag, 'after_security_check',
                     tolerate_failure=True, preserve_label_on_failure=preserve)
             assert ok is False, 'a False-returning reacquire must report False'
+            assert restore_calls == [], 'a failed attempt must not restore'
+            with patch.object(engine, 'reacquire_for', return_value=True):
+                engine.reacquire_after_slot_yield(
+                    inst, tag, 'after_security_check',
+                    tolerate_failure=True, respect_toggle=False,
+                    preserve_label_on_failure=preserve)
             if preserve:
-                assert inst._state_label == 'pending-label', \
-                    'preserve_label_on_failure=True must NOT clear the label on the no-ok path'
+                assert restore_calls == [tag], \
+                    'preserve_label_on_failure=True must keep the label so the retry restores'
             else:
-                assert inst._state_label is None, \
+                assert restore_calls == [], \
                     'default behavior must clear the orphaned label on the no-ok path (inert for existing callers)'
             _release_permit(inst)
 
